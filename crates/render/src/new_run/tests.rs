@@ -83,6 +83,12 @@ impl Screen {
                     let listed = self.model.models_listed(params.refresh, lists);
                     self.react(listed);
                 }
+                Call::ReadUsage(params) => {
+                    let workflow = self.script.workflow(&params.workflow);
+                    if let Some(usage) = workflow.and_then(|workflow| workflow.usage.clone()) {
+                        self.model.usage_read(&params.workflow, usage);
+                    }
+                }
             }
         }
     }
@@ -1282,24 +1288,24 @@ fn a_question_about_the_models_that_fails_leaves_the_picker_as_it_was() {
         workspace: None,
     };
     let mut model = NewRun::new(target);
-    let lists = |reaction: Reaction| -> Vec<ModelRefresh> {
+    let lists = |reaction: Reaction| -> Vec<Refresh> {
         let calls = reaction.send.into_iter();
         let asked = calls.filter_map(|call| match call {
             Call::ListModels(params) => Some(params.refresh),
-            Call::Preflight { .. } | Call::Start(_) => None,
+            Call::Preflight { .. } | Call::Start(_) | Call::ReadUsage(_) => None,
         });
         asked.collect()
     };
     let _ = model.workflows_listed(script.summaries());
-    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::Never]);
-    model.models_unlisted(ModelRefresh::Never);
+    assert_eq!(lists(model.act(Action::Open)), [Refresh::Never]);
+    model.models_unlisted(Refresh::Never);
     let _ = model.act(Action::Leave);
-    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::Never]);
-    let listed = model.models_listed(ModelRefresh::Never, script.lists.clone());
-    assert_eq!(lists(listed), [ModelRefresh::WhenOld]);
-    model.models_unlisted(ModelRefresh::WhenOld);
+    assert_eq!(lists(model.act(Action::Open)), [Refresh::Never]);
+    let listed = model.models_listed(Refresh::Never, script.lists.clone());
+    assert_eq!(lists(listed), [Refresh::WhenOld]);
+    model.models_unlisted(Refresh::WhenOld);
     let _ = model.act(Action::Leave);
-    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::WhenOld]);
+    assert_eq!(lists(model.act(Action::Open)), [Refresh::WhenOld]);
 }
 
 #[test]
@@ -1965,7 +1971,7 @@ fn workflows_that_arrive_after_the_screen_opens_ask_the_first_question() {
     let script = script();
     let mut model = NewRun::new(Target::default());
     let opened = model.act(Action::Open);
-    assert_eq!(opened.send, [list_models(ModelRefresh::Never)]);
+    assert_eq!(opened.send, [list_models(Refresh::Never)]);
     assert_eq!(opened.focus, Some(Focus::Field(Field::Text)));
     let listed = model.workflows_listed(script.summaries());
     let [Call::Preflight { params, .. }] = listed.send.as_slice() else {

@@ -74,7 +74,10 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
             "logout",
         ],
     ),
-    ("Workflows", &["new", "show", "check", "graph", "schema"]),
+    (
+        "Workflows",
+        &["new", "show", "check", "graph", "workflow", "schema"],
+    ),
     (
         "Runs and decisions",
         &[

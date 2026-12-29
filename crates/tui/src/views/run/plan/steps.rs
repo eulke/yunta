@@ -9,10 +9,13 @@
 
 use surco_tokens::Tone;
 use yunta_domain::id::Timestamp;
-use yunta_domain::plan::card::{PlanStepState, StepLine, StepRow, StepsView, UndoLook};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::plan::card::{StepLine, StepRow, StepsView, UndoLook};
 use yunta_render::columns::columns;
+use yunta_render::mark::tone_of_a_step;
 use yunta_render::plan::drawing::{self, Ink, Lanes, Run, Runs, NOW, WIDE};
 
+use super::super::pen::SIGN_CELLS;
 use super::words::{beside, indented, Lines, Words};
 use super::{undo_sign, Card, GAP};
 use crate::geometry::display_width;
@@ -30,26 +33,56 @@ enum Drawn {
     Not,
 }
 
-impl<'a> Card<'a> {
-    pub(super) fn steps(&mut self, view: &StepsView, is_calendar: bool) {
-        let cells = self.cells();
+/// The cells every row starts with: what it is and, once one of them began, how it stands.
+#[derive(Clone, Copy)]
+struct Gutter {
+    /// The cells of the widest number, or of the glyph of another row.
+    kinds: usize,
+    has_signs: bool,
+}
+
+impl Gutter {
+    fn of(view: &StepsView) -> Self {
         let numbers = view.rows.iter().map(|row| match row {
             StepRow::Step(line) => display_width(&line.step.number.to_string()),
             _ => 1,
         });
-        // What a row says starts after its number or its sign.
-        let gutter = numbers.max().unwrap_or(1) + GAP;
+        Self {
+            kinds: numbers.max().unwrap_or(1),
+            has_signs: view.rows.iter().any(|row| mark_of(row).is_some()),
+        }
+    }
+
+    const fn cells(self) -> usize {
+        let signs = if self.has_signs { SIGN_CELLS } else { 0 };
+        self.kinds + signs + GAP
+    }
+}
+
+/// How a row stands, once it began.
+fn mark_of(row: &StepRow) -> Option<Mark> {
+    match row {
+        StepRow::Step(line) => Some(line.state.mark()).filter(|mark| *mark != Mark::NotStarted),
+        StepRow::Person { past: true, .. } => Some(Mark::Done),
+        _ => None,
+    }
+}
+
+impl<'a> Card<'a> {
+    pub(super) fn steps(&mut self, view: &StepsView, is_calendar: bool) {
+        let cells = self.cells();
+        let gutter = Gutter::of(view);
         let drawn = if cells >= WIDE {
             let lane = cells * LANES_PART / 100;
             let lanes = drawing::lanes(view, lane);
             lanes.map(|lanes| Drawn::Beside(lanes, cells - lane - GAP))
         } else if is_calendar {
-            drawing::lanes(view, cells.saturating_sub(gutter)).map(Drawn::Under)
+            drawing::lanes(view, cells.saturating_sub(gutter.cells())).map(Drawn::Under)
         } else {
             None
         };
         let drawn = drawn.unwrap_or(Drawn::Not);
-        self.push("key", self.key(view, &drawn, gutter));
+        self.push("key", self.key(view, &drawn, gutter.cells()));
         // What stands between two steps goes by the one before it, for the rows of a plan at work to
         // keep their names when one comes or goes over them.
         let (mut after, mut nth) = (String::new(), 0);
@@ -59,7 +92,12 @@ impl<'a> Card<'a> {
                 Drawn::Under(_) | Drawn::Not => cells,
             };
             let says = match row {
-                StepRow::Step(line) => self.step(line, &drawn, gutter, words),
+                StepRow::Step(line) => {
+                    let says = self.step(line, &drawn, words.saturating_sub(gutter.cells()));
+                    let number = line.step.number.to_string();
+                    let number = self.words().tone(Tone::Accent, &number);
+                    self.with_gutter(gutter, number, mark_of(row), says)
+                }
                 StepRow::Phase { name } => self.words().quiet(name).wrapped(cells),
                 StepRow::Person {
                     who,
@@ -69,15 +107,23 @@ impl<'a> Card<'a> {
                     past,
                     ..
                 } => {
-                    let (sign, says) = self.person(who, what, when.as_deref(), *until, *past);
-                    sign.before(gutter, says.wrapped(words.saturating_sub(gutter)))
+                    let says = self.person(who, what, when.as_deref(), *until, *past);
+                    let says = says.wrapped(words.saturating_sub(gutter.cells()));
+                    let kind = match past {
+                        true => self.words(),
+                        false => self
+                            .words()
+                            .tone(Tone::Warning, self.pen.theme.gate_glyph()),
+                    };
+                    self.with_gutter(gutter, kind, mark_of(row), says)
                 }
                 StepRow::After { says, .. } => {
-                    let sign = self.words().quiet(self.pen.theme.sep());
                     let says = self.words().quiet(says);
-                    sign.before(gutter, says.wrapped(words.saturating_sub(gutter)))
+                    let says = says.wrapped(words.saturating_sub(gutter.cells()));
+                    let kind = self.words().quiet(self.pen.theme.sep());
+                    self.with_gutter(gutter, kind, mark_of(row), says)
                 }
-                StepRow::Line { says, undo } => self.line(says, *undo, gutter),
+                StepRow::Line { says, undo } => self.line(says, *undo, gutter.cells()),
             };
             let name = if let StepRow::Step(line) = row {
                 (after, nth) = (line.place.to_string(), 0);
@@ -86,7 +132,7 @@ impl<'a> Card<'a> {
                 nth += 1;
                 format!("{after}+{nth}")
             };
-            let lines = self.with_its_lane(says, at, &drawn, gutter);
+            let lines = self.with_its_lane(says, at, &drawn, gutter.cells());
             self.push(name, lines);
         }
     }
@@ -141,24 +187,30 @@ impl<'a> Card<'a> {
         }
     }
 
-    fn step(&mut self, line: &StepLine, drawn: &Drawn, gutter: usize, cells: usize) -> Lines {
+    /// `says` after what its row is, a number or a kind, and after the sign of how that stands once
+    /// it began.
+    fn with_gutter(
+        &self,
+        gutter: Gutter,
+        kind: Words<'a>,
+        stands: Option<Mark>,
+        says: Lines,
+    ) -> Lines {
+        if !gutter.has_signs {
+            return kind.before(gutter.cells(), says);
+        }
         let theme = self.pen.theme;
-        let number = line.step.number.to_string();
-        let left = line.state == PlanStepState::LeftOut;
-        let sign = match line.state {
-            PlanStepState::Done => self.words().tone(Tone::Success, theme.node_glyph("done")),
-            PlanStepState::Failed => self.words().tone(Tone::Danger, theme.node_glyph("failed")),
-            PlanStepState::Stopped => self.words().quiet(theme.node_glyph("stopped")),
-            PlanStepState::LeftOut => self.words().quiet(&number),
-            PlanStepState::Working => self.words().tone(Tone::Info, &number),
-            PlanStepState::NeedsYou => self.words().tone(Tone::Warning, &number),
-            PlanStepState::Proposed | PlanStepState::Waiting => {
-                self.words().tone(Tone::Accent, &number)
-            }
-        };
-        let cells = cells.saturating_sub(gutter);
+        let sign = stands.map_or_else(
+            || self.words(),
+            |mark| self.words().like(theme.sign(mark), theme.glyph(mark)),
+        );
+        let kinds = gutter.kinds + 1;
+        kind.before(kinds, sign.before(gutter.cells() - kinds, says))
+    }
+
+    fn step(&mut self, line: &StepLine, drawn: &Drawn, cells: usize) -> Lines {
         let title = self.at(&line.place);
-        let title = if left {
+        let title = if line.state.mark() == Mark::NotNeeded {
             title.quiet(&line.title.text)
         } else {
             Self::worded(title, &line.title)
@@ -171,32 +223,27 @@ impl<'a> Card<'a> {
             // It opens the step too, so it is one thing to press with the title.
             lines.extend(self.at(&line.place).quiet(also).wrapped(cells));
         }
-        sign.before(gutter, lines)
+        lines
     }
 
     /// What stands under the title: its files, or who does it, which the card says before the rest,
     /// then when it happens. What it is doing now, or needs, comes last and stands out.
     fn beside_the_title(&self, line: &StepLine, says_when: bool) -> Words<'a> {
-        let tone = match line.state {
-            PlanStepState::Working => Some(Tone::Info),
-            PlanStepState::NeedsYou => Some(Tone::Warning),
-            PlanStepState::Failed => Some(Tone::Danger),
-            _ => None,
-        };
+        let tone = tone_of_a_step(line.state.mark());
         let last = line.says.len().saturating_sub(1);
         let mut says = line.says.iter().enumerate().map(|(at, says)| {
-            let tone = tone.filter(|_| at == last);
+            let tone = if at == last { tone } else { Tone::Muted };
             (says.as_str(), tone)
         });
-        let mut parts: Vec<(&str, Option<Tone>)> = Vec::new();
+        let mut parts: Vec<(&str, Tone)> = Vec::new();
         let files = line.files.join(", ");
         // Who does it stands where the files of another step do.
         if files.is_empty() {
             parts.extend(says.next());
         } else {
-            parts.push((&files, None));
+            parts.push((&files, Tone::Muted));
         }
-        let when = line.when.as_deref().map(|when| (when, None));
+        let when = line.when.as_deref().map(|when| (when, Tone::Muted));
         if files.is_empty() {
             parts.extend(when);
             parts.extend(says);
@@ -204,16 +251,13 @@ impl<'a> Card<'a> {
             parts.extend(says);
             parts.extend(when.filter(|_| says_when));
         }
-        parts
-            .into_iter()
-            .fold(self.words(), |words, (text, tone)| match tone {
-                Some(tone) => words.dot().tone(tone, text),
-                None => words.dot().quiet(text),
-            })
+        let parts = parts.into_iter();
+        parts.fold(self.words(), |words, (text, tone)| {
+            words.dot().tone(tone, text)
+        })
     }
 
-    /// The sign and the words of what a person decides or does between two steps, and how long is
-    /// left when a moment is set.
+    /// What a person decides or does between two steps, and how long is left when a moment is set.
     fn person(
         &self,
         who: &str,
@@ -221,14 +265,7 @@ impl<'a> Card<'a> {
         when: Option<&str>,
         until: Option<Timestamp>,
         past: bool,
-    ) -> (Words<'a>, Words<'a>) {
-        let theme = self.pen.theme;
-        let sign = if past {
-            self.words().tone(Tone::Success, theme.node_glyph("done"))
-        } else {
-            self.words()
-                .tone(Tone::Warning, theme.node_glyph("waiting"))
-        };
+    ) -> Words<'a> {
         let who = if past {
             self.words().strong(who)
         } else {
@@ -243,7 +280,7 @@ impl<'a> Card<'a> {
             let after = if when.is_some() { " · " } else { "  " };
             says = says.quiet(after).tone(Tone::Warning, left);
         }
-        (sign, says)
+        says
     }
 
     /// Where there is no way back, or it starts to cost, across the whole width.

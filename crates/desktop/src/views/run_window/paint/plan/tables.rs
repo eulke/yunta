@@ -5,6 +5,7 @@
 //! the one before it, with the name of its column over it: the row of names stays to be heard.
 
 use gpui::{div, prelude::*, px, relative, AnyElement, Context, Div, FontWeight, Hsla};
+use yunta_domain::mark::Marked;
 use yunta_domain::plan::card::{
     AmountBar, DiffersRow, FirstRow, LimitRow, MoneyView, OutcomeRow, OutcomeStands, PlanFact,
     PlanTarget, RiskRow, SinceRow, UndoSays,
@@ -15,7 +16,7 @@ use super::lanes::SOFT;
 use super::marks::{letters, quiet, strong, struck, undo_ink, undo_sign};
 use super::{Flow, Heard, RunWindowView, Sheet};
 use crate::theme::DesktopTheme;
-use crate::views::components::Icon;
+use crate::views::signs::sign;
 
 /// The longest line of a row that is read as a sentence: a little more than prose, since the row
 /// starts with what it is about.
@@ -288,6 +289,7 @@ impl RunWindowView {
         let today = Flow::default().styled(&row.today, quiet(t));
         let today = self.says(sheet, "today", Heard::Text, today, cx);
         // What did not come is the value of after: what it is about and how it is today still hold.
+        // by hand: how that value is written, beside the words that say how it stands
         let after = if row.stands == OutcomeStands::Dropped {
             Flow::default().styled(&row.after.text, struck(t))
         } else {
@@ -331,16 +333,14 @@ impl RunWindowView {
     /// How it is checked, or what came of it. The words say it: the sign only finds it sooner.
     fn checked(&mut self, sheet: &Sheet<'_>, row: &OutcomeRow, cx: &Context<Self>) -> AnyElement {
         let t = sheet.t;
-        let (sign, ink) = match row.stands {
-            OutcomeStands::Holds => (
-                Some(Icon::Check.draw(t, 13., t.tone_success_fg())),
-                t.ink_muted(),
-            ),
-            OutcomeStands::Fails => (
-                Some(Icon::Close.draw(t, 13., t.tone_danger_fg())),
-                t.tone_danger_fg(),
-            ),
-            OutcomeStands::Open | OutcomeStands::Dropped => (None, t.ink_muted()),
+        let sign = row
+            .stands
+            .is_judged()
+            .then(|| sign(row.stands.mark(), 14., t));
+        let ink = if row.stands == OutcomeStands::Fails {
+            t.tone_danger_fg()
+        } else {
+            t.ink_muted()
         };
         let opens = self.press(sheet, "checked", cx);
         let heard = if opens.is_some() {

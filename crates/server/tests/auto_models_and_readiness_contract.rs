@@ -40,7 +40,7 @@ use yunta_protocol::views::{
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
-    SessionEvent, SessionSpec, StopReason, Turn, Usage,
+    SessionEvent, SessionSpec, StopReason, Turn, TurnUsage,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -888,6 +888,7 @@ nodes:
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
+                outside_plan: None,
             },
             Actor::person("approver", Surface::Cli),
         )
@@ -1028,7 +1029,7 @@ impl ProviderRuntime for ModelAndResumeRecordingDriver {
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
                             stop_reason: StopReason::EndTurn,
-                            usage: Some(Usage::default()),
+                            usage: Some(TurnUsage::default()),
                             response_text: "done".to_string(),
                         })
                         .await;
@@ -1163,6 +1164,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
                     model: None,
                     expected_revision: None,
                     notes: Vec::new(),
+                    outside_plan: None,
                 },
                 Actor::person("reviewer", Surface::Cli),
             )

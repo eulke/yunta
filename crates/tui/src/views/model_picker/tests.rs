@@ -25,7 +25,7 @@ use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::RunnerName;
 use yunta_domain::settings::{form, ConfigEdit};
-use yunta_protocol::methods::{ModelRefresh, Role};
+use yunta_protocol::methods::{Refresh, Role};
 use yunta_protocol::views::ProjectView;
 use yunta_render::model_picker::CHOOSE_A_MODEL;
 use yunta_render::runner_settings::{ANOTHER_MODEL, IF_IT_CANNOT_RUN};
@@ -128,9 +128,9 @@ struct Driver<'a> {
     theme: &'a TuiTheme,
     app: Watched<Painted>,
     /// The `provider.models` no `models_asked` step took yet, oldest first.
-    models_asked: VecDeque<ModelRefresh>,
+    models_asked: VecDeque<Refresh>,
     /// The newest one, until it is answered.
-    listing: Option<ModelRefresh>,
+    listing: Option<Refresh>,
     /// Whether the daemon answers each edit with the form of the draft.
     answers: bool,
     /// The draft as the last `edits_made` step left it.
@@ -223,6 +223,7 @@ impl<'a> Driver<'a> {
                     scope,
                     source,
                     generation,
+                    ..
                 } if self.answers => {
                     let draft = form(&source, ConfigScope::Project, &[], None);
                     let draft = draft.expect("the draft stays a configuration");

@@ -27,14 +27,17 @@ pub(crate) fn written_text(
             cursor: (0, 0),
         };
     }
+    let ink = if text.is_selected() {
+        theme.selected()
+    } else {
+        theme.body()
+    };
     let window = text.window(width, height);
     let (row, column) = text.caret(width);
     let rows = rows_of(text, width).into_iter();
     let rows = rows.skip(window.start).take(window.len());
     WrittenText {
-        lines: rows
-            .map(|row| Line::from(Span::styled(row, theme.body())))
-            .collect(),
+        lines: rows.map(|row| Line::from(Span::styled(row, ink))).collect(),
         cursor: (row - window.start, column),
     }
 }

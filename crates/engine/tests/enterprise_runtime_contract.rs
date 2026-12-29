@@ -119,6 +119,7 @@ impl CodexMachine {
         build_session_box(&SessionBoxInput {
             tree: &self.root.join("tree"),
             project_root: &self.root.join("tree"),
+            git_folder: None,
             data_dir: &self.data_dir,
             session_dir: &self.data_dir.join("r/run/s").join(session),
             knowledge_ro_dir: &self.root.join("knowledge"),
@@ -666,7 +667,7 @@ fn codex_state(home: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
 /// Asks the engine for its catalogs live and returns what the spy reported for `provider`.
 async fn discovered_facts(engine: &Engine, provider: &str) -> BTreeMap<String, String> {
     let catalogs = engine
-        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .provider_models(yunta_protocol::methods::Refresh::Now, false)
         .await;
     let catalog = catalogs
         .iter()
@@ -788,7 +789,7 @@ async fn a_model_list_under_the_builtin_gateway_launches_nothing() {
         })
     }));
     let catalogs = engine
-        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .provider_models(yunta_protocol::methods::Refresh::Now, false)
         .await;
     let codex = catalogs
         .iter()
@@ -2003,6 +2004,7 @@ async fn pass_gate(
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
         )
@@ -2014,7 +2016,7 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
         run_id: run_id.clone(),
         runner_override: None,
         model: None,
-        grant_tokens: None,
+        grant: None,
     }
 }
 
@@ -2140,6 +2142,7 @@ async fn retry(
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
         )
@@ -2566,6 +2569,7 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2854,13 +2858,14 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
     }
 }
 
-/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which is
-/// failed until a person answers, and every step done once the retry finishes.
+/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which waits for
+/// a person to say how to go on, and every step done once the retry finishes.
 ///
 /// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn the_stops_of_a_run_move_as_it_goes() {
-    use yunta_domain::outline::RouteStopMark;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::outline::StepStanding;
 
     let fx = LaunchRepo::new();
     let engine = fx.engine();
@@ -2872,15 +2877,16 @@ async fn the_stops_of_a_run_move_as_it_goes() {
             .route
             .stops
             .into_iter()
-            .map(|stop| (stop.label, stop.mark))
+            .map(|stop| (stop.label, stop.standing))
             .collect::<Vec<_>>()
     };
-    let at = |label: &str, mark| (label.to_owned(), mark);
+    let at = |label: &str, standing| (label.to_owned(), standing);
+    let asks = |on| StepStanding::Waiting { on };
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Waiting),
-            at("work", RouteStopMark::Ahead)
+            at("entry", asks(DecisionKind::Gate)),
+            at("work", StepStanding::Ahead)
         ]
     );
 
@@ -2889,8 +2895,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Done),
-            at("work", RouteStopMark::Failed)
+            at("entry", StepStanding::Done),
+            at("work", asks(DecisionKind::Failure))
         ]
     );
 
@@ -2913,6 +2919,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
         )
@@ -2921,8 +2928,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Done),
-            at("work", RouteStopMark::Done)
+            at("entry", StepStanding::Done),
+            at("work", StepStanding::Done)
         ]
     );
 }
@@ -3364,6 +3371,7 @@ async fn a_refused_launch_fails_its_step_and_retries(
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4399,11 +4407,12 @@ fn colliding_tasks() -> yunta_domain::plan::PlanDocument {
 enum WaveTwist {
     /// Nothing: every turn does its work.
     None,
-    /// Nothing either, with a plan the engine refuses.
-    PlanRefused,
     /// The first turn of `t1` writes `login` over the login file, once every session of the
     /// wave has opened, so each read the person's account before.
     LoginInFirstTurn { login: String },
+    /// The first turn of `t1` writes `login` over the login file while both tasks are at work, and
+    /// the turn of `last` ends once the session of the other one is closed.
+    LoginWhileBothWork { login: String, last: &'static str },
     /// The repair turn writes `login` over the login file, then resolves the conflict.
     LoginInRepair { login: String },
     /// The repair turn ends with the CLI error `message`.
@@ -4430,8 +4439,6 @@ struct WaveTrace {
     /// Wakes a turn that waits for `opened` to reach a count.
     opened_changed: tokio::sync::Notify,
     repairs: std::sync::atomic::AtomicUsize,
-    /// What the engine says of a plan it refuses.
-    refusal: std::sync::OnceLock<serde_json::Value>,
     /// The engine and the run the sessions belong to, so a turn can wait on what the run records.
     run: std::sync::OnceLock<(std::sync::Weak<Engine>, RunId)>,
 }
@@ -4565,7 +4572,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
     > {
         use std::sync::atomic::Ordering;
         use yunta_providers::port::{
-            classify_provider_error, SessionEnd, SessionEvent, StopReason, Usage,
+            classify_provider_error, SessionEnd, SessionEvent, StopReason, TurnUsage,
         };
 
         let double = self.clone();
@@ -4591,12 +4598,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                     let mut stop = StopReason::EndTurn;
                     if prompt.contains("`tasks`: tasks") {
                         let answer = submit_plan(&spec, &double.plan).await;
-                        let refused = matches!(double.twist, WaveTwist::PlanRefused);
-                        assert_eq!(answer["result"]["isError"], refused, "{answer}");
-                        if refused {
-                            let says = &answer["result"]["structuredContent"]["refused"];
-                            let _ = double.trace.refusal.set(says.clone());
-                        }
+                        assert_eq!(answer["result"]["isError"], false, "{answer}");
                     } else if prompt.contains("Integration failed") {
                         double.trace.repairs.fetch_add(1, Ordering::SeqCst);
                         match &double.twist {
@@ -4632,6 +4634,30 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                                 tokio::fs::write(file, replaced).await.unwrap();
                             }
                             (
+                                WaveTwist::LoginWhileBothWork {
+                                    login: replaced,
+                                    last,
+                                },
+                                task,
+                                Some(file),
+                            ) if first => {
+                                // The planner's session and both tasks'.
+                                double.trace.until_opened(3).await;
+                                if task == "t1" {
+                                    tokio::fs::write(file, replaced).await.unwrap();
+                                }
+                                if task == *last {
+                                    // The planner's session and the other task's.
+                                    double.trace.until_recorded_closes(2).await;
+                                }
+                                let stays = double.person_login.is_none();
+                                while stays
+                                    && tokio::fs::read_to_string(file).await.unwrap() != *replaced
+                                {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                            (
                                 WaveTwist::LoginAfterFirstTaskFails { login: replaced },
                                 "t2",
                                 Some(file),
@@ -4657,7 +4683,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                         }
                     }
                     first = false;
-                    let usage = matches!(stop, StopReason::EndTurn).then(Usage::default);
+                    let usage = matches!(stop, StopReason::EndTurn).then(TurnUsage::default);
                     if events_tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
@@ -4772,52 +4798,10 @@ fn codex_wave() -> (LaunchRepo, String) {
     (fx, person)
 }
 
-/// A workflow that builds its plan sends one with a step of a person back to its planner, and no
-/// agent starts to build around that step.
-#[tokio::test]
-async fn a_plan_with_a_step_of_a_person_is_refused_where_agents_build_it() {
-    use yunta_domain::event::EventBody;
-
-    let (fx, person) = codex_wave();
-    let plan = wave_plan(vec![
-        wave_task("t1", "src/one.txt", "marker-1"),
-        yunta_domain::plan::PlanStep {
-            who: Some("Ana".into()),
-            leaves: Some("The new key, in the vault".into()),
-            ..yunta_testkit::plans::step("key", "Ask for the new key")
-        },
-    ]);
-    let trace = Arc::new(WaveTrace::default());
-    let (engine, run_id) = run_wave(
-        &fx,
-        WaveDouble::factory(
-            plan,
-            WaveTwist::PlanRefused,
-            Some(person),
-            Arc::clone(&trace),
-        ),
-        &trace,
-    )
-    .await;
-
-    let refusal = trace.refusal.get().expect("the plan comes back");
-    assert_eq!(refusal["rule"], "criteria-present", "{refusal}");
-    let why = refusal["why"].as_str().unwrap();
-    assert!(why.starts_with("/steps/1/who: "), "{why}");
-    let events = engine.events_for_run(&run_id).unwrap();
-    assert!(
-        !events.iter().any(|ev| matches!(
-            ev.body,
-            EventBody::DocumentAccepted { .. } | EventBody::TaskStarted { .. }
-        )),
-        "{events:#?}"
-    );
-}
-
 /// A task session that stays open for integration and replaces the login's account in its
 /// first turn fails its node with `login_account_changed`, even though the account is back by
 /// the time any session closes. Without the replacement the same wave finishes.
-/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/witness.rs`
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/witness.rs`
 #[tokio::test]
 async fn a_kept_open_task_session_that_replaces_the_login_in_its_first_turn_fails_its_node() {
     use yunta_domain::event::{RunStatus, SessionFailureCause};
@@ -4862,10 +4846,47 @@ async fn a_kept_open_task_session_that_replaces_the_login_in_its_first_turn_fail
     }
 }
 
+/// What two steps were doing while the account changed under them never enters the branch, neither
+/// the one of the session that changed it nor the other, whichever of them ends first. When the
+/// account is back by the time the other one ends, its own session has nothing to notice.
+///
+/// Reached by: `crates/engine/src/exec_loop/steps.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/witness.rs`
+#[tokio::test]
+async fn an_account_that_changes_while_two_steps_work_keeps_both_from_the_branch() {
+    use yunta_domain::event::SessionFailureCause;
+
+    for (last, is_put_back) in [("t1", false), ("t2", false), ("t2", true)] {
+        let (fx, person) = codex_wave();
+        let twist = WaveTwist::LoginWhileBothWork {
+            login: codex_login("acct-other", "refresh-2"),
+            last,
+        };
+        let trace = Arc::new(WaveTrace::default());
+        let puts_back = is_put_back.then_some(person);
+        let factory = WaveDouble::factory(separate_tasks(), twist, puts_back, Arc::clone(&trace));
+        let (engine, run_id) = run_wave(&fx, factory, &trace).await;
+        let (_, cause) = failed_session(&engine, &run_id);
+        assert_eq!(
+            cause,
+            SessionFailureCause::LoginAccountChanged {
+                provider: ProviderId::parse("codex").unwrap(),
+            },
+            "{last} ends last, {is_put_back}"
+        );
+        let closed = closed_tasks(&engine, &run_id);
+        assert_eq!(
+            closed,
+            Vec::<String>::new(),
+            "{last} ends last, {is_put_back}"
+        );
+    }
+}
+
 /// A task session that replaces the login's account during an integration repair turn fails
 /// its node with `login_account_changed` and gets no further turn, even though the account is
-/// back by the time the session closes; the task never enters the run branch.
-/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/witness.rs`
+/// back by the time the session closes; the task never enters the run branch, where the one that
+/// ended before it already is.
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/witness.rs`
 #[tokio::test]
 async fn a_kept_open_task_session_that_replaces_the_login_in_a_repair_turn_fails_its_node() {
     use std::sync::atomic::Ordering;
@@ -4896,14 +4917,14 @@ async fn a_kept_open_task_session_that_replaces_the_login_in_a_repair_turn_fails
         "{events:#?}"
     );
     assert_eq!(trace.repairs.load(Ordering::SeqCst), 1, "{events:#?}");
-    assert_eq!(closed_tasks(&engine, &run_id), vec!["t1".to_string()]);
+    assert_eq!(closed_tasks(&engine, &run_id).len(), 1, "{events:#?}");
 }
 
 /// A repair turn that fails with a CLI error naming no cause, against a gateway whose
 /// certificate the session's roots do not trust, fails the node with the host and
 /// `network.ca_bundle` as its fix; against a gateway the bundle trusts it keeps the CLI's words.
 /// The session it repaired in is lost with that cause: it did not complete.
-/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/witness.rs`, `crates/sandbox/src/endpoint_trust.rs`
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/witness.rs`, `crates/sandbox/src/endpoint_trust.rs`
 #[tokio::test]
 async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_the_fix() {
     use std::sync::atomic::Ordering;
@@ -4978,7 +4999,7 @@ async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_th
 /// A wave whose first task fails for its own reason still fails its node with
 /// `login_account_changed` when a sibling's session replaced the login's account: the change is
 /// never silent behind another failure.
-/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`
+/// Reached by: `crates/engine/src/exec_loop/steps.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn a_wave_fails_with_the_login_a_sibling_replaced_even_after_an_earlier_task_failed() {
     use yunta_domain::event::SessionFailureCause;

@@ -31,8 +31,10 @@ use serde::Deserialize;
 use yunta_domain::config::{KnownCli, LoadsPolicy};
 use yunta_domain::id::{GateId, OptionId, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{ExactModel, ModelPick};
+use yunta_domain::spend::{Measure, SpendLimit, WrittenLimit};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{ModelRefresh, PreflightMode, RunRequest};
+use yunta_protocol::methods::{PreflightMode, Refresh, RunRequest};
+use yunta_protocol::usage::{LimitOrigin, LowQuotaView, WorkflowUsageView};
 use yunta_protocol::views::{
     ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionStep,
     LaunchIssueView, PreflightIssue, PreflightReport, ProjectView, ProviderModelsView, RunOutline,
@@ -44,6 +46,10 @@ use crate::model_picker::{CaseLists, ListChange, ShownDock, ShownSection};
 /// The field name a step uses for the text of the run. Only the input the request fills has it
 /// for its own name.
 pub const REQUEST_FIELD: &str = "request";
+
+/// The field names a step uses for the two amounts of the limit. An input's name has no space.
+pub const COST_LIMIT_FIELD: &str = "cost limit";
+pub const TOKEN_LIMIT_FIELD: &str = "token limit";
 
 /// The base commit every report the script gives names.
 const BASE_SHA: &str = "abc1234";
@@ -76,6 +82,9 @@ pub struct ScriptWorkflow {
     /// What a report says of it for a request that picks no model.
     pub steps: Vec<ExecutionStep>,
     pub outline: RunOutline,
+    /// What `workflow.usage` answers. An error while the script gives none.
+    #[serde(default)]
+    pub usage: Option<WorkflowUsageView>,
 }
 
 /// One case: the rule it proves, in a sentence, and its steps.
@@ -89,8 +98,8 @@ pub struct ScriptCase {
     pub steps: Vec<Step>,
 }
 
-/// One step of a case. A `field` is a declared input's name, or [`REQUEST_FIELD`] for the text
-/// of the run. Backticks in the words a step gives mark code: a screen that paints code its own
+/// One step of a case. A `field` is a declared input's name, [`REQUEST_FIELD`] for the text of the
+/// run, or one of [`COST_LIMIT_FIELD`] and [`TOKEN_LIMIT_FIELD`]. Backticks in the words a step gives mark code: a screen that paints code its own
 /// way is read without them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
@@ -165,6 +174,8 @@ pub enum Step {
     AskAtEveryGate {
         on: bool,
     },
+    /// Opens the limit from its pill.
+    OpenLimit {},
     StartFrom {
         branch: String,
     },
@@ -222,7 +233,7 @@ pub enum Step {
     /// The oldest `provider.models` not yet taken asks with `refresh`. Only in a case whose lists
     /// come by step.
     ModelsAsked {
-        refresh: ModelRefresh,
+        refresh: Refresh,
     },
     /// Every request the screen sent is taken.
     NothingSent {},
@@ -263,6 +274,30 @@ pub enum Step {
     },
     /// All of the model pill: what [`Self::PillsShow`] leaves out too.
     ModelPillShows(ShownModelPill),
+    /// What a reader who sees no mark is told of the pill of the limit.
+    LimitReads {
+        spoken: String,
+    },
+    /// Who set the amount in each field of the limit, beside it. `None` where nobody else did.
+    LimitSetBy {
+        #[serde(default)]
+        cost: Option<String>,
+        #[serde(default)]
+        tokens: Option<String>,
+    },
+    /// What the last runs used, beside the fields of the limit. `None` when nothing is there.
+    PastRunsShow {
+        #[serde(default)]
+        past: Option<ShownPastRuns>,
+    },
+    /// The plans that are nearly used, all of them and in order, and what the notice says of them.
+    /// None when there is no notice.
+    LowPlansShow {
+        #[serde(default)]
+        plans: Vec<ShownLowPlan>,
+        #[serde(default)]
+        text: Option<String>,
+    },
     /// The model picker is open, or closed.
     ModelsOpen {
         open: bool,
@@ -337,6 +372,10 @@ pub struct Verdict {
     /// The run has more steps than the report lists.
     pub truncated: bool,
     pub warnings: Vec<String>,
+    /// What the run may use, and who set it.
+    pub limit: SpendLimit,
+    pub limit_from: BTreeMap<Measure, LimitOrigin>,
+    pub low_quotas: Vec<LowQuotaView>,
 }
 
 /// Every value a request carries. One a step leaves out is one the request does not hold.
@@ -351,6 +390,7 @@ pub struct Sent {
     pub ask_always: bool,
     pub base: Option<String>,
     pub with_changes: bool,
+    pub limit: WrittenLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -434,6 +474,37 @@ pub struct ShownModels {
     pub no_match: Option<String>,
 }
 
+/// The past runs on their line, from the one that used least.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownPastRuns {
+    pub says: String,
+    pub runs: Vec<ShownOnLine>,
+    #[serde(default)]
+    pub limit: Option<ShownOnLine>,
+    /// What the whole line stands for, in millionths of a dollar or in tokens.
+    pub of: u64,
+    /// What a screen reader says.
+    pub reader: String,
+}
+
+/// An amount on the line of [`ShownPastRuns`], where `at` is and with the words it has.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownOnLine {
+    pub at: u64,
+    pub says: String,
+}
+
+/// A plan that is nearly used. The screen says when it starts again by its own clock.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownLowPlan {
+    pub says: String,
+    #[serde(default)]
+    pub resets_at: Option<Timestamp>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownRun {
@@ -481,6 +552,7 @@ impl NewRunScript {
             ask_always: sent.ask_always,
             base: sent.base,
             with_changes: sent.with_changes,
+            limit: sent.limit,
             project: Some(self.project.name.clone()),
             workspace: None,
             work_item: None,
@@ -524,6 +596,9 @@ impl NewRunScript {
                 runners,
                 providers,
                 truncated: verdict.truncated,
+                limit: verdict.limit,
+                limit_from: verdict.limit_from,
+                low_quotas: verdict.low_quotas,
             },
             mode,
             target: None,
@@ -631,6 +706,10 @@ mod tests {
                     input.name != REQUEST_FIELD || input.is_request,
                     "{name}: `{REQUEST_FIELD}` names the text of the run, so no other input does"
                 );
+                assert!(
+                    !input.name.contains(' '),
+                    "{name}: a name with a space is one of the limit's fields"
+                );
             }
             for seat in workflow.steps.iter().flat_map(|step| &step.seats) {
                 let asked = &seat.runner;
@@ -673,7 +752,8 @@ mod tests {
                     | Step::FieldShows { field, .. }
                     | Step::FieldSays { field, .. }
                     | Step::FieldFocused { field } => assert!(
-                        field == REQUEST_FIELD
+                        [REQUEST_FIELD, COST_LIMIT_FIELD, TOKEN_LIMIT_FIELD]
+                            .contains(&field.as_str())
                             || declared.listed.inputs.iter().any(|i| &i.name == field),
                         "{at}"
                     ),

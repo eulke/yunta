@@ -11,7 +11,7 @@
 
 mod flow;
 
-pub(super) use flow::{Flow, Heard};
+pub(super) use flow::{Flow, Heard, Stretch};
 
 use std::collections::BTreeMap;
 use std::ops::Range;

@@ -5,12 +5,18 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use yunta_domain::breakdown::{counted, Breakdown, BreakdownPart};
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, Digest, RunId};
+use yunta_domain::id::{DecisionId, Digest, RunId, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::Method;
+use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionSummaryView, RunView, VerifyReport};
+use yunta_render::run_window::record::ReceiptStanding;
+use yunta_render::views::run_mark;
 
+use crate::views::when::when;
 use crate::workspace::{
     ConnectionState, DesktopStore, FactorySection, TabKind, OVERVIEW_SESSION_ID,
 };
@@ -29,14 +35,13 @@ impl InboxTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReceiptCheck {
-    Checking,
-    Verified,
-    /// No verdict for the receipt on screen. The request fails or the reply names a different receipt.
-    Unavailable(String),
-    /// The daemon checks this exact receipt and reports a mismatch.
-    Failed(String),
+/// What came of verifying the receipt with `digest`.
+#[derive(Debug)]
+struct ReceiptCheck {
+    digest: Digest,
+    standing: ReceiptStanding,
+    /// Why it does not stand.
+    reasons: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -47,7 +52,7 @@ pub struct Inbox {
     pub alert_error: bool,
     pub practice_open: bool,
     pub return_to: Option<(String, String)>,
-    checks: BTreeMap<RunId, (Digest, ReceiptCheck)>,
+    checks: BTreeMap<RunId, ReceiptCheck>,
 }
 
 impl Inbox {
@@ -64,13 +69,23 @@ impl Inbox {
         self.selection.take_if(|target| target.run() == id);
     }
 
-    pub fn check(&self, run: &RunView) -> Option<&ReceiptCheck> {
-        let (digest, status) = self.checks.get(&run.id)?;
-        (run.receipt.as_ref() == Some(digest)).then_some(status)
+    /// How the receipt `run` has now stands, and why when it does not. What came of an earlier one
+    /// says nothing of it.
+    pub fn receipt_of(&self, run: &RunView) -> (ReceiptStanding, Option<&str>) {
+        let check = self.checks.get(&run.id);
+        match check.filter(|check| run.receipt.as_ref() == Some(&check.digest)) {
+            Some(check) => (check.standing, check.reasons.as_deref()),
+            None => (ReceiptStanding::NotVerified, None),
+        }
     }
 
     pub fn begin_check(&mut self, id: RunId, digest: Digest) {
-        self.checks.insert(id, (digest, ReceiptCheck::Checking));
+        let check = ReceiptCheck {
+            digest,
+            standing: ReceiptStanding::Checking,
+            reasons: None,
+        };
+        self.checks.insert(id, check);
     }
 
     pub fn finish_check(
@@ -79,21 +94,22 @@ impl Inbox {
         digest: &Digest,
         result: Result<VerifyReport, String>,
     ) {
-        let Some((current, state)) = self.checks.get_mut(id) else {
+        let Some(check) = self.checks.get_mut(id) else {
             return;
         };
-        if current != digest || *state != ReceiptCheck::Checking {
+        if check.digest != *digest || check.standing != ReceiptStanding::Checking {
             return;
         }
-        *state = match result {
+        (check.standing, check.reasons) = match result {
             Ok(report)
                 if report.run_id != *id || report.receipt_digest.as_ref() != Some(digest) =>
             {
-                ReceiptCheck::Unavailable("The response does not match the current receipt.".into())
+                let why = "The response does not match the current receipt.";
+                (ReceiptStanding::Unavailable, Some(why.to_owned()))
             }
-            Ok(report) if report.ok => ReceiptCheck::Verified,
-            Ok(report) => ReceiptCheck::Failed(report.reasons.join(" · ")),
-            Err(message) => ReceiptCheck::Unavailable(message),
+            Ok(report) if report.ok => (ReceiptStanding::Verified, None),
+            Ok(report) => (ReceiptStanding::Failed, Some(report.reasons.join(" · "))),
+            Err(message) => (ReceiptStanding::Unavailable, Some(message)),
         };
     }
 }
@@ -197,12 +213,40 @@ impl DesktopStore {
 /// Reading order is also the keyboard order. Deadlines break ties within a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Group {
+    /// What failed, reached a limit or broke, and the reader can take up again.
     Intervention,
+    /// What asks the reader something else.
     Review,
+    /// What waits for somebody else, because the reader can only look.
     ReadOnly,
+    /// What a person stopped, so nobody is asked about it.
     Stopped,
     Progress,
     History,
+}
+
+/// What the system says of a case that came, outside the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub title: String,
+    pub text: String,
+}
+
+impl Group {
+    pub(crate) const fn needs_you(self) -> bool {
+        matches!(self, Self::Intervention | Self::Review)
+    }
+
+    /// Over the cases of the group. The first two share theirs.
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Intervention | Self::Review => "Needs you",
+            Self::ReadOnly => "Waiting for an operator",
+            Self::Stopped => "Stopped by a person",
+            Self::Progress => "In progress",
+            Self::History => "Recent history",
+        }
+    }
 }
 
 pub(crate) struct Case<'a> {
@@ -213,6 +257,22 @@ pub(crate) struct Case<'a> {
 }
 
 impl Case<'_> {
+    /// The sign of the decision it names, or the one of its run.
+    pub(crate) fn mark(&self) -> Mark {
+        match self.decision {
+            Some(decision) => decision.kind.mark(),
+            None => run_mark(self.run),
+        }
+    }
+
+    /// The limit it is about, when it is one.
+    pub(crate) fn limit(&self) -> Option<&LimitReachedView> {
+        match self.decision {
+            Some(decision) => decision.limit_reached.as_ref(),
+            None => self.run.limit_reached.as_ref(),
+        }
+    }
+
     pub(crate) fn priority_review(&self) -> bool {
         matches!(self.group, Group::Review | Group::ReadOnly)
             && self
@@ -250,9 +310,11 @@ impl DesktopStore {
                 }
             } else {
                 let target = InboxTarget::Run(run.id.clone());
+                let by_a_person = matches!(run.stop_reason, None | Some(StopReason::Person));
                 let group = match run.status {
                     RunStatus::Stopped if actions.contains(&target) => Group::Intervention,
-                    RunStatus::Stopped => Group::Stopped,
+                    RunStatus::Stopped if by_a_person => Group::Stopped,
+                    RunStatus::Stopped => Group::ReadOnly,
                     RunStatus::Finished | RunStatus::Closed => Group::History,
                     _ => Group::Progress,
                 };
@@ -277,6 +339,65 @@ impl DesktopStore {
                 })
         });
         cases
+    }
+
+    /// How the cases that need the reader stand.
+    #[must_use]
+    pub fn needs_you(&self) -> Breakdown {
+        let cases = self.inbox_cases();
+        let needs_you = cases.iter().filter(|case| case.group.needs_you());
+        Breakdown::of(needs_you.map(Case::mark))
+    }
+
+    /// The sign of the decision or of the run that `target` is about.
+    pub(crate) fn mark_of(&self, target: &InboxTarget) -> Mark {
+        match target {
+            InboxTarget::Decision(run, id) => {
+                let mut open = self.open_decisions.get(run).into_iter().flatten();
+                let decision = open.find(|decision| decision.id == *id);
+                decision.map_or(Mark::NeedsYou, |decision| decision.kind.mark())
+            }
+            InboxTarget::Run(id) => {
+                let run = self.runs.iter().find(|run| run.id == *id);
+                run.map_or(Mark::Stopped, run_mark)
+            }
+        }
+    }
+
+    /// The limit that `target` is about, when it is one.
+    pub fn limit_reached(&self, target: &InboxTarget) -> Option<&LimitReachedView> {
+        match target {
+            InboxTarget::Decision(run, id) => {
+                let mut open = self.open_decisions.get(run)?.iter();
+                open.find(|held| held.id == *id)?.limit_reached.as_ref()
+            }
+            InboxTarget::Run(id) => {
+                let run = self.runs.iter().find(|run| run.id == *id)?;
+                run.limit_reached.as_ref()
+            }
+        }
+    }
+
+    /// What a passive alert says of `target`. No question, log, draft or project path is in it: it
+    /// leaves the app.
+    pub fn alert(&self, target: &InboxTarget) -> Alert {
+        let run = target.run().short_id();
+        if let Some(limit) = self.limit_reached(target) {
+            let says = limit_summary(limit, self.clock.now());
+            let says = says.trim_end_matches('.');
+            return Alert {
+                title: limit.title.clone(),
+                text: format!("{says}. Open r/{run} in Inbox to review your options."),
+            };
+        }
+        let title = match target {
+            InboxTarget::Decision(..) => "Needs you",
+            InboxTarget::Run(_) => "Run stopped",
+        };
+        Alert {
+            title: title.to_owned(),
+            text: format!("Open r/{run} in Inbox to review your options."),
+        }
     }
 
     /// Navigation keeps every permitted decision, even for viewers with no badge.
@@ -318,21 +439,61 @@ impl DesktopStore {
     }
 }
 
-pub fn attempt_summary(failure: &yunta_protocol::views::NodeFailureView) -> String {
-    let mut text = format!(
-        "{} · {} failed on attempt {}",
-        failure.node,
-        failure.kind.as_str(),
-        failure.visit
-    );
-    if let Some(code) = failure.exit_code {
-        text.push_str(&format!(" · Exit {code}"));
-    }
-    text
+/// `7 cases need you`, over [`parts_say`].
+#[must_use]
+pub fn cases_say(needs_you: &Breakdown) -> String {
+    let total = usize::try_from(needs_you.total()).unwrap_or(usize::MAX);
+    counted(total, "case needs you", "cases need you")
 }
 
-pub fn stop_summary(reason: Option<&StopReason>) -> String {
-    match reason {
+/// What the cases that need the reader are: `3 failed`, `4 wait for your answer`.
+#[must_use]
+pub fn parts_say(needs_you: &Breakdown) -> Vec<(Mark, String)> {
+    let said = |part: &BreakdownPart| {
+        // The title over it says `need you`, so the questions say what for.
+        let asks = part.mark == Mark::NeedsYou;
+        let says = if asks {
+            let count = usize::try_from(part.count).unwrap_or(usize::MAX);
+            counted(count, "waits for your answer", "wait for your answer")
+        } else {
+            part.said()
+        };
+        (part.mark, says)
+    };
+    needs_you.parts().iter().map(said).collect()
+}
+
+/// The same in one line: `7 cases need you: 3 failed, 4 wait for your answer`.
+#[must_use]
+pub fn cases_in_words(needs_you: &Breakdown) -> String {
+    let parts = parts_say(needs_you).into_iter().map(|(_, says)| says);
+    let parts = parts.collect::<Vec<_>>().join(", ");
+    format!("{}: {parts}", cases_say(needs_you))
+}
+
+/// When `limit`, one that counts by day or by month, has room again. `None` for one a person raises.
+fn starts_again(limit: &LimitReachedView, now: Timestamp) -> Option<String> {
+    let LimitRoom::NextPeriod { starts_at } = &limit.room else {
+        return None;
+    };
+    Some(if *starts_at > now {
+        format!("It starts again {}.", when(*starts_at, now))
+    } else {
+        "It started again, so the run can go on.".to_owned()
+    })
+}
+
+/// Where `limit` stands, and when it has room again if nobody can raise it.
+pub fn limit_summary(limit: &LimitReachedView, now: Timestamp) -> String {
+    match starts_again(limit, now) {
+        Some(again) => format!("{}. {again}", limit.says),
+        None => limit.says.clone(),
+    }
+}
+
+/// Why `run` stopped, when it is not at a limit the daemon says all of, see [`limit_summary`].
+pub fn stop_summary(run: &RunView) -> String {
+    match &run.stop_reason {
         Some(StopReason::Person) => "Stopped by request".into(),
         Some(StopReason::ProviderLimit { .. }) => {
             "Provider limit reached. Wait for capacity before resuming.".into()
@@ -340,10 +501,7 @@ pub fn stop_summary(reason: Option<&StopReason>) -> String {
         Some(StopReason::EngineFault { fault_id }) => {
             format!("Engine fault {fault_id}. Check the daemon before resuming.")
         }
-        Some(StopReason::Cap { cap }) => {
-            let limit = cap.noun();
-            format!("Limit reached for {limit}. Review the allowance before resuming.")
-        }
+        Some(StopReason::Cap { .. } | StopReason::ProjectLimit(_)) => "Limit reached".into(),
         None => "Stopped · Reason unavailable".into(),
     }
 }

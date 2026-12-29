@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use unidiff::PatchSet;
+use yunta_domain::run_change::{FileFate, GitChange};
 
 /// Unquotes an optional Git ANSI-C quoted path (for example `"caf\303\251.rs"`)
 /// via `gix-quote` without stripping leading directory segments.
@@ -376,6 +377,40 @@ pub fn parse_unified_diff_lines(unified: &str) -> BTreeMap<String, Vec<(usize, S
         }
     }
     files
+}
+
+/// Reads `git diff --raw -z`: for each file `:<mode> <mode> <object> <object> <fate>`, and then its
+/// name, or the old one and the new one when it moved. A record git wrote only half of is not
+/// read.
+pub(crate) fn parse_raw_diff(raw: &str) -> Vec<GitChange> {
+    let mut words = raw.split('\0');
+    let mut changes = Vec::new();
+    while let Some(record) = words.next().filter(|record| record.starts_with(':')) {
+        let mut fields = record.split(' ').skip(3);
+        let (Some(object), Some(fate), Some(name)) = (fields.next(), fields.next(), words.next())
+        else {
+            break;
+        };
+        let (was, path) = match fate.starts_with(['R', 'C']) {
+            true => (Some(name), words.next()),
+            false => (None, Some(name)),
+        };
+        let Some(path) = path else {
+            break;
+        };
+        changes.push(GitChange {
+            path: path.to_owned(),
+            // A copy leaves the first one where it was.
+            was: was.filter(|_| fate.starts_with('R')).map(str::to_owned),
+            fate: match fate.get(..1) {
+                Some("A" | "C") => FileFate::Added,
+                Some("D") => FileFate::Removed,
+                _ => FileFate::Changed,
+            },
+            object: (!fate.starts_with('D')).then(|| object.to_owned()),
+        });
+    }
+    changes
 }
 
 #[cfg(test)]

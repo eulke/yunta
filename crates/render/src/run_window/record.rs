@@ -1,5 +1,5 @@
-//! What the record of a run says, from what the daemon sent to words and data: what it spent, how
-//! each step stands and what was decided there, its receipt, and where it works.
+//! What the record of a run says, from what the daemon sent to words and data: what each session
+//! used, how each step stands and what was decided there, its receipt, and where it works.
 //!
 //! A fact is a name and a value, in the order they are read; how they are drawn, and the clock a
 //! moment is told by, are each screen's own.
@@ -7,28 +7,33 @@
 //! The web says the same from `web/src/features/runs/recordWords.ts`. What both say of every
 //! recorded run is in `crates/testkit/data/run_words.json`.
 
+use std::cmp::Reverse;
+
 use serde_json::Value;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{AcceptedDeviation, Receipt};
-use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::grant::grouped;
-use yunta_domain::metrics::{cents_of, CENTS_PER_MILLION_TOKENS};
+use yunta_domain::id::NodePath;
+use yunta_domain::mark::{Answerer, Mark};
 use yunta_domain::relay::{Conversation, Figure};
-use yunta_protocol::thread::{DecisionState, ThreadEntry, ThreadEntryBody};
+use yunta_domain::visits::VisitTarget;
+use yunta_protocol::thread::{DecisionState, RunThread, ThreadEntry, ThreadEntryBody, VisitLine};
 use yunta_protocol::views::{
-    DecisionSummaryView, NodeFailureView, NodeRouteView, RunTargetView, RunView, SessionAccounting,
-    SessionView, TaskView,
+    DecisionSummaryView, NodeRouteView, RunTargetView, RunView, SessionAccounting, SessionView,
+    TaskView,
 };
 
 use super::evidence::short_commit;
 use super::TonedLine;
+use crate::mark::{step_word, task_word};
+use crate::usage::{parts, used_by, used_says, TokenKind};
+use crate::views::{review_reports_of, tasks_of};
+use crate::words::capital;
 
 /// What the record opens with, whatever its section.
 pub const RECORD: &str = "The run’s own record, in order. The thread is drawn from it. Side chat \
                           questions never enter it.";
-/// Under what the run spent, when a provider left something out.
-pub const UNCERTAIN: &str =
-    "A provider did not say what one of its turns spent, so the count can be higher.";
 /// Under `By session`.
 pub const OUTPUT_COUNTS_REASONING: &str = "The output of a finished turn counts its reasoning too.";
 pub const VERIFYING: &str =
@@ -37,149 +42,50 @@ pub const VERIFYING: &str =
 pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
 pub const NO_EVENTS: &str = "No events match these filters.";
+/// Over the steps of the run's plans, before how many of them are done. The record has the steps of
+/// the workflow under `Steps`.
+pub const PLAN_STEPS: &str = "Steps of the plan";
 
-/// The cents of a dollar.
-const A_DOLLAR: u64 = 100;
+/// In place of the usage of a run that has none yet.
+pub const NOTHING_USED: &str = "This run used nothing yet.";
+
+/// The rows `By session` starts with: what cost most is in the first ones, and all of them push the
+/// rest of the record away.
+pub const SESSIONS_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
     pub name: &'static str,
-    pub value: String,
+    pub value: FactValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactValue {
+    Words(String),
     /// A commit, a branch or an id, which reads as code.
-    pub code: bool,
+    Code(String),
+    /// A total that fills up, which a screen draws: `✓ 2/3`.
+    Filled(Breakdown),
 }
 
 fn fact(name: &'static str, value: Option<String>) -> Option<Fact> {
-    let value = value.filter(|value| !value.is_empty())?;
-    Some(Fact {
-        name,
-        value,
-        code: false,
-    })
+    let value = FactValue::Words(value.filter(|value| !value.is_empty())?);
+    Some(Fact { name, value })
 }
 
 fn code(name: &'static str, value: Option<String>) -> Option<Fact> {
-    fact(name, value).map(|fact| Fact { code: true, ..fact })
+    let value = FactValue::Code(value.filter(|value| !value.is_empty())?);
+    Some(Fact { name, value })
+}
+
+fn filled(name: &'static str, total: Breakdown) -> Option<Fact> {
+    let value = (total.total() > 0).then_some(FactValue::Filled(total))?;
+    Some(Fact { name, value })
 }
 
 // Usage.
 
-/// What the run spent, against its limit. `prices` is whether the policy of this machine shows
-/// what tokens cost, `None` until it is read.
-#[must_use]
-pub fn usage_facts(run: &RunView, prices: Option<bool>) -> Vec<Fact> {
-    let (live, reserved) = run.pending_tokens();
-    let spent = run.usage.weighted_tokens;
-    let limit = match run.available_tokens() {
-        Some(left) => format!("{}, {} left", grouped(run.usage.cap), grouped(left)),
-        None => "None".to_string(),
-    };
-    let some = |count: u64| (count > 0).then(|| grouped(count));
-    let passed = run.tasks.iter().filter(|task| task.status == "passed");
-    let tasks = format!("{} of {} passed", passed.count(), run.tasks.len());
-    let (done, reports) = run.review_progress();
-    let facts = [
-        fact("Weighted tokens", Some(grouped(spent))),
-        fact("Limit", Some(limit)),
-        fact("In progress", some(live)),
-        fact("Reserved", some(reserved)),
-        fact("Cost", Some(cost_says(prices, spent))),
-        fact("Steps", (!run.tasks.is_empty()).then_some(tasks)),
-        fact(
-            "Review reports",
-            (reports > 0).then(|| format!("{done} of {reports} on this candidate")),
-        ),
-    ];
-    facts.into_iter().flatten().collect()
-}
-
-/// The price of `tokens`, where the policy of this machine lets it show.
-#[must_use]
-pub fn cost_says(prices: Option<bool>, tokens: u64) -> String {
-    match prices {
-        None => "Reading…".to_string(),
-        Some(false) => "Not shown on this machine".to_string(),
-        Some(true) if tokens == 0 => "Nothing spent yet".to_string(),
-        Some(true) => {
-            let cents = cents_of(tokens);
-            format!(
-                "About ${}.{:02}, at ${} per million weighted tokens",
-                grouped(cents / A_DOLLAR),
-                cents % A_DOLLAR,
-                CENTS_PER_MILLION_TOKENS / A_DOLLAR,
-            )
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Count {
-    Visit,
-    Turns,
-    Repairs,
-    Weighted,
-    InProgress,
-    Reserved,
-    NewInput,
-    CacheRead,
-    CacheWrite,
-    Output,
-    Reasoning,
-    Tools,
-    ToolErrors,
-}
-
-impl Count {
-    /// In the order a table of them has.
-    pub const ALL: [Self; 13] = [
-        Self::Visit,
-        Self::Turns,
-        Self::Repairs,
-        Self::Weighted,
-        Self::InProgress,
-        Self::Reserved,
-        Self::NewInput,
-        Self::CacheRead,
-        Self::CacheWrite,
-        Self::Output,
-        Self::Reasoning,
-        Self::Tools,
-        Self::ToolErrors,
-    ];
-
-    /// The ones that stand together where there is no room for a table. The visit is in the title.
-    const LINES: [&[Self]; 3] = [
-        &[Self::Weighted, Self::InProgress, Self::Reserved],
-        &[
-            Self::NewInput,
-            Self::CacheRead,
-            Self::CacheWrite,
-            Self::Output,
-            Self::Reasoning,
-        ],
-        &[Self::Turns, Self::Repairs, Self::Tools, Self::ToolErrors],
-    ];
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Visit => "Visit",
-            Self::Turns => "Turns",
-            Self::Repairs => "Repairs",
-            Self::Weighted => "Weighted",
-            Self::InProgress => "In progress",
-            Self::Reserved => "Reserved",
-            Self::NewInput => "New input",
-            Self::CacheRead => "Cache read",
-            Self::CacheWrite => "Cache write",
-            Self::Output => "Output",
-            Self::Reasoning => "Reasoning",
-            Self::Tools => "Tools",
-            Self::ToolErrors => "Tool errors",
-        }
-    }
-}
-
+/// What one session used.
 #[derive(Debug, Clone, Copy)]
 pub struct Spent<'a> {
     pub session: &'a SessionView,
@@ -188,10 +94,11 @@ pub struct Spent<'a> {
     reviewed: bool,
 }
 
-/// What each session of the run spent, in the order they started. One that counted nothing is
-/// left out.
+/// What each session of the run used, the one that cost most first. One that counted nothing is
+/// left out. A screen starts with [`SESSIONS_SHOWN`] of them, and [`show_all`] is the button that
+/// brings the rest.
 #[must_use]
-pub fn spent_by_session(run: &RunView) -> Vec<Spent<'_>> {
+pub fn by_session(run: &RunView) -> Vec<Spent<'_>> {
     let sessions = run.sessions.iter().filter_map(|session| {
         let counts = session.accounting.as_ref()?;
         Some(Spent {
@@ -200,11 +107,22 @@ pub fn spent_by_session(run: &RunView) -> Vec<Spent<'_>> {
             reviewed: counts.reviewed_commit.as_ref() == Some(&run.head_commit),
         })
     });
-    sessions.collect()
+    let mut sessions: Vec<Spent<'_>> = sessions.collect();
+    sessions.sort_by_key(|spent| {
+        let used = used_by(spent.session).unwrap_or_default();
+        Reverse((used.cost, used.tokens))
+    });
+    sessions
+}
+
+/// `Show all 28`, when there are more sessions than the ones shown first.
+#[must_use]
+pub fn show_all(sessions: usize) -> Option<String> {
+    (sessions > SESSIONS_SHOWN).then(|| format!("Show all {}", grouped(sessions as u64)))
 }
 
 impl Spent<'_> {
-    /// The task it was at, the reviewer it was, or its step.
+    /// The step of the plan it was at, the reviewer it was, or its step of the workflow.
     #[must_use]
     pub fn about(&self) -> String {
         let named = self.counts.task.as_ref();
@@ -212,46 +130,34 @@ impl Spent<'_> {
         named.unwrap_or_else(|| self.session.node.to_string())
     }
 
-    #[must_use]
-    pub const fn is_uncertain(&self) -> bool {
-        self.counts.uncertain
-    }
-
     /// What tells it from the others: `reviewed`, `uncertain`.
     #[must_use]
     pub fn marks(&self) -> Vec<&'static str> {
         let reviewed = self.reviewed.then_some("reviewed");
-        let uncertain = self.is_uncertain().then_some("uncertain");
+        let uncertain = self.counts.uncertain.then_some("uncertain");
         reviewed.into_iter().chain(uncertain).collect()
-    }
-
-    /// `None` is what the provider did not say.
-    #[must_use]
-    pub fn count(&self, count: Count) -> Option<u64> {
-        let Self {
-            session, counts, ..
-        } = self;
-        Some(match count {
-            Count::Visit => u64::from(session.visit),
-            Count::Turns => counts.turns,
-            Count::Repairs => counts.repair_turns,
-            Count::Weighted => counts.tokens.weighted_tokens,
-            Count::InProgress => counts.in_flight_weighted,
-            Count::Reserved => counts.reserved_weighted,
-            Count::NewInput => counts.tokens.uncached_input,
-            Count::CacheRead => counts.tokens.cache_read,
-            Count::CacheWrite => counts.tokens.cache_write,
-            Count::Output => counts.tokens.output,
-            Count::Reasoning => return counts.reasoning,
-            Count::Tools => counts.tool_calls,
-            Count::ToolErrors => counts.tool_errors,
-        })
     }
 
     /// Who answered in it. The session it took over from has a row of its own.
     #[must_use]
     pub fn figure(&self) -> Figure {
         Conversation::of(self.session).figure()
+    }
+
+    /// `$2.48`, or its tokens where they have no price. `None` when it used nothing.
+    #[must_use]
+    pub fn cost(&self) -> Option<String> {
+        let used = used_by(self.session).filter(|used| !used.is_zero());
+        used.map(|used| used_says(&used))
+    }
+
+    /// How many tokens of `kind` its turns used, whole. `None` is what nobody said: the turn under
+    /// way says its kinds when it ends.
+    #[must_use]
+    pub fn count(&self, kind: TokenKind) -> Option<u64> {
+        let tokens = &self.counts.tokens;
+        let of_an_open_turn = tokens.is_zero() && self.cost().is_some();
+        (!of_an_open_turn).then(|| kind.tokens(tokens))
     }
 
     /// `overflow · Opus 5.6 · High · visit 1 · reviewed`.
@@ -263,27 +169,34 @@ impl Spent<'_> {
         says.join(" · ")
     }
 
-    /// Every count, in lines: `Weighted 1,234 · in progress 0 · reserved 0`.
+    /// What its row opens, a line each: its amounts, every kind of token to the last one, what it
+    /// did, and the text it was given.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let lines = Count::LINES.iter().map(|line| {
-            let says = line.iter().enumerate().map(|(at, count)| {
-                let name = match at {
-                    0 => count.name().to_string(),
-                    _ => count.name().to_lowercase(),
-                };
-                let value = self.count(*count);
-                let value = value.map_or_else(|| "not reported".to_string(), grouped);
-                format!("{name} {value}")
-            });
-            says.collect::<Vec<_>>().join(" · ")
-        });
-        lines.chain([self.prompt_says()]).collect()
+        let counts = self.counts;
+        let amounts = counts.meter.iter().flat_map(parts);
+        let amounts = amounts.map(|part| (part.name.words(), Some(part.says)));
+        let kinds = TokenKind::ALL.map(|kind| (kind.name(), self.count(kind).map(grouped)));
+        let kinds = kinds
+            .into_iter()
+            .chain([("Reasoning", counts.reasoning.map(grouped))]);
+        let did = [
+            ("Turns", counts.turns),
+            ("Repairs", counts.repair_turns),
+            ("Tools", counts.tool_calls),
+            ("Tool errors", counts.tool_errors),
+        ];
+        let did = did.map(|(name, count)| (name, Some(grouped(count))));
+        let lines = [amounts.collect(), kinds.collect(), did.to_vec()];
+        let lines = lines.into_iter().filter(|line: &Vec<_>| !line.is_empty());
+        lines
+            .map(|line| in_a_line(&line))
+            .chain([self.prompt_says()])
+            .collect()
     }
 
     /// `Prompt 1,234 bytes: plan 1,000, notes 234`.
-    #[must_use]
-    pub fn prompt_says(&self) -> String {
+    fn prompt_says(&self) -> String {
         let parts = self.counts.prompt_parts.iter();
         let parts: Vec<String> = parts
             .map(|(part, bytes)| format!("{part} {}", grouped(*bytes)))
@@ -297,7 +210,31 @@ impl Spent<'_> {
     }
 }
 
+/// `Turns 3 · repairs 0 · tools 12`. What nobody said has no value.
+fn in_a_line(named: &[(&'static str, Option<String>)]) -> String {
+    let says = named.iter().enumerate().map(|(at, (name, value))| {
+        let name = match at {
+            0 => (*name).to_string(),
+            _ => name.to_lowercase(),
+        };
+        let value = value.as_deref().unwrap_or("not reported");
+        format!("{name} {value}")
+    });
+    says.collect::<Vec<_>>().join(" · ")
+}
+
 // Its steps.
+
+/// How far the run is, over its steps: the steps of its plans that are done, and the reviews of the
+/// commit it is at.
+#[must_use]
+pub fn steps_facts(run: &RunView) -> Vec<Fact> {
+    let facts = [
+        filled(PLAN_STEPS, tasks_of(run)),
+        filled("Review reports", review_reports_of(run)),
+    ];
+    facts.into_iter().flatten().collect()
+}
 
 /// The steps as the rail has them, and after them the ones it leaves out as the workflow has
 /// them. When each began is no order: a check that delivery runs has no beginning of its own.
@@ -314,54 +251,30 @@ pub fn steps_in_order(run: &RunView) -> Vec<&NodeRouteView> {
     nodes
 }
 
-/// How a step stands, how many times the run came to it, and why the run left it out:
-/// `finished · 2 visits`.
+/// How a step stands, and why when the run did not enter it: `done`, `not needed · the plan has no
+/// docs`.
 #[must_use]
 pub fn step_says(run: &RunView, node: &NodeRouteView) -> String {
-    let visits = (node.visits > 1).then(|| format!("{} visits", node.visits));
-    let says = [
-        Some(how_it_stands(run, node)),
-        visits,
-        node.excluded_reason.clone(),
-    ];
-    says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let word = step_word(run, &node.path, node.standing);
+    match &node.excluded_reason {
+        Some(why) => format!("{word} · {why}"),
+        None => word.to_string(),
+    }
 }
 
-fn how_it_stands(run: &RunView, node: &NodeRouteView) -> String {
-    let decision = run.decisions.iter().find(|held| {
-        held.open && (held.node == node.path || node.parked_by.as_ref() == Some(&held.id))
-    });
-    if decision.is_some_and(|held| held.kind == DecisionKind::Failure) {
-        return "Failed · review".to_string();
-    }
-    if decision.is_some() || node.parked_by.is_some() {
-        return "Awaiting review".to_string();
-    }
-    let mut failures = run.failures.iter();
-    let failed = failures.any(|it| it.node == node.path && it.visit == node.visits);
-    let ended = matches!(run.status, RunStatus::Finished | RunStatus::Closed);
-    let says = if failed && node.status != "finished" {
-        "Last attempt failed"
-    } else if !node.in_walk && node.visits == 0 {
-        "Optional"
-    } else if node.visits == 0 && ended {
-        "Not visited"
-    } else if node.status == "stopped" {
-        "Stopped"
-    } else {
-        return node.status.replace('_', " ");
-    };
-    says.to_string()
-}
-
-/// When the run came to a step, by the number of each event, once it came more than once:
-/// `Visit 1 at event 4 · Visit 2 at event 31`.
+/// The visits of a step that tell more than how it stands, each in a line of its own: all of them
+/// once the run came to it again, and a single one that failed, which has its exit code.
 #[must_use]
-pub fn visits_say(began: &[(u64, u64)]) -> Option<String> {
-    let says = began
-        .iter()
-        .map(|(visit, event)| format!("Visit {visit} {}", at_event(*event)));
-    (began.len() > 1).then(|| says.collect::<Vec<_>>().join(" · "))
+pub fn visits_of<'a>(thread: &'a RunThread, step: &NodePath) -> &'a [VisitLine] {
+    let of_the_step = thread.visits.iter().find(|visited| match &visited.target {
+        VisitTarget::Step { node } | VisitTarget::Check { node } => node == step,
+        VisitTarget::Task { .. } | VisitTarget::Checks { .. } => false,
+    });
+    match of_the_step.map(|visited| visited.visits.as_slice()) {
+        None | Some([]) => &[],
+        Some([alone]) if !matches!(alone.mark, Mark::Failed | Mark::FailedNeedsYou) => &[],
+        Some(visits) => visits,
+    }
 }
 
 #[must_use]
@@ -369,62 +282,36 @@ pub fn at_event(seq: u64) -> String {
     format!("at event {seq}")
 }
 
-/// What a decision of a step came to, by the name of the option as the thread says it. A thread
-/// that is not read yet cannot tell.
+/// What a decision of a step came to, as the thread says it, or what one that is open asks. A
+/// thread that is not read yet can tell neither.
 #[must_use]
 pub fn decision_came(decision: &DecisionSummaryView, entries: &[ThreadEntry]) -> String {
-    if decision.open {
-        return "Open decision".to_string();
-    }
-    let state = entries.iter().find_map(|entry| match &entry.body {
+    let told = entries.iter().find_map(|entry| match &entry.body {
         ThreadEntryBody::Decision {
             decision: id,
+            question,
             state,
             ..
-        } if *id == decision.id => Some(state),
+        } if *id == decision.id => Some((question, state)),
         _ => None,
     });
-    match state {
-        Some(DecisionState::Answered { answer, .. }) => format!("Decided: {answer}"),
-        Some(DecisionState::Closed) => "Decided: closed".to_string(),
-        Some(DecisionState::Open { .. }) | None => "Decided".to_string(),
+    // by hand: what was answered
+    match (decision.open, told) {
+        (true, Some((question, _))) => question.clone(),
+        (true, None) => capital(Answerer::of(decision.can_resolve).word(Mark::NeedsYou)),
+        (false, Some((_, DecisionState::Answered { answer, .. }))) => format!("Decided: {answer}"),
+        (false, Some((_, DecisionState::Closed))) => "Decided: closed".to_string(),
+        (false, _) => "Decided".to_string(),
     }
 }
 
-/// Over the steps of the run's plans, when it has some: `Steps of the plan 3`.
+/// A step of a plan under its title: `overflow · done · 8b3e2f2`.
 #[must_use]
-pub fn tasks_title(run: &RunView) -> Option<String> {
-    let count = run.tasks.len();
-    (count > 0).then(|| format!("Steps of the plan {count}"))
-}
-
-/// Over the attempts that failed, when some did: `Failed attempts 2`.
-#[must_use]
-pub fn failed_attempts_title(run: &RunView) -> Option<String> {
-    let count = run.failures.len();
-    (count > 0).then(|| format!("Failed attempts {count}"))
-}
-
-/// A task under its title: `overflow · passed · 8b3e2f2`.
-#[must_use]
-pub fn task_says(task: &TaskView) -> String {
+pub fn task_says(run: &RunView, task: &TaskView) -> String {
     let commit = task.commit.as_deref().map(short_commit);
-    let says = [Some(task.id.clone()), Some(task.status.clone()), commit];
+    let word = task_word(run, task.state).to_string();
+    let says = [Some(task.id.clone()), Some(word), commit];
     says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
-}
-
-/// The title of an attempt that failed.
-#[must_use]
-pub fn failed_attempt(failure: &NodeFailureView) -> String {
-    format!("{} · attempt {}", failure.node, failure.visit)
-}
-
-/// How an attempt failed, which stands after its time: `exit nonzero · exit 3`.
-#[must_use]
-pub fn how_it_failed(failure: &NodeFailureView) -> String {
-    let kind = failure.kind.as_str().replace('_', " ");
-    let exit = failure.exit_code.map(|code| format!(" · exit {code}"));
-    format!("{kind}{}", exit.unwrap_or_default())
 }
 
 // Its receipt.
@@ -452,6 +339,7 @@ impl ReceiptStanding {
 
     #[must_use]
     pub const fn says(self) -> &'static str {
+        // by hand: the title of a card, whose subject is the receipt
         match self {
             Self::NotVerified => "Not verified on this machine yet",
             Self::Checking => "Verifying the receipt…",
@@ -480,6 +368,7 @@ impl ReceiptStanding {
     /// The button that verifies it. `None` when there is nothing to do.
     #[must_use]
     pub const fn button(self) -> Option<&'static str> {
+        // by hand: what a person can do next
         match self {
             Self::NotVerified => Some("Verify"),
             Self::Unavailable | Self::Failed => Some("Verify again"),
@@ -621,7 +510,11 @@ pub fn event_says(body: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
+    use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::plan::card::PlanStepState;
+    use yunta_domain::spend::{Measure, SpendLimit, TokenTotals, Usd, Used};
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -646,17 +539,124 @@ mod tests {
     }
 
     #[test]
-    fn a_step_says_when_it_was_visited_only_after_the_second_time() {
-        assert_eq!(visits_say(&[]), None);
-        assert_eq!(visits_say(&[(1, 4)]), None);
+    fn a_step_lists_its_visits_once_the_run_came_again_or_the_only_one_failed() {
+        let repaired = RecordedRun::in_state("repaired").unwrap().thread;
+        let says = |thread: &RunThread, step: &str| -> Vec<String> {
+            let step = NodePath::parse(step).unwrap();
+            let visits = visits_of(thread, &step).iter();
+            visits.map(VisitLine::line).collect()
+        };
         assert_eq!(
-            visits_say(&[(1, 4), (2, 31)]).as_deref(),
-            Some("Visit 1 at event 4 · Visit 2 at event 31")
+            says(&repaired, "check"),
+            [
+                "1st · failed · exit 1",
+                "2nd · failed · exit 1 · after fix",
+                "3rd · failed · exit 1 · after fix",
+                "4th · done · after fix",
+            ]
         );
+        assert_eq!(says(&repaired, "write"), [""; 0]);
+        let mut failed_once = repaired.clone();
+        for visited in &mut failed_once.visits {
+            visited.visits.truncate(1);
+        }
+        assert_eq!(says(&failed_once, "check"), ["1st · failed · exit 1"]);
+        assert_eq!(says(&failed_once, "nowhere"), [""; 0]);
     }
 
     #[test]
-    fn a_session_says_its_counts_in_lines_where_no_table_fits() {
+    fn a_decision_that_only_an_approver_answers_does_not_call_who_reads() {
+        let run = recorded("repaired");
+        let publish = NodePath::parse("publish").unwrap();
+        let step = |run: &RunView| {
+            let mut steps = run.route.nodes.iter();
+            let step = steps.find(|node| node.path == publish).unwrap();
+            step_says(run, step)
+        };
+        let decision = |run: &RunView| decision_came(&run.decisions[0], &[]);
+        assert_eq!(
+            (step(&run).as_str(), decision(&run).as_str()),
+            ("needs you", "Needs you")
+        );
+        let thread = RecordedRun::in_state("repaired").unwrap().thread;
+        assert_eq!(
+            decision_came(&run.decisions[0], &thread.entries),
+            "Publish the guide?",
+            "the step says already that it needs somebody"
+        );
+        let mut read_only = run;
+        read_only.decisions[0].can_resolve = Some(false);
+        assert_eq!(
+            (step(&read_only).as_str(), decision(&read_only).as_str()),
+            ("waiting for an approver", "Waiting for an approver")
+        );
+        // A step whose agent asks to answer a gate again waits for a decision that is at the gate.
+        for (asks, word) in [(true, "needs you"), (false, "waiting for an approver")] {
+            let mut elsewhere = read_only.clone();
+            elsewhere.decisions[0].node = NodePath::parse("write").unwrap();
+            elsewhere.decisions[0].can_resolve = Some(asks);
+            assert_eq!(step(&elsewhere), word);
+        }
+
+        let asked = |on: DecisionKind, may_answer: bool| DecisionSummaryView {
+            kind: on,
+            can_resolve: Some(may_answer),
+            ..read_only.decisions[0].clone()
+        };
+        let mut building = recorded("building");
+        let mut tasks = |decisions: &[DecisionSummaryView]| {
+            building.decisions = decisions.to_vec();
+            for (task, asked) in building.tasks[1..].iter_mut().zip(decisions) {
+                task.state = PlanStepState::Waiting { on: asked.kind };
+            }
+            let each = building.tasks[1..].iter();
+            let each: Vec<String> = each.map(|task| task_says(&building, task)).collect();
+            (tasks_of(&building).done_says(None), each.join(", "))
+        };
+        let says = |all: &str, each: &str| (all.to_string(), each.to_string());
+        assert_eq!(
+            tasks(&[asked(DecisionKind::Questions, true)]),
+            says(
+                "1 of 3 done, 1 needs you",
+                "docs · needs you, overflow · working now"
+            )
+        );
+        assert_eq!(
+            tasks(&[asked(DecisionKind::Questions, false)]).0,
+            "1 of 3 done, 1 waiting for an approver"
+        );
+        let two = [
+            asked(DecisionKind::Questions, true),
+            asked(DecisionKind::Reopen, false),
+        ];
+        assert_eq!(
+            tasks(&two),
+            says(
+                "1 of 3 done, 2 waiting for an answer",
+                "docs · needs you, overflow · waiting for an approver"
+            )
+        );
+    }
+
+    /// A session that spent `cost` in turns that ended.
+    fn spent(cost: &str, tokens: TokenTotals) -> SessionAccounting {
+        SessionAccounting {
+            meter: Meter::read(Metered {
+                spent: Used {
+                    cost: Usd::parse(cost).unwrap(),
+                    tokens: tokens.total(),
+                    unpriced_tokens: 0,
+                },
+                limit: SpendLimit::only(Measure::Cost, Usd::parse("5").unwrap().micros()),
+                ..Metered::default()
+            }),
+            tokens,
+            ..SessionAccounting::default()
+        }
+    }
+
+    #[test]
+    fn a_session_opens_everything_known_of_what_it_used() {
         let mut run = recorded("ship");
         run.sessions.truncate(1);
         run.sessions[0].accounting = Some(SessionAccounting {
@@ -664,14 +664,23 @@ mod tests {
             reviewed_commit: Some(run.head_commit.clone()),
             uncertain: true,
             turns: 3,
-            in_flight_weighted: 1_200,
+            tool_calls: 12,
             prompt_bytes: 2_048,
             prompt_parts: [("plan".to_string(), 2_000)].into(),
-            ..SessionAccounting::default()
+            ..spent(
+                "2.48",
+                TokenTotals {
+                    uncached_input: 48,
+                    cache_write: 79_600,
+                    cache_write_1h: 79_600,
+                    cache_read: 1_610_233,
+                    output: 22_100,
+                },
+            )
         });
-        let spent = spent_by_session(&run);
-        let [spent] = spent.as_slice() else {
-            panic!("{spent:?}");
+        let sessions = by_session(&run);
+        let [spent] = sessions.as_slice() else {
+            panic!("{sessions:?}");
         };
         let title = spent.title();
         assert!(title.starts_with("cap · "), "{title}");
@@ -679,15 +688,58 @@ mod tests {
             title.ends_with(" · visit 1 · reviewed · uncertain"),
             "{title}"
         );
+        assert_eq!(spent.cost().as_deref(), Some("$2.48"));
         assert_eq!(
             spent.lines(),
             [
-                "Weighted 0 · in progress 1,200 · reserved 0",
-                "New input 0 · cache read 0 · cache write 0 · output 0 · reasoning not reported",
-                "Turns 3 · repairs 0 · tools 0 · tool errors 0",
+                "Spent $2.48 · left $2.52 · limit $5",
+                "Cache read 1,610,233 · new input 48 · cache write 79,600 · output 22,100 · \
+                 reasoning not reported",
+                "Turns 3 · repairs 0 · tools 12 · tool errors 0",
                 "Prompt 2,048 bytes: plan 2,000",
             ]
         );
+    }
+
+    /// The daemon sends the kinds of a turn when it ends, and a zero would say there were none.
+    #[test]
+    fn the_first_turn_under_way_says_no_kinds_yet() {
+        let mut run = recorded("ship");
+        run.sessions.truncate(1);
+        let under_way = Used {
+            cost: Usd::parse("1.05").unwrap(),
+            tokens: 2_000_000,
+            unpriced_tokens: 0,
+        };
+        run.sessions[0].accounting = Some(SessionAccounting {
+            meter: Meter::read(Metered {
+                in_progress: under_way,
+                ..Metered::default()
+            }),
+            ..SessionAccounting::default()
+        });
+        let sessions = by_session(&run);
+        assert_eq!(sessions[0].cost().as_deref(), Some("$1.05"));
+        assert_eq!(sessions[0].count(TokenKind::Output), None);
+        assert!(sessions[0].lines()[1].starts_with("Cache read not reported · "));
+
+        run.sessions[0].accounting = Some(SessionAccounting::default());
+        let sessions = by_session(&run);
+        assert_eq!(sessions[0].cost(), None);
+        assert_eq!(sessions[0].count(TokenKind::Output), Some(0));
+    }
+
+    #[test]
+    fn the_session_that_cost_most_goes_first() {
+        let mut run = recorded("ship");
+        run.sessions.truncate(3);
+        for (session, cost) in run.sessions.iter_mut().zip(["0.43", "2.48", "2.33"]) {
+            session.accounting = Some(spent(cost, TokenTotals::default()));
+        }
+        let costs: Vec<_> = by_session(&run).iter().filter_map(Spent::cost).collect();
+        assert_eq!(costs, ["$2.48", "$2.33", "$0.43"]);
+        assert_eq!(show_all(5), None);
+        assert_eq!(show_all(28).as_deref(), Some("Show all 28"));
     }
 
     #[test]

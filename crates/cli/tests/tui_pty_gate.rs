@@ -34,6 +34,7 @@ mod unix_pty_gate {
     use tempfile::TempDir;
     use yunta_domain::event::{Actor, EventBody, Surface};
     use yunta_domain::id::Timestamp;
+    use yunta_domain::spend::WrittenLimit;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
@@ -50,6 +51,8 @@ mod unix_pty_gate {
 
     /// The most times a key is pressed on the way to something.
     const MOST_KEYS: usize = 60;
+
+    const PAGE_UP: &[u8] = b"\x1b[5~";
 
     /// Read timeout slice when draining PTY output chunks via channel (zero `sleep` calls).
     const PTY_POLL_MS: u64 = 40;
@@ -355,20 +358,22 @@ nodes:
 
         /// Presses `key` until the cursor is on the row that says `words`.
         fn goes_to(&mut self, words: &str, key: &[u8]) {
-            let on = |text: &str| {
-                text.lines()
-                    .any(|row| row.contains('▸') && row.contains(words))
-            };
+            self.moves_until(words, key, |row| row.contains('▸') && row.contains(words));
+        }
+
+        /// Presses `key` until a row on the screen says `words`.
+        fn reads(&mut self, words: &str, key: &[u8]) {
+            self.moves_until(words, key, |row| row.contains(words));
+        }
+
+        fn moves_until(&mut self, sought: &str, key: &[u8], is_it: impl Fn(&str) -> bool) {
             for _ in 0..MOST_KEYS {
-                if on(&self.screen_text()) {
+                if self.screen_text().lines().any(&is_it) {
                     return;
                 }
                 self.moves(key);
             }
-            panic!(
-                "the cursor does not come to {words:?}:\n{}",
-                self.screen_text()
-            );
+            panic!("no key comes to {sought:?}:\n{}", self.screen_text());
         }
 
         /// Presses Tab until Enter would do what `does` says, and presses it.
@@ -593,6 +598,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -614,6 +620,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1449,6 +1456,7 @@ fi
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1471,7 +1479,7 @@ fi
                 LivePtyHarness::spawn(&sock_c, &proj, 120, 35, &["decide", &run_id_c], &[]);
             pty.wait_for("the questions stand in the thread", |scr| {
                 let txt = scr.contents();
-                txt.contains("Needs you") && txt.contains("Questions 2 of 3")
+                txt.contains("Needs you") && txt.contains("Questions \u{2713} 2/3")
             });
 
             // An answer without what is required signs nothing, and says what is left.
@@ -1490,7 +1498,7 @@ fi
             pty.send(b"Ready for canary\r");
             pty.wait_for("the written answer", |scr| {
                 let txt = scr.contents();
-                txt.contains("Ready for canary") && txt.contains("Questions 3 of 3")
+                txt.contains("Ready for canary") && txt.contains("Questions \u{2713} 3/3")
             });
             // The agent assumed the other two, and the person takes another of one.
             pty.goes_to("▸( ) lenient", b"\t");
@@ -1501,10 +1509,12 @@ fi
 
             pty.send(b"1");
             pty.signs("Send answers");
-            pty.wait_for("the thread has the answers", |scr| {
+            // The plan that comes of them opens at its top, and leaves the answers above it.
+            pty.wait_for("the plan that waits for a yes", |scr| {
                 let txt = scr.contents();
-                !txt.contains("Confirm: ") && txt.contains("3 answers · you answered")
+                !txt.contains("Confirm: ") && txt.contains("Approve the plan?")
             });
+            pty.reads("3 answers · you answered", PAGE_UP);
 
             pty.leaves_the_run();
             pty.send(b"q");
@@ -1611,6 +1621,10 @@ fi
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: WrittenLimit {
+                            tokens: Some("1M".into()),
+                            ..Default::default()
+                        },
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -1656,6 +1670,7 @@ fi
                         node: None,
                     },
                     Actor::person("alice", Surface::Cli),
+                    yunta_domain::spend::Prices::Shown,
                 )
                 .unwrap();
             // Then its words interrupt the agent, whose second turn talks.
@@ -1700,7 +1715,7 @@ fi
             });
             let _ = stage1_tx.send(());
             pty.wait_for("the limit somebody raised", |scr| {
-                (scr.contents()).contains("You granted the run 10,000 more tokens")
+                (scr.contents()).contains("You granted the run 10K more tokens")
             });
             let _ = stage2_tx.send(());
             pty.wait_for("what the agent says", |scr| {
@@ -1708,7 +1723,7 @@ fi
             });
             read.notify_one();
             pty.wait_for("the plan that waits for an answer", |scr| {
-                scr.contents().contains("Decision on plan-gate")
+                scr.contents().contains("Approve the plan?")
             });
 
             pty.leaves_the_run();
@@ -1762,6 +1777,7 @@ fi
         let sock = tmp.path().join("cold-daemon.sock");
         let pack_dir = home.join(".yunta/packs/demo");
         std::fs::create_dir_all(pack_dir.join("workflows")).unwrap();
+        yunta_testkit::host::stay_offline(&home);
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::create_dir_all(&xdg_cfg).unwrap();
         std::fs::create_dir_all(&xdg_data).unwrap();
@@ -2059,6 +2075,7 @@ nodes:
         let proj = tmp.path().join("proj");
         let sock = tmp.path().join("maint-daemon.sock");
         std::fs::create_dir_all(&data_dir).unwrap();
+        yunta_testkit::host::stay_offline(&home);
         std::fs::create_dir_all(&xdg_cfg).unwrap();
         std::fs::create_dir_all(&xdg_data).unwrap();
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -2298,6 +2315,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,

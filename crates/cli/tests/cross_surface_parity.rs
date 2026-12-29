@@ -31,18 +31,20 @@ mod unix_cross_surface_parity {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
-    use yunta::commands::run_cli_with_transport;
+    use yunta::commands::{run_cli_with_transport, CliTransport};
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
     use yunta_domain::event::{Event, EventBody, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
+    use yunta_domain::outside_plan::OutsidePlan;
+    use yunta_domain::plan::approval::PlanApproval;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{
-        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, ProjectInitParams, Role,
-        RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
+        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, Method,
+        ProjectInitParams, Role, RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
     };
     use yunta_protocol::views::{
         ExpectedRevision, PreflightIssueKind, PreflightReport, ProjectInitView, RunView,
@@ -506,6 +508,158 @@ nodes:
         }
     }
 
+    /// Whoever says yes to a plan from a terminal, through an agent or with a program of their own
+    /// reads the same two lines and the same ways to go on. All three are refused what the
+    /// organization does not allow, with its words, and each can pick a choice no option has.
+    /// Reached by: `crates/domain/src/plan/telling/approval.rs`, `crates/engine/src/thread.rs`,
+    /// `crates/render/src/plan.rs`, `crates/cli/src/commands/runs.rs`, `crates/mcp/src/lib.rs`
+    #[tokio::test]
+    async fn a_yes_to_a_plan_says_and_takes_the_same_on_every_interface() {
+        let tmp = TempDir::new().unwrap();
+        let fix = setup_daemon(tmp.path(), "outside").await;
+        let floor = "version: 1\npermissions: { outside_plan: { ask_in: [migrations/**] } }\n";
+        std::fs::write(tmp.path().join("outside-data/org-config.yaml"), floor).unwrap();
+        let built = "    kind: command\n    after: [approve]\n    permissions: edit\n    scope: tree\n    script: \"printf 'five-surface-parity\\n' > README.md\"\n";
+        assert_eq!(PARITY_WF.matches(built).count(), 1);
+        let builds = "    kind: tasks\n    after: [approve]\n    plan: nodes.plan.tasks\n    prompt: Build one step.\n";
+        let workflow = PARITY_WF.replace(built, builds);
+        let place = WorkflowPlace::Project;
+        let workflows = fix.engine.workflows();
+        let new = ExpectedRevision::Absent;
+        workflows.save("planned", &place, &workflow, &new).unwrap();
+
+        let tx =
+            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let mut mcp = McpClient::connect(&fix.daemon).await;
+        let written = "{ ask_in: [migrations/**, src/**], ask_after_files: 2 }";
+        let picked: OutsidePlan = written.parse().unwrap();
+        let mut said = Vec::new();
+        for interface in ["daemon", "cli", "mcp"] {
+            let start =
+                run_cli_with_transport(&argv(&["--json", "run", "planned", "Ship it"]), &tx).await;
+            let run: RunView = serde_json::from_str(&start.stdout).unwrap();
+            let gate = run.decisions.iter().find(|gate| gate.open).unwrap();
+            let (run, gate) = (run.id.to_string(), gate.id.to_string());
+            let of_gate = json!({ "run_id": run, "decision_id": gate });
+            let answer = |picks: &OutsidePlan| {
+                let mut answer = of_gate.clone();
+                answer["option"] = json!("go");
+                answer["outside_plan"] = json!(picks);
+                answer
+            };
+            let invoke = |method, params| CliTransport::invoke(&tx, method, params);
+
+            // What it reads, as text for whoever has no other way to see it.
+            let read = invoke(Method::DecisionGet, of_gate.clone()).await.unwrap();
+            let (read, text) = match interface {
+                "cli" => {
+                    let read =
+                        run_cli_with_transport(&argv(&["--json", "decide", &run]), &tx).await;
+                    let text = run_cli_with_transport(&argv(&["decide", &run]), &tx).await;
+                    let read: Value = serde_json::from_str(&read.stdout).unwrap();
+                    (read, Some(text.stdout))
+                }
+                "mcp" => {
+                    let read = mcp.call("decision_get", of_gate.clone()).await;
+                    let text = read["result"]["content"][0]["text"].as_str().unwrap();
+                    let read = &read["result"]["structuredContent"];
+                    (read.clone(), Some(text.to_owned()))
+                }
+                _ => (read, None),
+            };
+            let approval = &read["approval"];
+            let approval: PlanApproval = serde_json::from_value(approval.clone()).unwrap();
+            let words = |text: &str| {
+                let text = text.replace('\\', "");
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            for text in text.iter().map(|text| words(text)) {
+                let ways = approval.options.iter().flat_map(|way| {
+                    let reason = way.blocked.as_ref().unwrap_or(&way.says);
+                    [&way.name, reason].map(Clone::clone)
+                });
+                for line in approval.lines(None).into_iter().chain(ways) {
+                    assert!(text.contains(&words(&line)), "{line}\n{text}");
+                }
+            }
+
+            // What it cannot pick.
+            let loosest = &approval.options[0];
+            let why = loosest.blocked.as_deref().unwrap();
+            let refused = match interface {
+                "cli" => {
+                    let picks = loosest.value.to_string();
+                    let yes = ["--json", "decide", &run, "go", "--outside-plan", &picks];
+                    let refused = run_cli_with_transport(&argv(&yes), &tx).await;
+                    assert_ne!(refused.exit_code, 0);
+                    refused.stderr + &refused.stdout
+                }
+                "mcp" => {
+                    let refused = mcp.call("decision_resolve", answer(&loosest.value)).await;
+                    refused["error"].to_string()
+                }
+                _ => {
+                    let sent = answer(&loosest.value);
+                    let refused = invoke(Method::DecisionResolve, sent).await;
+                    json!(refused.unwrap_err()).to_string()
+                }
+            };
+            for told in ["outside_plan_too_loose", why] {
+                assert!(refused.contains(told), "{refused}");
+            }
+
+            // What it picks.
+            match interface {
+                "cli" => {
+                    let yes = ["decide", &run, "go", "--outside-plan", written];
+                    let done = run_cli_with_transport(&argv(&yes), &tx).await;
+                    let [_, line] = approval.lines(Some(&picked));
+                    assert!(
+                        done.stdout.contains(&line),
+                        "{} {}",
+                        done.stdout,
+                        done.stderr
+                    );
+                }
+                "mcp" => {
+                    let mut sent = answer(&picked);
+                    let preview = mcp.call("decision_resolve", sent.clone()).await;
+                    let preview = &preview["error"]["data"];
+                    let consequences = preview["consequences"].as_array().unwrap();
+                    for line in approval.lines(Some(&picked)) {
+                        assert!(consequences.contains(&json!(line)), "{preview}");
+                    }
+                    sent["confirmation_token"] = preview["confirmation_token"].clone();
+                    // Approval is of the choice shown.
+                    let mut other = sent.clone();
+                    other["outside_plan"] = json!("never");
+                    let other = mcp.call("decision_resolve", other).await;
+                    let code = &other["error"]["data"]["code"];
+                    assert_eq!(code, "confirmation_token_mismatch");
+                    let done = mcp.call("decision_resolve", sent).await;
+                    assert_eq!(done["result"]["isError"], false, "{done}");
+                }
+                _ => {
+                    invoke(Method::DecisionResolve, answer(&picked))
+                        .await
+                        .unwrap();
+                }
+            }
+            let events = fix
+                .engine
+                .events_for_run(&RunId::parse(&run).unwrap())
+                .unwrap();
+            let recorded = events.iter().find_map(|event| match &event.body {
+                EventBody::DecisionResolved { outside_plan, .. } => outside_plan.clone(),
+                _ => None,
+            });
+            assert_eq!(recorded.unwrap().picked, picked);
+            said.push(approval);
+        }
+        mcp.close().await;
+        assert!(said.iter().all(|approval| *approval == said[0]), "{said:?}");
+    }
+
     async fn drive_tui(fix: &DaemonFixture) -> Vec<Event> {
         let mut person = Person::opens(fix.daemon.socket_path(), InitialView::Inbox);
         person.presses(KeyCode::Char('s'));
@@ -667,6 +821,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -702,6 +857,7 @@ nodes:
                     model: None,
                     expected_revision: Some(started.revision + 1),
                     notes: Vec::new(),
+                    outside_plan: None,
                 },
             )
             .await

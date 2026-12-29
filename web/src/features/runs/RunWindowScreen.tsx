@@ -1,4 +1,4 @@
-import { useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   type PointerEvent,
   type RefObject,
@@ -14,8 +14,10 @@ import { fetchCodeReader } from "../../lib/codeReader";
 import { useKeyboardInset } from "../../lib/keyboardInset";
 import { settleAfterPress } from "../../lib/settleAfterPress";
 import { isShown } from "../../lib/ui-helpers";
+import type { ThreadEntry } from "../../protocol/generated";
 import { Box, writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
+import { isVisit } from "./earlier";
 import { CLOSE_EVIDENCE, EvidencePane } from "./evidence/EvidencePane";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { Header, SIDE_CHAT_BUTTON } from "./Header";
@@ -25,6 +27,7 @@ import type { LiveRuns } from "./liveRuns";
 import { relayId } from "./ModelRelay";
 import { cardPartAt } from "./places";
 import { partOnScreen } from "./plan/card";
+import { entryId, visitsId } from "./rowIds";
 import {
   OpenRows,
   type RunScreen,
@@ -34,7 +37,8 @@ import {
 } from "./runScreen";
 import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
-import { entryId, Thread } from "./thread/Thread";
+import { Thread } from "./thread/Thread";
+import { USAGE_BUTTON } from "./UsageCard";
 import { useEvidence, useMarkOpened } from "./useEvidence";
 import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
 import { useRunKeys } from "./useRunKeys";
@@ -56,17 +60,20 @@ export function RunWindowScreen({
   runs,
   decision,
   search,
+  raisesLimit,
 }: {
   live: LiveRun;
   runs: LiveRuns;
   decision: string | null;
   search: EvidenceSearch;
+  raisesLimit: boolean;
 }) {
   const { model } = live;
   useEffect(() => void fetchCodeReader(), []);
   useOnScreen(live);
   useKeyboardInset();
   useDecisionOfTheAddress(live, decision);
+  useLimitOfTheAddress(live, raisesLimit);
   const chatIsOpen = useSideChatAsLeft(live, runs);
   const address = useAddress(live, decision, search);
   const evidence = useEvidence(live, decision, address);
@@ -85,7 +92,6 @@ export function RunWindowScreen({
     if (left) comeBackTo(left, scroll);
   }, [live, left, scroll]);
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const { leads, pickHere } = useWaysOut(live, runs);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);
@@ -112,7 +118,9 @@ export function RunWindowScreen({
       live,
       open: (next, chosen = null) => {
         const from = document.activeElement;
-        if (!from?.closest(".run-side")) opener.current = from;
+        // A card closes with what is in it, and its button is still there.
+        if (from?.closest(".picker")) opener.current = document.getElementById(USAGE_BUTTON);
+        else if (!from?.closest(".run-side")) opener.current = from;
         if (matches(ONE_AT_A_TIME)) closeChat();
         flushSync(() => show(next, chosen));
         focusOn(document.getElementById(CLOSE_EVIDENCE));
@@ -132,12 +140,10 @@ export function RunWindowScreen({
       askAbout: (place: Quoted) => inTheChat({ kind: "about", place }),
       goTo: (entry) => {
         uncover();
-        const isStep = model.thread?.entries.some(
-          ({ id, body }) => id === entry && body.kind === "step",
-        );
+        const opens = opensFor(entry, model.rowOf(entry));
         flushSync(() => {
           if (!isShown(pane.current)) hide();
-          if (isStep) setRows((held) => new Map(held).set(entry, true));
+          setRows((held) => new Map([...held, ...opens.map((id) => [id, true] as const)]));
           setMarked({ entry });
         });
         const at = document.getElementById(entryId(entry));
@@ -164,7 +170,7 @@ export function RunWindowScreen({
       fold: (id, row, open) => {
         const change = () => flushSync(() => setRows((held) => new Map(held).set(id, open)));
         // What the evidence shows is in a pane of its own, which stays where it is.
-        if (pane.current?.contains(row)) scroll.fold(row, change);
+        if (pane.current?.contains(row)) scroll.fold(row, open, change);
         else change();
       },
       leavesBy: (id) => {
@@ -173,6 +179,7 @@ export function RunWindowScreen({
     };
   }, [live, model, scroll, show, choose, hide, closeChat, history]);
 
+  const { leads, pickHere } = useWaysOut(screen, runs);
   const foot = useRef<HTMLElement>(null);
   useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat });
 
@@ -220,6 +227,12 @@ export function RunWindowScreen({
       </OpenRows>
     </RunScreenContext>
   );
+}
+
+/** The rows to open so that `entry`, which `row` is or holds, shows with what it has inside. */
+function opensFor(entry: string, row: ThreadEntry | null): readonly string[] {
+  if (!row || !isVisit(row.body)) return [];
+  return row.id === entry ? [entry] : [row.id, visitsId(row.id), entry];
 }
 
 function focusOn(element: Element | null): void {
@@ -275,6 +288,25 @@ function GoesToTheCard({
     if (part) queueMicrotask(() => goToPart(part.entry, part.block, null));
   }, [thread, address, named, goToPart]);
   return null;
+}
+
+/**
+ * An address that raises the limit of the run opens its form for who may, and says so no more: a
+ * reload or a way back does not open it again.
+ */
+function useLimitOfTheAddress(live: LiveRun, raises: boolean): void {
+  const navigate = useNavigate();
+  useLayoutEffect(() => {
+    if (!raises) return;
+    live.act({ kind: "usage", act: "raise_the_limit" });
+    void navigate({
+      to: ".",
+      search: ({ raise: _, ...rest }: Record<string, unknown>) => rest,
+      replace: true,
+      resetScroll: false,
+      state: true,
+    } as never);
+  }, [live, raises, navigate]);
 }
 
 /**

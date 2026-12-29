@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use indexmap::IndexMap;
 use serde::Serialize;
 
+use crate::breakdown::counted;
 use crate::config::{AskPolicy, Config, HostConfig, RunConfig};
 use crate::document::{DocumentKind, PackManifest};
 use crate::event::FailureKind;
@@ -154,6 +155,8 @@ pub struct CheckedWorkflow {
     asking_calls: BTreeSet<NodeId>,
     /// Calls whose workflow has a step that builds a plan, also in a nested call.
     building_calls: BTreeSet<NodeId>,
+    /// Calls whose workflow has a review of the changes, also in a nested call.
+    reviewing_calls: BTreeSet<NodeId>,
     scalar_outputs: BTreeSet<OutputName>,
 }
 
@@ -185,10 +188,40 @@ impl CheckedWorkflow {
         self.building_calls.contains(call)
     }
 
+    /// Whether agents look at the changes of the run in this step or in a workflow it calls.
+    #[cfg(feature = "full")]
+    pub(crate) fn reviews(&self, id: &NodeId, node: &Node) -> bool {
+        node.is_a_review() || self.reviewing_calls.contains(id)
+    }
+
     /// Whether agents build a plan in this workflow or in one it calls.
     pub fn builds_a_plan(&self) -> bool {
         let mut kinds = self.workflow.nodes.values().map(|node| &node.kind);
         !self.building_calls.is_empty() || kinds.any(|kind| matches!(kind, NodeKind::Tasks(_)))
+    }
+
+    /// Whether `node` is an agent that changes files with a plan that `writer` gives in front of it.
+    pub(crate) fn works_from_a_plan(&self, node: &Node, writer: &NodeId) -> bool {
+        let NodeKind::Agent(agent) = &node.kind else {
+            return false;
+        };
+        let given = self.declared_outputs_for(writer);
+        let is_a_plan = |read: &ReadKind| match read {
+            ReadKind::NodeOutput { node, output, .. } => {
+                let given = given.get(output);
+                node == writer && given == Some(&OutputType::Document(DocumentKind::Tasks))
+            }
+            _ => false,
+        };
+        agent.permissions == PermissionsMode::Edit
+            && agent.context.iter().any(|read| is_a_plan(&read.kind))
+    }
+
+    /// Whether an agent of this workflow works from a plan that `writer` gives.
+    #[must_use]
+    pub fn is_worked_from(&self, writer: &NodeId) -> bool {
+        let mut nodes = self.workflow.nodes.values();
+        nodes.any(|node| self.works_from_a_plan(node, writer))
     }
 
     /// Returns declared outputs for `node`, including resolved outputs of `NodeKind::Call` nodes.
@@ -333,6 +366,7 @@ struct WorkflowAnalysis {
     writing_calls: BTreeSet<NodeId>,
     asking_calls: BTreeSet<NodeId>,
     building_calls: BTreeSet<NodeId>,
+    reviewing_calls: BTreeSet<NodeId>,
     forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
     topo_order: Vec<NodeId>,
     invariants: Vec<NodeId>,
@@ -355,6 +389,7 @@ impl WorkflowAnalysis {
             writing_calls: self.writing_calls,
             asking_calls: self.asking_calls,
             building_calls: self.building_calls,
+            reviewing_calls: self.reviewing_calls,
             scalar_outputs: self.scalar_outputs,
         }
     }
@@ -442,6 +477,7 @@ struct CachedCallCheck {
     can_edit: bool,
     can_ask: bool,
     can_build: bool,
+    can_review: bool,
     non_scalar_outputs: BTreeSet<OutputName>,
     reachable: BTreeSet<String>,
     required_ancestors: BTreeSet<String>,
@@ -682,6 +718,7 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
         writing_calls: BTreeSet::new(),
         asking_calls: BTreeSet::new(),
         building_calls: BTreeSet::new(),
+        reviewing_calls: BTreeSet::new(),
         forward_deps,
         topo_order,
         invariants,
@@ -2438,6 +2475,9 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     if cached.can_build {
                         checked.building_calls.insert(id.clone());
                     }
+                    if cached.can_review {
+                        checked.reviewing_calls.insert(id.clone());
+                    }
                     if !cached.non_scalar_outputs.is_empty() {
                         checked
                             .call_non_scalar_outputs
@@ -2509,6 +2549,15 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 if can_build {
                     checked.building_calls.insert(id.clone());
                 }
+                let can_review = child_res.as_ref().is_ok_and(|child| {
+                    let mut steps = callee.nodes.iter();
+                    steps.any(|(name, step)| {
+                        step.is_a_review() || child.reviewing_calls.contains(name)
+                    })
+                });
+                if can_review {
+                    checked.reviewing_calls.insert(id.clone());
+                }
                 let non_scalar_outputs: BTreeSet<OutputName> = child_res
                     .as_ref()
                     .map(|child| {
@@ -2546,6 +2595,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                             can_edit,
                             can_ask,
                             can_build,
+                            can_review,
                             non_scalar_outputs,
                             reachable: child_reachable,
                             required_ancestors,
@@ -2985,6 +3035,9 @@ fn check_routes<const WITH_CALLEES: bool>(
             }
             if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 possible.extend([FailureKind::Notes, FailureKind::Contested]);
+            }
+            if node.is_a_review() {
+                possible.push(FailureKind::TestsOwed);
             }
             if matches!(&node.kind, NodeKind::Agent(a) if a.independence != Independence::Session) {
                 possible.push(FailureKind::Independence);
@@ -3538,7 +3591,8 @@ fn check_walks(
             span: SourceSpan::default(),
             node: None,
             message: format!(
-                "longest automatic walk needs {max_walk_visits} visits, exceeding `limits.visits` ({})",
+                "longest automatic walk needs {}, exceeding `limits.visits` ({})",
+                counted(max_walk_visits as usize, "visit", "visits"),
                 config.limits.visits
             ),
             fix: "lower failure route `max` bounds or raise `limits.visits`".to_string(),

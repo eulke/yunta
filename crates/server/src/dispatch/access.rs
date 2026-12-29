@@ -29,14 +29,14 @@ impl Catalog {
             return Ok(None);
         }
         let rpc = Method::parse(method).ok_or_else(denied)?;
-        let level = match access_of(rpc) {
-            Access::Run
-                if rpc == Method::RunResume
-                    && !params.get("grant_tokens").is_none_or(Value::is_null) =>
-            {
-                Access::Approve
-            }
-            level => level,
+        let grants = rpc == Method::RunResume && {
+            let submitted: ResumeSubmission = parse_params(params.clone())?;
+            submitted.resume.grant.is_some()
+        };
+        let level = if grants {
+            access_of(Method::RunGrant)
+        } else {
+            access_of(rpc)
         };
         let run_id = params.get("run_id").and_then(Value::as_str);
         match method {
@@ -46,6 +46,11 @@ impl Catalog {
                 return Ok(None)
             }
             "decision.list" if run_id.is_none() => return Ok(None),
+            "provider.prices" | "provider.quotas"
+                if params.get("project").is_none_or(Value::is_null) =>
+            {
+                return Ok(None);
+            }
             "initiative.define" | "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params.clone())?;
                 if p.spec
@@ -201,6 +206,7 @@ impl Dispatcher {
             names: self.names_of(auth),
             groups: auth.groups.clone(),
             remote: auth.remote,
+            prices: self.policy.prices(),
             may_answer: self.may_answer(c, auth, run),
             may_message: self.may(c, auth, run, Method::SessionSteer),
             may_start: self.may(c, auth, run, Method::RunStart),
@@ -221,8 +227,9 @@ impl Dispatcher {
         }
     }
 
-    /// A decision as whoever calls reads it. One with a plan says `your` where they wrote the note,
-    /// and one for somebody on another machine is projected again from events redacted for them.
+    /// A decision as whoever calls reads it: projected again from events redacted for somebody on
+    /// another machine, in words with no dollars for somebody who may not see prices and, when it
+    /// has a plan, with `your` where they wrote the note.
     pub(super) fn decision_for_reader(
         &self,
         c: &Catalog,
@@ -230,7 +237,8 @@ impl Dispatcher {
         eng: &Engine,
         mut view: DecisionView,
     ) -> Result<DecisionView, ProtocolError> {
-        if auth.remote || view.card.is_some() {
+        let hides_prices = self.policy.prices() == Prices::Hidden;
+        if auth.remote || hides_prices || view.card.is_some() {
             let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
             let reader = self.run_reader(c, auth, &view.run);
             view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, &reader)?;

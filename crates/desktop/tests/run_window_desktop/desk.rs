@@ -21,6 +21,7 @@ use yunta_desktop::{
     DesktopTransport, FactorySection, MainWindow, PersistedWorkspaceGeometry,
 };
 use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::spend::MeterLevel;
 
 use crate::daemon::{daemon_option, ScriptDaemon, HOME, WORKSPACE};
 
@@ -39,6 +40,10 @@ pub const SHORT: f32 = 620.;
 
 /// The screen ticks once a second.
 const TICK_MS: i64 = 1_000;
+
+/// The longest wait that somebody sits through: over a minute they go and do something else, and
+/// the machine sleeps.
+const WATCHED_MS: i64 = 60_000;
 
 /// How long the window and the daemon have to say they are connected.
 const CONNECTS: Duration = Duration::from_secs(5);
@@ -240,8 +245,12 @@ impl Desk {
         Err("the window and the daemon never settled".to_string())
     }
 
+    /// Of a wait that nobody sits through, only the last minute runs. Before it the machine slept,
+    /// so its clock went on and nothing else did.
     pub fn passes(&mut self, ms: i64) -> Outcome {
-        let mut left = ms;
+        let slept = (ms - WATCHED_MS).max(0);
+        self.now.fetch_add(slept, Ordering::SeqCst);
+        let mut left = ms - slept;
         while left > 0 {
             let tick = left.min(TICK_MS);
             left -= tick;
@@ -374,6 +383,16 @@ impl Desk {
             .ok_or_else(|| "the focus is on nothing that has a name".to_string())
     }
 
+    /// How close the meter `whose` is painted to be to its limit. One with no bar has none.
+    pub fn level_of(&mut self, whose: &str) -> MeterLevel {
+        let mut paints = |level: &str| self.bounds(&format!("{whose}/{level}")).is_some();
+        match () {
+            () if paints("near") => MeterLevel::Near,
+            () if paints("reached") => MeterLevel::Reached,
+            () => MeterLevel::Clear,
+        }
+    }
+
     pub fn bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
         self.cx.run_until_parked();
         // The test context takes a name that lives as long as the test.
@@ -462,6 +481,31 @@ impl Desk {
             }
         }
         self.settle()
+    }
+
+    /// Presses Tab until the focus is on `id`.
+    pub fn tabs_to(&mut self, id: &str) -> Outcome {
+        self.tabs_until(id, |at| at.id == id)
+    }
+
+    /// Presses Tab until the focus is on the text that is called `label`.
+    pub fn tabs_to_the_text(&mut self, label: &str) -> Outcome {
+        self.tabs_until(label, |at| at.is_text() && at.label == label)
+    }
+
+    fn tabs_until(&mut self, what: &str, is_it: impl Fn(&Painted) -> bool) -> Outcome {
+        let mut stops = Vec::new();
+        for _ in 0..MOST_TURNS {
+            self.press("tab")?;
+            let stop = self.focused().unwrap_or_default();
+            if is_it(&stop) {
+                return Ok(());
+            }
+            stops.push((stop.id, stop.label));
+        }
+        stops.sort();
+        stops.dedup();
+        Err(format!("Tab never stops at `{what}`: {stops:?}"))
     }
 
     /// Goes on pressing `key`, which is down already.

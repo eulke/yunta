@@ -13,6 +13,7 @@ agent-client-protocol.workspace = true
 const-hex.workspace = true
 futures-util.workspace = true
 globset.workspace = true
+jiff.workspace = true
 jsonrpsee-types.workspace = true
 semver.workspace = true
 serde.workspace = true

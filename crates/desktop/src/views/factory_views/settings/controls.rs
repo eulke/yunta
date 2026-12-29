@@ -2,6 +2,7 @@
 //! editor only, so cancelling also discards list moves and provider changes.
 
 use super::*;
+use yunta_domain::settings::ConfigQuantity;
 
 enum ListEdit {
     Add(String),
@@ -361,10 +362,12 @@ impl FactoryWorkspaceView {
         section = section.child(buttons);
         if let Ok(n) = magnitude(q, raw) {
             let unit = match q {
-                yunta_domain::settings::ConfigQuantity::Duration => "seconds",
-                yunta_domain::settings::ConfigQuantity::Bytes => "bytes",
+                ConfigQuantity::Duration => Some("seconds"),
+                ConfigQuantity::Bytes => Some("bytes"),
+                // Both are written the way the whole product reads them.
+                ConfigQuantity::Money | ConfigQuantity::Tokens => None,
             };
-            section = section.child(hint(format!("{n} {unit}"), t));
+            section = section.children(unit.map(|unit| hint(format!("{n} {unit}"), t)));
         }
         section
     }
@@ -429,7 +432,21 @@ impl FactoryWorkspaceView {
                 .child(hint("Apply updates the draft. Save writes the layer.", t)),
         );
         if let Some(message) = &self.settings.error {
-            body = body.child(div().text_color(t.tone_danger_fg()).child(message.clone()));
+            body = body.child(
+                div()
+                    .id("settings-problem")
+                    .role(gpui::Role::Alert)
+                    .aria_label(message.clone())
+                    .text_color(t.tone_danger_fg())
+                    .child(message.clone()),
+            );
+        }
+        if let Editing::Line(_, fields) = &editor.editing {
+            // Every amount of a line says the same of itself.
+            let says = fields
+                .first()
+                .map(|field| hint(field.description.clone(), t));
+            body = body.children(says);
         }
         for field in &editor.fields {
             let key = field.key.as_str();

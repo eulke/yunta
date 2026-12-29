@@ -106,15 +106,22 @@
   overflow: hidden;
   border: 1px solid var(--s-border-default);
   border-radius: 10px;
-  background: var(--s-surface-overlay);
+  --meter-surface: var(--s-surface-overlay);
+  background: var(--meter-surface);
   box-shadow: var(--s-shadow-lg);
   font-size: 14px;
   line-height: 1.5;
   color: var(--s-ink-body);
-  animation: picker-opens var(--s-motion-fast) var(--s-ease-standard);
 }
 .picker:focus {
   outline: 0;
+}
+/* With no motion it has no animation at all. One of no length can end before the picker listens
+ * for it, and the picker then stays on screen when it closes, waiting for that end. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduced-motion="true"]) .picker {
+    animation: picker-opens var(--s-motion-fast) var(--s-ease-standard);
+  }
 }
 @keyframes picker-opens {
   from {
@@ -127,7 +134,7 @@
   width: 16px;
   height: 16px;
 }
-.picker h3 {
+.picker h2:not(.sr-only) {
   padding: 12px 14px 4px;
   font-weight: 600;
   color: var(--s-ink-primary);
@@ -156,10 +163,10 @@
     transform: translateX(var(--slides-from, 10px));
   }
 }
-.picker :is(h3, .picker-sheet-head) + .picker-list {
+.picker :is(h2, .picker-sheet-head) + .picker-list {
   border-top: 1px solid transparent;
 }
-.picker :is(h3, .picker-sheet-head) + .picker-list[data-scrolled="true"] {
+.picker :is(h2, .picker-sheet-head) + .picker-list[data-scrolled="true"] {
   border-color: var(--line);
 }
 .picker-list[data-more="true"] {
@@ -260,7 +267,7 @@
   border-bottom: 1px solid var(--line);
   font-size: 12px;
 }
-.picker .picker-back > h3 {
+.picker .picker-back > h2 {
   flex: 1;
   min-width: 0;
   padding: 0;
@@ -269,7 +276,7 @@
   line-height: 18px;
   text-wrap: pretty;
 }
-.picker .picker-back > h3:first-child {
+.picker .picker-back > h2:first-child {
   padding-block: 4px;
   padding-left: 8px;
 }
@@ -463,7 +470,8 @@
     justify-content: space-between;
     padding: 10px 8px 2px 16px;
   }
-  .picker-sheet-head > h2 {
+  .picker-sheet > .picker-sheet-head > h2 {
+    padding: 0;
     font-size: 16px;
     font-weight: 600;
     color: var(--s-ink-primary);
@@ -477,7 +485,7 @@
     color: var(--s-tone-accent-fg);
   }
   /* Its head says it. */
-  .picker-sheet-head ~ h3 {
+  .picker-sheet-head ~ h2 {
     display: none;
   }
   .picker-sheet .picker-icon {

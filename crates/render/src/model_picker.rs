@@ -26,15 +26,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
     adapts, at_effort, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
 };
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{Distinct, LaunchIssueView, ProviderModelsView, ProviderStatusView};
 
-use crate::words::{counted, sentence, time_ago, HOUR_MS};
+use crate::words::{sentence, time_ago, HOUR_MS};
 
 /// What the search of a picker reads while it is empty.
 pub const SEARCH_MODELS: &str = "Search models";
@@ -282,53 +283,49 @@ pub struct ModelsView {
 
 /// The lists of models a screen picks from, and which question about them is on its way.
 ///
-/// Every method that gives a [`ModelRefresh`] gives the `provider.models` to send now. Its answer
+/// Every method that gives a [`Refresh`] gives the `provider.models` to send now. Its answer
 /// goes to [`Self::listed`] and its error to [`Self::unanswered`], with the question it answers.
 #[derive(Debug, Clone, Default)]
 pub struct ModelLists {
     /// `None` until the daemon says which providers there are.
     lists: Option<Vec<ProviderModelsView>>,
-    asked: Option<ModelRefresh>,
+    asked: Option<Refresh>,
 }
 
 impl ModelLists {
     /// A person comes to a place that shows models.
     #[must_use]
-    pub fn opened(&mut self) -> Option<ModelRefresh> {
+    pub fn opened(&mut self) -> Option<Refresh> {
         let ask = match self.lists {
-            None => ModelRefresh::Never,
-            Some(_) => ModelRefresh::WhenOld,
+            None => Refresh::Never,
+            Some(_) => Refresh::WhenOld,
         };
         self.asked.is_none().then(|| *self.asked.insert(ask))
     }
 
     /// A person looks for new models. Nothing to send while that is already on its way.
     #[must_use]
-    pub fn look_for_new(&mut self) -> Option<ModelRefresh> {
-        let looking = self.asked == Some(ModelRefresh::Now);
-        (!looking).then(|| *self.asked.insert(ModelRefresh::Now))
+    pub fn look_for_new(&mut self) -> Option<Refresh> {
+        let looking = self.asked == Some(Refresh::Now);
+        (!looking).then(|| *self.asked.insert(Refresh::Now))
     }
 
     /// The daemon answered `asked`. The first answer is what the daemon had, so the lists that
     /// are old are asked for next. One that lands after a later question was answered is older
     /// than what is here, and changes nothing.
     #[must_use]
-    pub fn listed(
-        &mut self,
-        asked: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    pub fn listed(&mut self, asked: Refresh, lists: Vec<ProviderModelsView>) -> Option<Refresh> {
         let waited = self.asked?;
         self.lists = Some(lists);
         if waited != asked {
             return None;
         }
-        self.asked = (asked == ModelRefresh::Never).then_some(ModelRefresh::WhenOld);
+        self.asked = (asked == Refresh::Never).then_some(Refresh::WhenOld);
         self.asked
     }
 
     /// `asked` got no answer. What the lists said stays, and coming back asks again.
-    pub fn unanswered(&mut self, asked: ModelRefresh) {
+    pub fn unanswered(&mut self, asked: Refresh) {
         self.asked.take_if(|waited| *waited == asked);
     }
 
@@ -545,13 +542,27 @@ pub(crate) struct Offer<'a> {
 
 /// What a launch issue says in two or three words, or its own message.
 pub(crate) fn words_of_stop(issue: &LaunchIssueView) -> String {
-    match issue.code.as_str() {
-        "provider_binary_not_found" => "Not installed".to_owned(),
-        "provider_login_missing" => "Not signed in".to_owned(),
-        "policy_provider_denied" => NOT_ALLOWED.to_owned(),
-        FALLBACK_CANNOT_LAUNCH => "Fallback not available".to_owned(),
-        _ => sentence(&issue.message),
-    }
+    name_of_stop(issue).map_or_else(|| sentence(&issue.message), str::to_owned)
+}
+
+/// The name of a launch issue that has one.
+fn name_of_stop(issue: &LaunchIssueView) -> Option<&'static str> {
+    Some(match issue.code.as_str() {
+        "provider_binary_not_found" => "Not installed",
+        "provider_login_missing" => "Not signed in",
+        "policy_provider_denied" => NOT_ALLOWED,
+        FALLBACK_CANNOT_LAUNCH => "Fallback not available",
+        _ => return None,
+    })
+}
+
+/// Whether a provider can be used, beside its name in a list of them. An issue with no name of its
+/// own is `Not ready`, because whoever lists the provider tells its issues in full.
+#[must_use]
+pub fn words_of_provider(provider: &ProviderStatusView) -> &'static str {
+    provider.issues.first().map_or("Available", |issue| {
+        name_of_stop(issue).unwrap_or("Not ready")
+    })
 }
 
 /// Why no session starts on each provider `provider.status` says has something to fix.

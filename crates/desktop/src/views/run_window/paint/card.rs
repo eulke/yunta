@@ -5,27 +5,30 @@ use gpui::{
     SharedString, Stateful, StyledText,
 };
 use yunta_domain::id::DecisionId;
+use yunta_domain::mark::Mark;
 use yunta_protocol::thread::ChangedFile;
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::{
     moved_says, Action, QuestionControl, QuestionRow, WaitingDecision, ANSWER,
 };
 
-use super::{round_as_its_card, severity};
+use super::{round_as_its_card, severity, OPENS_A_ROW, VISITED};
 use crate::run_window::Evidence;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::run_window::fields::Field;
-use crate::views::run_window::piece::{Does, Piece, Title};
+use crate::views::run_window::piece::{Does, Piece, Stands, Title};
 use crate::views::run_window::roll::Row;
 use crate::views::run_window::text::with_code;
 use crate::views::run_window::RunWindowView;
+use crate::views::signs::{self, sign};
 
 pub(super) fn rule(
     key: &SharedString,
     words: &SharedString,
     beside: &SharedString,
+    in_card: bool,
     t: &DesktopTheme,
 ) -> AnyElement {
     div()
@@ -38,11 +41,13 @@ pub(super) fn rule(
         .flex()
         .items_baseline()
         .gap(t.scaled(8.))
-        .px(t.scaled(14.))
         .pt(t.scaled(10.))
         .pb(t.scaled(8.))
-        .border_t_1()
-        .border_color(t.border_subtle())
+        .when(in_card, |rule| {
+            rule.px(t.scaled(14.))
+                .border_t_1()
+                .border_color(t.border_subtle())
+        })
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .child(
@@ -101,6 +106,11 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let visits = title.visits.as_ref().map(|sign| {
+            let id = SharedString::from(format!("{}/{VISITED}", row.key));
+            let focus = self.handle(&id, cx);
+            signs::visits(id, sign, Some(focus), t)
+        });
         let beside = match &title.opens {
             Some(does) => {
                 let id = format!("{}/0", row.key).into();
@@ -114,6 +124,14 @@ impl RunWindowView {
                 .child(counted(&title.beside, t))
                 .into_any_element(),
         };
+        let beside = (!title.beside.is_empty()).then_some(beside);
+        let stands = (title.stands.as_ref()).map(|stands| self.stands(&row.key, stands, t, cx));
+        let heard = [&title.heard, &title.beside];
+        let heard = heard.into_iter().find(|words| !words.is_empty()).cloned();
+        let words = match title.stands {
+            Some(Stands::Alone { .. }) => [stands, beside],
+            Some(Stands::Filled { .. }) | None => [beside, stands],
+        };
         let link = title.link.as_ref().map(|(label, does)| {
             let id = format!("{}/1", row.key).into();
             let link = self.link(&id, label, does, 13., t, cx);
@@ -122,7 +140,7 @@ impl RunWindowView {
         div()
             .w_full()
             .flex()
-            .items_baseline()
+            .items_center()
             .gap(t.scaled(8.))
             .px(t.scaled(14.))
             .pt(t.scaled(11.))
@@ -133,7 +151,7 @@ impl RunWindowView {
                     .role(Role::Heading)
                     .aria_level(2)
                     .aria_label(title.title.clone())
-                    .aria_description(title.beside.clone())
+                    .aria_description(heard.unwrap_or_default())
                     .flex_shrink_0()
                     .max_w(gpui::relative(0.7))
                     .text_size(t.scaled(14.))
@@ -141,7 +159,8 @@ impl RunWindowView {
                     .text_color(t.ink_primary())
                     .child(title.title.clone()),
             )
-            .child(beside)
+            .children(visits)
+            .children(words.into_iter().flatten())
             .children(link)
             .into_any_element()
     }
@@ -280,6 +299,7 @@ impl RunWindowView {
         &mut self,
         row: &Row<Piece>,
         waits: &WaitingDecision,
+        mark: Mark,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -289,6 +309,11 @@ impl RunWindowView {
         let caution = caution.map(|line| (line, t.tone_warning_fg()));
         let says: Vec<(&str, Hsla)> = detail.chain(caution).collect();
         let told: Vec<&str> = says.iter().map(|(line, _)| *line).collect();
+        // The row is one button already, so what opens something else stands under it.
+        let beside = waits.not_in_the_plan.as_ref().map(|files| {
+            let id = format!("{} warning", row.key).into();
+            self.warning(&id, &files.says, &files.opens, t, cx)
+        });
         let asks = if waits.answerable {
             let does = Does::Act(Action::GoTo(waits.decision.clone()));
             let label = format!("{ANSWER}: {question}");
@@ -298,14 +323,15 @@ impl RunWindowView {
             let read = div().id(row.key.clone()).role(Role::Note);
             read.aria_label(question.clone())
         };
-        asks.aria_description(told.join("\n"))
+        let asks = asks
+            .aria_description(told.join("\n"))
             .w_full()
             .flex()
             .items_center()
             .gap(t.scaled(10.))
             .px(t.scaled(14.))
             .py(t.scaled(10.))
-            .child(Icon::Waiting.draw(t, 16., t.tone_warning_fg()))
+            .child(sign(mark, OPENS_A_ROW, t))
             .child(
                 div()
                     .flex_1()
@@ -331,7 +357,21 @@ impl RunWindowView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.tone_accent_fg())
                     .child(ANSWER)
-            }))
+            }));
+        let Some(beside) = beside else {
+            return asks.into_any_element();
+        };
+        div()
+            .w_full()
+            .child(asks)
+            .child(
+                div()
+                    .flex()
+                    .pl(t.scaled(40.))
+                    .pr(t.scaled(14.))
+                    .pb(t.scaled(10.))
+                    .child(beside),
+            )
             .into_any_element()
     }
 
@@ -429,7 +469,7 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    fn choice_chip(
+    pub(in crate::views::run_window) fn choice_chip(
         &mut self,
         id: &SharedString,
         label: &SharedString,

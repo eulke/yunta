@@ -15,25 +15,40 @@
 //!
 //! Its texts come from a plan already cleaned of the machine's secrets.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use serde_json::Value;
 
 use self::line::Line;
 use super::card::{
     ChoiceView, FirstRow, FollowLine, FollowView, LimitGroup, LimitRow, OptionView, OutcomeRow,
     OutcomeStands, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanLink,
-    PlanStepState, PlanTarget, RiskRow, StepRef, TitledParts, Worded,
+    PlanStanding, PlanStepState, PlanTarget, RiskRow, StepRef, TitledParts, Worded,
 };
-use super::figures::{counted, sentence, spelled};
+use super::existing_tests::ExistingTests;
+use super::figures::{sentence, spelled};
 use super::forecast::{Forecast, Pace, Said};
 use super::picture::Drawing;
 use super::rounds::{Moved, OutcomeMoved, StepMoved};
 use super::schedule::{Began, Crew, Lived};
-use super::{Amount, Checked, PlanDocument, PlanPlace, PlanStep, Undo, Warning};
-use crate::document::{Part, SpecDocument, TaskCriterion};
+use super::{Checked, PlanDocument, PlanPlace, PlanStep, Undo, Warning};
+use crate::breakdown::{counted, Breakdown};
+use crate::document::{Part, SpecDocument};
 use crate::id::{TaskId, Timestamp};
-use crate::outline::{enumeration, TaskProof};
+use crate::mark::Answerer;
+use crate::meter::Meter;
+use crate::model::capital;
+use crate::outline::{enumeration, numbered, TaskProof};
+use crate::outside_plan::untold_by_a_step;
+use crate::path_pattern::is_one_file;
+use crate::run_change::TouchedFile;
+use crate::spend::{Prices, SpendLimit};
 
+mod approval;
+mod asking;
 mod differing;
 mod drawing;
 mod facts;
@@ -43,7 +58,8 @@ mod route;
 mod since;
 mod steps;
 
-pub use differing::{Did, LeftOutBy, Review, TestChange, Unplanned};
+pub use asking::{were_left_out, StepQuestion};
+pub use differing::{caution, Did, LeftOutBy, Review, Several, TestChange, Unplanned};
 pub use panes::Around;
 
 /// What is known of a plan when somebody reads it.
@@ -58,13 +74,13 @@ pub struct Telling<'a> {
     /// Absent when this run does not build it.
     pub ahead: Option<&'a Ahead>,
     pub forecast: Option<&'a Forecast>,
-    /// The most the workflow lets the work cost.
-    pub limit: Option<Amount>,
-    /// Whether this machine shows what the work costs.
-    pub prices: bool,
+    /// The most the run may use.
+    pub limit: SpendLimit,
+    /// Whether whoever reads it may see what the work costs.
+    pub prices: Prices,
     pub approved: Approval,
-    /// The tests that were there before the run, among the files the plan says it changes.
-    pub existing_tests: Option<&'a BTreeSet<String>>,
+    /// The tests from before the run that it changes. Absent when nobody can say.
+    pub existing_tests: Option<&'a ExistingTests>,
 }
 
 /// Who said yes to a plan.
@@ -134,9 +150,13 @@ pub struct Progress {
     pub answered: bool,
     /// The run ended, so nothing of this moves any more: a step that was at work was cut there.
     pub over: bool,
-    pub spent: Option<Amount>,
+    /// What its agents used so far, in the words of every meter. Absent when none said.
+    pub spent: Option<Meter>,
     /// How many files the run changed.
     pub files: Option<usize>,
+    /// The ones of them that the plans of the run name. `None` until this plan is built and the
+    /// run kept what its steps did.
+    pub named: Option<Arc<[TouchedFile]>>,
     /// Where the change went: `pull request #212`.
     pub delivered: Option<String>,
 }
@@ -145,6 +165,8 @@ pub struct Progress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepProgress {
     pub state: PlanStepState,
+    /// Who must answer what it waits for.
+    pub answerer: Answerer,
     pub worked: Worked,
     /// When the run asks about it, while it waits for that moment.
     pub until: Option<Timestamp>,
@@ -210,18 +232,40 @@ impl<'a> Telling<'a> {
             stands: Stands::Proposed,
             ahead: None,
             forecast: None,
-            limit: None,
-            prices: true,
+            limit: SpendLimit::NONE,
+            prices: Prices::Shown,
             approved: Approval::Nobody,
             existing_tests: None,
         }
     }
-}
 
-impl Telling<'_> {
     #[must_use]
     pub fn card(&self) -> PlanCard {
         Teller::of(self).card()
+    }
+
+    /// The files that prove a step: the ones its criteria name and the ones written ahead for it.
+    fn proof_files(&self, step: &PlanStep) -> BTreeSet<&'a str> {
+        let plan = self.plan.step(&step.id);
+        let own = plan.into_iter().flat_map(PlanStep::proof_files);
+        let ahead = self.proofs.and_then(|proofs| proofs.tasks.get(&step.id));
+        let ahead = ahead.into_iter().flat_map(|spec| &spec.files);
+        own.chain(ahead.map(|file| file.path.as_str())).collect()
+    }
+
+    /// The files a step changes besides its proofs, each once: the ones whose change the plan
+    /// tells, and the ones it only lets the step write.
+    fn files_of(&self, step: &PlanStep) -> Vec<String> {
+        let proofs = self.proof_files(step);
+        let told = step.changes.iter().map(|change| change.at.as_str());
+        let untold = untold_by_a_step(step).filter(|place| is_one_file(place));
+        let mut files: Vec<String> = Vec::new();
+        for file in told.chain(untold) {
+            if !proofs.contains(file) && !files.iter().any(|known| known == file) {
+                files.push(file.to_owned());
+            }
+        }
+        files
     }
 
     /// How fast the work goes: what earlier runs say, or its author.
@@ -251,7 +295,17 @@ impl Telling<'_> {
 impl Progress {
     /// The steps nobody does any more: the ones a person left out and all that wait for them.
     fn left_out(&self, plan: &PlanDocument) -> BTreeSet<TaskId> {
-        plan.with_dependents(self.left_out.keys().cloned().collect())
+        plan.undone_without(self.left_out.keys().cloned().collect(), &self.done())
+    }
+
+    /// What stays undone because a person left `step` out.
+    fn undone_without(&self, plan: &PlanDocument, step: &TaskId) -> BTreeSet<TaskId> {
+        plan.undone_without([step.clone()].into(), &self.done())
+    }
+
+    fn done(&self) -> BTreeSet<TaskId> {
+        let steps = self.steps.keys().filter(|step| self.is_done(step));
+        steps.cloned().collect()
     }
 
     fn lived(&self, plan: &PlanDocument) -> Lived {
@@ -261,7 +315,7 @@ impl Progress {
                 Worked::At(began) => began.clone(),
                 // Nobody knows when, and what is left goes after now all the same.
                 Worked::Unseen => {
-                    let at_work = step.state == PlanStepState::Working;
+                    let at_work = step.state == PlanStepState::Running;
                     Began::first(self.now, (!at_work).then_some(self.now))
                 }
             };
@@ -299,6 +353,8 @@ struct Teller<'a> {
     line: Line,
     moved: Moved,
     left_out: BTreeSet<TaskId>,
+    /// The words that are no name in this plan, once a text needs them.
+    common: OnceCell<BTreeSet<String>>,
 }
 
 impl<'a> Teller<'a> {
@@ -313,7 +369,29 @@ impl<'a> Teller<'a> {
             line: Line::of(of),
             moved: moved.unwrap_or_default(),
             left_out: left_out.unwrap_or_default(),
+            common: OnceCell::new(),
         }
+    }
+
+    /// `text` with its first letter small, for a sentence it goes on in. It keeps the capital when
+    /// it may be the name of a person or of a place, which is any word that the plan never writes
+    /// small and is not one of [`NEVER_A_NAME`].
+    fn inside_a_sentence(&self, text: &str) -> String {
+        let text = text.trim();
+        let small = small(text);
+        let first = words(&small).next().unwrap_or_default();
+        let common = self.common.get_or_init(|| written_small(self.of.plan));
+        if NEVER_A_NAME.contains(&first) || common.contains(first) {
+            small
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// [`Self::inside_a_sentence`] for `text` that ends before the sentence does, or beside a value
+    /// that is no sentence.
+    fn clause(&self, text: &str) -> String {
+        self.inside_a_sentence(text.trim().trim_end_matches('.'))
     }
 
     fn card(&self) -> PlanCard {
@@ -356,19 +434,23 @@ impl<'a> Teller<'a> {
         blocks.extend(self.nothing());
         blocks.push(self.source());
         self.index(&mut blocks);
+        let standing = match self.of.stands {
+            Stands::Proposed | Stands::Settled => PlanStanding::Proposed,
+            Stands::Replaced(_) => PlanStanding::Replaced,
+            Stands::Building(Progress { over: true, .. }) => PlanStanding::Stopped,
+            Stands::Building(_) => PlanStanding::Building,
+            Stands::Built(_) => PlanStanding::Built,
+        };
         PlanCard {
-            title: match self.of.stands {
-                Stands::Proposed | Stands::Settled => "Plan".to_owned(),
-                Stands::Replaced(_) => format!("Plan, round {}", self.of.round),
-                Stands::Building(Progress { over: true, .. }) => "Plan stopped".to_owned(),
-                Stands::Building(_) => "Plan in progress".to_owned(),
-                Stands::Built(_) => "Plan done".to_owned(),
+            title: match standing {
+                PlanStanding::Proposed => "Plan".to_owned(),
+                PlanStanding::Replaced => format!("Plan, round {}", self.of.round),
+                PlanStanding::Stopped => "Plan stopped".to_owned(),
+                PlanStanding::Building => "Plan in progress".to_owned(),
+                PlanStanding::Built => "Plan done".to_owned(),
             },
+            standing,
             says: self.says(),
-            replaced_by: match self.of.stands {
-                Stands::Replaced(by) => Some(by),
-                _ => None,
-            },
             blocks,
         }
     }
@@ -379,22 +461,20 @@ impl<'a> Teller<'a> {
                 (self.of.round > 1).then(|| format!("round {}", self.of.round))
             }
             Stands::Replaced(by) => Some(format!("replaced by round {by}")),
-            Stands::Building(progress) => {
-                let of = |state| {
-                    let steps = progress.steps.iter();
-                    let steps = steps.filter(|(id, _)| !self.left_out.contains(*id));
-                    steps.filter(|(_, step)| step.state == state).count()
-                };
-                let all = counted(self.of.plan.steps.len(), "step");
-                let mut says = format!("{} of {all} done", of(PlanStepState::Done));
-                let more = [
-                    (self.left_out.len(), "left out"),
-                    (of(PlanStepState::Failed), "failed"),
-                ];
-                for (count, how) in more.into_iter().filter(|(count, _)| *count > 0) {
-                    says.push_str(&format!(" · {count} {how}"));
-                }
-                Some(says)
+            Stands::Building(_) => {
+                let steps = self.of.plan.steps.iter().map(|step| &step.id);
+                let steps = steps.filter(|step| !self.left_out.contains(*step));
+                let goes = Breakdown::read_by(
+                    |_| self.answerer_of_all(),
+                    steps.map(|step| self.state_of(step)),
+                );
+                let done = goes.done_says(Some(("step", "steps")));
+                let left_out = self.left_out.len();
+                Some(match (goes.total(), left_out) {
+                    (0, _) => format!("{} left out", counted(left_out, "step", "steps")),
+                    (_, 0) => done,
+                    _ => format!("{done}, {left_out} left out"),
+                })
             }
             Stands::Built(_) => match self.differs_rows().len() {
                 0 => None,
@@ -509,7 +589,7 @@ impl<'a> Teller<'a> {
                 let said = |was: &PlanStep| was.undo == step.undo && was.title == step.title;
                 FirstRow {
                     what: sentence(&format!("Nothing takes back step {number}: {}", step.title)),
-                    why: format!("{}. You are asked right before it.", capital(why)),
+                    why: format!("{} You are asked right before it.", sentence(&capital(why))),
                     links: vec![self.link_to(&place)],
                     place,
                     changed: before.is_some_and(|was| !was.is_some_and(said)),
@@ -704,6 +784,7 @@ impl<'a> Teller<'a> {
             Some(TaskProof::Fails) => ("Its proof fails".to_owned(), OutcomeStands::Fails),
             Some(TaskProof::Missing) => ("Nothing proves it".to_owned(), OutcomeStands::Open),
             Some(TaskProof::Unjudged | TaskProof::FailsToday) | None => {
+                // by hand: a verb
                 (format!("Step {number} checks it"), OutcomeStands::Open)
             }
         };
@@ -871,10 +952,8 @@ impl<'a> Teller<'a> {
         let limits = &plan.limits;
         let mut says = Vec::new();
         if !self.has_limits() && !limits.same.is_empty() {
-            let same = limits.same.iter().map(|same| {
-                let same = same.trim().trim_end_matches('.');
-                inside_a_sentence(same)
-            });
+            let same = limits.same.iter();
+            let same = same.map(|same| self.clause(same));
             let same: Vec<String> = same.collect();
             says.push(format!("Stays the same: {}.", same.join("; ")));
         }
@@ -894,7 +973,7 @@ impl<'a> Teller<'a> {
             let first = first
                 .split_once(':')
                 .map_or(first.as_str(), |(what, _)| what);
-            let first = inside_a_sentence(first.trim());
+            let first = self.inside_a_sentence(first);
             match rest.len() {
                 0 => format!("Could not read {first}"),
                 more => format!("Could not read {first} and {more} more"),
@@ -903,7 +982,7 @@ impl<'a> Teller<'a> {
         let body = PlanBlockBody::Source {
             says: match sources.read.len() {
                 0 => "Its author named no sources".to_owned(),
-                read => format!("Read {}", counted(read, "source")),
+                read => format!("Read {}", counted(read, "source", "sources")),
             },
             missed,
             link: PlanLink {
@@ -955,7 +1034,7 @@ impl<'a> Teller<'a> {
 
     fn has_a_calendar(&self) -> bool {
         let picture = self.of.plan.picture.as_ref();
-        picture.is_some_and(|picture| picture.draw == Drawing::Calendar)
+        picture.is_some_and(|picture| matches!(picture.draw, Drawing::Calendar(_)))
     }
 
     const fn progress(&self) -> Option<&'a Progress> {
@@ -964,6 +1043,21 @@ impl<'a> Teller<'a> {
 
     fn progress_of(&self, step: &TaskId) -> Option<&'a StepProgress> {
         self.progress()?.steps.get(step)
+    }
+
+    /// Who must answer what its steps wait for. Nobody knows who when they wait for different
+    /// people.
+    fn answerer_of_all(&self) -> Answerer {
+        let steps = self.progress().into_iter().flat_map(|it| it.steps.values());
+        let asked = steps.filter(|step| matches!(step.state, PlanStepState::Waiting { .. }));
+        let all = asked.map(|step| step.answerer).reduce(|all, one| {
+            if all == one {
+                all
+            } else {
+                Answerer::Unknown
+            }
+        });
+        all.unwrap_or(Answerer::Unknown)
     }
 
     fn number(&self, step: &TaskId) -> usize {
@@ -1013,33 +1107,6 @@ impl<'a> Teller<'a> {
         let ahead = self.of.proofs.and_then(|proofs| proofs.tasks.get(step));
         own || ahead.is_some_and(|spec| !spec.tests.is_empty())
     }
-
-    /// The files that prove a step: the ones its criteria name and the ones written ahead for it.
-    fn proof_files(&self, step: &PlanStep) -> BTreeSet<&'a str> {
-        let plan = self.of.plan.step(&step.id);
-        let own = plan.into_iter().flat_map(|step| &step.criteria);
-        let own = own.flat_map(|criterion| match criterion {
-            TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof.as_slice(),
-            TaskCriterion::Gone { .. } => &[],
-        });
-        let ahead = self.of.proofs.and_then(|proofs| proofs.tasks.get(&step.id));
-        let ahead = ahead.into_iter().flat_map(|spec| &spec.files);
-        own.map(String::as_str)
-            .chain(ahead.map(|file| file.path.as_str()))
-            .collect()
-    }
-
-    /// What a step changes besides its proofs, each file once.
-    fn files_of(&self, step: &PlanStep) -> Vec<String> {
-        let proofs = self.proof_files(step);
-        let mut files: Vec<String> = Vec::new();
-        for change in &step.changes {
-            if !proofs.contains(change.at.as_str()) && !files.contains(&change.at) {
-                files.push(change.at.clone());
-            }
-        }
-        files
-    }
 }
 
 fn block(id: &str, heading: Option<&str>, body: PlanBlockBody) -> PlanBlock {
@@ -1080,14 +1147,14 @@ fn texts<const N: usize>(texts: [&str; N]) -> Vec<String> {
     texts.map(str::to_owned).to_vec()
 }
 
-/// A path, a function or a ticket between backticks. Anything else is somebody's words.
+/// A path, a function or a work item between backticks. Anything else is somebody's words.
 fn as_code(source: &str) -> String {
     let one_word = !source.contains(char::is_whitespace);
     let inside = |mark: char| {
         let at = source.trim_matches(mark).find(mark);
         at.is_some() && !source.contains("://")
     };
-    let ticket = source.split_once('-').is_some_and(|(project, number)| {
+    let work_item = source.split_once('-').is_some_and(|(project, number)| {
         !project.is_empty()
             && project
                 .chars()
@@ -1095,18 +1162,11 @@ fn as_code(source: &str) -> String {
             && !number.is_empty()
             && number.chars().all(|c| c.is_ascii_digit())
     });
-    if one_word && (inside('/') || inside('.') || inside('_') || ticket) {
+    if one_word && (inside('/') || inside('.') || inside('_') || work_item) {
         format!("`{source}`")
     } else {
         source.to_owned()
     }
-}
-
-fn capital(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(letters).collect()
-    })
 }
 
 /// `text` with its first letter small, for a sentence it goes on in. A word written in capitals
@@ -1122,58 +1182,80 @@ fn small(text: &str) -> String {
     }
 }
 
-/// [`small`] for the name of a thing, which can start with the name of a person or a place: only
-/// the words that never are one lose their capital.
-fn inside_a_sentence(name: &str) -> String {
-    const COMMON: [&str; 43] = [
-        "The",
-        "A",
-        "An",
-        "This",
-        "That",
-        "These",
-        "Those",
-        "Its",
-        "Their",
-        "Your",
-        "Our",
-        "My",
-        "His",
-        "Her",
-        "It",
-        "They",
-        "We",
-        "You",
-        "All",
-        "Any",
-        "Each",
-        "Every",
-        "Some",
-        "No",
-        "Both",
-        "One",
-        "Two",
-        "Three",
-        "Four",
-        "Five",
-        "Six",
-        "Seven",
-        "Eight",
-        "Nine",
-        "Ten",
-        "What",
-        "How",
-        "Where",
-        "When",
-        "Who",
-        "Which",
-        "Whether",
-        "Everything",
-    ];
-    let first = name.split_whitespace().next().unwrap_or_default();
-    if COMMON.contains(&first) {
-        small(name)
-    } else {
-        name.to_owned()
+/// Words that start a sentence and never a name. A short plan may write one nowhere else, so
+/// nothing in it would say that the word is no name.
+const NEVER_A_NAME: [&str; 43] = [
+    "the",
+    "a",
+    "an",
+    "this",
+    "that",
+    "these",
+    "those",
+    "its",
+    "their",
+    "your",
+    "our",
+    "my",
+    "his",
+    "her",
+    "it",
+    "they",
+    "we",
+    "you",
+    "all",
+    "any",
+    "each",
+    "every",
+    "some",
+    "no",
+    "both",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "what",
+    "how",
+    "where",
+    "when",
+    "who",
+    "which",
+    "whether",
+    "everything",
+];
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|letter: char| !letter.is_alphanumeric())
+}
+
+/// Every word that `plan` writes with a small letter in what a person reads of it. The name of who
+/// does a step is none of them, though it can be a word as well: Grace, Mark, Will.
+fn written_small(plan: &PlanDocument) -> BTreeSet<String> {
+    let mut common = BTreeSet::new();
+    let mut parts = vec![serde_json::to_value(plan).unwrap_or_default()];
+    while let Some(part) = parts.pop() {
+        match part {
+            // One with no space is the name of a file, of a step or of a command.
+            Value::String(text) if text.contains(char::is_whitespace) => {
+                let small = words(&text).filter(|word| word.starts_with(char::is_lowercase));
+                common.extend(small.map(str::to_owned));
+            }
+            Value::Array(items) => parts.extend(items),
+            Value::Object(fields) => parts.extend(fields.into_iter().map(|(_, field)| field)),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
     }
+    let who = plan.steps.iter().filter_map(|step| step.who.as_deref());
+    for name in who.flat_map(words) {
+        if name.starts_with(char::is_uppercase) {
+            common.remove(&small(name));
+        }
+    }
+    common
 }

@@ -13,6 +13,9 @@ import {
   type ExecutionRunner,
   type ExecutionStep,
   type KnownCli,
+  type LimitOrigin,
+  type LowQuotaView,
+  type Measure,
   type ModelPick,
   PREFLIGHT_REFUSAL_RULE,
   type PreflightIssue,
@@ -24,7 +27,10 @@ import {
   type RunOutline,
   type RunRequest,
   type RunView,
+  type SpendLimit,
   type WorkflowSummaryView,
+  type WorkflowUsageView,
+  type WrittenLimit,
 } from "../../protocol/generated";
 import {
   type CaseLists,
@@ -40,6 +46,11 @@ import type { PillState } from "./newRun";
 
 /** The field name a step uses for the text of the run. */
 export const REQUEST_FIELD = "request";
+/** The field names a step uses for the two amounts of the limit. An input's name has no space. */
+export const LIMIT_FIELDS: Readonly<Record<string, Measure>> = {
+  "cost limit": "cost",
+  "token limit": "tokens",
+};
 
 type Blocked = NonNullable<ExecutionProvider["blocked"]>;
 
@@ -61,6 +72,10 @@ export interface Verdict {
   /** The run has more steps than the report lists. */
   truncated?: boolean;
   warnings?: string[];
+  /** What the run may use, and who set it. */
+  limit?: SpendLimit;
+  limit_from?: Partial<Record<Measure, LimitOrigin>>;
+  low_quotas?: LowQuotaView[];
 }
 
 /** Every value a request carries. One a step leaves out is one the request does not hold. */
@@ -73,6 +88,7 @@ export interface Sent {
   ask_always?: boolean;
   base?: string;
   with_changes?: boolean;
+  limit?: WrittenLimit;
 }
 
 export interface ShownPill {
@@ -107,6 +123,23 @@ export interface ShownModels extends ShownList {
   by_step?: boolean;
 }
 
+/** An amount on the line of the past runs, where it is and with the words it has. */
+export interface ShownOnLine {
+  at: number;
+  says: string;
+}
+
+/** The past runs on their line, from the one that used least. */
+export interface ShownPastRuns {
+  says: string;
+  runs: ShownOnLine[];
+  limit?: ShownOnLine;
+  /** What the whole line stands for, in millionths of a dollar or in tokens. */
+  of: number;
+  /** What a screen reader says. */
+  reader: string;
+}
+
 export type Step =
   | PersonStep
   | ListsStep
@@ -123,6 +156,7 @@ export type Step =
   | { step: "choose_by_step" }
   | { step: "back_to_defaults" }
   | { step: "close_models" }
+  | { step: "open_limit" }
   | { step: "decide"; gate: string; answer?: string | null }
   | { step: "ask_at_every_gate"; on: boolean }
   | { step: "start_from"; branch: string }
@@ -153,6 +187,14 @@ export type Step =
   | ({ step: "step_models_show" } & ShownStepModels)
   | ({ step: "models_show" } & ShownModels)
   | { step: "models_open"; open: boolean }
+  | { step: "limit_reads"; spoken: string }
+  | ({ step: "limit_set_by" } & Partial<Record<Measure, string>>)
+  | { step: "past_runs_show"; past?: ShownPastRuns | null }
+  | {
+      step: "low_plans_show";
+      plans?: { says: string; resets_at?: number }[];
+      text?: string | null;
+    }
   | { step: "summary_says"; words: string }
   | { step: "stops_show"; stops: string[] }
   | { step: "warnings_show"; words: string[] }
@@ -182,7 +224,13 @@ interface Script {
   /** What `run.list` answers. */
   recent_runs: RunView[];
   /** In the order `workflow.list` gives them; the first is the one a screen opens on. */
-  workflows: { listed: WorkflowSummaryView; steps: ExecutionStep[]; outline: RunOutline }[];
+  workflows: {
+    listed: WorkflowSummaryView;
+    steps: ExecutionStep[];
+    outline: RunOutline;
+    /** What `workflow.usage` answers. An error while the script gives none. */
+    usage?: WorkflowUsageView;
+  }[];
   cases: ScriptCase[];
 }
 
@@ -197,6 +245,7 @@ const CALLER_ERRORS: ReadonlySet<PreflightIssueKind["code"]> = new Set([
   "input_missing",
   "input_invalid",
   "override_invalid",
+  "limit_invalid",
 ]);
 
 /** What `workflow.list` answers. */
@@ -210,6 +259,11 @@ export function scriptLists(
   changes?: Record<string, ListChange>,
 ): ProviderModelsView[] {
   return changedLists(SCRIPT.lists, SCRIPT.now, lists?.changes, changes);
+}
+
+/** What `workflow.usage` answers of `workflow`, when the script says. */
+export function scriptUsage(workflow: string): WorkflowUsageView | null {
+  return SCRIPT.workflows.find(({ listed }) => listed.name === workflow)?.usage ?? null;
 }
 
 /** The request the daemon receives when a screen sends exactly `sent`. */
@@ -238,6 +292,9 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
       runners: steps.length > 0 ? reportedRunners(verdict) : [],
       providers: steps.length > 0 ? reportedProviders(verdict) : [],
       truncated: verdict.truncated ?? false,
+      limit: verdict.limit ?? {},
+      limit_from: verdict.limit_from ?? {},
+      low_quotas: verdict.low_quotas ?? [],
     },
     ...(workflow ? { outline: workflow.outline } : {}),
   };

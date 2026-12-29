@@ -9,6 +9,7 @@ description = "Yunta presentation glossary, canonical workflow graphs, and pure 
 
 [dependencies]
 dot-writer.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
@@ -18,6 +19,7 @@ yunta-domain.workspace = true
 yunta-protocol.workspace = true
 
 [dev-dependencies]
+jiff = { workspace = true, features = ["tzdb-zoneinfo"] }
 pulldown-cmark.workspace = true
 surco-cli.workspace = true
 surco-markdown.workspace = true

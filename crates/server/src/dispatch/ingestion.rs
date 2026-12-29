@@ -99,7 +99,7 @@ impl Dispatcher {
         surface: Surface,
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let at_ms = now_epoch_ms();
         let resolved = self
             .resolve_ingestion(params, surface, auth, local_ctx, at_ms)
@@ -483,11 +483,9 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
         })
         .collect::<Vec<_>>()
         .join("; ");
-    ProtocolError {
-        fix: format!("No run started. {reasons}"),
-        ..first
-    }
-    .with_data(places)
+    first
+        .with_fix(format!("No run started. {reasons}"))
+        .with_data(places)
 }
 
 /// What an envelope asks for on a server with workspaces, as the rules of the teams read it.

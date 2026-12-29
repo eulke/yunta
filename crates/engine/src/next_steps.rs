@@ -126,6 +126,7 @@ impl<'a> NextSteps<'a> {
             text: None,
             checked_revision: None,
             how: DecisionResolutionHow::Person,
+            outside_plan: None,
         };
         let mut written = vec![(by.clone(), answer)];
         if self.gate.kind == DecisionKind::Gate {

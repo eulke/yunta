@@ -1,5 +1,6 @@
 import { focusManager, onlineManager } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import type { RunView } from "../../protocol/generated";
 import { useMaintenanceState, useRealtime } from "../../protocol/queries";
 import type { LiveRun } from "./liveRun";
 import type { RunWindow } from "./runWindow";
@@ -16,6 +17,12 @@ export function useOfWindow<T extends string | number | boolean | null>(
   read: (model: RunWindow) => T,
 ): T {
   return useSyncExternalStore(live.window.subscribe, () => read(live.model));
+}
+
+/** The run as it was last read. It paints the caller when another reading comes, and not at each
+ *  thing the window does. */
+export function useRun(live: LiveRun): RunView | null {
+  return useSyncExternalStore(live.window.subscribe, () => live.model.run);
 }
 
 /** Paints the caller once a second, and gives it the time. */

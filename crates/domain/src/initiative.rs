@@ -25,11 +25,11 @@ pub enum UpstreamNoChangesPolicy {
     Continue,
 }
 
-/// Initial execution attempt number for a freshly created initiative stage.
-pub const INITIAL_STAGE_ATTEMPT: u32 = 1;
+/// The visit of a stage that never ran: visits count from one, as the ones of a step do.
+pub const FIRST_STAGE_VISIT: u32 = 1;
 
-fn default_stage_attempt() -> u32 {
-    INITIAL_STAGE_ATTEMPT
+fn first_stage_visit() -> u32 {
+    FIRST_STAGE_VISIT
 }
 
 /// One stage inside a multi-repository [`InitiativeSpec`].
@@ -99,8 +99,10 @@ pub struct InitiativeStageRuntime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     pub status: InitiativeStageStatus,
-    #[serde(default = "default_stage_attempt")]
-    pub attempt: u32,
+    // It names the run of the stage, so a stage that counted from one again would find the run of
+    // its first visit. An older initiative has it under another name.
+    #[serde(default = "first_stage_visit", alias = "attempt")]
+    pub visit: u32,
     #[serde(default)]
     pub run_id: Option<String>,
     /// Safe work-item identifier linking a published operation handoff without exposing owner runs.
@@ -306,7 +308,7 @@ pub fn initial_initiative_view(spec: &InitiativeSpec, now_ms: i64) -> Initiative
                 workflow: s.workflow.clone(),
                 operation: s.operation.clone(),
                 status: InitiativeStageStatus::Pending,
-                attempt: INITIAL_STAGE_ATTEMPT,
+                visit: FIRST_STAGE_VISIT,
                 run_id: None,
                 work_item_id: None,
                 operation_status: None,

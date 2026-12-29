@@ -409,10 +409,12 @@ async fn prepare_canary_session(
     )
     .map_err(|issue| format!("{}: {}", issue.code(), issue.message(false)))?;
 
-    let policy: Arc<dyn PolicyBroker> = Arc::new(
-        DefaultPolicyBroker::new(tree.clone(), &["src/**".to_string()], protected, false)
-            .map_err(|e| e.to_string())?,
-    );
+    let policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+        tree.clone(),
+        &["src/**".to_string()],
+        protected,
+        false,
+    ));
 
     let spec = SessionSpec {
         when_flagged: WhenFlagged::CliChooses,
@@ -434,6 +436,7 @@ async fn prepare_canary_session(
         }],
         reading_tools: Vec::new(),
         resume_handle: None,
+        already_counted: Vec::new(),
         policy,
         redactor: SecretRedactor::default(),
     };

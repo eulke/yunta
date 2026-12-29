@@ -1,0 +1,538 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: the rule compares the last part of a selector alone, and these are parts of different controls */
+
+/* What a run uses, wherever its window says it: the meter of the header and its card, the amounts
+   that raise a limit, the line of the side chat, and the record. */
+
+/* The meter of the header. */
+.run-meter {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  margin-left: auto;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--s-radius-md);
+}
+.run-meter:hover {
+  --meter-surface: color-mix(in srgb, var(--s-border-strong) 13%, var(--s-surface-base));
+  background: var(--meter-surface);
+}
+.run-meter[data-state="open"] {
+  --meter-surface: color-mix(in srgb, var(--s-border-strong) 24%, var(--s-surface-base));
+  border-color: var(--s-border-default);
+  background: var(--meter-surface);
+}
+.run-meter ~ .run-opens-record {
+  margin-left: 0;
+}
+
+/* Its card. */
+.picker:has(#run-usage-card) {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#run-usage-card {
+  padding: 0;
+}
+#run-usage-card:focus-visible {
+  border-radius: 9px 9px 0 0;
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: -2px;
+}
+.usage-card-part {
+  padding: 14px 16px;
+}
+.usage-card-part + .usage-card-part {
+  border-top: 1px solid var(--line);
+}
+.usage-card-part > h2 {
+  padding: 0 0 8px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.usage-card-parts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-top: 10px;
+  color: var(--s-ink-muted);
+}
+.usage-card-parts > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.usage-card-parts .usage-bar {
+  --round: 3px;
+  width: 10px;
+  height: 10px;
+}
+.usage-card-rows,
+.usage-card-plans {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 10px 9px;
+}
+.usage-card-plans {
+  grid-template-columns: 16px minmax(0, 1fr) minmax(72px, 116px) auto;
+}
+:is(.usage-card-rows, .usage-card-plans) > li {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  gap: 4px 9px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+:is(.usage-card-rows, .usage-card-plans) .provider-mark {
+  width: 15px;
+  height: 15px;
+  color: var(--s-ink-primary);
+}
+.usage-card-rows b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+:is(.usage-card-rows, .usage-card-plans) strong {
+  font-weight: 600;
+  text-align: right;
+  color: var(--s-ink-primary);
+}
+.usage-card-rows .usage-bar {
+  grid-column: 2 / -1;
+}
+.usage-card-plans strong {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  font-weight: 400;
+}
+.usage-card-plans strong[data-level="near"] {
+  color: var(--s-tone-warning-fg);
+}
+.usage-card-plans strong[data-level="reached"] {
+  color: var(--s-tone-danger-fg);
+}
+.picker .usage-mark {
+  width: 14px;
+  height: 14px;
+}
+.usage-card-plans small {
+  grid-column: 3 / -1;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.usage-card-foot {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--line);
+}
+.usage-card-foot > p {
+  flex: 1 0 100%;
+  color: var(--s-ink-muted);
+}
+.usage-card-foot > :last-child {
+  margin-left: auto;
+}
+
+/* What a step cost, beside its time. */
+.run-step-used {
+  display: inline-flex;
+  grid-column: 4;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-primary);
+}
+
+.run-step-used > [aria-hidden] {
+  display: inline-flex;
+}
+.run-earlier-line > .run-step-used {
+  grid-column: 3;
+  color: inherit;
+}
+
+/* What the rest of a plan may use, and the amounts that raise a limit. */
+.run-fits,
+.run-granted {
+  --meter-surface: var(--s-surface-raised);
+  display: grid;
+  gap: 8px;
+}
+.run-fits > h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-tone-warning-fg);
+}
+/* As tall before anybody says where the amount leaves the limit. */
+.run-granted {
+  align-content: end;
+  min-height: 21px;
+}
+.run-granted[data-bar="true"] {
+  min-height: 43px;
+}
+.run-granted > .run-line:empty {
+  display: block;
+}
+.run-above > :is(.run-fits, .run-granted) {
+  padding: 13px 15px 0;
+  min-height: 34px;
+}
+.run-above > .run-granted[data-bar="true"] {
+  min-height: 56px;
+}
+.run-amount {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 13px;
+}
+.run-above > .run-amount {
+  padding: 11px 15px 0;
+}
+.run-amount > :first-child {
+  flex: none;
+  max-width: 50%;
+  color: var(--s-ink-muted);
+}
+.run-amount > input {
+  flex: 1 1 130px;
+  width: 0;
+}
+
+/* The line of the side chat. */
+.run-cost {
+  --meter-surface: var(--calm);
+}
+.run-cost-says {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.run-cost-says > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.run-cost-says > .usage-bar {
+  width: 52px;
+  margin-right: 4px;
+}
+
+/* The record. */
+.usage-all {
+  padding: 2px 16px 14px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.usage-all > .usage-meter + p {
+  margin-top: 10px;
+}
+.usage-all .usage-meter b {
+  font-size: 28px;
+  line-height: 34px;
+}
+.usage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 16px;
+  padding-right: 16px;
+}
+.usage-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  padding: 0 0 6px 16px;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.usage-kinds > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.usage-kinds > li::before {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--shade);
+  content: "";
+}
+/* The dearer the kind of token, the further its shade is from the page. Each one keeps three times
+   the contrast of the page, and they tell apart with no color. */
+/* It weighs nothing, so the shade of a kind wins over it. */
+:where(.usage-kinds > li, .parts-bar > [role="img"]) {
+  --shade: var(--s-dataviz-0);
+}
+[data-kind="cache_read"] {
+  --shade: color-mix(in oklab, var(--s-dataviz-0) 68%, var(--s-surface-base));
+}
+[data-kind="new_input"] {
+  --shade: color-mix(in oklab, var(--s-dataviz-0) 95%, var(--s-ink-primary));
+}
+[data-kind="cache_write"] {
+  --shade: color-mix(in oklab, var(--s-dataviz-0) 65%, var(--s-ink-primary));
+}
+[data-kind="output"] {
+  --shade: color-mix(in oklab, var(--s-dataviz-0) 20%, var(--s-ink-primary));
+}
+.parts-bar {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  height: 14px;
+}
+.parts-bar > [role="img"] {
+  flex: 0 1 0;
+  min-width: 2px;
+  background: var(--shade);
+}
+.parts-bar > [role="img"]:first-child {
+  border-radius: 3px 0 0 3px;
+}
+.parts-bar > [role="img"]:nth-last-child(1 of [role="img"]) {
+  border-top-right-radius: 3px;
+  border-bottom-right-radius: 3px;
+}
+.run-window .parts-bar > [role="img"]:focus-visible {
+  z-index: 1;
+  outline-offset: 2px;
+}
+.part-says {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  z-index: 2;
+  width: max-content;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-sm);
+  background: var(--s-surface-overlay);
+  box-shadow: var(--s-shadow-md);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-primary);
+  pointer-events: none;
+}
+.usage-models {
+  display: grid;
+  gap: 14px;
+  padding: 0 16px 16px;
+}
+.usage-model {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.usage-model > .provider-mark {
+  width: 15px;
+  height: 15px;
+  color: var(--s-ink-primary);
+}
+.usage-measured {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) minmax(58px, auto);
+  gap: 0 10px;
+  align-items: center;
+  min-height: 24px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+}
+/* An amount with no bar keeps its column. */
+:is(.usage-measured, .usage-steps) strong {
+  grid-column: 3;
+}
+:is(.usage-measured, .usage-steps, .usage-sessions) strong {
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+  color: var(--s-ink-primary);
+}
+.usage-measured[data-measure="Tokens"] > strong {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.usage-steps {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr) auto;
+  gap: 8px 14px;
+  padding: 0 16px 14px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-steps > li {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: center;
+}
+.usage-steps > li > span:first-child {
+  color: var(--s-ink-primary);
+  overflow-wrap: anywhere;
+}
+.usage-steps small {
+  display: block;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.usage-tables {
+  padding: 0 16px 14px;
+  font-size: 13px;
+}
+.usage-tables > summary {
+  width: fit-content;
+  padding: 3px 0;
+  font-weight: 500;
+}
+.usage-tables > table {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.usage-tables caption {
+  text-align: left;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.usage-tables :is(th, td) {
+  padding: 4px 0 4px 14px;
+  text-align: right;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.usage-tables td:not([colspan]) {
+  white-space: nowrap;
+}
+.usage-tables :is(th:first-child, td:first-child) {
+  padding-left: 0;
+  text-align: left;
+}
+.usage-tables :is(th[scope="row"], td[colspan]) {
+  padding-left: 14px;
+}
+.usage-tables :is(thead th, th[scope="row"], td[colspan]) {
+  color: var(--s-ink-muted);
+}
+.usage-tables tbody > tr:first-child > * {
+  border-top: 1px solid var(--line);
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.usage-sessions {
+  padding-bottom: 12px;
+}
+.usage-sessions > li {
+  margin-inline: 16px;
+  border-top: 1px solid var(--line);
+}
+.usage-sessions summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto;
+  gap: 0 12px;
+  align-items: center;
+  min-height: 36px;
+  list-style: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-sessions summary::-webkit-details-marker {
+  display: none;
+}
+.usage-sessions summary:hover {
+  background: var(--hover);
+}
+.usage-sessions summary > b {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.usage-sessions summary > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+  color: var(--s-ink-muted);
+}
+.usage-sessions details > p {
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+  overflow-wrap: anywhere;
+}
+.usage-sessions details[open] {
+  padding-bottom: 9px;
+}
+
+/* The room around the words of the meter is part of the gap to what stands beside it, so what the
+   run waits for keeps to one line. */
+@container (width >= 640px) {
+  .run-calm + .run-meter {
+    margin-left: -4px;
+  }
+  .run-meter + .run-opens-record {
+    margin-left: -6px;
+  }
+}
+
+/* Under this width the meter leaves no room beside it for what the run is doing, so both take a
+   line under the buttons. */
+@container (width < 640px) {
+  .run-meta:has(> :is(.run-calm, .run-meter))::after {
+    flex: 0 0 100%;
+    order: 8;
+    content: "";
+  }
+  .run-meta > .run-status {
+    flex: 1;
+    min-width: 0;
+    white-space: normal;
+  }
+  .run-meta > .run-calm {
+    order: 9;
+  }
+  .run-meta > .run-meter {
+    order: 10;
+    margin-right: -10px;
+  }
+}
+@container (width < 520px) {
+  /* An agent against its own limit has the name of its step over its bar. */
+  .run-step-used:has(.usage-meter) {
+    grid-row: 2;
+    grid-column: 2 / -1;
+    justify-content: flex-start;
+  }
+}
+@media (width < 520px), (pointer: coarse) {
+  .run-meter {
+    min-height: 44px;
+  }
+  .usage-card-foot > .picker-link {
+    min-height: 44px;
+  }
+  .usage-tables > summary {
+    padding-block: 12px;
+  }
+  .usage-sessions summary {
+    min-height: 44px;
+  }
+}

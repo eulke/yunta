@@ -3,9 +3,10 @@
 
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow, WrapMode};
 use surco_tokens::{Tone, TypeRole};
+use yunta_domain::mark::Marked;
 use yunta_protocol::methods::{
     AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView, ProbeStep,
-    ProbeStepState, ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
+    ProjectUsageView, ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
     TokenView, WebhookEntry,
 };
 
@@ -17,6 +18,9 @@ use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, note, prose, section, section_toned, table_block, titled_doc,
 };
+use crate::mark::tone_of;
+use crate::usage;
+use crate::views::icon_of;
 
 /// Maximum log lines displayed inline in a diagnostic bundle view.
 const DIAGNOSE_LOG_PREVIEW_LINES: usize = 20;
@@ -177,18 +181,15 @@ pub fn render_provider_probe(res: &ProviderProbeResult) -> Document {
 
 /// One proof step: passed, failed with what was seen and its fix, or not run with why.
 fn probe_step_block(step: &ProbeStep) -> Block {
-    let (tone, icon) = match step.state {
-        ProbeStepState::Passed => (Tone::Success, IconKind::Check),
-        ProbeStepState::Failed => (Tone::Danger, IconKind::Danger),
-        ProbeStepState::NotRun => (Tone::Muted, IconKind::Minus),
-    };
+    let mark = step.state.mark();
+    let tone = tone_of(mark);
     let mut body: Vec<Block> = step.seen.iter().map(prose).collect();
     if let Some(fix) = &step.fix {
         body.push(prose(format!("fix: {fix}")));
     }
     Block::Callout {
         tone,
-        icon: Some(icon),
+        icon: icon_of(mark),
         title: Some(RichText::toned(tone, &step.text)),
         body,
     }
@@ -421,10 +422,37 @@ pub fn render_policy_status(view: &PolicyStatusView) -> Document {
             },
         ),
     ];
+    for (what, limit) in [
+        ("each run", view.policy.per_run),
+        ("each project, a day", view.policy.per_day),
+        ("each project, a month", view.policy.per_month),
+    ] {
+        let says = if view.prices_hidden && limit.is_none() {
+            "no limit of tokens".to_owned()
+        } else {
+            usage::limit_says(&limit)
+        };
+        rows.push(kv(what, says));
+    }
     if let Some(key_id) = &view.key_id {
         rows.push(kv_code("key id", key_id));
     }
-    titled_doc("Organization policy").with(kv_block(rows))
+    let mut doc = titled_doc("Organization policy").with(kv_block(rows));
+    if view.prices_hidden {
+        doc = doc.with(note(usage::PRICES_HIDDEN));
+    }
+    let closest: Vec<_> = [("today", &view.today), ("this month", &view.this_month)]
+        .into_iter()
+        .filter_map(|(when, closest)| {
+            let ProjectUsageView { project, meter } = closest.as_ref()?;
+            let name = format!("{project} {when}");
+            Some(Block::Meter(usage::surco_meter(name, meter)))
+        })
+        .collect();
+    if closest.is_empty() {
+        return doc;
+    }
+    doc.with(section("Closest to its limit", closest))
 }
 
 /// Renders protocol audit records (`yunta audit export`). A record says which work it is about,

@@ -41,8 +41,6 @@ const INSIDE: usize = 2;
 #[derive(Clone, Copy)]
 pub(super) struct Around<'a> {
     pub(super) graph: Option<&'a WorkflowGraphView>,
-    /// Whether this machine shows what tokens cost. Unknown until its metrics are read.
-    pub(super) prices: Option<bool>,
 }
 
 pub(super) fn title(screen: &RunScreen) -> String {
@@ -86,7 +84,6 @@ pub(super) fn sheet(
         live,
         notes: screen.window.notes(open.about.plan()),
         has_graph: around.graph.is_some(),
-        prices: around.prices,
     };
     if screen.sheet.of.as_ref() == Some(&shown) {
         return screen.sheet.clone();
@@ -480,8 +477,13 @@ impl<'a> Tells<'a> {
 
     // What the reviewers found.
 
+    fn found(&self) -> Vec<&'a FindingView> {
+        let thread = self.screen.window.thread();
+        thread.map(findings_of).unwrap_or_default()
+    }
+
     fn findings(&mut self) {
-        let findings = findings_of(self.screen.entries());
+        let findings = self.found();
         if findings.is_empty() {
             self.quiet(NO_FINDINGS);
             return;

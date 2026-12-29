@@ -96,7 +96,7 @@ Post `/yunta note <anchor> <text>` on one line in its own comment. If the commen
 
 For direct runs, each review summarizes the open findings, the note count and the effect of each available option. Check the required answers in Yunta. A comment can name a choice but cannot supply structured answers. Use the decision ID in the note command so your feedback reaches the intended review.
 
-If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A linked reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
+If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, its visits and the available exit code. Open the decision to see the evidence and current choices. A linked reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
 
 ## Connect Jira
 
@@ -144,7 +144,7 @@ On a server without workspaces, the bridge tells about each run in the channel w
 
 In a linked thread, the review card summarizes the most serious open finding and where the available choices lead. Required answers move confirmation to Yunta. Use **Open in Yunta** when the public URL is configured, or find the run in **Inbox**. Compare the requested behavior with the proof before approving. A reply or approval alone does not verify an untested condition.
 
-On a server without workspaces, a failure card shows the step and its last available attempt. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
+On a server without workspaces, a failure card shows the step, how its last visit ended and, when the run had to come back to it, how many times it ran. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
 
 ## What travels with a request?
 
@@ -257,7 +257,7 @@ In Slack, `/yunta workflows` and `/yunta diagnose <request>` return the same cal
 
 - **Deterministic by default:** Ranks suggestions locally using only workspace metadata your account can access (authorized projects, installed workflows, matching automation rules, bounded `README.md` headings respecting `permissions_paths_deny`, and workspace knowledge IDs).
 - **Explicit model opt-in:** Model-assisted ranking requires both `YUNTA_DIAGNOSIS_MODEL` on the server and an enabled [model gateway](organizations.md#key-through-gateway-and-jwks) configured for Anthropic Messages (policy provider `claude`) or OpenAI Responses or Chat Completions (policy provider `codex`).
-- **Policy limits and fallback:** Enforces the active signed organization policy (valid bundle, `providers_allow`, `models_allow`, `network_ceiling`, and `network_hosts_deny`), redacts and bounds outbound candidate metadata, and rechecks live grants and workflows before replying. Diagnosis falls back deterministically whenever opt-in is absent, the gateway path is unsupported, spend or per-run token ceilings are configured, or the upstream is unavailable.
+- **Policy limits and fallback:** Enforces the active signed organization policy (valid bundle, `providers_allow`, `models_allow`, `network_ceiling`, and `network_hosts_deny`), redacts and bounds outbound candidate metadata, and rechecks live grants and workflows before replying. Diagnosis falls back deterministically whenever opt-in is absent, the gateway path is unsupported, the policy sets any limit of cost or tokens, or the upstream is unavailable.
 
 For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile --input order-id="ORD 42" Check the totals for order 42`. Repeat `--input KEY=VALUE` for each declared input and quote values that contain spaces or `=`. Slack replies never echo raw input values; the owning team reviews the request and its inputs in Yunta. You can track the request with its work ID without access to their project.
 
@@ -278,7 +278,9 @@ Check the run revision on a decision notification and open the linked review for
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.
 - Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--runner <name>` for another configured runner. With a model that cannot be used, nothing changes and the bridge tells you why.
-- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes.
+- In Slack, see how the run goes with `/yunta status`, or another one with `/yunta status <run-id>`: what it works on or waits for, and how much of its limit it used. Only you read the answer. On GitHub and Jira everybody would, so open the run in Yunta.
+- When the run reaches its limit, the message lists the amounts you can grant and what each one leaves. In Slack each amount is a button that asks you to confirm. On GitHub and Jira, comment `/yunta decide grant $10`.
+- Raise a limit before a run reaches it with `/yunta grant $10` for its cost or `/yunta grant 10M` for its tokens. `--cap` and `--node` name [another limit](recovery.md#raise-another-limit). In Slack, **Raise the limit** on the status of a run opens the same question in Yunta.
 
 After a decision, a resume or a grant, the bridge says what the engine applied, such as `Granted the run 5 more visits` or the model the run goes on with, and warns you as a start would. It says so without waiting for the run.
 

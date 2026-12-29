@@ -14,7 +14,6 @@ use gpui::{
 };
 use yunta_domain::document::Passage;
 use yunta_protocol::thread::ThreadEntryBody;
-use yunta_render::run_window::evidence::steps_of;
 use yunta_render::run_window::{Action, ChatAct, Press, WritingBox};
 
 use super::confirming::CONFIRMATION;
@@ -264,7 +263,7 @@ impl RunWindowView {
             return asked;
         }
         let steps = plans(entries).next_back().map(|plan| {
-            steps_of(plan.card).map(|line| Evidence::Step {
+            plan.card.steps().map(|line| Evidence::Step {
                 document: plan.document.clone(),
                 step: line.step.id.clone(),
             })
@@ -344,12 +343,16 @@ impl RunWindowView {
         let in_the_confirmation = signs.is_some_and(|it| it.contains_focused(window, cx));
         if self.list.take().is_some() {
             cx.notify();
+        } else if self.shows_the_usage(cx) {
+            self.leave_the_usage(window, cx);
         } else if self.is_picking_a_model(cx) {
             self.leave_the_models(window, cx);
         } else if chat && self.is_in_the_chat(window, cx) {
             self.close_chat(cx);
         } else if confirms && in_the_confirmation {
             self.act(Action::Back, cx);
+        } else if !self.is_in_the_evidence(window, cx) && self.leaves_the_ways(window, cx) {
+            cx.notify();
         } else if evidence {
             self.close_evidence(window, cx);
         } else if confirms {
@@ -360,6 +363,14 @@ impl RunWindowView {
             return false;
         }
         true
+    }
+
+    /// Whether the person is in what lies beside the thread, in its rows or over them.
+    fn is_in_the_evidence(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let over = |id: SharedString| *id == *"run-close-evidence" || id.starts_with("run-events-");
+        self.evidence_focus.contains_focused(window, cx)
+            || self.tab_in_hand(window).is_some()
+            || self.focused_control(window).is_some_and(over)
     }
 
     /// Whether the person is in the side chat, in its rows or around them. Where it covers the run

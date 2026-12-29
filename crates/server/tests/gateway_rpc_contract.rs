@@ -241,6 +241,7 @@ nodes:
                 ask_always: false,
                 with_changes: false,
                 idempotency_key: None,
+                limit: Default::default(),
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -425,6 +426,7 @@ nodes:
     let receipt_obj = yunta_domain::document::Receipt {
         target: None,
         pending_usage: Default::default(),
+        at_least: false,
         run: sess_run_id.clone(),
         through: seq1.next().next(),
         log_digest: yunta_domain::id::Digest::of_bytes(b"log"),
@@ -472,7 +474,7 @@ nodes:
                 ),
             },
         ],
-        tokens: yunta_domain::document::TokenTotals::default(),
+        spent: yunta_domain::spend::Spend::default(),
         cited_objects: Vec::new(),
         knowledge_pins: Vec::new(),
         workflow_outputs: BTreeMap::new(),
@@ -587,6 +589,7 @@ nodes:
                     ask_always: false,
                     with_changes: false,
                     idempotency_key: None,
+                    limit: Default::default(),
                 },
                 mode: PreflightMode::Readiness,
             }),
@@ -815,6 +818,7 @@ nodes:
                     ask_always: false,
                     with_changes: false,
                     idempotency_key: None,
+                    limit: Default::default(),
                 },
                 mode: PreflightMode::Readiness,
             }),
@@ -855,6 +859,7 @@ nodes:
             ask_always: false,
             with_changes: false,
             idempotency_key: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -884,6 +889,7 @@ nodes:
             ask_always: false,
             with_changes: false,
             idempotency_key: None,
+            limit: Default::default(),
         }),
     )
     .await
@@ -917,6 +923,7 @@ nodes:
             ask_always: false,
             with_changes: false,
             idempotency_key: None,
+            limit: Default::default(),
         }),
     )
     .await
@@ -951,6 +958,7 @@ nodes:
             ask_always: false,
             with_changes: false,
             idempotency_key: None,
+            limit: Default::default(),
         }),
     )
     .await
@@ -1071,6 +1079,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
     let receipt = yunta_domain::document::Receipt {
         target: None,
         pending_usage: Default::default(),
+        at_least: false,
         run: run_id.clone(),
         through: yunta_domain::id::Seq::new(5).unwrap(),
         log_digest: yunta_domain::id::Digest::of_bytes(b"log"),
@@ -1095,7 +1104,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
                 launch: launch.clone(),
             })
             .collect(),
-        tokens: yunta_domain::document::TokenTotals::default(),
+        spent: yunta_domain::spend::Spend::default(),
         cited_objects: Vec::new(),
         knowledge_pins: Vec::new(),
         workflow_outputs: BTreeMap::new(),
@@ -1135,7 +1144,6 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             failure: Failure::LaunchRefused {
                 issues: issues.clone(),
             },
-            retry_at: None,
         },
         EventBody::DecisionOpened {
             decision: decision.clone(),
@@ -1156,6 +1164,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         },
         EventBody::RunFinished {
             outcome: yunta_domain::event::RunOutcome::NoChanges,

@@ -1,34 +1,12 @@
-import {
-  Check,
-  CircleAlert,
-  CirclePause,
-  LoaderCircle,
-  type LucideIcon,
-  Minus,
-  X,
-} from "lucide-react";
-import type { FactTone, StepState } from "../../../protocol/generated";
+import { Sign } from "../../../components/count/Sign";
+import type { Marked } from "../../../lib/marks";
 
-type State = StepState | FactTone;
-
-const MARKS: Record<State, readonly [LucideIcon, string]> = {
-  working: [LoaderCircle, "working"],
-  waiting: [CirclePause, "waiting"],
-  done: [Check, "done"],
-  failed: [X, "failed"],
-  stopped: [Minus, "stopped"],
-  good: [Check, ""],
-  bad: [CircleAlert, ""],
-  neutral: [Minus, ""],
-};
-
-/** The sign of how something goes, and the word for it where no word beside it says it. */
-export function Mark({ state }: { state: State }) {
-  const [Sign, words] = MARKS[state];
+/** How something goes: the sign for who sees it, and its word for who hears it. */
+export function Mark({ of: { mark, word }, plain = false }: { of: Marked; plain?: boolean }) {
   return (
-    <span className="run-mark" data-state={state}>
-      <Sign aria-hidden />
-      {words ? <span className="sr-only">{words}</span> : null}
+    <span className="run-mark">
+      <Sign of={mark} plain={plain} />
+      <span className="sr-only">{word}</span>
     </span>
   );
 }

@@ -25,7 +25,7 @@ use crate::run_window::RunScreen;
 /// What a column showed of its relays before it was written again.
 pub(super) struct Showed {
     relays: BTreeSet<SharedString>,
-    /// The steps at rest, which hold more than they show.
+    /// The rows at rest, which hold more than they show.
     closed: BTreeSet<SharedString>,
 }
 
@@ -33,7 +33,7 @@ impl Showed {
     pub(super) fn of(rows: &[Row<Piece>]) -> Self {
         let relays = rows.iter().filter(|row| relay_of(row).is_some());
         let closed = (rows.iter())
-            .filter(|row| matches!(&*row.piece, Piece::Step(line) if !line.open))
+            .filter(|row| matches!(&*row.piece, Piece::Work(line) if line.open == Some(false)))
             .map(|row| row.of.clone());
         Self {
             relays: relays.map(|row| row.key.clone()).collect(),
@@ -100,8 +100,8 @@ impl Relays {
     /// Every relay of a session that the thread of `screen` holds is an old one from here on. The
     /// run can come with a session before its thread does.
     pub(super) fn know(&mut self, screen: &RunScreen) {
-        let entries = screen.window.thread().map(|thread| &thread.entries);
-        let held = entries.into_iter().flatten().filter_map(|entry| {
+        let rows = screen.window.thread().map(|thread| thread.every_row());
+        let held = rows.into_iter().flatten().filter_map(|entry| {
             let ThreadEntryBody::Step { sessions, .. } = &entry.body else {
                 return None;
             };
@@ -146,8 +146,8 @@ impl Relays {
 
 /// `cap: Opus 5.6 then Opus 4.8, flagged request`: a person can be anywhere in the window.
 fn says(relay: &Relay, screen: &RunScreen) -> String {
-    let entries = screen.window.thread().map(|thread| &thread.entries);
-    let label = entries.into_iter().flatten().find_map(|entry| {
+    let rows = screen.window.thread().map(|thread| thread.every_row());
+    let label = rows.into_iter().flatten().find_map(|entry| {
         let ThreadEntryBody::Step {
             label, sessions, ..
         } = &entry.body

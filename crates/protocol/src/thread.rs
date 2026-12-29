@@ -4,6 +4,10 @@
 //! paints entries and never composes a sentence of its own. [`RunView`](crate::views::RunView)
 //! holds the run's state; a caller that decides something from the run reads that one.
 //!
+//! A row that is one visit of a step holds the earlier ones it came back from, so what repeated by
+//! itself is one row. The daemon groups them, because only the reason of each visit says whether a
+//! row came from the return or from a branch that ran meanwhile.
+//!
 //! An entry names a plan by its digest and a change by its files. [`RunPlan`] and [`RunChanges`]
 //! are what a reader opens from there, each read on its own because a plan with its proofs and a
 //! diff with its lines weigh more than the whole thread.
@@ -14,10 +18,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::mark::Mark;
 use yunta_domain::plan::card::{PlanCard, PlanPanes};
 use yunta_domain::plan::PlanDocument;
+use yunta_domain::visits::ordinal;
 
 pub use yunta_domain::outline::{Outlook, TaskProof};
+pub use yunta_domain::plan::card::NotInThePlan;
+pub use yunta_domain::visits::{LogPoint, VisitPart, VisitTarget, VisitsSign};
 
 use crate::views::{BaseCriterionView, DeliveryView, FindingView, PullRequestView};
 
@@ -31,8 +39,70 @@ pub struct RunThread {
     /// Where the run is, in a few words: `Planning`, `The plan is ready for you`, `tests failed`.
     pub moment: String,
     pub entries: Vec<ThreadEntry>,
+    /// Everything the run came to, with each time it did.
+    pub visits: Vec<Visited>,
     /// Who can take the reader's words now, the first by default. Empty when nobody can.
     pub addressees: Vec<Addressee>,
+}
+
+impl RunThread {
+    /// Also the rows inside another one, which come before the one that holds them.
+    pub fn every_row(&self) -> impl DoubleEndedIterator<Item = &ThreadEntry> + Clone {
+        self.entries.iter().flat_map(ThreadEntry::with_inside)
+    }
+
+    /// The same for who may not see prices. The engine words every sentence for its reader, so
+    /// this takes out what only says a cost.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        for entry in &mut self.entries {
+            entry.hide_prices();
+        }
+        self
+    }
+}
+
+/// A step, a task or a check of the run, with every visit to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Visited {
+    pub target: VisitTarget,
+    /// Absent until the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
+    /// In the order they happened.
+    pub visits: Vec<VisitLine>,
+}
+
+/// One visit, in the parts that a list of them lines up. Not
+/// [`StepVisit`](yunta_domain::visits::StepVisit), which holds the failure itself: what a person may
+/// read of it is in the row of the step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VisitLine {
+    /// Counted from 1.
+    pub number: u32,
+    pub mark: Mark,
+    /// How it ended, or how it stands while it goes on: `failed`.
+    pub went: String,
+    /// What else there is to say of it: `exit 1`, `after fix`.
+    pub more: Vec<String>,
+    pub started: LogPoint,
+    /// Absent while it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<LogPoint>,
+}
+
+impl VisitLine {
+    /// All of it in one line: `3rd · failed · exit 1 · after fix`. It has no sign, because one for
+    /// each line would repeat the same drawing down the list.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut line = format!("{} · {}", ordinal(self.number), self.went);
+        for more in &self.more {
+            line.push_str(" · ");
+            line.push_str(more);
+        }
+        line
+    }
 }
 
 /// One row of the thread.
@@ -42,6 +112,55 @@ pub struct ThreadEntry {
     pub id: String,
     pub at: Timestamp,
     pub body: ThreadEntryBody,
+}
+
+impl ThreadEntry {
+    /// What repeated before it and has no row of its own, oldest first. None of these holds others.
+    #[must_use]
+    pub fn inside(&self) -> &[Self] {
+        match &self.body {
+            ThreadEntryBody::Step { inside, .. } | ThreadEntryBody::Checks { inside, .. } => inside,
+            _ => &[],
+        }
+    }
+
+    /// The rows inside this one, and then this one.
+    pub fn with_inside(&self) -> impl DoubleEndedIterator<Item = &Self> + Clone {
+        self.inside().iter().chain(std::iter::once(self))
+    }
+
+    /// Whether it tells something of `step` by itself, whatever it has inside.
+    #[must_use]
+    pub fn is_of(&self, step: &NodePath) -> bool {
+        match &self.body {
+            ThreadEntryBody::Step { node, .. }
+            | ThreadEntryBody::Plan { node, .. }
+            | ThreadEntryBody::Decision { node, .. } => node == step,
+            ThreadEntryBody::Checks { nodes, .. } => nodes.contains(step),
+            _ => false,
+        }
+    }
+
+    /// Takes out what only says a cost, here and in the rows inside.
+    fn hide_prices(&mut self) {
+        match &mut self.body {
+            ThreadEntryBody::Step { cost, inside, .. } => {
+                *cost = None;
+                inside.iter_mut().for_each(Self::hide_prices);
+            }
+            ThreadEntryBody::Checks { inside, .. } => {
+                inside.iter_mut().for_each(Self::hide_prices);
+            }
+            ThreadEntryBody::Outcome { cost, .. } => *cost = None,
+            ThreadEntryBody::Request { .. }
+            | ThreadEntryBody::Message { .. }
+            | ThreadEntryBody::Plan { .. }
+            | ThreadEntryBody::Decision { .. }
+            | ThreadEntryBody::Changes { .. }
+            | ThreadEntryBody::Fact { .. }
+            | ThreadEntryBody::FollowedBy { .. } => {}
+        }
+    }
 }
 
 /// What a row of the thread says.
@@ -71,7 +190,7 @@ pub enum ThreadEntryBody {
         /// says what came of it and not who works, so it has a sign of this.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         model_changed: bool,
-        state: StepState,
+        state: VisitState,
         /// What came of it, in one line. Empty while it works.
         summary: String,
         /// Why its work is not done, which a row that is open says last: its line says who works in
@@ -84,6 +203,10 @@ pub enum ThreadEntryBody {
         task: Option<TaskId>,
         /// The sessions whose voice opens inside the row.
         sessions: Vec<SessionId>,
+        /// What those sessions cost so far: `$2.33`, or `4.10M tokens, no price`. Absent when they
+        /// used nothing, and for who may not see prices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<Timestamp>,
         /// The end of a failed command's output.
@@ -91,6 +214,18 @@ pub enum ThreadEntryBody {
         output: Option<String>,
         /// What a reviewer of this step found.
         findings: Vec<FindingView>,
+        /// Its visits, once the run had to come back. Only the row of the last one has it, and none
+        /// inside another row, so a screen paints whatever it finds here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sign: Option<VisitsSign>,
+        /// What happened since the run was here before, oldest first: its earlier visits, and what
+        /// ran because of them. None of it has another row, and none holds rows of its own. Empty
+        /// when a person acted in between.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inside: Vec<ThreadEntry>,
+        /// Whether a later visit has a row of its own, because a person acted in between.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        over: bool,
     },
     /// A person's words to an agent.
     Message {
@@ -124,13 +259,23 @@ pub enum ThreadEntryBody {
     /// a clean copy.
     Checks {
         commit: String,
+        /// The ones that are steps of a workflow, whose stops lead here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<NodePath>,
         /// `tests` when the invariants name it, else `Checks`.
         label: String,
         state: ChecksState,
         passed: usize,
         failed: usize,
-        attempt: u32,
+        visit: u32,
         failures: Vec<CheckFailure>,
+        /// As the ones of [`Step`](Self::Step).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sign: Option<VisitsSign>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inside: Vec<ThreadEntry>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        over: bool,
     },
     /// A decision of the run: what it asks, and what came of it.
     Decision {
@@ -138,11 +283,15 @@ pub enum ThreadEntryBody {
         decision_kind: DecisionKind,
         node: NodePath,
         question: String,
-        /// `3 tasks, and 2 choices it made for you.`
+        /// `3 steps, and 2 choices it made for you.`
         detail: String,
-        /// What deserves a look before an answer: `1 task has no proof.` Absent when nothing does.
+        /// What deserves a look before an answer: `1 step has no proof.` Absent when nothing does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caution: Option<String>,
+        /// What the change it asks about holds that no plan names. Absent when it asks about
+        /// something else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_in_the_plan: Option<NotInThePlan>,
         state: DecisionState,
     },
     /// What the run changed against its base.
@@ -155,7 +304,12 @@ pub enum ThreadEntryBody {
         files: Vec<ChangedFile>,
     },
     /// Something that happened to the run itself: a stop, a grant, a resume, a lost worker.
-    Fact { text: String, tone: FactTone },
+    Fact {
+        text: String,
+        /// Absent when it only tells something, with nothing won or lost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<Mark>,
+    },
     /// How the run ended.
     Outcome {
         /// `Delivered`, `Finished without changes`, `Closed`.
@@ -163,6 +317,10 @@ pub enum ThreadEntryBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<DeliveryView>,
         took_ms: u64,
+        /// What the run cost: `$26.45`, and by provider when more than one worked: `$26.45, Claude
+        /// Code $16.75 and Antigravity $9.69`. Absent as in a step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<String>,
         decisions_by_reader: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
@@ -184,24 +342,37 @@ pub enum StepDoes {
     PullRequest,
 }
 
-/// How the work of a step goes.
+/// How the visit of a row goes, or how it ended. Not
+/// [`StepStanding`](yunta_domain::outline::StepStanding), which is how the run stands with the step
+/// whatever visit is on the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum StepState {
-    Working,
-    /// Its agent stands by: for a decision, for a retry, for its turn.
-    Waiting,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VisitState {
+    Running,
+    /// A person must answer its agent, or say how to go on after its failure.
+    Waiting {
+        on: DecisionKind,
+    },
     Done,
+    /// It failed and nobody is asked.
     Failed,
+    /// Something else ended it before its work was done.
     Stopped,
+    /// It did its work, and a decision sent it back.
+    SentBack,
+    /// Its agent has the answer to what it asked, and the next visit goes on with it.
+    Asked,
 }
 
 /// How the run's own checks over a commit go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChecksState {
-    Working,
+    Running,
     Passed,
+    /// Some failed, and a person must say how to go on.
+    Asking,
+    /// Some failed and nobody is asked: the run takes care of them, or it is over.
     Failed,
 }
 
@@ -220,11 +391,13 @@ pub struct CheckFailure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DecisionState {
     Open {
+        /// The kind of the entry, so its state alone says which sign it has.
+        on: DecisionKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<DecisionDeadline>,
     },
     Answered {
-        /// The option taken, as a person reads it: `Approve plan`.
+        /// What was answered, as a person reads it: `Approve plan`, `Allowed docs/limits.md`.
         answer: String,
         /// Who answered: `you signed`, `triage recommended it`, `given at the start`.
         by: String,
@@ -246,15 +419,6 @@ pub struct DecisionDeadline {
     /// is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes: Option<String>,
-}
-
-/// Whether what happened to the run is good news.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FactTone {
-    Neutral,
-    Good,
-    Bad,
 }
 
 /// A note that went with an answer, shown where the answer is. Not
@@ -378,4 +542,45 @@ pub enum ChangedLineKind {
     Context,
     Added,
     Removed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_without_prices_says_no_cost() {
+        let entry = |id: &str, body: serde_json::Value| serde_json::json!({ "id": id, "at": Timestamp::example(), "body": body });
+        let step = |visit: u32, inside: serde_json::Value| {
+            serde_json::json!({
+                "kind": "step", "node": "plan", "visit": visit, "does": "agent", "label": "plan",
+                "state": { "kind": "done" }, "summary": "3 steps", "sessions": [], "cost": "$2.33",
+                "findings": [], "inside": inside,
+            })
+        };
+        let earlier = |id: &str| serde_json::json!([entry(id, step(1, serde_json::json!([])))]);
+        let thread: RunThread = serde_json::from_value(serde_json::json!({
+            "run": RunId::example(), "revision": 1, "outlook": Outlook::from("Nothing for you"),
+            "moment": "Delivered", "addressees": [], "visits": [],
+            "entries": [
+                entry("plan", step(2, earlier("plan-first"))),
+                entry("checks", serde_json::json!({
+                    "kind": "checks", "commit": "a1b2c3d", "label": "tests", "state": "passed",
+                    "passed": 2, "failed": 0, "visit": 1, "failures": [],
+                    "inside": earlier("repair"),
+                })),
+                entry("end", serde_json::json!({
+                    "kind": "outcome", "headline": "Delivered", "took_ms": 1,
+                    "cost": "$26.45, Claude Code $16.75 and Antigravity $9.69",
+                    "decisions_by_reader": 1,
+                })),
+            ],
+        }))
+        .unwrap();
+        let hidden = thread.clone().without_prices();
+        let wire = serde_json::to_string(&hidden).unwrap();
+        assert!(!wire.contains("cost") && !wire.contains('$'), "{wire}");
+        assert_eq!(hidden.every_row().count(), 5);
+        assert_eq!(hidden.every_row().count(), thread.every_row().count());
+    }
 }

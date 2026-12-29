@@ -7,18 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::DocumentKind;
 use yunta_domain::event::{Event, EventBody, Failure};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, RunId, SessionId};
 use yunta_domain::outline::Stage;
+use yunta_domain::spend::Prices;
+use yunta_domain::visits::VisitTarget;
 use yunta_domain::workflow::{Node, NodeKind, PermissionsMode};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{RunView, SessionView, VoiceMessage};
 
-use super::brief::{step_times, RunRecord, StandingPlan, StepWords, VisitTime};
+use super::brief::{took, RunRecord, StandingPlan, StepWords};
 use crate::changes::Unread;
 use crate::engine::Engine;
 use crate::notes::AnswerDraft;
@@ -65,12 +68,16 @@ impl Engine {
         reader: &RunReader,
     ) -> Result<RunRecord, ProtocolError> {
         let Whereabouts {
-            view,
+            mut view,
             mut events,
-            thread,
+            mut thread,
             time,
             ..
         } = self.whereabouts(run, reader)?;
+        if reader.prices == Prices::Hidden {
+            view = view.without_prices();
+            thread = thread.without_prices();
+        }
         if reader.remote {
             for event in &mut events {
                 event.body.redact_launch_for_remote();
@@ -87,9 +94,13 @@ impl Engine {
             .iter()
             .map(|decision| {
                 let draft = AnswerDraft::default();
-                self.get_decision_for_reader(run, &decision.id, &draft, reader)
+                let shown = self.get_decision_for_reader(run, &decision.id, &draft, reader)?;
+                Ok(match reader.prices {
+                    Prices::Shown => shown,
+                    Prices::Hidden => shown.without_prices(),
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ProtocolError>>()?;
         let said = view
             .sessions
             .iter()
@@ -102,6 +113,7 @@ impl Engine {
             outputs: self.printed(&events),
             now: self.now(),
             time,
+            prices: reader.prices,
             decisions,
             said,
             change,
@@ -211,9 +223,14 @@ impl Engine {
     fn usual_times(&self, run: &RunId) -> Result<BTreeMap<NodePath, i64>, ProtocolError> {
         let mut taken: BTreeMap<NodePath, Vec<i64>> = BTreeMap::new();
         for other in self.finished_like(run)?.iter().take(COMPARED_RUNS) {
-            for (node, visits) in step_times(&self.events_for_run(other)?) {
-                if let Some(took) = visits.iter().rev().find_map(VisitTime::took) {
-                    taken.entry(node).or_default().push(took);
+            let events = self.events_for_run(other)?;
+            let state = events.iter().fold(RunState::default(), fold);
+            for (target, visits) in state.visits.iter() {
+                let VisitTarget::Step { node } = target else {
+                    continue;
+                };
+                if let Some(took) = visits.iter().rev().find_map(took) {
+                    taken.entry(node.clone()).or_default().push(took);
                 }
             }
         }
@@ -235,7 +252,8 @@ fn what_it_does(node: &Node) -> StepWords {
     let does = match &node.kind {
         NodeKind::Agent(agent) => {
             let who = if agent.runners.len() > 1 {
-                format!("{} agents work on it, each apart from the others", agent.runners.len())
+                let agents = counted(agent.runners.len(), "agent", "agents");
+                format!("{agents} work on it, each apart from the others")
             } else {
                 "An agent works on it".to_string()
             };

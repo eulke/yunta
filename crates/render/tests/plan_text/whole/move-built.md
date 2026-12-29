@@ -34,8 +34,8 @@ New                     writes · copies   writes · reads    writes · reads
 ```
 
 - **Time**: **6 days** (planned about 10 days)
-- **Cost**: **$11** (then $64 more a month)
-- **Touches**: **2 databases** (and 14 files, 4 not in the plan)
+- **Cost**: **$11** (then $64 more a month, $7.65 for the agents)
+- **Touches**: **2 databases** (and 16 files, 4 not in the plan)
 - **Undo**: **All of it** (one switch, in a minute)
 
 ### Before and now
@@ -77,7 +77,7 @@ New                     writes · copies   writes · reads    writes · reads
 
 ✓ **You** start reading from the new one · after 24 hours with no difference
 
-5. ✓ **Read from the new one, 5% of customers first** · `config/flags.toml` · days 3 to 5 · after 3 and 4 · `step:read-new`
+5. ✓ **Read from the new one, 5% of customers first** · `config/flags.toml`, `src/invoices/read.rs` · days 3 to 5 · after 3 and 4 · `step:read-new`
 6. ✓ **Move the monthly report** · `src/reports/monthly.rs` · days 5 to 6 · after 5 · `step:report`
 
 **Clean up**
@@ -399,17 +399,18 @@ Frees 433 GB of the main database.
 
 |  | File |  |
 | :--- | :--- | :--- |
-| changes | `migrations/0081_invoices.sql` | Creates the database with the same columns, plus one index the monthly report needs. · step 1 |
-| new | `tests/schema.rs` | The test of this step · step 1 |
-| changes | `src/invoices/store.rs` | Writes to the old one first. If the second write fails, the payment stands and step 3 reports it. · step 2 |
-| new | `tests/invoices.rs` | The test of this step · step 2 |
-| new | `src/invoices/compare.rs` | Counts and sums the invoices of the last hour in both, and lists the ones that differ. · step 3 |
-| new | `tests/compare.rs` | The test of this step · step 3 |
-| changes | `jobs/copy_invoices.rs` | Runs at night in groups of 5,000 and pauses when the site slows down. · step 4 |
-| changes | `config/flags.toml` | One switch decides who reads from where. All customers move after a day without errors. · step 5 |
-| new | `tests/read.rs` | The test of this step · step 5 |
-| changes | `src/reports/monthly.rs` | The report asks the new database. December is built from both and compared line by line. · step 6 |
-| new | `tests/reports.rs` | The test of this step · step 6 |
+| added | `migrations/0081_invoices.sql` | Creates the database with the same columns, plus one index the monthly report needs. · step 1 |
+| added | `tests/schema.rs` | The test of this step · step 1 |
+| changed | `src/invoices/store.rs` | Writes to the old one first. If the second write fails, the payment stands and step 3 reports it. · step 2 |
+| added | `tests/invoices.rs` | The test of this step · step 2 |
+| added | `src/invoices/compare.rs` | Counts and sums the invoices of the last hour in both, and lists the ones that differ. · step 3 |
+| added | `tests/compare.rs` | The test of this step · step 3 |
+| added | `jobs/copy_invoices.rs` | Runs at night in groups of 5,000 and pauses when the site slows down. · step 4 |
+| changed | `config/flags.toml` | One switch decides who reads from where. All customers move after a day without errors. · step 5 |
+| added | `tests/read.rs` | The test of this step · step 5 |
+| changed | `src/reports/monthly.rs` | The report asks the new database. December is built from both and compared line by line. · step 6 |
+| added | `tests/reports.rs` | The test of this step · step 6 |
+| changed | `src/invoices/read.rs` | step 5 |
 | added, not in the plan | `migrations/0043_report.sql` | Without it the monthly report took 40 seconds. · step 1 |
 | removed, not in the plan | `tests/old_table.rs` | Two tables hold them now. · step 2 |
 | changed, not in the plan | `docs/backup.md` | It named the old size. · step 4 |
@@ -426,6 +427,8 @@ Frees 433 GB of the main database.
 - **A bigger machine for the night of the copy**: $4 · step 4
 
 Then $64 more a month.
+
+Besides, $7.65 for the agents.
 
 ## Where this plan comes from
 

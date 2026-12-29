@@ -8,9 +8,11 @@
 //!
 //! What follows from a plan is computed here and an agent never writes it: when each step happens
 //! and which ones set the end ([`schedule`]), what building it takes by what earlier runs took
-//! ([`forecast`]), what is wrong with it ([`check`]) and what moved between two rounds
-//! ([`rounds`]). The daemon words all of it once for every screen ([`telling`]), and the result is a
-//! [`card`].
+//! ([`forecast`]), what is wrong with it ([`check`]), what moved between two rounds ([`rounds`]) and
+//! which tests from before the run it changes ([`existing_tests`]). The daemon words all of it once
+//! for every screen ([`telling`]): the result is a [`card`] and, where somebody says yes to it, an
+//! [`approval`]. Where each step stands while a run builds the plan, and what can happen next, is
+//! read from the log ([`work`]), and so is what the run changed besides ([`difference`]).
 //!
 //! A step is a piece of a plan. A task is the work of the engine on one step, so the events of a
 //! run name the step they build with a [`TaskId`].
@@ -18,7 +20,7 @@
 //! To add something a plan says: its field here, its rule in [`check`] when it can be wrong, its
 //! place in [`Part`] when a person can write about it, and its block in the card.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use jiff::civil::Date;
@@ -28,20 +30,29 @@ use serde::{Deserialize, Serialize};
 use crate::document::{Part, PartError, Passage, TaskCriterion};
 use crate::id::{DurationSpec, TaskId};
 
+pub mod approval;
 pub mod card;
 #[cfg(feature = "full")]
 pub mod check;
+#[cfg(feature = "full")]
+pub mod difference;
 mod example;
+#[cfg(feature = "full")]
+pub mod existing_tests;
 #[cfg(feature = "full")]
 pub mod figures;
 mod files;
 pub mod forecast;
+mod order;
 pub mod picture;
 pub mod rounds;
 pub mod schedule;
 #[cfg(feature = "full")]
+pub mod svg;
+#[cfg(feature = "full")]
 pub mod telling;
-mod written;
+pub mod work;
+pub(crate) mod written;
 
 pub use files::{PlannedFile, PlannedPiece};
 pub use picture::Picture;
@@ -68,7 +79,7 @@ pub struct PlanDocument {
     pub steps: Vec<PlanStep>,
     /// The day the first step can start. Only a plan that happens on dates has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Day>")]
     pub starts: Option<Date>,
     /// The date the plan is about: an opening, a trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,7 +117,7 @@ pub struct PlanDocument {
 #[serde(deny_unknown_fields)]
 pub struct Why {
     pub reason: String,
-    /// Where the reason comes from: a file with its line, a ticket, a message.
+    /// Where the reason comes from: a file with its line, a work item, a message.
     pub from: Vec<String>,
 }
 
@@ -123,7 +134,7 @@ pub struct Warning {
         skip_serializing_if = "Option::is_none",
         with = "written::place"
     )]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Address>")]
     pub about: Option<PlanPlace>,
     /// What the person can add to the plan with one press: `Keep a copy for 90 days`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +169,7 @@ pub struct Outcome {
 
 /// How somebody can tell that an outcome came true.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Checked {
     /// A step brings it. Its criteria prove it, unless `how` says how it is known once the step is
     /// over: `Measured the first night after step 8`.
@@ -222,7 +233,7 @@ pub struct PlanStep {
     pub does: String,
     /// How long it takes by its author's guess: `9m`, `2h`, `5d`.
     #[serde(with = "written::duration")]
-    #[schemars(with = "String")]
+    #[schemars(with = "written::Length")]
     pub takes: DurationSpec,
     /// Where an agent may write to build it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -245,7 +256,7 @@ pub struct PlanStep {
     pub unproven: Option<String>,
     /// The first day it can start, when something outside the plan sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Day>")]
     pub not_before: Option<Date>,
     /// Who does it, when no agent builds it from this plan: a person, a company, an agent of
     /// another step of the workflow.
@@ -280,9 +291,11 @@ pub struct Wording {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskFirst {
-    /// What the person does, as an order: `Let go of the old table`.
+    /// What whoever answers the run does, as an order that reads after `You`: `Let go of the old
+    /// table`. It asks nothing and names nobody.
     pub what: String,
-    /// What has to be so for it to be asked: `after 4 days with no difference`.
+    /// What has to be so for it to be asked, as the end of a sentence: `after 4 days with no
+    /// difference`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
     /// How long passes between the steps before it and the question.
@@ -291,11 +304,11 @@ pub struct AskFirst {
         skip_serializing_if = "Option::is_none",
         with = "written::duration_or_none"
     )]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Length>")]
     pub wait: Option<DurationSpec>,
     /// The day it is asked. What it waits for is done by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Day>")]
     pub on: Option<Date>,
 }
 
@@ -306,7 +319,7 @@ pub enum Undo {
     /// It goes back at no cost.
     #[default]
     Free,
-    /// Going back costs something, which it says: `the hotel keeps $558`.
+    /// Going back costs something. A sentence says who loses what: `the hotel keeps $558`.
     Costs(String),
     /// Nothing takes it back, and it says why: `the old table misses the newest invoices`.
     Never(String),
@@ -329,11 +342,11 @@ pub struct PlannedChange {
 pub struct KeyDate {
     /// What happens then, in one word: `Opens`, `When`.
     pub name: String,
-    #[schemars(with = "String")]
+    #[schemars(with = "written::Day")]
     pub on: Date,
     /// The last day, when it lasts more than one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
+    #[schemars(with = "Option<written::Day>")]
     pub until: Option<Date>,
 }
 
@@ -525,18 +538,68 @@ impl PlanDocument {
         named.filter(|id| **id != step.id).collect()
     }
 
+    /// Whether something in the middle of it stops whoever builds it: a person who decides, a step
+    /// somebody else does, or a day that has to come.
+    #[must_use]
+    pub fn has_a_stop(&self) -> bool {
+        !self.stops().is_empty()
+    }
+
+    /// Each of those, by its pointer: `/steps/2/ask_first`.
+    #[must_use]
+    pub fn stops(&self) -> Vec<String> {
+        let of_a_step = |(nth, step): (usize, &PlanStep)| {
+            let fields = [
+                ("who", step.who.is_some()),
+                ("ask_first", step.ask_first.is_some()),
+                ("not_before", step.not_before.is_some()),
+            ];
+            let there = fields.into_iter().filter(|(_, is_there)| *is_there);
+            there.map(move |(field, _)| format!("/steps/{nth}/{field}"))
+        };
+        let first_day = self.starts.map(|_| "/starts".to_owned());
+        let steps = self.steps.iter().enumerate().flat_map(of_a_step);
+        first_day.into_iter().chain(steps).collect()
+    }
+
+    /// Everything `step` waits for, straight or through others, by the number of each.
+    #[must_use]
+    pub fn all_before(&self, step: &TaskId) -> BTreeMap<&TaskId, usize> {
+        let numbered = self.steps.iter().zip(1..);
+        let before = numbered.filter(|(other, _)| {
+            other.id != *step
+                && self
+                    .with_dependents([other.id.clone()].into())
+                    .contains(step)
+        });
+        before.map(|(other, number)| (&other.id, number)).collect()
+    }
+
     /// `steps` and every one that waits for them, straight or through others.
     #[must_use]
-    pub fn with_dependents(&self, mut steps: BTreeSet<TaskId>) -> BTreeSet<TaskId> {
+    pub fn with_dependents(&self, steps: BTreeSet<TaskId>) -> BTreeSet<TaskId> {
+        self.undone_without(steps, &BTreeSet::new())
+    }
+
+    /// What stays undone when nobody does `steps`: them and every one that waits for them, straight
+    /// or through others. One of `done` is done, and holds back none of those that wait for it.
+    #[must_use]
+    pub fn undone_without(
+        &self,
+        steps: BTreeSet<TaskId>,
+        done: &BTreeSet<TaskId>,
+    ) -> BTreeSet<TaskId> {
+        let mut undone = steps;
+        undone.retain(|step| !done.contains(step));
         loop {
-            let reached = steps.len();
-            for step in &self.steps {
-                if self.waits_for(step).iter().any(|id| steps.contains(*id)) {
-                    steps.insert(step.id.clone());
+            let reached = undone.len();
+            for step in self.steps.iter().filter(|step| !done.contains(&step.id)) {
+                if self.waits_for(step).iter().any(|id| undone.contains(*id)) {
+                    undone.insert(step.id.clone());
                 }
             }
-            if steps.len() == reached {
-                return steps;
+            if undone.len() == reached {
+                return undone;
             }
         }
     }
@@ -586,6 +649,15 @@ impl PlanStep {
             .iter()
             .map(|change| change.at.clone())
             .collect()
+    }
+
+    /// The files its criteria name as the proof of the step.
+    pub fn proof_files(&self) -> impl Iterator<Item = &str> {
+        let proofs = self.criteria.iter().flat_map(|criterion| match criterion {
+            TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof.as_slice(),
+            TaskCriterion::Gone { .. } => &[],
+        });
+        proofs.map(String::as_str)
     }
 
     /// Whether something of its own fails today and passes once it is done. A guard only holds

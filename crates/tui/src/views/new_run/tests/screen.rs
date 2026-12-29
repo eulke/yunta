@@ -9,7 +9,7 @@ use yunta_protocol::methods::Role;
 use yunta_protocol::thread::{Addressee, AddresseeKind};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, PreflightIssue, PreflightIssueKind, ProjectInitView,
-    RemediationAction, RunTargetView, SessionView, WorkflowInputView,
+    RemediationAction, RunTargetView, SessionStanding, SessionView, WorkflowInputView,
 };
 use yunta_render::run_window::Press;
 
@@ -248,7 +248,7 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         stand_in: None,
         earlier_stand_ins: Vec::new(),
         active: true,
-        parked: false,
+        standing: SessionStanding::Running,
         backend: SandboxBackend::External,
     }
 }
@@ -459,6 +459,7 @@ fn a_run_that_asks_before_any_agent_works_opens_on_what_it_asks() {
                 node: NodePath::parse("review").expect("the gate has a path"),
                 open: true,
                 about_the_checks: false,
+                limit_reached: None,
                 note_count: 0,
                 resolved_option: None,
                 expires_at: None,

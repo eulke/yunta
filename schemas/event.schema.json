@@ -39,6 +39,41 @@
       ],
       "type": "string"
     },
+    "AnsweredBy": {
+      "description": "Who answered a step.",
+      "oneOf": [
+        {
+          "description": "The choices in force, with nobody asked.",
+          "properties": {
+            "who": {
+              "const": "rule",
+              "type": "string"
+            }
+          },
+          "required": [
+            "who"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person: to this question, or to the one where they allowed all in the run.",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "who": {
+              "const": "person",
+              "type": "string"
+            }
+          },
+          "required": [
+            "who",
+            "decision"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AskPolicy": {
       "description": "Gate asking dial (`when_needed` < `always`). Only rises across layers.",
       "enum": [
@@ -46,6 +81,21 @@
         "always"
       ],
       "type": "string"
+    },
+    "Billing": {
+      "description": "Who a turn is billed to.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "The person's plan with the provider: the amounts say what the API would charge.",
+          "type": "string"
+        },
+        {
+          "const": "api_key",
+          "description": "The person's API key, which pays them.",
+          "type": "string"
+        }
+      ]
     },
     "BridgeName": {
       "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
@@ -97,13 +147,23 @@
       "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
+          "const": "cost",
+          "description": "Millionths of a dollar the run may cost.",
+          "type": "string"
+        },
+        {
           "const": "tokens",
-          "description": "The run's weighted token budget.",
+          "description": "Tokens the run may use.",
+          "type": "string"
+        },
+        {
+          "const": "session_cost",
+          "description": "Millionths of a dollar one session may cost, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "description": "Tokens one session may use, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
@@ -113,7 +173,7 @@
         },
         {
           "const": "visits",
-          "description": "Node visits the run makes.",
+          "description": "The visits the run makes to all its nodes.",
           "type": "string"
         },
         {
@@ -216,6 +276,86 @@
         "cmd"
       ],
       "type": "object"
+    },
+    "Cost": {
+      "description": "Who puts a price on the tokens of a model.",
+      "oneOf": [
+        {
+          "description": "The tool that ran it said what it cost.",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/Usd"
+            },
+            "from": {
+              "const": "reported",
+              "type": "string"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What its provider publishes for it, which only tells its kinds of token apart."
+            }
+          },
+          "required": [
+            "from",
+            "amount"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The person who configures this machine set the rate.",
+          "properties": {
+            "from": {
+              "const": "yours",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Its provider publishes the rate.",
+          "properties": {
+            "from": {
+              "const": "published",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nobody publishes one, so it is never read in dollars.",
+          "properties": {
+            "from": {
+              "const": "unpriced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "CredentialSource": {
       "description": "Who holds the credential a session authenticates with.",
@@ -365,14 +505,20 @@
     },
     "DeadlineKind": {
       "description": "Kind of scheduled deadline that fired.",
-      "enum": [
-        "decision_expiry",
-        "come_back",
-        "retry_wait",
-        "park_affinity",
-        "preempt_grace"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "decision_expiry",
+            "come_back"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "task_hold",
+          "description": "The time a held step waits for, which its `task_held` event says.",
+          "type": "string"
+        }
+      ]
     },
     "DecisionId": {
       "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -380,17 +526,35 @@
     },
     "DecisionKind": {
       "description": "Closed set of decision kinds.",
-      "enum": [
-        "gate",
-        "questions",
-        "scope",
-        "contest",
-        "judge_change",
-        "failure",
-        "cap",
-        "reopen"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "gate",
+            "questions",
+            "contest",
+            "judge_change",
+            "failure",
+            "cap",
+            "reopen"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "outside_plan",
+          "description": "Whether a step takes a file its plan does not name.",
+          "type": "string"
+        },
+        {
+          "const": "start_step",
+          "description": "Whether a step of a plan starts, asked where the plan says a person says so.",
+          "type": "string"
+        },
+        {
+          "const": "step_done",
+          "description": "Whether a step somebody else does is done.",
+          "type": "string"
+        }
+      ]
     },
     "DecisionOption": {
       "description": "One option offered (or withheld with reason) on an opened decision menu.",
@@ -977,17 +1141,6 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
-            "owed_by_route": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Seq"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
             "reads": {
               "default": [],
               "items": {
@@ -1059,17 +1212,6 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
-            "retry_at": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Timestamp"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
             "visit": {
               "format": "uint32",
               "minimum": 0,
@@ -1099,7 +1241,7 @@
               "type": "integer"
             },
             "rule": {
-              "type": "string"
+              "$ref": "#/$defs/RouteRule"
             },
             "to": {
               "$ref": "#/$defs/NodePath"
@@ -1452,17 +1594,18 @@
             "session": {
               "$ref": "#/$defs/SessionId"
             },
+            "spent": {
+              "$ref": "#/$defs/Spend",
+              "description": "What it used, by model and price. An older log has the counts of the whole turn, under\nanother name."
+            },
             "stop_reason": {
               "type": "string"
-            },
-            "usage": {
-              "$ref": "#/$defs/TokenTotals"
             }
           },
           "required": [
             "kind",
             "session",
-            "usage",
+            "spent",
             "stop_reason"
           ],
           "type": "object"
@@ -1679,11 +1822,6 @@
         },
         {
           "properties": {
-            "attempt": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
             "base_commit": {
               "type": "string"
             },
@@ -1719,13 +1857,19 @@
             },
             "task": {
               "$ref": "#/$defs/TaskId"
+            },
+            "visit": {
+              "description": "The visit its step is in.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             }
           },
           "required": [
             "kind",
             "node",
             "task",
-            "attempt",
+            "visit",
             "base_commit"
           ],
           "type": "object"
@@ -1840,6 +1984,9 @@
         },
         {
           "properties": {
+            "closed_by": {
+              "$ref": "#/$defs/TaskCloser"
+            },
             "commit": {
               "default": null,
               "type": [
@@ -1906,6 +2053,98 @@
             "node",
             "task",
             "passed"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A step waits for `until`, a time computed once. `deadline_reached` with this sequence says\nit came.",
+          "properties": {
+            "because": {
+              "$ref": "#/$defs/HoldCause"
+            },
+            "kind": {
+              "const": "task_held",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskRef"
+            },
+            "until": {
+              "$ref": "#/$defs/Timestamp"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "until",
+            "because"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person chose that the step is not done. What depends on it is not done either, and that\nfollows from the plan, so no event says it.",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "kind": {
+              "const": "task_left_out",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskRef"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every step left of the plan waits for a person or for a day. The visit goes on, and nobody\nworks at it until `tasks_taken_up`.",
+          "properties": {
+            "kind": {
+              "const": "tasks_rested",
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "visit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "node",
+            "visit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Work goes on in a visit that rested.",
+          "properties": {
+            "kind": {
+              "const": "tasks_taken_up",
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "visit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "node",
+            "visit"
           ],
           "type": "object"
         },
@@ -2039,6 +2278,7 @@
           "type": "object"
         },
         {
+          "description": "A step needs files its plan does not name, or changed them already.",
           "properties": {
             "decision": {
               "anyOf": [
@@ -2049,54 +2289,73 @@
                   "type": "null"
                 }
               ],
-              "description": "Human approvals may arrive out of order. Rule decisions have no decision ID."
+              "description": "The question a person reads, absent where a rule answers in the same append."
             },
-            "kind": {
-              "const": "scope_requested",
-              "type": "string"
-            },
-            "paths": {
+            "files": {
               "items": {
-                "type": "string"
+                "$ref": "#/$defs/OutsideFile"
               },
               "type": "array"
             },
-            "reason": {
+            "for_a_setting": {
+              "description": "A person is asked only because one of the files is a setting of their tools: the\nchoices in force go on with the others.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "outside_asked",
               "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "plan": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The plan it works on, as in [`TaskRef::plan`]. Absent in a run without one."
             },
             "session": {
               "$ref": "#/$defs/SessionId"
+            },
+            "task": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "why": {
+              "type": "string"
             }
           },
           "required": [
             "kind",
             "session",
-            "paths",
-            "reason"
+            "node",
+            "files",
+            "why"
           ],
           "type": "object"
         },
         {
+          "description": "What a step may do with the files of its last request, or of the question `by` names.",
           "properties": {
+            "answer": {
+              "$ref": "#/$defs/OutsideAnswer"
+            },
             "by": {
-              "type": "string"
-            },
-            "decision": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/DecisionId"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Human approvals may arrive out of order. Rule decisions have no decision ID."
-            },
-            "granted": {
-              "type": "boolean"
+              "$ref": "#/$defs/AnsweredBy"
             },
             "kind": {
-              "const": "scope_decided",
+              "const": "outside_decided",
               "type": "string"
             },
             "session": {
@@ -2106,7 +2365,7 @@
           "required": [
             "kind",
             "session",
-            "granted",
+            "answer",
             "by"
           ],
           "type": "object"
@@ -2137,6 +2396,17 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "task": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The step of a plan whose work it looked at."
             }
           },
           "required": [
@@ -2266,6 +2536,17 @@
         },
         {
           "properties": {
+            "about": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The step of a plan the question is about. The rest of the run goes on while it is\nopen. `None` asks about the run, which waits."
+            },
             "allowed_approvers": {
               "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means an earlier event that must recover approver rules from the workflow).",
               "items": {
@@ -2424,6 +2705,64 @@
           "type": "object"
         },
         {
+          "description": "What a review thinks of a test that was there before the run and changed.",
+          "properties": {
+            "agrees": {
+              "description": "Whether the approved plan asks for the change.",
+              "type": "boolean"
+            },
+            "content": {
+              "description": "The content it looked at, by the name git gives it. Absent for a test that is gone.\nThe answer counts while the test holds this.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "finding": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FindingId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What it posted, or had posted, when it does not agree."
+            },
+            "kind": {
+              "const": "test_answered",
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "path": {
+              "type": "string"
+            },
+            "says": {
+              "type": "string"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "visit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "node",
+            "visit",
+            "session",
+            "path",
+            "agrees",
+            "says"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "checked_revision": {
               "description": "Revision verified before the complete transaction, including any worker release.",
@@ -2446,6 +2785,17 @@
             },
             "option": {
               "$ref": "#/$defs/OptionId"
+            },
+            "outside_plan": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PickedForPlan"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How far the steps of the plan go by themselves, when the answer said yes to a plan\nand chose it."
             },
             "text": {
               "anyOf": [
@@ -2591,6 +2941,27 @@
             "sha",
             "node",
             "step"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What the run changed up to `commit`, kept while git can still say it. `change` is a\n[`RunChange`](crate::run_change::RunChange).",
+          "properties": {
+            "change": {
+              "$ref": "#/$defs/Digest"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "change_recorded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "commit",
+            "change"
           ],
           "type": "object"
         },
@@ -3291,6 +3662,26 @@
           "type": "object"
         },
         {
+          "description": "A review said nothing of tests from before the run that changed or are gone. Not\n`Criteria`: no test failed.",
+          "properties": {
+            "kind": {
+              "const": "tests_owed",
+              "type": "string"
+            },
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "paths"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "exit_code": {
               "format": "int32",
@@ -3424,30 +3815,15 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/LimitStop",
           "properties": {
-            "allowed": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "cap": {
-              "$ref": "#/$defs/CapKind"
-            },
             "kind": {
               "const": "cap",
               "type": "string"
-            },
-            "used": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             }
           },
           "required": [
-            "kind",
-            "cap",
-            "used",
-            "allowed"
+            "kind"
           ],
           "type": "object"
         },
@@ -3774,6 +4150,21 @@
         {
           "const": "builtin",
           "description": "Yunta's built-in gateway.",
+          "type": "string"
+        }
+      ]
+    },
+    "HoldCause": {
+      "description": "What a step that waits for a time waits for.",
+      "oneOf": [
+        {
+          "const": "after_steps",
+          "description": "The time the plan leaves after the steps before it.",
+          "type": "string"
+        },
+        {
+          "const": "day",
+          "description": "A day the plan names.",
           "type": "string"
         }
       ]
@@ -4244,6 +4635,54 @@
       "description": "Unique ULID identifier of a worktree lease.",
       "type": "string"
     },
+    "LimitPeriod": {
+      "description": "How long what a project may use holds before it starts again, in UTC.",
+      "enum": [
+        "day",
+        "month"
+      ],
+      "type": "string"
+    },
+    "LimitStop": {
+      "description": "The limit a step stopped at, its own or the run's, in the unit of `cap`.",
+      "properties": {
+        "allowed": {
+          "description": "The whole limit, also for a step that could not use all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap": {
+          "$ref": "#/$defs/CapKind"
+        },
+        "kept": {
+          "description": "What of `allowed` the run keeps for the steps after its tasks, when it was a task that\nstopped: it had that much less.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wanted": {
+          "description": "What the turn that could not start would have set aside. Absent when the cap stopped\nsomething under way.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cap",
+        "used",
+        "allowed"
+      ],
+      "type": "object"
+    },
     "LimitsConfig": {
       "description": "Resource and execution ceilings.",
       "properties": {
@@ -4274,14 +4713,9 @@
           ],
           "default": null
         },
-        "downstream_tokens": {
-          "description": "Weighted tokens unavailable to task workers, for downstream agents.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "downstream": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What a plan leaves of the run's limit for what comes after it: `downstream_cost`,\n`downstream_tokens`."
         },
         "inline_context": {
           "$ref": "#/$defs/ByteSize"
@@ -4318,6 +4752,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "run": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What one run may use: `cost_per_run`, `tokens_per_run`."
+        },
+        "session": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What one session may use: `cost_per_session`, `tokens_per_session`."
+        },
         "session_idle": {
           "$ref": "#/$defs/DurationSpec"
         },
@@ -4352,8 +4794,8 @@
           ],
           "default": null
         },
-        "strict_token_budget": {
-          "description": "Require enforceable weighted limits before calling a provider.",
+        "strict_budget": {
+          "description": "Refuse to start a run that has a limit no provider holds exactly.",
           "type": "boolean"
         },
         "tool_output_inline": {
@@ -4363,21 +4805,9 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
-        },
-        "weighted_tokens_per_run": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "weighted_tokens_per_session": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
-        "weighted_tokens_per_run",
-        "weighted_tokens_per_session",
         "tool_output_inline",
         "session_idle",
         "parallel_sessions",
@@ -4531,6 +4961,29 @@
       ],
       "type": "object"
     },
+    "ModelSpend": {
+      "description": "What one model used at one price.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "model": {
+          "description": "The ID its provider gives it. Absent when nobody said which model it was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/$defs/TokenTotals"
+        }
+      },
+      "required": [
+        "tokens",
+        "cost"
+      ],
+      "type": "object"
+    },
     "NetworkCeilingIssue": {
       "description": "What an organization's `network.ceiling` forbids a launch to reach. The policy is read at every\nlaunch, so a run that started under a wider ceiling meets a narrower one at its next launch,\nand the person repairs the step or the policy and retries.",
       "oneOf": [
@@ -4634,6 +5087,142 @@
     "OutputName": {
       "description": "Identifier of a typed node output.",
       "type": "string"
+    },
+    "OutsideAnswer": {
+      "description": "What a step may do with the files it asked for. A question offers the three in this order, and\nevery window puts the first one last, as the main one.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "It takes them.",
+          "type": "string"
+        },
+        {
+          "const": "allow_run",
+          "description": "It takes them, and every step of the same plan takes what it needs from here on.",
+          "type": "string"
+        },
+        {
+          "const": "without",
+          "description": "It does without them and says so.",
+          "type": "string"
+        }
+      ]
+    },
+    "OutsideFile": {
+      "description": "A file a step needs.",
+      "properties": {
+        "path": {
+          "description": "From the root of the tree. A directory ends in `/`.",
+          "type": "string"
+        },
+        "test": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TestWords"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only for a test that was there before the run."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "OutsidePlan": {
+      "anyOf": [
+        {
+          "enum": [
+            "go_on",
+            "ask",
+            "never"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "ask_after_files": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "ask_in": {
+              "items": {
+                "$ref": "#/$defs/PathPattern"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "go_on_in": {
+              "items": {
+                "$ref": "#/$defs/PathPattern"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "go_on_in"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "What a step does with a file its plan does not name: goes on, asks, does without it, asks in the cases it names, or asks except in the places it names."
+    },
+    "OutsidePlanLayers": {
+      "description": "What each layer of the settings said, kept apart so that a run can tell who said it.",
+      "properties": {
+        "machine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutsidePlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "organization": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutsidePlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "person": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutsidePlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutsidePlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
     },
     "Part": {
       "description": "Closed set of addressable parts of a document or gate `shows` item.",
@@ -5021,8 +5610,12 @@
       ],
       "type": "object"
     },
+    "PathPattern": {
+      "description": "A place of the tree, as a person wrote it.\n\nNot a path: `migrations/**` is many files, and `migrations` is that directory whole.",
+      "type": "string"
+    },
     "PermissionsConfig": {
-      "description": "Edit, command and scope-request policy of the work.",
+      "description": "Which files the work edits and which commands it runs.",
       "properties": {
         "commands_allow": {
           "default": [],
@@ -5045,32 +5638,35 @@
           },
           "type": "array"
         },
+        "outside_plan": {
+          "$ref": "#/$defs/OutsidePlanLayers",
+          "default": {},
+          "description": "What each layer said a step does with a file its plan does not name."
+        },
         "paths_deny": {
           "default": [],
           "items": {
             "type": "string"
           },
           "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PickedForPlan": {
+      "description": "The choice made with the yes to a plan.",
+      "properties": {
+        "picked": {
+          "$ref": "#/$defs/OutsidePlan"
         },
-        "scope_requests_allow": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "scope_requests_max_files": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "scope_requests_mode": {
-          "$ref": "#/$defs/ScopeRequestMode"
+        "plan": {
+          "$ref": "#/$defs/Seq",
+          "description": "The sequence of the plan's `DocumentAccepted`. A later round of the plan is another one."
         }
       },
       "required": [
-        "scope_requests_mode",
-        "scope_requests_max_files"
+        "plan",
+        "picked"
       ],
       "type": "object"
     },
@@ -5113,33 +5709,35 @@
       ],
       "type": "object"
     },
-    "PricingConfig": {
-      "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
-      "properties": {
-        "models": {
-          "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "description": "Optional per-model USD cents per one million weighted tokens.",
-          "type": "object"
-        },
-        "weighted_tokens_per_cent": {
-          "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
     "ProjectId": {
       "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
       "type": "string"
+    },
+    "ProjectLimit": {
+      "description": "A limit of the organization that a project reached.",
+      "properties": {
+        "limit": {
+          "$ref": "#/$defs/SpendLimit"
+        },
+        "period": {
+          "$ref": "#/$defs/LimitPeriod"
+        },
+        "starts_again_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the next period starts, and with it the count."
+        },
+        "used": {
+          "$ref": "#/$defs/Used",
+          "description": "What every run of the project used in the period."
+        }
+      },
+      "required": [
+        "period",
+        "used",
+        "limit",
+        "starts_again_at"
+      ],
+      "type": "object"
     },
     "ProviderId": {
       "description": "Identifier of a configured provider.",
@@ -5803,6 +6401,35 @@
         }
       ]
     },
+    "Rate": {
+      "description": "Dollars for a million tokens of each kind, as providers publish them.",
+      "properties": {
+        "cache_read": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write_1h": {
+          "$ref": "#/$defs/Usd",
+          "description": "For what the cache keeps an hour."
+        },
+        "input": {
+          "$ref": "#/$defs/Usd"
+        },
+        "output": {
+          "$ref": "#/$defs/Usd"
+        }
+      },
+      "required": [
+        "input",
+        "cache_read",
+        "cache_write",
+        "cache_write_1h",
+        "output"
+      ],
+      "type": "object"
+    },
     "ReadBinding": {
       "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
       "properties": {
@@ -5888,6 +6515,10 @@
           "type": "string"
         }
       ]
+    },
+    "RouteRule": {
+      "description": "What took the run from one step to another. The log has it as text: `command` for a step that\nfailed that way and whose `on_failure` names the other, `gate:adjust` for the option of a\ndecision that leads to it.",
+      "type": "string"
     },
     "RunConfig": {
       "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
@@ -5998,9 +6629,6 @@
         },
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
-        },
-        "pricing": {
-          "$ref": "#/$defs/PricingConfig"
         },
         "project_base": {
           "type": "string"
@@ -6314,15 +6942,6 @@
         "message"
       ],
       "type": "object"
-    },
-    "ScopeRequestMode": {
-      "description": "Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).",
-      "enum": [
-        "rules",
-        "ask",
-        "deny"
-      ],
-      "type": "string"
     },
     "SecretIssue": {
       "description": "A secret a launch declares that the live host config gives no value for.",
@@ -6695,6 +7314,37 @@
       "description": "Identifier of a federated knowledge source.",
       "type": "string"
     },
+    "Spend": {
+      "description": "What a turn, a session or a run used: one entry for each model at each price, in the order\nthey were first used.",
+      "items": {
+        "$ref": "#/$defs/ModelSpend"
+      },
+      "type": "array"
+    },
+    "SpendLimit": {
+      "description": "How much may be used: a cost, a number of tokens, or both, and then whichever is reached first\nholds. One that names neither is no limit.",
+      "properties": {
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "StaleApprovalPolicy": {
       "description": "Strategy when repository branch protection dismisses stale approvals on sync.",
       "enum": [
@@ -6759,6 +7409,7 @@
           "type": "object"
         },
         {
+          "description": "Somebody answered that the run stops at a limit of its own, or of one of its steps.",
           "properties": {
             "cap": {
               "$ref": "#/$defs/CapKind"
@@ -6771,6 +7422,20 @@
           "required": [
             "kind",
             "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectLimit",
+          "description": "The organization's limit for the project. No grant to the run raises it.",
+          "properties": {
+            "kind": {
+              "const": "project_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         },
@@ -6821,9 +7486,65 @@
       ],
       "type": "string"
     },
+    "TaskCloser": {
+      "description": "Who closed a step of a plan.",
+      "oneOf": [
+        {
+          "description": "The engine, which judged its criteria.",
+          "properties": {
+            "by": {
+              "const": "engine",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person who said that a step somebody else does is done. It has no commit.",
+          "properties": {
+            "by": {
+              "const": "person",
+              "type": "string"
+            },
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            }
+          },
+          "required": [
+            "by",
+            "decision"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "TaskId": {
       "description": "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
       "type": "string"
+    },
+    "TaskRef": {
+      "description": "One step of the plan a node builds. Not a `StepId`, which names a move of the scheduler.",
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "plan": {
+          "$ref": "#/$defs/Seq",
+          "description": "Sequence of the `DocumentAccepted` the plan comes from, which is what tells this step from\none of the same name in the plan that replaces it."
+        },
+        "task": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "node",
+        "task",
+        "plan"
+      ],
+      "type": "object"
     },
     "TaskRepair": {
       "description": "Durable inputs to an interrupted three-way task merge.",
@@ -6841,35 +7562,59 @@
       ],
       "type": "object"
     },
+    "TestWords": {
+      "description": "What a test held before a step changed it and what it holds now, as the step tells it.",
+      "properties": {
+        "expected": {
+          "type": "string"
+        },
+        "expects": {
+          "description": "Absent when the step removes the test.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "expected"
+      ],
+      "type": "object"
+    },
     "Timestamp": {
       "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
       "format": "int64",
       "type": "integer"
     },
     "TokenTotals": {
-      "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+      "description": "Tokens, by the kinds a provider prices apart.",
       "properties": {
         "cache_read": {
+          "description": "Sent and read from the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "cache_write": {
+          "description": "Sent and kept in the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_1h": {
+          "description": "The part of `cache_write` kept for an hour, which costs more.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "output": {
+          "description": "Written by the model, its reasoning included.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "uncached_input": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "weighted_tokens": {
+          "description": "Sent and not in the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -6879,8 +7624,7 @@
         "uncached_input",
         "cache_write",
         "cache_read",
-        "output",
-        "weighted_tokens"
+        "output"
       ],
       "type": "object"
     },
@@ -6977,6 +7721,10 @@
         "node": {
           "$ref": "#/$defs/NodePath"
         },
+        "reserved": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What the turn sets aside of the run's limit until it says what it used. Nothing in a\nsession with no limit of its own."
+        },
         "role": {
           "anyOf": [
             {
@@ -6997,11 +7745,6 @@
             }
           ]
         },
-        "tokens": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "visit": {
           "format": "uint32",
           "minimum": 0,
@@ -7011,14 +7754,24 @@
       "required": [
         "node",
         "visit",
-        "implementation",
-        "tokens"
+        "implementation"
       ],
       "type": "object"
     },
     "TurnMetrics": {
       "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
       "properties": {
+        "billing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Billing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who pays for it. Absent when nothing its CLI said tells."
+        },
         "prompt_bytes": {
           "format": "uint64",
           "minimum": 0,
@@ -7032,17 +7785,6 @@
           },
           "description": "Bytes of supplied context by source. Includes no document content.",
           "type": "object"
-        },
-        "provisional": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TokenTotals"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Estimate visible before the provider supplies its final turn totals."
         },
         "reasoning": {
           "format": "uint64",
@@ -7094,6 +7836,36 @@
         "tool_calls",
         "tool_errors",
         "repair"
+      ],
+      "type": "object"
+    },
+    "Usd": {
+      "description": "An amount of dollars, in millionths: whole numbers, so every replay adds up to the same.\nNot cents, because one request to a small model costs less than one.\n\nWritten as the dollars it is, with every decimal it has and no more: `26.445347`, `32`.",
+      "type": "string"
+    },
+    "Used": {
+      "description": "The figures of what was used that a limit is compared with and a meter draws.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Usd",
+          "description": "Of the tokens that have a price."
+        },
+        "tokens": {
+          "description": "Every token, with a price or not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unpriced_tokens": {
+          "description": "The part of `tokens` nobody publishes a price for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cost",
+        "tokens"
       ],
       "type": "object"
     },

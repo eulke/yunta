@@ -674,7 +674,6 @@ mod fragua_guided {
                     node: NodePath::parse(name).unwrap(),
                     visit: 1,
                     failure: failure.clone(),
-                    retry_at: None,
                 },
                 ..events[index].clone()
             };
@@ -1050,7 +1049,6 @@ nodes:
                 visit: 1,
                 base_commit: "base".to_string(),
                 reads: vec![],
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         ),
@@ -1066,6 +1064,7 @@ nodes:
                 parked_session: Some(sess),
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         ),
     ] {
@@ -1170,6 +1169,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         ),
         (
@@ -1456,6 +1456,7 @@ proptest! {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             });
             seq += 1;
@@ -1470,6 +1471,7 @@ proptest! {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             });
         }
@@ -1489,7 +1491,6 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     };
     use yunta_domain::document::{
         AcceptedDeviation, KnowledgePin, Part, Receipt, ReceiptSession, RejudgmentReceipt,
-        TokenTotals,
     };
     use yunta_domain::event::{
         CriterionJudgment, CriterionPhase, CriterionVerdict, NoteKey, ReadBinding, Surface,
@@ -1498,6 +1499,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         CommandName, DurationSpec, McpServerName, ProviderId, RunnerName, SessionId, StepId,
         WorkflowName,
     };
+    use yunta_domain::spend::{Cost, ModelSpend, Spend, TokenTotals, Usd};
 
     fn inject_extra(val: &mut serde_json::Value) {
         if let Some(obj) = val.as_object_mut() {
@@ -1514,6 +1516,30 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         }
         inject_extra(cur);
     }
+
+    fn inject_extra_into_spend(spent: &mut serde_json::Value) {
+        for entry in spent.as_array_mut().unwrap() {
+            inject_extra(entry);
+            inject_extra_at(entry, &["tokens"]);
+            inject_extra_at(entry, &["cost"]);
+        }
+    }
+
+    let spent: Spend = std::iter::once(ModelSpend {
+        model: Some("claude-sonnet-5-6".to_string()),
+        tokens: TokenTotals {
+            uncached_input: 100,
+            cache_write: 10,
+            cache_write_1h: 0,
+            cache_read: 20,
+            output: 30,
+        },
+        cost: Cost::Reported {
+            amount: Usd::parse("0.02").unwrap(),
+            rate: None,
+        },
+    })
+    .collect();
 
     let mut cfg = RunConfig::default();
     cfg.commands.insert(
@@ -1601,7 +1627,6 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                     visit: 1,
                     digest: Digest::example(),
                 }],
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         },
@@ -1646,6 +1671,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         },
         Event {
@@ -1674,13 +1700,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             body: EventBody::TurnFinished {
                 metrics: None,
                 session: SessionId::example(),
-                usage: TokenTotals {
-                    uncached_input: 100,
-                    cache_write: 10,
-                    cache_read: 20,
-                    output: 30,
-                    weighted_tokens: 264,
-                },
+                spent: spent.clone(),
                 stop_reason: "end_turn".to_string(),
             },
         },
@@ -1715,7 +1735,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             2 => inject_extra(&mut val["body"]["results"].as_array_mut().unwrap()[0]),
             3 => inject_extra(&mut val["body"]["menu"].as_array_mut().unwrap()[0]),
             4 => inject_extra_at(&mut val, &["body", "note"]),
-            5 => inject_extra_at(&mut val, &["body", "usage"]),
+            5 => inject_extra_into_spend(&mut val["body"]["spent"]),
             _ => {}
         }
         let decoded: Event = serde_json::from_value(val).expect("event with extra fields");
@@ -1730,7 +1750,9 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     let mut state_val = serde_json::to_value(&folded).unwrap();
     inject_extra(&mut state_val);
     inject_extra_at(&mut state_val, &["config"]);
-    inject_extra_at(&mut state_val, &["tokens"]);
+    let session = SessionId::example();
+    inject_extra_at(&mut state_val, &["sessions", session.as_str()]);
+    inject_extra_into_spend(&mut state_val["sessions"][session.as_str()]["spent"]);
     let decoded_state: RunState =
         serde_json::from_value(state_val).expect("RunState with extra fields");
     assert_eq!(decoded_state, folded);
@@ -1750,6 +1772,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             accepted_by: "alice".to_string(),
         }],
         pending_usage: BTreeMap::new(),
+        at_least: false,
         sessions: vec![ReceiptSession {
             goes_on_from: None,
             id: SessionId::example(),
@@ -1766,13 +1789,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             sandbox: "seatbelt".to_string(),
             launch: yunta_domain::launch::SessionLaunch::example(),
         }],
-        tokens: TokenTotals {
-            uncached_input: 100,
-            cache_write: 10,
-            cache_read: 20,
-            output: 30,
-            weighted_tokens: 264,
-        },
+        spent,
         cited_objects: vec![Digest::example()],
         knowledge_pins: vec![KnowledgePin {
             source_id: "docs".to_string(),
@@ -1791,7 +1808,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             .unwrap()[0],
     );
     inject_extra(&mut receipt_val["sessions"].as_array_mut().unwrap()[0]);
-    inject_extra_at(&mut receipt_val, &["tokens"]);
+    inject_extra_into_spend(&mut receipt_val["spent"]);
     inject_extra(&mut receipt_val["knowledge_pins"].as_array_mut().unwrap()[0]);
     let decoded_receipt: Receipt =
         serde_json::from_value(receipt_val).expect("Receipt with extra fields");

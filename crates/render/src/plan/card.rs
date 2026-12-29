@@ -23,11 +23,12 @@ use surco_core::{
 use surco_tokens::Tone;
 use yunta_domain::document::{FindingSeverity, Part};
 use yunta_domain::id::Timestamp;
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::plan::card::{
     ChoiceView, DiffersRow, FirstRow, FollowView, LimitGroup, LimitRow, MoneyView, OptionView,
     OutcomeRow, OutcomeStands, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanFact, PlanLink,
-    PlanStepState, PlanTarget, RiskRow, SinceRow, StepLine, StepRef, StepRow, StepsView,
-    TitledParts, UndoLook, Worded,
+    PlanTarget, RiskRow, SinceRow, StepLine, StepRef, StepRow, StepsView, TitledParts, UndoLook,
+    Worded,
 };
 use yunta_domain::plan::figures::is_a_sentence;
 use yunta_domain::plan::PlanPlace;
@@ -35,6 +36,7 @@ use yunta_domain::plan::PlanPlace;
 use super::drawing::{self, Ink, Runs};
 use super::literal::{said, said_flat, said_like};
 use crate::blocks::table_block;
+use crate::mark::{sign_of, tone_of, tone_of_a_step};
 use crate::run_window::due;
 use crate::words::listed;
 
@@ -186,6 +188,14 @@ impl Words {
         self
     }
 
+    /// How what comes next came out, when it did.
+    fn came_out(self, mark: Mark) -> Self {
+        match sign_of(mark) {
+            Some(sign) => self.sign(tone_of(mark), &format!("{sign} ")),
+            None => self,
+        }
+    }
+
     /// What goes on in a line of its own.
     fn under(mut self) -> Self {
         self.0.push(TextRun::plain("\n"));
@@ -287,7 +297,7 @@ fn drawn(lines: Vec<Runs>) -> Block {
             Ink::Strong => strong(),
             Ink::Quiet | Ink::Faint => quiet(),
             Ink::Plan | Ink::Number => plain().tone(Tone::Accent),
-            Ink::Working => plain().tone(Tone::Info),
+            Ink::Working => plain().tone(tone_of(Mark::Running)),
             Ink::You => plain().tone(Tone::Warning),
             Ink::Worse => plain().tone(Tone::Danger),
             Ink::Free => plain().tone(Tone::Success),
@@ -521,17 +531,12 @@ impl Page<'_> {
     }
 
     fn outcome(&self, row: &OutcomeRow) -> TableRow {
-        let sign = |line: Words| match row.stands {
-            OutcomeStands::Holds => line.sign(Tone::Success, "✓ "),
-            OutcomeStands::Fails => line.sign(Tone::Danger, "✕ "),
-            OutcomeStands::Open | OutcomeStands::Dropped => line,
-        };
         let what = Words::new().plain(&row.what).under();
-        let what = sign(what).quiet(&row.checked);
+        let what = what.came_out(row.stands.mark()).quiet(&row.checked);
         let after = match row.stands {
             OutcomeStands::Dropped => Words::new()
                 .like(&quiet().strikethrough(), &row.after.text)
-                .sign(Tone::Warning, " (did not happen)"),
+                .quiet(&format!(" ({})", row.stands.word())),
             _ => worded(Words::new(), &row.after),
         };
         let after = match row.worse {
@@ -648,11 +653,7 @@ impl Page<'_> {
     /// on over a phase, a question or a step nobody built, and a list of Markdown starts again.
     fn step(&self, line: Words, step: &StepLine) -> Words {
         let number = format!("{}. ", step.step.number);
-        let line = line.sign(Tone::Accent, &number);
-        let line = match step.state {
-            PlanStepState::Done => line.sign(Tone::Success, "✓ "),
-            _ => line,
-        };
+        let line = line.sign(Tone::Accent, &number).came_out(step.state.mark());
         let mut line = worded(line, &step.title).changed(step.title.changed);
         for (at, file) in step.files.iter().enumerate() {
             line = if at == 0 {
@@ -662,8 +663,9 @@ impl Page<'_> {
             }
             .code(file);
         }
+        let style = plain().tone(tone_of_a_step(step.state.mark()));
         for says in step.when.iter().chain(&step.says) {
-            line = line.dot().like(&look(step.state), says);
+            line = line.dot().like(&style, says);
         }
         line = self.at(line, &step.place);
         for also in &step.also {
@@ -689,7 +691,7 @@ impl Page<'_> {
                 ..
             } => {
                 let line = match past {
-                    true => Words::new().sign(Tone::Success, "✓ "),
+                    true => Words::new().came_out(Mark::Done),
                     false => Words::new().sign(Tone::Warning, &format!("{} ", drawing::YOU)),
                 };
                 let mut line = line.strong(who).plain(&format!(" {what}"));
@@ -715,21 +717,6 @@ impl Page<'_> {
             }
         }
     }
-}
-
-/// How what is said of a step looks.
-fn look(state: PlanStepState) -> TextRun {
-    let tone = match state {
-        PlanStepState::Working => Tone::Info,
-        PlanStepState::NeedsYou => Tone::Warning,
-        PlanStepState::Failed => Tone::Danger,
-        PlanStepState::Proposed
-        | PlanStepState::Waiting
-        | PlanStepState::Done
-        | PlanStepState::Stopped
-        | PlanStepState::LeftOut => Tone::Muted,
-    };
-    plain().tone(tone)
 }
 
 /// A text in its paragraphs.

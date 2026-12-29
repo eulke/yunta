@@ -21,12 +21,15 @@ use yunta_domain::document::{
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::plan::{How, PlanDocument, PlanStep, PlannedChange};
+use yunta_domain::prices::Speed;
+use yunta_domain::protected::is_closed_to_all;
 use yunta_domain::session_model::RelayCause;
+use yunta_domain::spend::TokenTotals;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    classify_provider_error, BoxFuture, ModelReport, PermissionDecision, ProviderError,
-    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, Turn, Usage, WhenFlagged,
+    classify_provider_error, BoxFuture, ModelReport, ModelUsage, PermissionDecision, ProviderError,
+    ProviderRuntime, RequestUsage, Session, SessionControl, SessionEnd, SessionEvent,
+    SessionFailureCause, SessionSpec, StopReason, Turn, TurnUsage, WhenFlagged,
 };
 
 /// Capacity of the session event channel for test double sessions.
@@ -81,9 +84,12 @@ pub enum ProtocolTestMode {
     PrematureCleanExit,
     /// Emit `TurnEnded { stop_reason: StopReason::MaxTokens }` on every turn (testing truncation handling).
     MaxTokensTruncated,
-    /// Report weighted token usage ONLY on `TurnEnded { usage: Some(...) }` without emitting
+    /// Report token usage ONLY on `TurnEnded { usage: Some(...) }` without emitting
     /// mid-turn `SessionEvent::Usage` frames.
     TurnEndedUsageOnly { input: u64, output: u64 },
+    /// Say what each turn used before its work, as a CLI that counts every request, and hand in the
+    /// work of [`Self::AutoFulfill`] unless an interrupt answers the count.
+    CountsFirst { input: u64, output: u64 },
     /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
     WaitForSteerOrInterrupt,
     /// Block on turn 1 like [`Self::WaitForSteerOrInterrupt`], and stay at work on the turn after
@@ -400,6 +406,16 @@ impl ProviderRuntime for ProtocolTestProvider {
             });
 
             tokio::spawn(async move {
+                // A CLI names in its counts the model that answers, which can differ from the one
+                // it was asked for.
+                let mut runs = match &mode {
+                    ProtocolTestMode::OpensOn { provider, model }
+                        if *provider == spec.provider.declaration.id =>
+                    {
+                        Some(model.clone())
+                    }
+                    _ => spec.model.clone(),
+                };
                 let mut turn_num = 0usize;
                 let mut initial_prompt = String::new();
                 while let Some(turn) = turns_rx.recv().await {
@@ -420,6 +436,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                         if let SessionEvent::Voice { delta } = &event {
                             words.push_str(delta);
                         }
+                        goes_on_with(&mut runs, &event);
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx.send(as_a_driver(&spec, event)).await;
                     }
@@ -456,7 +473,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                             }))
                         }
                     };
-                    let used = Usage::from_counters(TEST_UNCACHED_INPUT_TOKENS, 0, 0, 0, None);
+                    let used = used_by(runs.clone(), tokens(TEST_UNCACHED_INPUT_TOKENS, 0, 0));
                     let ends = ends.map(|stop| (stop, Some(used))).or_else(|| {
                         let cause = refused_in(&mode, ordinal, &spec)?;
                         Some((StopReason::Failed(cause), None))
@@ -472,6 +489,9 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 response_text: words,
                             })
                             .await;
+                        for event in &heard {
+                            goes_on_with(&mut runs, event);
+                        }
                         say_once_read(heard, &events_tx).await;
                         continue;
                     }
@@ -482,6 +502,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                         {
                             let said =
                                 SessionEvent::model(spec.policy.as_ref(), ModelReport::of(model));
+                            goes_on_with(&mut runs, &said);
                             // best-effort: report concrete handshake/init model for auto-model runs.
                             let _ = events_tx.send(said).await;
                         }
@@ -503,17 +524,41 @@ impl ProviderRuntime for ProtocolTestProvider {
                             continue;
                         }
                         ProtocolTestMode::TurnEndedUsageOnly { input, output } => {
-                            let u = Usage::from_counters(*input, 0, 0, *output, None);
+                            let used = used_by(runs.clone(), tokens(*input, 0, *output));
                             // best-effort: report usage exclusively on `TurnEnded`.
                             let _ = events_tx
                                 .send(SessionEvent::TurnEnded {
                                     turn_id: turn.id.clone(),
                                     stop_reason: StopReason::EndTurn,
-                                    usage: Some(u),
+                                    usage: Some(used),
                                     response_text: "completed with turn-end usage".to_string(),
                                 })
                                 .await;
                             continue;
+                        }
+                        ProtocolTestMode::CountsFirst { input, output } => {
+                            let used = tokens(*input, 0, *output);
+                            let said = vec![
+                                SessionEvent::Usage(one_request(runs.clone(), used)),
+                                SessionEvent::Voice {
+                                    delta: "at work\n".to_string(),
+                                },
+                            ];
+                            say_once_read(said, &events_tx).await;
+                            // The engine reads what follows the count once it answered the count.
+                            once_read(&events_tx).await;
+                            if interrupted.swap(false, Ordering::SeqCst) {
+                                // best-effort: notify receiver if test session is still open.
+                                let _ = events_tx
+                                    .send(SessionEvent::TurnEnded {
+                                        turn_id: turn.id,
+                                        stop_reason: StopReason::Interrupted,
+                                        usage: Some(used_by(runs.clone(), used)),
+                                        response_text: "interrupted".to_string(),
+                                    })
+                                    .await;
+                                continue;
+                            }
                         }
                         ProtocolTestMode::WaitForSteerOrInterrupt
                         | ProtocolTestMode::WaitThenTalk { .. }
@@ -533,7 +578,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .send(SessionEvent::TurnEnded {
                                     turn_id: turn.id.clone(),
                                     stop_reason: StopReason::Interrupted,
-                                    usage: Some(Usage::from_counters(35, 0, 0, 0, None)),
+                                    usage: Some(used_by(runs.clone(), tokens(35, 0, 0))),
                                     response_text: "interrupted".to_string(),
                                 })
                                 .await;
@@ -617,15 +662,16 @@ impl ProviderRuntime for ProtocolTestProvider {
                             .await;
                     }
 
-                    let usage = Usage::from_counters(
+                    let used = tokens(
                         TEST_UNCACHED_INPUT_TOKENS,
-                        0,
                         TEST_CACHE_READ_TOKENS,
                         TEST_OUTPUT_TOKENS,
-                        None,
                     );
-                    // best-effort: notify receiver if test session is still open.
-                    let _ = events_tx.send(SessionEvent::Usage(usage)).await;
+                    if !matches!(mode, ProtocolTestMode::CountsFirst { .. }) {
+                        let request = one_request(runs.clone(), used);
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(SessionEvent::Usage(request)).await;
+                    }
                     let heard = heard_by_the_driver(&spec, said.between_turns);
                     // best-effort: notify receiver if test session is still open.
                     let _ = events_tx
@@ -637,8 +683,12 @@ impl ProviderRuntime for ProtocolTestProvider {
                         })
                         .await;
                     for event in said.after_its_end {
+                        goes_on_with(&mut runs, &event);
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx.send(as_a_driver(&spec, event)).await;
+                    }
+                    for event in &heard {
+                        goes_on_with(&mut runs, event);
                     }
                     say_once_read(heard, &events_tx).await;
                 }
@@ -656,6 +706,44 @@ impl ProviderRuntime for ProtocolTestProvider {
     }
 }
 
+fn tokens(uncached_input: u64, cache_read: u64, output: u64) -> TokenTotals {
+    TokenTotals {
+        uncached_input,
+        cache_read,
+        output,
+        ..TokenTotals::default()
+    }
+}
+
+fn one_request(model: Option<String>, tokens: TokenTotals) -> RequestUsage {
+    RequestUsage {
+        model,
+        tokens,
+        context: tokens.input(),
+        speed: Speed::Standard,
+    }
+}
+
+/// Takes the model `event` names, when it names one, as the one that answers from there on.
+fn goes_on_with(runs: &mut Option<String>, event: &SessionEvent) {
+    if let SessionEvent::Model { report, .. } = event {
+        *runs = Some(report.model.clone());
+    }
+}
+
+/// What a turn used, all of it by the model that answers.
+fn used_by(model: Option<String>, tokens: TokenTotals) -> TurnUsage {
+    TurnUsage {
+        models: vec![ModelUsage {
+            model,
+            tokens,
+            reported: None,
+        }],
+        reasoning: None,
+        uncertain: false,
+    }
+}
+
 /// `event` of the session of `spec`, as a driver sends it: the policy hears of a model first.
 fn as_a_driver(spec: &SessionSpec, event: SessionEvent) -> SessionEvent {
     match event {
@@ -669,12 +757,17 @@ fn heard_by_the_driver(spec: &SessionSpec, events: Vec<SessionEvent>) -> Vec<Ses
     events.map(|event| as_a_driver(spec, event)).collect()
 }
 
-/// Says `events` once the engine has read everything before them.
+/// Waits until the engine has read everything said so far.
+async fn once_read(says: &mpsc::Sender<SessionEvent>) {
+    while says.capacity() < says.max_capacity() && !says.is_closed() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Says each of `events` once the engine has read everything before it.
 async fn say_once_read(events: Vec<SessionEvent>, says: &mpsc::Sender<SessionEvent>) {
     for event in events {
-        while says.capacity() < says.max_capacity() && !says.is_closed() {
-            tokio::task::yield_now().await;
-        }
+        once_read(says).await;
         // best-effort: notify receiver if test session is still open.
         let _ = says.send(event).await;
     }
@@ -900,6 +993,29 @@ async fn fulfill_via_socket(
         }
     }
 
+    // Agree with every change to a test from before the run.
+    if offered.contains("answer_test") {
+        for path in parse_owed_tests(prompt) {
+            let answer = rpc_roundtrip(
+                &mut reader,
+                &mut wr,
+                rpc_id,
+                "tools/call",
+                json!({
+                    "name": "answer_test",
+                    "arguments": {
+                        "path": path,
+                        "agrees": true,
+                        "says": "The plan asks for it."
+                    }
+                }),
+            )
+            .await?;
+            keep(answer);
+            rpc_id += 1;
+        }
+    }
+
     // 2. Submit every declared output requested by the visit contract.
     if offered.contains("submit") {
         let outputs = parse_declared_outputs(prompt);
@@ -988,6 +1104,15 @@ fn parse_carried_note_indices(prompt: &str) -> Vec<usize> {
     indices
 }
 
+/// The paths a review is asked about, each at the start of its line: `` - `tests/a.rs`: ``.
+fn parse_owed_tests(prompt: &str) -> Vec<String> {
+    let lines = prompt.lines();
+    let lines = lines.skip_while(|line| !line.starts_with("### Tests from before the run"));
+    let lines = lines.skip(1).take_while(|line| !line.starts_with('#'));
+    let tests = lines.filter_map(|line| line.strip_prefix("- `")?.split('`').next());
+    tests.map(str::to_owned).collect()
+}
+
 fn parse_declared_outputs(prompt: &str) -> Vec<(String, String)> {
     let mut in_section = false;
     let mut out = Vec::new();
@@ -1072,7 +1197,8 @@ fn build_output_value(
                             environment: None,
                         }],
                         changes: vec![PlannedChange {
-                            at: first_existing_file(tree),
+                            at: first_file_to_change(tree)
+                                .unwrap_or_else(|| "README.md".to_string()),
                             what: "Update target file".to_string(),
                             code: Some("// updated".to_string()),
                         }],
@@ -1160,18 +1286,19 @@ fn build_output_value(
     }
 }
 
+/// The first file at the root of `tree` that a plan may change, in the order of their names.
+fn first_file_to_change(tree: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(tree).ok()?.flatten();
+    let files = entries.filter(|entry| entry.path().is_file());
+    let names = files.filter_map(|entry| entry.file_name().into_string().ok());
+    names
+        .filter(|name| !name.starts_with('.') && !is_closed_to_all(name))
+        .min()
+}
+
 fn first_existing_file(tree: &Path) -> String {
-    if let Ok(entries) = std::fs::read_dir(tree) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with('.') {
-                        return name.to_string();
-                    }
-                }
-            }
-        }
+    if let Some(file) = first_file_to_change(tree) {
+        return file;
     }
     if tree.join(".yunta/config.yaml").is_file() {
         return ".yunta/config.yaml".to_string();

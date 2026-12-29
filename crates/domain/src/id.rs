@@ -338,6 +338,16 @@ define_ulid_id!(
     "Unique ULID identifier of an agent session.",
     "01JABCDEFGHJKMNPQRSTVWXY02"
 );
+
+impl SessionId {
+    /// When the session opened, which its ID begins with.
+    #[must_use]
+    pub fn opened_at(&self) -> Timestamp {
+        let ms = Ulid::from_string(&self.0).map_or(0, |id| id.timestamp_ms());
+        Timestamp::from_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+    }
+}
+
 define_ulid_id!(
     DecisionId,
     "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -1584,6 +1594,9 @@ mod tests {
         assert!(ByteSize::parse("-1MiB").is_err());
         assert!(ByteSize::parse("9999999999999GiB").is_err());
         assert!(ByteSize::parse("100000000000000000000B").is_err());
+
+        let session = SessionId::from_parts(1_767_225_600_000, 7);
+        assert_eq!(session.opened_at(), Timestamp::example());
 
         assert!(RunId::parse(run.as_str().to_ascii_lowercase()).is_err());
         assert!(RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAIL").is_err());

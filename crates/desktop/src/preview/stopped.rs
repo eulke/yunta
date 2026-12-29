@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, ProviderId, RunId, RunnerName, Timestamp};
-use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, RouteStopMark as Mark};
+use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, StepStanding};
+use yunta_domain::visits::RepeatVisits;
+use yunta_protocol::usage::UsageView;
 use yunta_protocol::views::{
     DecisionMenuEntry, DecisionSummaryView, DecisionView, NodeFailureView, NodeRouteView,
-    RouteView, RunView, StoppedSessionView, UsageView,
+    RouteView, RunView, StoppedSessionView,
 };
 
 use super::models;
@@ -48,6 +49,7 @@ pub(crate) fn runs() -> Vec<RunView> {
             node: SORT.node(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 0,
             resolved_option: None,
             expires_at: None,
@@ -58,20 +60,25 @@ pub(crate) fn runs() -> Vec<RunView> {
             at: Timestamp(1_734_000_000_000),
             kind: FailureKind::Session,
             exit_code: None,
-            retry_at: None,
+            sign: None,
         }],
         ..run(
             ASKS,
             "yunta/fragua",
             "Let customers pause a subscription for up to three months and resume it on their own.",
-            (SORT, Mark::Failed),
+            (
+                SORT,
+                StepStanding::Waiting {
+                    on: DecisionKind::Failure,
+                },
+            ),
         )
     };
     let stopped = run(
         STOPPED,
         "yunta/review",
         "Check the invoice totals before the release.",
-        (REVIEW, Mark::Stopped),
+        (REVIEW, StepStanding::Stopped),
     );
     vec![asks, stopped]
 }
@@ -92,6 +99,7 @@ pub(crate) fn question() -> DecisionView {
         recommended: false,
         label: label.to_string(),
         grant: None,
+        leaves_undone: None,
     };
     DecisionView {
         id: question_id(),
@@ -105,10 +113,12 @@ pub(crate) fn question() -> DecisionView {
              no fallback. Wait and retry, or go on with another model.",
             SORT.path, SORT.runner
         ),
+        detail: None,
         menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
         card: None,
+        approval: None,
         questions: None,
         document_deliverers: BTreeMap::new(),
         base_criteria: Vec::new(),
@@ -125,6 +135,7 @@ pub(crate) fn question() -> DecisionView {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: Some(session(SORT)),
+        may_not_fit: None,
     }
 }
 
@@ -143,36 +154,45 @@ fn session(at: Step) -> StoppedSessionView {
 }
 
 /// A run that stands at a step, which its route marks as it ended.
-fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> RunView {
+fn run(id: &str, workflow: &str, request: &str, (at, stands): (Step, StepStanding)) -> RunView {
     let seats: &[&str] = &["reviewer", "reviewer-alt"];
     let steps = [
-        (at.path, "agent", &[at.runner][..], Kind::Agent, ended),
-        ("fix", "agent", &["builder"], Kind::Agent, Mark::Ahead),
-        ("check", "agent", seats, Kind::Agent, Mark::Ahead),
-        ("pr", "pull-request", &[], Kind::PullRequest, Mark::Ahead),
+        (at.path, "agent", &[at.runner][..], Kind::Agent, stands),
+        (
+            "fix",
+            "agent",
+            &["builder"],
+            Kind::Agent,
+            StepStanding::Ahead,
+        ),
+        ("check", "agent", seats, Kind::Agent, StepStanding::Ahead),
+        (
+            "pr",
+            "pull-request",
+            &[],
+            Kind::PullRequest,
+            StepStanding::Ahead,
+        ),
     ];
     let runner = |name: &&str| RunnerName::parse(*name).unwrap_or_else(|_| RunnerName::example());
-    let stops = steps.map(|(path, _, runners, kind, mark)| RouteStop {
+    let stops = steps.map(|(path, _, runners, kind, standing)| RouteStop {
         kind,
         node: Some(node_path(path)),
         label: path.to_owned(),
-        mark,
+        standing,
+        sign: None,
         runners: runners.iter().map(runner).collect(),
     });
-    let nodes = steps.map(|(path, kind, runners, _, mark)| NodeRouteView {
+    let nodes = steps.map(|(path, kind, runners, _, standing)| NodeRouteView {
         review_roles: BTreeMap::new(),
         seats: runners.iter().map(|runner| models::seat(runner)).collect(),
         path: node_path(path),
         kind: kind.to_owned(),
         in_walk: true,
         excluded_reason: None,
-        status: if mark == Mark::Failed {
-            "failed"
-        } else {
-            "pending"
-        }
-        .to_owned(),
-        visits: u32::from(mark == ended),
+        standing,
+        visits: u32::from(standing != StepStanding::Ahead),
+        sign: None,
         parked_by: None,
     });
     RunView {
@@ -183,7 +203,9 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
         project: Some(super::new_run::PROJECT.to_owned()),
         status: RunStatus::Stopped,
         stop_reason: Some(StopReason::Person),
+        limit_reached: None,
         stopped_on: Some(session(at)),
+        resumes_at: None,
         outcome: None,
         request: Some(request.to_owned()),
         base_sha: "4a91c8e".to_owned(),
@@ -193,18 +215,14 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
             stops: stops.to_vec(),
             nodes: nodes.to_vec(),
         },
+        repeat_visits: RepeatVisits::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         failures: Vec::new(),
         follows: None,
         findings: Vec::new(),
         sessions: Vec::new(),
-        usage: UsageView {
-            tokens: TokenTotals::default(),
-            weighted_tokens: 0,
-            cap: 1_000_000,
-            cache_hit_rate: 0.,
-        },
+        usage: UsageView::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,

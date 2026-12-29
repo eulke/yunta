@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { DecisionSummaryView, RunView } from "../../protocol/generated";
-import { caseTitle, inboxFor } from "./inbox";
+import { meterOf } from "../../components/usageCases";
+import { sentenceOf } from "../../lib/breakdown";
+import type {
+  DecisionSummaryView,
+  LimitReachedView,
+  RunView,
+  WorkItem,
+} from "../../protocol/generated";
+import { caseSays, casesCard, caseTitle, inboxFor, needsYou } from "./inbox";
 
 const gate = (id: string, expires_at?: number): DecisionSummaryView => ({
   id,
@@ -22,14 +29,10 @@ const run = (id: string, fields: Partial<RunView> = {}): RunView => ({
   sessions: [],
   tasks: [],
   findings: [],
+  repeat_visits: { after_failure: 0, sent_back: 0 },
   trees: [],
   delivery: [],
-  usage: {
-    cap: 0,
-    weighted_tokens: 0,
-    cache_hit_rate: 0,
-    tokens: {} as RunView["usage"]["tokens"],
-  },
+  usage: { models: [], steps: [] },
   ...fields,
 });
 
@@ -73,7 +76,7 @@ describe("Inbox", () => {
     });
     const title = (view: RunView, node: string) =>
       caseTitle({ run: view, decision: { ...gate("1"), node }, key: node });
-    expect(title(failed, "check")).toBe("check · Command failed · Attempt 2 · Exit 7");
+    expect(title(failed, "check")).toBe("check · Command failed · Exit 7");
     expect(title(failed, "other")).toContain("Details unavailable");
     expect(title(run("older"), "check")).toContain("Details unavailable");
   });
@@ -81,5 +84,55 @@ describe("Inbox", () => {
     const decision = { ...gate("1"), node: "ship", about_the_checks: true };
     const view = run("g", { decisions: [decision] });
     expect(caseTitle({ run: view, decision, key: "g" })).toBe("Checks failed before ship");
+  });
+  it("says who reached the limit a run asks about, or stopped at", () => {
+    const ofSort: LimitReachedView = {
+      title: "sort reached its limit",
+      says: "$0.52, over its limit of $0.50 for one session",
+      meter: meterOf("passed"),
+      room: { kind: "grant", cap: "session_cost", node: "sort", given: false },
+    };
+    const ofProject: LimitReachedView = {
+      title: "The project reached its daily limit",
+      says: "$50.20, over the project's limit of $50 a day",
+      room: { kind: "next_period", starts_at: 5 },
+    };
+    const asks = { ...gate("1"), kind: "cap" as const, limit_reached: ofSort };
+    const other = { ...gate("2"), kind: "gate" as const };
+    const view = run("h", { request: "Sort the list", limit_reached: ofProject });
+    const title = (decision: DecisionSummaryView) => caseTitle({ run: view, decision, key: "h" });
+    expect(title(asks)).toBe("sort reached its limit");
+    expect(title(other)).toBe("Sort the list");
+    expect(caseTitle({ run: view, key: "h" })).toBe("The project reached its daily limit");
+  });
+  it("says aloud how many times the step was visited, which a screen shows beside its name", () => {
+    const sign = {
+      title: "Visited 4 times",
+      total: 4,
+      parts: [{ count: 4, mark: "failed" as const, said: "failed every time" }],
+    };
+    const view = run("h", {
+      failures: [{ kind: "command", visit: 4, node: "check", at: 4, exit_code: 7, sign }],
+    });
+    expect(caseSays({ run: view, decision: gate("1"), key: "h" })).toBe(
+      "check · Command failed · Exit 7 · visited 4 times: failed every time",
+    );
+  });
+  it("says what needs the reader, by how each case stands", () => {
+    const asks = (id: string): DecisionSummaryView => ({ ...gate(id), kind: "questions" });
+    const limit = { kind: "cap", cap: "visits" } as const;
+    const { actionable } = inboxFor(
+      [
+        run("a", { decisions: [gate("1"), asks("2")] }),
+        run("b", { status: "stopped", stop_reason: limit }),
+        run("c", { status: "stopped", stop_reason: { kind: "person" } }),
+      ],
+      "approver",
+    );
+    const says = (requests: WorkItem[]) => sentenceOf(casesCard(needsYou(actionable, requests)));
+    expect(says([])).toBe("3 cases need you: 1 failed, 1 waits for your answer, 1 stopped");
+    expect(says([{} as WorkItem])).toBe(
+      "4 cases need you: 1 failed, 2 wait for your answer, 1 stopped",
+    );
   });
 });

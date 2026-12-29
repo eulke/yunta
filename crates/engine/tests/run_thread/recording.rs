@@ -8,13 +8,20 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
+use yunta_domain::spend::Prices;
 use yunta_engine::notes::AnswerDraft;
+use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::RunVoiceParams;
-use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntryBody};
+use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_testkit::run_thread::RecordedRun;
 
+use crate::beside_the_plan;
+use crate::building::{days_that_came, SECONDS_OF_A_DAY};
 use crate::project::{reader, Project};
-use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
+use crate::stories::{
+    beside, history, small, webhooks, BESIDE, BESIDE_ALONE, HISTORY, HISTORY_REQUEST, REQUEST,
+    SMALL, SMALL_REQUEST, WEBHOOKS,
+};
 
 /// How far apart two things an agent does are in the recording, in milliseconds: about as long as
 /// a sentence takes.
@@ -35,6 +42,7 @@ impl Project {
             decision.can_resolve = Some(true);
         }
         let mut thread = self.thread(run);
+        self.keeps_prices_from_who_may_not_see_them(run);
         self.end_at_once(&mut thread);
         // Agents that start at once open in either order. The thread puts them in one.
         let order = sessions(&thread);
@@ -45,12 +53,12 @@ impl Project {
             let as_ana = (self.engine).get_decision_for_reader(run, &open.id, &nothing, &ana);
             as_ana.unwrap()
         });
-        let entries = || thread.entries.iter().rev().map(|entry| &entry.body);
-        let plan = entries().find_map(|body| match body {
+        let rows = || thread.every_row().rev().map(|entry| &entry.body);
+        let plan = rows().find_map(|body| match body {
             ThreadEntryBody::Plan { document, .. } => Some(document),
             _ => None,
         });
-        let shows_changes = entries().any(|body| matches!(body, ThreadEntryBody::Changes { .. }));
+        let shows_changes = rows().any(|body| matches!(body, ThreadEntryBody::Changes { .. }));
         let starts = self.starts_of_agents(run);
         let voice = view.sessions.iter().map(|session| {
             let page = self.engine.run_voice(&RunVoiceParams {
@@ -77,6 +85,19 @@ impl Project {
         }
     }
 
+    fn keeps_prices_from_who_may_not_see_them(&self, run: &RunId) {
+        let reader = RunReader {
+            may_answer: true,
+            may_message: true,
+            may_start: true,
+            prices: Prices::Hidden,
+            ..RunReader::default()
+        };
+        let told = self.engine.run_thread(run, &reader).unwrap();
+        let told = serde_json::to_string(&told).unwrap();
+        assert!(!told.contains('$'), "{told}");
+    }
+
     /// Agents that work at once share one clock, so when each of them did something depends on
     /// who was first. These two say it from when their step or task started instead.
     fn starts_of_agents(&self, run: &RunId) -> BTreeMap<SessionId, Timestamp> {
@@ -97,7 +118,7 @@ impl Project {
     /// The reviewers of one change end with the last of them.
     fn end_at_once(&self, thread: &mut RunThread) {
         let mut last = BTreeMap::new();
-        for entry in &thread.entries {
+        for entry in thread.every_row() {
             if let ThreadEntryBody::Step {
                 node,
                 visit,
@@ -109,7 +130,7 @@ impl Project {
                 *end = (*end).max(*ended_at);
             }
         }
-        for entry in &mut thread.entries {
+        let end = |entry: &mut ThreadEntry| {
             if let ThreadEntryBody::Step {
                 node,
                 visit,
@@ -119,6 +140,14 @@ impl Project {
             {
                 *ended_at = last[&(node.clone(), *visit)].unwrap_or(*ended_at);
             }
+        };
+        for entry in &mut thread.entries {
+            if let ThreadEntryBody::Step { inside, .. } | ThreadEntryBody::Checks { inside, .. } =
+                &mut entry.body
+            {
+                inside.iter_mut().for_each(end);
+            }
+            end(entry);
         }
     }
 
@@ -138,7 +167,7 @@ impl Project {
 
 /// The sessions of every row, in the order of the thread.
 fn sessions(thread: &RunThread) -> Vec<&SessionId> {
-    let named = thread.entries.iter().map(|entry| match &entry.body {
+    let named = thread.every_row().map(|entry| match &entry.body {
         ThreadEntryBody::Step { sessions, .. } => sessions.iter().collect(),
         ThreadEntryBody::Plan { sessions, .. } => sessions.values().flatten().collect(),
         _ => Vec::new(),
@@ -178,7 +207,7 @@ async fn records_the_story() -> Vec<Value> {
     states.push(at.record("building", &run));
 
     at.cast.let_go("overflow");
-    at.is_checked(&run, "overflow").await;
+    at.lands(&run, "overflow").await;
     at.cast.let_go("docs");
     at.settles().await;
     states.push(at.record("checks_failed", &run));
@@ -197,7 +226,11 @@ async fn records_the_story() -> Vec<Value> {
 async fn records_the_rest() -> Vec<Value> {
     let mut at = Project::with(SMALL, small);
     let mut states = Vec::new();
-    for (state, workflow) in [("questions", "brief"), ("scope_request", "guide")] {
+    for (state, workflow) in [
+        ("questions", "brief"),
+        ("outside_plan", "guide"),
+        ("repaired", "waits"),
+    ] {
         let run = at.runs(workflow, Some(SMALL_REQUEST)).await;
         states.push(at.record(state, &run));
     }
@@ -246,12 +279,70 @@ async fn records_the_rest() -> Vec<Value> {
     stable
 }
 
+/// What a plan leaves to a person: a step somebody else does, a day that has to come, a yes, and
+/// what the change is without the steps that got none.
+async fn records_the_stops() -> Vec<Value> {
+    let mut at = Project::with(&[("history", HISTORY)], history);
+    let mut states = Vec::new();
+    at.cast.hold("guide");
+    let run = at.starts("history", Some(HISTORY_REQUEST)).await;
+    at.is_there("guide").await;
+    states.push(at.record("step_asks", &run));
+
+    at.hands.pass(60);
+    at.signs(&run, "it_is_done", |answer| {
+        answer.text = Some("They found it, with every attempt.".to_owned());
+    });
+    at.cast.let_go("guide");
+    at.settles().await;
+    states.push(at.record("resumes_later", &run));
+
+    at.hands.pass(SECONDS_OF_A_DAY);
+    assert_eq!(days_that_came(&at), 1);
+    at.goes_on(&run);
+    at.settles().await;
+    states.push(at.record("step_to_start", &run));
+
+    at.answers_with(&run, "leave_out", |answer| {
+        answer.text = Some("Billing still reads the old one. We look again in spring.".to_owned());
+    })
+    .await;
+    at.settles().await;
+    states.push(at.record("steps_left_out", &run));
+    stable(&at, states)
+}
+
+/// What the work did beside its plan: while the review looks at it, in the question that ships it,
+/// and with nobody to review it.
+async fn records_what_differs() -> Vec<Value> {
+    let mut at = beside_the_plan::project(BESIDE, beside);
+    let run = beside_the_plan::is_reviewed(&mut at).await;
+    let mut states = vec![at.record("beside_reviewing", &run)];
+    beside_the_plan::is_to_ship(&mut at).await;
+    states.push(at.record("beside_to_ship", &run));
+    let mut reviewed = stable(&at, states);
+
+    let mut at = beside_the_plan::project(BESIDE_ALONE, beside);
+    let run = at.starts("beside", Some(REQUEST)).await;
+    beside_the_plan::builds(&mut at, &run).await;
+    at.settles().await;
+    let alone = vec![at.record("beside_unreviewed", &run)];
+    reviewed.extend(stable(&at, alone));
+    reviewed
+}
+
 /// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/projection.rs`,
 /// `crates/domain/src/outline.rs`, `crates/protocol/src/thread.rs`
 #[tokio::test]
 async fn a_run_reads_as_it_is_recorded_in_every_state() {
-    let (story, rest) = tokio::join!(records_the_story(), records_the_rest());
-    let recorded: Vec<Value> = story.into_iter().chain(rest).collect();
+    let (story, rest, stops, differs) = tokio::join!(
+        records_the_story(),
+        records_the_rest(),
+        records_the_stops(),
+        records_what_differs(),
+    );
+    let recorded = story.into_iter().chain(rest).chain(stops).chain(differs);
+    let recorded: Vec<Value> = recorded.collect();
     if std::env::var_os(RECORDS).is_some() {
         let text = serde_json::to_string_pretty(&recorded).unwrap() + "\n";
         std::fs::write(file(), text).unwrap();
@@ -314,7 +405,7 @@ fn stable(at: &Project, states: Vec<RecordedRun>) -> Vec<Value> {
     };
     for state in &states {
         // Agents that start at once do it in either order. The thread puts them in one.
-        for entry in &state.thread.entries {
+        for entry in state.thread.every_row() {
             if let ThreadEntryBody::Step { sessions, .. } = &entry.body {
                 sessions.iter().for_each(|session: &SessionId| {
                     names.of_id(session.as_str());
@@ -328,6 +419,10 @@ fn stable(at: &Project, states: Vec<RecordedRun>) -> Vec<Value> {
             let mut state = serde_json::to_value(state).unwrap();
             names.learn(&state);
             names.replace("", &mut state);
+            // What the agents said is in the order of the ids they had, and the ones that start at
+            // once get theirs in either order.
+            let voice = state.get_mut("voice").and_then(Value::as_object_mut);
+            voice.unwrap().sort_keys();
             state
         })
         .collect()

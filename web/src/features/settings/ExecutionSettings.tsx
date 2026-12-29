@@ -1,6 +1,7 @@
 import { ChevronRight, Cpu, Plus, Terminal, Trash2 } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
+import { counted } from "../../lib/words";
 import type { Config, ConfigCatalog } from "../../protocol/generated";
 import {
   AcpInput,
@@ -31,7 +32,7 @@ export type Group = keyof typeof groups;
 
 function commandPreview(program: string) {
   const lines = program.trim().split("\n");
-  return lines.length > 1 ? `${lines[0]} · ${lines.length} lines` : program;
+  return lines.length > 1 ? `${lines[0]} · ${counted(lines.length, "line", "lines")}` : program;
 }
 
 function AddEntry({

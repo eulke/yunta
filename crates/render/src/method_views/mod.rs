@@ -10,11 +10,13 @@ mod platform;
 mod reading;
 mod side_chat;
 mod thread;
+pub(crate) mod usage;
 mod workspaces;
 
 use serde_json::Value;
 use surco_core::{Document, IconKind};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::Event;
@@ -40,10 +42,11 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{RunChanges, RunPlan, RunThread};
+use yunta_protocol::usage::{ProviderPricesView, ProviderQuotasView, StatsView, WorkflowUsageView};
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
-    ProviderStatusView, RunView, StatsView, VerifyReport, VoiceMessage, WorkflowCheckView,
+    DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView, MigrationApplyResult,
+    MigrationPlanView, PackSummary, Page, PreflightReport, ProjectInitView, ProjectView,
+    ProviderModelsView, ProviderStatusView, RunView, VerifyReport, VoiceMessage, WorkflowCheckView,
     WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
@@ -86,7 +89,10 @@ pub use self::platform::{
 };
 pub use self::reading::{render_run_changes, render_run_voice};
 pub use self::side_chat::{render_side_answer, render_side_chat};
-pub use self::thread::render_run_thread;
+pub use self::thread::{render_run_thread, render_run_visit, render_step_with_no_visit};
+pub use self::usage::{
+    render_grant_preview, render_provider_prices, render_provider_quotas, render_workflow_usage,
+};
 pub use self::workspaces::{
     render_work_diagnose, render_work_item, render_work_list, render_workspace,
     render_workspace_enabled, render_workspace_list, render_workspace_workflows,
@@ -147,6 +153,9 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
             .ok()
             .map(|r| render_run_grant(&r)),
+        Method::RunGrantPreview => serde_json::from_value::<GrantProposalView>(val.clone())
+            .ok()
+            .map(|p| render_grant_preview(&p)),
         Method::RunDelete => serde_json::from_value::<RunDeleteResult>(val.clone())
             .ok()
             .map(|r| render_run_delete(&r)),
@@ -211,6 +220,9 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         Method::WorkflowSave => serde_json::from_value::<WorkflowSaveResult>(val.clone())
             .ok()
             .map(|w| render_workflow_save(&w)),
+        Method::WorkflowUsage => serde_json::from_value::<WorkflowUsageView>(val.clone())
+            .ok()
+            .map(|u| render_workflow_usage(&u)),
         Method::DocumentShape => Some(render_document_shape(val)),
         Method::ProjectList => serde_json::from_value::<Page<String>>(val.clone())
             .ok()
@@ -272,6 +284,12 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         Method::ProviderModels => serde_json::from_value::<Vec<ProviderModelsView>>(val.clone())
             .ok()
             .map(|m| render_provider_models(&m)),
+        Method::ProviderPrices => serde_json::from_value::<ProviderPricesView>(val.clone())
+            .ok()
+            .map(|p| render_provider_prices(&p)),
+        Method::ProviderQuotas => serde_json::from_value::<ProviderQuotasView>(val.clone())
+            .ok()
+            .map(|q| render_provider_quotas(&q)),
         Method::ProviderProbe => serde_json::from_value::<ProviderProbeResult>(val.clone())
             .ok()
             .map(|r| render_provider_probe(&r)),
@@ -526,8 +544,8 @@ fn compact_scalar(val: &Value) -> String {
         Value::Bool(b) => if *b { "yes" } else { "no" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        Value::Array(a) => format!("{} items", a.len()),
-        Value::Object(o) => format!("{} fields", o.len()),
+        Value::Array(a) => counted(a.len(), "item", "items"),
+        Value::Object(o) => counted(o.len(), "field", "fields"),
     }
 }
 

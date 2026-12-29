@@ -2,22 +2,26 @@
 //! Local edits are checked before changing the draft. A late server preview
 //! can update effective labels for the matching generation, never the source.
 //!
-//! The runners of a layer have lines among its fields and rules of their own: [`runners`].
+//! The runners of a layer have lines among its fields and rules of their own: [`runners`]. So does
+//! what a step does outside its plan, in [`leeway`].
 
 mod controls;
 pub(crate) mod fallbacks;
+pub(crate) mod leeway;
 pub(crate) mod runners;
 #[cfg(test)]
 mod tests;
 mod values;
 
 pub(crate) use crate::settings::local_value;
-use crate::settings::{field_choices, Choices};
+use crate::settings::{field_choices, full_label, Choices};
 use controls::ordered;
 pub(crate) use controls::Selection;
 use runners::{runner_line, RUNNERS};
-use values::{cycle_unit, json_value, typed_value};
+use values::{cycle_unit, json_value, typed_price, typed_value};
 use yunta_domain::id::CommandName;
+
+use std::ops::Range;
 
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
@@ -34,6 +38,7 @@ type Edited = Result<Vec<Effect>, String>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
     pub runners: runners::Runners,
+    leeway: leeway::LeewayDraft,
     pub form: Option<ConfigForm>,
     pub cursor: usize,
     pub advanced: bool,
@@ -45,6 +50,8 @@ pub(crate) struct Fields {
 #[derive(Clone, Debug)]
 pub(crate) enum Edit {
     Field(Box<ConfigField>),
+    /// What a step does outside its plan.
+    Leeway(leeway::LeewayKeys),
     Search(usize),
     Pick {
         field: Box<ConfigField>,
@@ -73,8 +80,11 @@ impl Edit {
         match self {
             Self::Name(RUNNERS) => "Runner name".into(),
             Self::Name("commands") => "Command name".into(),
+            Self::Name(PRICES) => "Model to price, by its ID".into(),
             Self::Name(_) => "Dotted field path".into(),
             Self::Search(_) => "Find a setting".into(),
+            // Its control says its own title.
+            Self::Leeway(_) => String::new(),
             Self::Pick { field, .. } => field.label.clone(),
             Self::Order { field, adding, .. } => {
                 if adding.is_some() {
@@ -87,11 +97,22 @@ impl Edit {
                 group: "commands",
                 name,
             } => format!("Command for {name}"),
+            Self::New {
+                group: PRICES,
+                name,
+            } => format!("Input and output of {name}, in dollars for a million tokens"),
             Self::New { name, .. } => format!("JSON value for {name}"),
             Self::Remove { path, .. } => format!("Remove {}? Enter confirms", path.join(".")),
-            Self::Field(field) => field.label.clone(),
+            Self::Field(field) => full_label(field),
         }
     }
+}
+
+/// The setting with the prices a person sets.
+const PRICES: &str = "prices";
+
+fn price_of(model: &str) -> Vec<String> {
+    [PRICES, "models", model].map(str::to_owned).to_vec()
 }
 
 fn layer(scope: SettingsScope) -> Option<ConfigScope> {
@@ -103,10 +124,17 @@ fn layer(scope: SettingsScope) -> Option<ConfigScope> {
 }
 
 impl ScopeConfigState {
-    pub(super) fn rebuild_fields(&mut self, scope: SettingsScope) -> Option<Effect> {
+    /// Reads the fields from the source of the layer. `opened` is the project the terminal was
+    /// opened in.
+    pub(super) fn rebuild_fields(
+        &mut self,
+        scope: SettingsScope,
+        opened: Option<&str>,
+    ) -> Option<Effect> {
         let draft = form(&self.source, layer(scope)?, &[], None);
+        self.fields.leeway = leeway::LeewayDraft::default();
         match draft {
-            Ok(draft) => Some(self.set_form(scope, draft)),
+            Ok(draft) => Some(self.set_form(scope, draft, opened)),
             Err(error) => {
                 self.fields.form = None;
                 self.fields.error = Some(error);
@@ -115,17 +143,35 @@ impl ScopeConfigState {
         }
     }
 
-    fn set_form(&mut self, scope: SettingsScope, mut draft: ConfigForm) -> Effect {
+    fn set_form(
+        &mut self,
+        scope: SettingsScope,
+        mut draft: ConfigForm,
+        opened: Option<&str>,
+    ) -> Effect {
         let selected = self.fields.selected().map(|f| f.path.clone());
         add_named_fields(&mut draft);
+        if let Some(before) = &self.fields.form {
+            draft.keep_the_other_layers(before);
+        }
         self.fields.runners.settings.form_read(&draft);
         self.fields.form = Some(draft);
         self.fields.list_runners(selected.as_deref());
         self.fields.error = None;
         self.fields.preview_error = None;
         self.fields.generation = self.fields.generation.wrapping_add(1);
+        self.preview(scope, opened)
+    }
+
+    /// Asks what the draft comes to with the other layers.
+    fn preview(&self, scope: SettingsScope, opened: Option<&str>) -> Effect {
         Effect::PreviewSettings {
             scope,
+            // The daemon reads the layer of a project where the terminal was opened. A person's own
+            // belongs to none, so it takes a name to say that a project is stricter.
+            project: opened
+                .filter(|_| scope == SettingsScope::Person)
+                .map(str::to_owned),
             source: self.source.clone(),
             generation: self.fields.generation,
         }
@@ -147,6 +193,9 @@ impl Fields {
                     if local.kind != "toggle" {
                         local.options = field.options;
                     }
+                    if field.leeway.is_some() {
+                        local.leeway = field.leeway;
+                    }
                     if !field.description.trim().is_empty() {
                         local.description = field.description;
                     }
@@ -156,6 +205,34 @@ impl Fields {
         }
         self.place_runners();
     }
+}
+
+/// The fields on the line of the one at `index`: the ones around it that share its row.
+pub(crate) fn line_at(fields: &[ConfigField], index: usize) -> Range<usize> {
+    let alone = index..index + 1;
+    let Some(at) = fields.get(index).filter(|field| field.row.is_some()) else {
+        return alone;
+    };
+    let (before, after) = fields.split_at(index);
+    let beside = |field: &&ConfigField| field.row == at.row && field.section == at.section;
+    let first = before.iter().rev().take_while(beside).count();
+    let rest = after.iter().take_while(beside).count();
+    index - first..index + rest
+}
+
+/// The field on the line under or over the one at `index`, in the same place along it.
+fn on_the_next_line(fields: &[ConfigField], index: usize, down: bool) -> usize {
+    let here = line_at(fields, index);
+    let next = if down {
+        Some(here.end).filter(|at| *at < fields.len())
+    } else {
+        here.start.checked_sub(1)
+    };
+    let Some(next) = next else {
+        return index;
+    };
+    let line = line_at(fields, next);
+    (line.start + (index - here.start)).min(line.end - 1)
 }
 
 pub(crate) fn value_text(value: &Value) -> String {
@@ -169,12 +246,14 @@ fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigFie
     ConfigField {
         path,
         label: label.into(),
+        row: None,
         section: section.into(),
         kind: kind.into(),
         description: String::new(),
         options: Vec::new(),
         effective: None,
         rules: None,
+        leeway: None,
     }
 }
 
@@ -245,8 +324,20 @@ fn add_named_fields(form: &mut ConfigForm) {
 }
 
 impl TuiApp {
+    /// Asks again what a person's own settings come to, once the project they look at is known.
+    pub(super) fn preview_beside_the_project(&self) -> Option<Effect> {
+        let own = &self.person_config;
+        let scope = SettingsScope::Person;
+        let shows = own.loaded && own.fields.form.is_some();
+        shows.then(|| own.preview(scope, self.new_runs.opened_name()))
+    }
+
     pub(super) fn paste_setting(&mut self, raw: &str) {
         if let Some(edit) = &mut self.editing_field {
+            if let Edit::Leeway(keys) = edit {
+                keys.paste(raw);
+                return;
+            }
             if edit.command() {
                 if !self.settings_edit_line.insert_command(raw) {
                     self.config_state_mut(self.settings_scope).fields.error =
@@ -287,12 +378,11 @@ impl TuiApp {
         let edit = match edit {
             ConfigEdit::Set { path, value } => {
                 if let Some(form) = &cfg.fields.form {
-                    let option = value_text(&value);
                     if let Some(reason) = form
                         .fields
                         .iter()
                         .find(|f| f.path == path)
-                        .and_then(|f| Choices::blocked(f, &option))
+                        .and_then(|f| Choices::blocked(f, &f.option_of(&value)))
                     {
                         return Err(reason.into());
                     }
@@ -327,6 +417,7 @@ impl TuiApp {
 
     fn keep_draft(&mut self, draft: ConfigForm, focus: Option<Vec<String>>) -> Edited {
         let scope = self.settings_scope;
+        let opened = self.new_runs.opened_name().map(str::to_owned);
         let cfg = self.config_state_mut(scope);
         if draft.source == cfg.source {
             self.close_setting();
@@ -335,7 +426,7 @@ impl TuiApp {
         }
         cfg.source.clone_from(&draft.source);
         cfg.dirty = true;
-        let effect = cfg.set_form(scope, draft);
+        let effect = cfg.set_form(scope, draft, opened.as_deref());
         if let Some(index) = focus.and_then(|path| {
             cfg.fields
                 .form
@@ -355,6 +446,7 @@ impl TuiApp {
         let text = self.settings_edit_line.as_str().to_owned();
         let action = match edit {
             Edit::Search(_) | Edit::Pick { .. } | Edit::Order { .. } => return self.choose(edit),
+            Edit::Leeway(_) => return Ok(Vec::new()),
             Edit::Field(f) => {
                 let current = self
                     .config_state(self.settings_scope)
@@ -375,10 +467,10 @@ impl TuiApp {
                     CommandName::parse(&name)
                         .map_err(|_| "Use a command name such as cargo-test.")?;
                 }
-                let path = if group.is_empty() {
-                    name.split('.').map(str::to_owned).collect()
-                } else {
-                    vec![group.to_owned(), name.clone()]
+                let path = match group {
+                    "" => name.split('.').map(str::to_owned).collect(),
+                    PRICES => price_of(&name),
+                    _ => vec![group.to_owned(), name.clone()],
                 };
                 if path.iter().any(|k| k.trim().is_empty())
                     || path.first().is_some_and(|k| k == "version")
@@ -406,6 +498,10 @@ impl TuiApp {
                     "commands" => ConfigEdit::Set {
                         path: vec![group.into(), name],
                         value: json!({"cmd":text}),
+                    },
+                    PRICES => ConfigEdit::Set {
+                        path: price_of(&name),
+                        value: typed_price(&text)?,
                     },
                     _ => ConfigEdit::Set {
                         path: name.split('.').map(str::to_owned).collect(),
@@ -472,6 +568,9 @@ impl TuiApp {
             self.config_state_mut(self.settings_scope).fields.error = None;
             if matches!(edit, Edit::Order { adding: None, .. }) {
                 return self.order_key(key, edit);
+            }
+            if let Edit::Leeway(keys) = edit {
+                return self.leeway_key(key, keys);
             }
             let menu = edit.menu_cursor();
             match key.code {
@@ -552,9 +651,20 @@ impl TuiApp {
             }
         }
         let value = local_value(form, &selected.path);
+        let leeway = selected.leeway.as_ref().and_then(|_| fields.leeway());
+        let own_leeway = leeway.filter(leeway::LeewayView::is_set_here);
+        if let Some(view) = own_leeway.filter(|_| key.code == KeyCode::Char('x')) {
+            return self.reset_leeway(&view);
+        }
         match key.code {
             KeyCode::Char('+') => return self.add_runner(),
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
+            KeyCode::Char('p') if self.settings_scope == SettingsScope::Person => {
+                self.open_setting(Edit::Name(PRICES), String::new());
+            }
+            KeyCode::Char('p') => {
+                return Err("A project sets no price. Tab goes to your own settings.".into())
+            }
             KeyCode::Char('a') => self.open_setting(Edit::Name(""), String::new()),
             KeyCode::Char('x') => {
                 if value.is_none() {
@@ -564,6 +674,10 @@ impl TuiApp {
                 let group = match path.as_slice() {
                     [g, n] if g == "commands" => Some(vec![g.clone(), n.clone()]),
                     [g, n, k] if g == "commands" && k == "cmd" => Some(vec![g.clone(), n.clone()]),
+                    // A price says at least what the input and the output cost.
+                    [g, _, n, k] if g == PRICES && matches!(k.as_str(), "input" | "output") => {
+                        Some(price_of(n))
+                    }
                     _ => None,
                 };
                 if let Some(path) = group {
@@ -572,6 +686,7 @@ impl TuiApp {
                     return self.apply_setting(ConfigEdit::Unset { path });
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if selected.leeway.is_some() => self.open_leeway(),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if selected.kind == "toggle"
                     && value.is_some_and(Value::is_boolean)
@@ -624,11 +739,15 @@ impl TuiApp {
             }
             let fields = &self.config_state(scope).fields;
             let cursor = fields.cursor;
-            let total = fields.form.as_ref()?.fields.len();
+            let all = &fields.form.as_ref()?.fields;
+            let total = all.len();
+            let line = line_at(all, cursor);
             let half = usize::from((self.viewport.1 / 2).max(4));
             let next = match key.code {
-                KeyCode::Down | KeyCode::Char('j') => Some(cursor + 1),
-                KeyCode::Up | KeyCode::Char('k') => Some(cursor.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => Some(on_the_next_line(all, cursor, true)),
+                KeyCode::Up | KeyCode::Char('k') => Some(on_the_next_line(all, cursor, false)),
+                KeyCode::Right if line.len() > 1 => Some((cursor + 1).min(line.end - 1)),
+                KeyCode::Left if line.len() > 1 => Some(cursor.saturating_sub(1).max(line.start)),
                 KeyCode::PageDown => Some(cursor + half),
                 KeyCode::PageUp => Some(cursor.saturating_sub(half)),
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -639,7 +758,7 @@ impl TuiApp {
                 }
                 KeyCode::Home | KeyCode::Char('g') => Some(0),
                 KeyCode::End | KeyCode::Char('G') => Some(total.saturating_sub(1)),
-                KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a') => None,
+                KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a' | 'p') => None,
                 _ => return None,
             };
             if let Some(next) = next {

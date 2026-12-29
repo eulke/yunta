@@ -18,10 +18,12 @@ const-hex.workspace = true
 directories.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 open.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `preserve_order`: `--json` and `--tsv` print the fields of an answer in the order the daemon wrote them. Without
+# it they come sorted by name on Windows alone, where no other dependency asks for it.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 shlex.workspace = true
 surco-cli = { workspace = true, features = ["clap"] }

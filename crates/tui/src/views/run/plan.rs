@@ -22,15 +22,15 @@ use std::collections::BTreeMap;
 use ratatui::style::{Modifier, Style};
 use surco_tokens::Tone;
 use yunta_domain::id::TaskId;
+use yunta_domain::mark::Marked;
 use yunta_domain::plan::card::{
     ChoiceView, DiffersRow, FirstRow, FollowView, LimitGroup, LimitRow, MoneyView, OptionView,
     OutcomeRow, OutcomeStands, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanFact,
-    PlanLink, PlanTarget, RiskRow, SinceRow, StepRef, TitledParts, UndoLook, Worded,
+    PlanLink, PlanStanding, PlanTarget, RiskRow, SinceRow, StepRef, TitledParts, UndoLook, Worded,
 };
 use yunta_domain::plan::PlanPlace;
 use yunta_render::plan::card::sign;
 use yunta_render::plan::drawing::{self, Runs, WIDE};
-use yunta_render::run_window::evidence::steps_of;
 
 use self::words::{beside, indented, rows, Lines, Words, APART};
 use super::pen::{Pen, RowInk};
@@ -64,7 +64,8 @@ pub(super) fn paint(pen: Pen<'_>, entry: &str, card: &PlanCard, now: &CardNow) -
         entry,
         card,
         now,
-        steps: steps_of(card)
+        steps: card
+            .steps()
             .map(|line| (line.step.number, line.step.id.clone()))
             .collect(),
         block: "",
@@ -133,43 +134,40 @@ impl<'a> Card<'a> {
 
     // Its title and its index.
 
-    /// The title, and what the card says beside it. A round that another one replaced is this line
-    /// alone until somebody opens it.
+    /// The title, and beside it how much of the plan is built, or what the card says there. A round
+    /// that another one replaced is a line until somebody opens it.
     fn head(&mut self) {
         let theme = self.pen.theme;
-        let clean = |text: &str| self.pen.clean(text);
-        let (title, says) = (
-            clean(&self.card.title),
-            self.card.says.as_deref().map(clean),
-        );
-        let row = self.pen.row();
-        let head = if self.card.replaced_by.is_none() {
-            let row = row.say(title, theme.primary());
-            match says {
-                Some(says) => row.say(APART, theme.muted()).say(says, theme.muted()),
-                None => row,
-            }
-        } else {
-            let style = if self.now.folded {
-                theme.muted()
+        let title = self.pen.clean(&self.card.title);
+        let says = self.card.says.as_deref();
+        let says = says.map(|says| self.pen.row().say(self.pen.clean(says), theme.muted()));
+        let (head, ends) = if self.card.standing == PlanStanding::Replaced {
+            let mark = self.card.standing.mark();
+            let row = self.pen.row();
+            let (row, style, fold) = if self.now.folded {
+                let row = row.say(theme.glyph(mark), theme.sign(mark)).gap(1);
+                (row, theme.muted(), theme.opens_glyph())
             } else {
-                theme.primary()
+                (row, theme.primary(), theme.closes_glyph())
             };
             let row = row.stop(Stop::PlanRound(self.entry.to_string()), title, style);
-            match says {
-                Some(says) => row
-                    .say(format!(" {} ", theme.sep()), theme.muted())
-                    .say(says, theme.muted()),
+            let sep = format!(" {} ", theme.sep());
+            let row = match says {
+                Some(says) => row.say(sep, theme.muted()).then(says),
                 None => row,
-            }
-        };
-        let sign = match (self.card.replaced_by, self.now.folded) {
-            (None, _) => self.pen.row(),
-            (Some(_), true) => self.pen.row().say(theme.opens_glyph(), theme.muted()),
-            (Some(_), false) => self.pen.row().say(theme.closes_glyph(), theme.muted()),
+            };
+            (row, self.pen.row().say(fold, theme.muted()))
+        } else {
+            let row = self.pen.row().say(title, theme.primary());
+            let built = self.now.built.as_ref().map(|built| self.pen.filled(built));
+            let row = match built.or(says) {
+                Some(beside) => row.gap(GAP).then(beside),
+                None => row,
+            };
+            (row, self.pen.row())
         };
         let id = PieceId::Entry(self.entry.to_string());
-        let row = self.pen.between(head, sign);
+        let row = self.pen.between(head, ends);
         self.pieces.push(Piece::new(id, vec![row]).counted());
     }
 
@@ -508,7 +506,7 @@ impl<'a> Card<'a> {
         let theme = self.pen.theme;
         if let Some(heading) = heading {
             let style = self.bold(Tone::Warning);
-            let sign = format!("{} ", theme.node_glyph("waiting"));
+            let sign = format!("{} ", theme.gate_glyph());
             let says = self.words().like(style, &sign).like(style, heading);
             self.push("", says.wrapped(self.cells()));
         }
@@ -607,16 +605,10 @@ impl<'a> Card<'a> {
     /// How it is known, with the sign of how it came out.
     fn checked(&mut self, row: &OutcomeRow) -> Words<'a> {
         let theme = self.pen.theme;
-        let line = match row.stands {
-            OutcomeStands::Holds => self
-                .words()
-                .tone(Tone::Success, theme.node_glyph("done"))
-                .plain(" "),
-            OutcomeStands::Fails => self
-                .words()
-                .tone(Tone::Danger, theme.node_glyph("failed"))
-                .plain(" "),
-            OutcomeStands::Open | OutcomeStands::Dropped => self.words(),
+        let mark = row.stands.mark();
+        let line = match row.stands.is_judged() {
+            true => (self.words().like(theme.sign(mark), theme.glyph(mark))).plain(" "),
+            false => self.words(),
         };
         match &row.evidence {
             Some(evidence) => line.on(self.evidence(evidence)).quiet(&row.checked),

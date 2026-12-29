@@ -3,20 +3,12 @@ import { ArrowLeft, Ellipsis, MessageCircleQuestion } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import { RouteRail } from "../../components/RouteRail";
+import { markOf } from "../../lib/marks";
 import { copyText } from "../../lib/ui-helpers";
 import { useRunScreen } from "./runScreen";
-import { type MenuAct, RESUME_FROM_CHECKPOINT, type Standing } from "./runWindow";
+import { type MenuAct, RESUME_FROM_CHECKPOINT, type Header as TopOfTheRun } from "./runWindow";
+import { HeaderMeter } from "./UsageCard";
 import { useClock, useWindow } from "./useLiveRun";
-
-const TONES: Record<Standing, string> = {
-  Running: "accent",
-  "Needs you": "caution",
-  "Waiting for an approver": "plain",
-  Stopped: "bad",
-  Delivered: "good",
-  "Finished without changes": "plain",
-  Closed: "plain",
-};
 
 /** What the run is doing, whether it needs the reader, and everything that opens from it. */
 export function Header({
@@ -54,7 +46,8 @@ export function Header({
         {header ? (
           <>
             <div className="run-meta">
-              <Status standing={header.standing} calm={header.calm} />
+              <Status {...header} />
+              {header.meter ? <HeaderMeter meter={header.meter} now={now} /> : null}
               <button
                 type="button"
                 className="run-link run-opens-record"
@@ -75,10 +68,12 @@ export function Header({
               )}
               <Menu items={header.menu.filter(({ does }) => leads(does))} onPick={onPick} />
             </div>
-            <RouteRail
-              stops={model.run?.route.stops ?? []}
-              way={{ entryOf: (step) => model.entryOf(step), goTo }}
-            />
+            {model.run ? (
+              <RouteRail
+                stops={model.run.route.stops ?? []}
+                way={{ run: model.run, entryOf: (step) => model.entryOf(step), goTo }}
+              />
+            ) : null}
             {lines.map(({ tone, text }, at) => (
               <p key={text} className="run-line run-notice" data-tone={tone}>
                 <span>{text}</span>
@@ -107,11 +102,11 @@ export function Header({
 /** The id of the button that opens the side chat, which takes the focus back from it. */
 export const SIDE_CHAT_BUTTON = "run-side-chat-button";
 
-export function Status({ standing, calm }: { standing: Standing; calm: string }) {
+export function Status({ standing, says, calm }: Pick<TopOfTheRun, "standing" | "says" | "calm">) {
   return (
     <>
-      <span className="run-status" data-tone={TONES[standing]}>
-        {standing}
+      <span className="run-status" data-toned data-mark={markOf("Standing", standing)}>
+        {says}
       </span>
       {calm ? <span className="run-calm">{calm}</span> : null}
     </>

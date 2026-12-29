@@ -58,13 +58,16 @@ use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 use yunta_bridge::protocol::methods::{
     AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveParams, RunIdParams,
 };
-use yunta_bridge::protocol::views::{DaemonStatusView, DecisionView, RunView};
+use yunta_bridge::protocol::views::{DaemonStatusView, DecisionView, RunView, WrittenAmount};
 use yunta_bridge::refusal::{refusal_in_words, Commander};
-use yunta_bridge::render::plan::{lines_after_command, Applied};
+use yunta_bridge::render::plan::{limit_to_raise, lines_after_command, Applied};
 use yunta_bridge::written_command::{asks_for_a_run, written_command, RunChoice, WrittenCommand};
 use yunta_bridge::{webhook, Bridge, DefaultPlace, Person, RunningBridge};
 
-use blocks::{build_confirmation_modal, SLACK_CONFIRM_NOTE_ACTION_ID, SLACK_CONFIRM_NOTE_BLOCK_ID};
+use blocks::{
+    build_confirmation_modal, build_run_message, SLACK_CONFIRM_NOTE_ACTION_ID,
+    SLACK_CONFIRM_NOTE_BLOCK_ID,
+};
 use place::CHANNEL;
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
@@ -297,11 +300,12 @@ struct Answer {
 }
 
 impl Answer {
-    /// A button and a shortcut say an option and nothing else.
-    const fn of(option: OptionId) -> Self {
+    /// A shortcut says an option and nothing else. A button says the amount too, when the option
+    /// grants one.
+    const fn of(option: OptionId, amount: Option<String>) -> Self {
         Self {
             option,
-            text: None,
+            text: amount,
             model: None,
         }
     }
@@ -312,6 +316,8 @@ struct PendingSlackConfirm {
     /// Where the dialog was opened, and the account of whoever did.
     place: Place,
     account: String,
+    /// The dialog as it opened, to show it again.
+    modal: Value,
     run_id: RunId,
     decision_id: DecisionId,
     answer: Answer,
@@ -323,6 +329,24 @@ struct PendingSlackConfirm {
     server_uptime_secs: u64,
 }
 
+impl PendingSlackConfirm {
+    /// Whether `payload` confirms this dialog, whose metadata is `meta`, and comes from whoever
+    /// opened it.
+    fn is_confirmed_by(
+        &self,
+        payload: &SlackInteractionPayload,
+        meta: &SlackConfirmMetadata,
+    ) -> bool {
+        let account = payload
+            .team()
+            .map(|team| place::account(team, &payload.user.id));
+        account.as_ref() == Some(&self.account)
+            && self.run_id == meta.run_id
+            && self.decision_id == meta.decision_id
+            && self.answer.option == meta.option
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SlackConfirmMetadata {
     confirm_id: String,
@@ -332,6 +356,8 @@ struct SlackConfirmMetadata {
     review_rev: u64,
     note_count: usize,
     opened_at_ms: i64,
+    /// Whether the dialog has a field for a note, which is where Slack shows an error.
+    takes_a_note: bool,
 }
 
 /// The bridge at work.
@@ -413,22 +439,6 @@ fn refused_message(refused: ProtocolError) -> Response {
     }
     let answer = json!({ "ok": true, "ignored": refused.rule });
     (StatusCode::OK, Json(answer)).into_response()
-}
-
-/// Returns a Slack Block Kit `view_submission` validation error response (`HTTP 200` with
-/// `{ "response_action": "errors", "errors": { ... } }`) so Slack displays the error cleanly
-/// inside the confirmation modal instead of showing a connection failure banner.
-fn view_submission_error_response(message: impl Into<String>) -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "response_action": "errors",
-            "errors": {
-                SLACK_CONFIRM_NOTE_BLOCK_ID: message.into()
-            }
-        })),
-    )
-        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -573,13 +583,10 @@ async fn handle_slack_events(
         return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     }
     let shown = command.map_or_else(|| format!("/yunta say {text}"), str::to_owned);
-    let tell = |outcome| {
-        let lines = slack_lines(&shown, outcome);
-        tell_in_thread(&state, place, user, lines);
-    };
-    let refused = match relay_in_thread(&person, run.as_ref(), text).await {
-        Ok((run_id, applied)) => {
-            tell(Ok(&applied));
+    let tell = |told| tell_in_thread(&state, place, user, told);
+    let refused = match relay_in_thread(&state, &person, run.as_ref(), text, &shown).await {
+        Ok((run_id, told)) => {
+            tell(told);
             return (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
@@ -601,18 +608,37 @@ async fn handle_slack_events(
         Err(refused) if command.is_some() && is_not_linked(&refused) => refused,
         Err(refused) => return refused_message(refused),
     };
-    tell(Err(&refused));
+    tell(slack_lines(&shown, Err(&refused)).into());
     let answer = json!({ "ok": true, "relayed": false, "refused": refused });
     (StatusCode::OK, Json(answer)).into_response()
 }
 
-/// Does to `run`, the run of a thread, what `person` says there with `text`. One that gives no
-/// command is a message to its agent.
+/// What somebody reads in private of what they wrote in a thread.
+struct Told {
+    text: String,
+    /// The same with its buttons, or none for text alone.
+    blocks: Vec<Block<'static>>,
+}
+
+impl From<Vec<String>> for Told {
+    fn from(lines: Vec<String>) -> Self {
+        Self {
+            text: lines.join("\n"),
+            blocks: Vec::new(),
+        }
+    }
+}
+
+/// Does to `run`, the run of a thread, what `person` says there with `text`, and gives what they read
+/// of it, where `shown` stands for the command. A text that gives no command is a message to the
+/// agent.
 async fn relay_in_thread(
+    state: &SlackServerState,
     person: &Person,
     run: Option<&RunId>,
     text: &str,
-) -> Result<(RunId, Applied), ProtocolError> {
+    shown: &str,
+) -> Result<(RunId, Told), ProtocolError> {
     let command = match written_command(text) {
         Some(command) => read_in_thread(command)?.command,
         None => BridgeCommand::Say {
@@ -628,8 +654,37 @@ async fn relay_in_thread(
             "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
         ));
     }
+    if command == BridgeCommand::Status {
+        let (plain, blocks) = message_of_run(state, person, run_id).await?;
+        // It changes nothing, so the message it is asked with is still to use up.
+        person.claim_delivery().await?;
+        let text = blocks::escape_slack_text(&plain);
+        return Ok((run_id.clone(), Told { text, blocks }));
+    }
     let applied = person.apply(run_id, command).await?;
-    Ok((run_id.clone(), applied))
+    Ok((run_id.clone(), slack_lines(shown, Ok(&applied)).into()))
+}
+
+/// How `run_id` goes, as a message for `person`, with the decision it waits for when it waits for
+/// one.
+async fn message_of_run(
+    state: &SlackServerState,
+    person: &Person,
+    run_id: &RunId,
+) -> Result<(String, Vec<Block<'static>>), ProtocolError> {
+    let of_run = RunIdParams {
+        run_id: run_id.clone(),
+    };
+    let run: RunView = person.call("run.get", &of_run).await?;
+    let asks: Option<DecisionView> = match run.decisions.iter().find(|held| held.open) {
+        Some(held) => {
+            let wanted = decision_params(run_id, &held.id);
+            Some(person.call("decision.get", &wanted).await?)
+        }
+        None => None,
+    };
+    let public_url = state.config.public_url.as_deref();
+    Ok(build_run_message(&run, asks.as_ref(), public_url))
 }
 
 /// Whether a message is `refused` because no agent is at work to hear it. People talk to each other
@@ -655,13 +710,13 @@ fn read_in_thread(command: &str) -> Result<WrittenCommand, ProtocolError> {
 /// Tells `user` in private, in the thread of the command they wrote, what became of it. The event
 /// does not wait for it: Slack gives an event three seconds, and a rate limit can hold a message
 /// for a minute. The command is settled by then, so a message Slack does not take is only logged.
-fn tell_in_thread(state: &SlackServerState, thread: Place, user: String, lines: Vec<String>) {
-    let Some(api) = state.api.clone().filter(|_| !lines.is_empty()) else {
+fn tell_in_thread(state: &SlackServerState, thread: Place, user: String, told: Told) {
+    let Some(api) = state.api.clone().filter(|_| !told.text.is_empty()) else {
         return;
     };
     tokio::spawn(async move {
-        let text = lines.join("\n");
-        let told = api.post_ephemeral(thread.channel(), &user, thread.thread(), &text);
+        let Told { text, blocks } = told;
+        let told = api.post_ephemeral(thread.channel(), &user, thread.thread(), &text, &blocks);
         if let Err(err) = told.await {
             tracing::warn!(error = %err, "failed to tell what became of a command");
         }
@@ -863,6 +918,13 @@ async fn run_slash_command(
                 suffix: trigger.clone(),
             };
             open_slack_confirmation_modal(state, asked, run_id, decision_id, answer).await
+        }
+        BridgeCommand::Status => {
+            let (plain, blocks) = message_of_run(state, person, &run_id).await?;
+            let reply = json!({
+                "response_type": "ephemeral", "text": plain, "blocks": blocks, "run_id": run_id,
+            });
+            Ok((StatusCode::OK, Json(reply)).into_response())
         }
         live_cmd => {
             let applied = person.apply(&run_id, live_cmd).await?;
@@ -1090,7 +1152,8 @@ async fn handle_slack_message_shortcut(
         place,
         person,
     };
-    open_slack_confirmation_modal(state, asked, run_id, decision_id, Answer::of(option)).await
+    let answer = Answer::of(option, None);
+    open_slack_confirmation_modal(state, asked, run_id, decision_id, answer).await
 }
 
 /// Tells the server that whoever clicked the link of a card opened the place it leads to, and
@@ -1143,6 +1206,9 @@ async fn handle_slack_block_action(
     if let Some(decision) = action.action_id.strip_prefix("yunta:gate_link:") {
         return record_opened_place(state, &payload, decision, value).await;
     }
+    if action.action_id.starts_with(blocks::SLACK_LINK_ACTION) {
+        return Ok((StatusCode::OK, Json(json!({ "ok": true }))).into_response());
+    }
 
     let Some(rest) = action.action_id.strip_prefix("yunta:decide:") else {
         return Err(ProtocolError::invalid(
@@ -1153,10 +1219,10 @@ async fn handle_slack_block_action(
     let Some(raw_val) = value else {
         return Err(ProtocolError::invalid(
             "invalid_slack_action_value",
-            "missing action value (`<run_id>:<decision_id>:<option>`)",
+            "missing action value (`<run_id>:<decision_id>:<option>[:<amount>]`)",
         ));
     };
-    let mut parts = raw_val.splitn(3, ':');
+    let mut parts = raw_val.splitn(4, ':');
     let (Some(run_str), Some(dec_str), Some(opt_str)) = (parts.next(), parts.next(), parts.next())
     else {
         return Err(ProtocolError::invalid(
@@ -1164,6 +1230,7 @@ async fn handle_slack_block_action(
             format!("invalid action value `{raw_val}` (action `{rest}`)"),
         ));
     };
+    let amount = parts.next().map(str::to_owned);
     let (Ok(run_id), Ok(decision_id), Ok(option)) = (
         RunId::parse(run_str),
         DecisionId::parse(dec_str),
@@ -1184,7 +1251,8 @@ async fn handle_slack_block_action(
         trigger: payload.trigger_id.clone(),
         suffix: suffix.to_owned(),
     };
-    open_slack_confirmation_modal(state, asked, run_id, decision_id, Answer::of(option)).await
+    let answer = Answer::of(option, amount);
+    open_slack_confirmation_modal(state, asked, run_id, decision_id, answer).await
 }
 
 /// A dialog that somebody asks for with a button, a shortcut or a command.
@@ -1264,7 +1332,11 @@ async fn open_slack_confirmation_modal(
             return Err(err);
         }
     };
-    let wanted = decision_params(&run_id, &decision_id);
+    let wanted = DecisionGetParams {
+        // Each option then says what it does with this text: a grant, what the amount gives.
+        text: answer.text.clone(),
+        ..decision_params(&run_id, &decision_id)
+    };
     let decision: DecisionView = match read_for_dialog(&person, "decision.get", &wanted).await {
         Ok(d) => d,
         Err(err) => {
@@ -1299,6 +1371,12 @@ async fn open_slack_confirmation_modal(
             format!("option `{option}` is not offered for decision `{decision_id}`"),
         ));
     }
+    let written = limit_to_raise(&decision).and_then(|grant| grant.written.as_ref());
+    if let Some(WrittenAmount::Refused { reason }) = written.filter(|_| option.as_str() == "grant")
+    {
+        state.in_flight_opens.lock().await.remove(&debounce_key);
+        return Err(ProtocolError::invalid("grant_amount", reason));
+    }
 
     let opened: BTreeSet<String> = decision.opened_places.iter().cloned().collect();
     let opened_places_count = blocks::decision_review_places(&decision)
@@ -1317,6 +1395,7 @@ async fn open_slack_confirmation_modal(
         review_rev: run.revision,
         note_count: decision.notes.len(),
         opened_at_ms: preview_opened_at_ms,
+        takes_a_note: blocks::takes_a_note(&decision, option),
     };
     let private_metadata = match serde_json::to_string(&meta) {
         Ok(s) => s,
@@ -1368,6 +1447,7 @@ async fn open_slack_confirmation_modal(
             PendingSlackConfirm {
                 place,
                 account,
+                modal: modal.clone(),
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
                 answer,
@@ -1409,79 +1489,89 @@ fn extract_modal_note_text(view: &SlackInteractionView) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// What Slack is answered once somebody confirms a dialog. It always arrived (`HTTP 200`), or Slack
+/// would say that it cannot connect: the dialog itself shows what was done, or why nothing was.
 async fn handle_slack_view_submission(
     state: &SlackServerState,
     payload: SlackInteractionPayload,
 ) -> Response {
-    let Some(view) = &payload.view else {
-        return view_submission_error_response("Slack view_submission payload missing `view`.");
-    };
-    if view.callback_id != "yunta:confirm" {
+    let ours = |view: &&SlackInteractionView| view.callback_id == "yunta:confirm";
+    let Some(view) = payload.view.as_ref().filter(ours) else {
         return (StatusCode::OK, Json(json!({ "response_action": "clear" }))).into_response();
-    }
+    };
     let meta: SlackConfirmMetadata = match serde_json::from_str(&view.private_metadata) {
-        Ok(m) => m,
+        Ok(meta) => meta,
         Err(err) => {
-            return view_submission_error_response(format!(
-                "Malformed confirmation metadata: {err}"
-            ));
+            let refused = ProtocolError::invalid(
+                "invalid_slack_interaction",
+                format!("malformed confirmation metadata: {err}"),
+            );
+            return map_err_response(refused);
         }
     };
+    let answer = match confirm(state, &payload, view, &meta).await {
+        Ok(lines) if lines.is_empty() => json!({ "response_action": "clear" }),
+        Ok(lines) => {
+            let view = blocks::build_applied_modal(&lines);
+            json!({ "response_action": "update", "view": view })
+        }
+        // Slack shows an error only beside a field.
+        Err(why) if meta.takes_a_note => {
+            json!({ "response_action": "errors", "errors": { SLACK_CONFIRM_NOTE_BLOCK_ID: why } })
+        }
+        Err(why) => {
+            let pending = state.pending_confirms.lock().await;
+            let held = pending.get(&meta.confirm_id);
+            // What it shows is for whoever opened it.
+            let again = held.filter(|held| held.is_confirmed_by(&payload, &meta));
+            let view = blocks::build_refused_modal(again.map(|held| &held.modal), &why);
+            json!({ "response_action": "update", "view": view })
+        }
+    };
+    (StatusCode::OK, Json(answer)).into_response()
+}
+
+/// Gives the answer that somebody confirmed in the dialog of `meta`, and the lines that say what was
+/// done. The error is why nothing was, in words for the dialog.
+async fn confirm(
+    state: &SlackServerState,
+    payload: &SlackInteractionPayload,
+    view: &SlackInteractionView,
+    meta: &SlackConfirmMetadata,
+) -> Result<Vec<String>, String> {
     let modal_note = extract_modal_note_text(view);
 
     let pending = {
         let guard = state.pending_confirms.lock().await;
         guard.get(&meta.confirm_id).cloned()
     };
-    let Some(pending) = pending else {
-        return view_submission_error_response(
-            "Confirmation modal is unknown, expired, or already submitted (invalid_or_replayed_confirmation).",
-        );
-    };
-    let account = payload
-        .team()
-        .map(|team| place::account(team, &payload.user.id));
-    if account.as_deref() != Some(pending.account.as_str())
-        || pending.run_id != meta.run_id
-        || pending.decision_id != meta.decision_id
-        || pending.answer.option != meta.option
-    {
-        return view_submission_error_response(
-            "Confirmation submission does not match the actor or option that opened this modal (confirmation_actor_mismatch).",
-        );
+    let pending = pending.ok_or(
+        "Confirmation modal is unknown, expired, or already submitted (invalid_or_replayed_confirmation).",
+    )?;
+    if !pending.is_confirmed_by(payload, meta) {
+        return Err("Confirmation submission does not match the actor or option that opened this modal (confirmation_actor_mismatch).".into());
     }
 
     let now_ms = (state.now_ms)();
     let elapsed_ms = now_ms.saturating_sub(pending.opened_at_ms);
     if elapsed_ms < SLACK_CONFIRM_LOCK_MS {
-        return view_submission_error_response(format!(
+        return Err(format!(
             "Wait at least {SLACK_CONFIRM_LOCK_MS}ms before confirming (elapsed {elapsed_ms}ms; confirm_lock_active)."
         ));
     }
 
     // Re-check live run revision and decision state before consuming/committing.
-    let live_run: RunView = match state
-        .bridge
-        .call(
-            "run.get",
-            &RunIdParams {
-                run_id: pending.run_id.clone(),
-            },
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => return view_submission_error_response(err.to_string()),
+    let in_words = |err: ProtocolError| err.to_string();
+    let of_run = RunIdParams {
+        run_id: pending.run_id.clone(),
     };
+    let live_run = state.bridge.call("run.get", &of_run).await;
+    let live_run: RunView = live_run.map_err(in_words)?;
     let wanted = decision_params(&pending.run_id, &pending.decision_id);
-    let live_dec: DecisionView = match state.bridge.call("decision.get", &wanted).await {
-        Ok(d) => d,
-        Err(err) => return view_submission_error_response(err.to_string()),
-    };
-    let live_server: DaemonStatusView = match state.bridge.call("daemon.status", &json!({})).await {
-        Ok(status) => status,
-        Err(err) => return view_submission_error_response(err.to_string()),
-    };
+    let live_dec = state.bridge.call("decision.get", &wanted).await;
+    let live_dec: DecisionView = live_dec.map_err(in_words)?;
+    let live_server = state.bridge.call("daemon.status", &json!({})).await;
+    let live_server: DaemonStatusView = live_server.map_err(in_words)?;
 
     let server_restarted = match (&pending.server_instance_id, &live_server.instance_id) {
         (Some(prev_id), Some(cur_id)) if prev_id != cur_id => true,
@@ -1497,7 +1587,7 @@ async fn handle_slack_view_submission(
         || live_dec.notes.len() != pending.note_count
     {
         state.pending_confirms.lock().await.remove(&meta.confirm_id);
-        return view_submission_error_response(format!(
+        return Err(format!(
             "Decision review changed (modal r{}, live r{}; stale_review_revision). Re-open confirmation to review latest state.",
             pending.review_rev, live_run.revision
         ));
@@ -1506,8 +1596,8 @@ async fn handle_slack_view_submission(
     // Single-use consume before committing.
     let removed = state.pending_confirms.lock().await.remove(&meta.confirm_id);
     if removed.is_none() {
-        return view_submission_error_response(
-            "Confirmation modal was already submitted (invalid_or_replayed_confirmation).",
+        return Err(
+            "Confirmation modal was already submitted (invalid_or_replayed_confirmation).".into(),
         );
     }
 
@@ -1524,18 +1614,10 @@ async fn handle_slack_view_submission(
         notes: Vec::new(),
         model: pending.answer.model,
         expected_revision: Some(pending.review_rev),
+        outside_plan: None,
     };
     match person.decide(answer).await {
-        Ok(applied) => {
-            let lines = lines_after_command("/yunta decide", Ok(&applied));
-            let answer = if lines.is_empty() {
-                json!({ "response_action": "clear" })
-            } else {
-                let view = blocks::build_applied_modal(&lines);
-                json!({ "response_action": "update", "view": view })
-            };
-            (StatusCode::OK, Json(answer)).into_response()
-        }
+        Ok(applied) => Ok(lines_after_command("/yunta decide", Ok(&applied))),
         // What the server says is what to do: link the account, or answer in Yunta.
         Err(err)
             if matches!(
@@ -1543,7 +1625,7 @@ async fn handle_slack_view_submission(
                 Some(rule::ACCOUNT_NOT_LINKED | rule::TRUSTED_IDENTITY_MAPPING)
             ) =>
         {
-            view_submission_error_response(err.fix)
+            Err(err.fix)
         }
         Err(err) => {
             let remedy = match err.code {
@@ -1552,7 +1634,7 @@ async fn handle_slack_view_submission(
                 ErrorCode::Unavailable => "Check the run in Yunta before trying again.",
                 _ => "Inspect the decision in Yunta.",
             };
-            view_submission_error_response(format!("{err} {remedy}"))
+            Err(format!("{err} {remedy}"))
         }
     }
 }

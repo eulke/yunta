@@ -1,5 +1,5 @@
-// The small words every page and screen writes the same way: counts, lists, sentences and how
-// long ago something was. `crates/render/src/words.rs` is the twin the terminal and the desktop
+// The small words every page and screen writes the same way: lists, sentences and how long ago
+// something was. `crates/render/src/words.rs` is the twin the terminal and the desktop
 // read.
 
 const MINUTE_MS = 60 * 1000;
@@ -24,16 +24,6 @@ export function timeAgo(then: number, now: number): string {
   }
   const days = Math.floor(passed / DAY_MS);
   return days === 1 ? "yesterday" : `${days} days ago`;
-}
-
-/** `1 file`, `1,200 files`. */
-export function counted(count: number, one: string, many: string): string {
-  return `${grouped(count)} ${count === 1 ? one : many}`;
-}
-
-/** A count with its thousands apart: `1,234`. */
-export function grouped(count: number): string {
-  return count.toLocaleString("en-US");
 }
 
 /** `a`, `a and b`, `a, b and c`. */

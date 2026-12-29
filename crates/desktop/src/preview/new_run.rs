@@ -2,25 +2,38 @@
 //!
 //! The workflows cover what the screen can ask for: one text, several models and early decisions,
 //! fields of the workflow's own, options, nothing at all, and a model this machine cannot launch.
-//! A pick or an answer shows in the report as the daemon's does.
+//! A pick, an answer or a limit shows in the report as the daemon's does.
+
+use std::collections::BTreeMap;
 
 use yunta_domain::config::{HostConfig, LoadsPolicy, RunnerConfig};
-use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunnerName, Timestamp};
-use yunta_domain::model::{Fallback, ModelPick};
+use yunta_domain::event::RunStatus;
+use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunId, RunnerName, Timestamp};
+use yunta_domain::model::{ExactModel, Fallback, ModelPick};
 use yunta_domain::outline::{
-    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
+    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RunOutline, StepStanding,
 };
+use yunta_domain::quota::QuotaWindow;
+use yunta_domain::spend::{ChosenLimit, LimitChoice, Measure, SpendLimit, WrittenLimit};
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
+use yunta_protocol::usage::{LimitOrigin, LowQuotaView, PastRunUsage, WorkflowUsageView};
 use yunta_protocol::views::{
     Distinct, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
     ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
     WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 
-use super::models;
+use super::{models, usage as spending};
 
 /// The sample project.
 pub(crate) const PROJECT: &str = "payments-api";
+
+/// What the configuration of the sample project lets a run use: enough for all but the largest of
+/// its last runs.
+const CONFIGURED: SpendLimit = spending::dollars(25);
+
+/// A day, to say how long ago a run was.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn project() -> ProjectView {
     ProjectView {
@@ -84,15 +97,35 @@ pub(crate) fn workflows() -> Vec<WorkflowSummaryView> {
     ]
 }
 
-/// What `run.preflight` would answer `params`.
-pub(crate) fn report(params: &RunPreflightParams) -> PreflightReport {
+/// What `workflow.usage` would answer about `workflow` at `now`: more runs than have a name each
+/// on the axis for the one people use most, a few for another, and none for the rest.
+pub(crate) fn usage(workflow: &str, now: Timestamp) -> WorkflowUsageView {
+    let cents: &[u64] = match workflow {
+        "yunta/fragua" => &[1_675, 1_240, 2_810, 980, 1_430, 2_120],
+        "yunta/fix" => &[310, 1_120, 355],
+        _ => &[],
+    };
+    let runs = cents.iter().zip(1..).map(|(cents, days)| PastRunUsage {
+        run: RunId::example(),
+        started_at: Timestamp(now.as_millis() - days * DAY_MS),
+        status: RunStatus::Finished,
+        meter: spending::of_an_ended_run(*cents),
+    });
+    WorkflowUsageView {
+        runs: runs.collect(),
+        steps: Vec::new(),
+    }
+}
+
+/// What `run.preflight` would answer `params` at `now`.
+pub(crate) fn report(params: &RunPreflightParams, now: Timestamp) -> PreflightReport {
     let RunPreflightParams { mode, run, .. } = params;
     let inputs = workflows()
         .into_iter()
         .find(|workflow| workflow.name == run.workflow)
         .map(|workflow| workflow.inputs)
         .unwrap_or_default();
-    let execution = execution(run);
+    let execution = execution(run, now);
     PreflightReport {
         outline: outline(run, &execution),
         issues: issues(run, *mode, &inputs, &execution),
@@ -341,10 +374,11 @@ fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
                     None => label.to_string(),
                 },
                 node: NodePath::parse(label).ok(),
-                mark: match (kind, given) {
-                    (Kind::Gate, Some(_)) => Mark::Answered,
-                    (Kind::Gate, None) if run.ask_always || !recommended => Mark::Asks,
-                    _ => Mark::Ahead,
+                sign: None,
+                standing: match (kind, given) {
+                    (Kind::Gate, Some(_)) => StepStanding::Answered,
+                    (Kind::Gate, None) if run.ask_always || !recommended => StepStanding::Asks,
+                    _ => StepStanding::Ahead,
                 },
                 runners: runners(label),
             }
@@ -381,7 +415,47 @@ fn summary(run: &RunRequest, ship: Option<&str>) -> String {
     }
 }
 
-fn execution(run: &RunRequest) -> ExecutionPlan {
+/// What a run may use with what `written` says of it. An amount nobody can read changes nothing.
+fn limit_with(written: &WrittenLimit) -> (SpendLimit, BTreeMap<Measure, LimitOrigin>) {
+    let chosen: ChosenLimit = written.read().unwrap_or_default();
+    let origin = |measure: Measure| match chosen.of(measure) {
+        LimitChoice::NoLimit | LimitChoice::Allowed(_) => Some(LimitOrigin::Person),
+        LimitChoice::Kept => (CONFIGURED.of(measure)).map(|_| LimitOrigin::Configuration),
+    };
+    let origins = Measure::ALL.into_iter();
+    let origins = origins.filter_map(|measure| Some((measure, origin(measure)?)));
+    (chosen.over(CONFIGURED), origins.collect())
+}
+
+/// The windows of the sample plans that are nearly used and limit a model of a session of `steps`.
+fn low_quotas(steps: &[ExecutionStep], now: Timestamp) -> Vec<LowQuotaView> {
+    let configured = models::runners();
+    let seats = steps.iter().flat_map(|step| &step.seats);
+    let models = seats.filter_map(|seat| {
+        let configured = || models::today(configured.get(&seat.runner)?);
+        seat.picked.clone().or_else(configured)
+    });
+    let models: Vec<ExactModel> = models.collect();
+    let mut low = Vec::new();
+    for plan in spending::quotas(now).providers {
+        for window in plan.windows.into_iter().filter(QuotaWindow::is_low) {
+            let mut runs = models
+                .iter()
+                .filter(|model| model.provider == plan.provider);
+            if runs.any(|model| window.limits(plan.cli, &model.id)) {
+                low.push(LowQuotaView {
+                    provider: plan.provider.clone(),
+                    provider_name: plan.provider_name.clone(),
+                    cli: plan.cli,
+                    window,
+                });
+            }
+        }
+    }
+    low
+}
+
+fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
     let configured = models::runners();
     let steps: Vec<ExecutionStep> = steps_of(&run.workflow)
         .iter()
@@ -430,7 +504,8 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
         };
         runner.fallback.iter().map(next).collect()
     };
-    let providers = models::lists(Timestamp(0)).into_iter();
+    let providers = models::lists(now).into_iter();
+    let (limit, limit_from) = limit_with(&run.limit);
     let runners = configured
         .into_iter()
         .map(|(name, config)| ExecutionRunner {
@@ -443,6 +518,9 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
             effort: config.effort,
         });
     ExecutionPlan {
+        low_quotas: low_quotas(&steps, now),
+        limit,
+        limit_from,
         steps,
         runners: runners.collect(),
         providers: providers
@@ -514,7 +592,9 @@ fn issues(
             fix: format!("Give `{}` a value.", input.name),
             remediation: None,
         });
-    missing.chain(absent).collect()
+    let refused = run.limit.read().err().unwrap_or_default();
+    let refused = refused.into_iter().map(PreflightIssue::from);
+    missing.chain(absent).chain(refused).collect()
 }
 
 fn target(run: &RunRequest) -> RunTargetView {
@@ -532,7 +612,7 @@ fn target(run: &RunRequest) -> RunTargetView {
         writable_paths: if writes { paths(&["**"]) } else { Vec::new() },
         dynamic_scope: false,
         protected_paths: if writes {
-            paths(&[".git", ".yunta", "AGENTS.md", "CLAUDE.md"])
+            paths(&yunta_domain::protected::RULES_OF_A_RUN)
         } else {
             Vec::new()
         },

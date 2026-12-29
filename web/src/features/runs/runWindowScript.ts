@@ -15,18 +15,23 @@ import type {
   DecisionView,
   ErrorCode,
   ExactModel,
+  GrantProposalView,
+  MeterLevel,
   ModelPick,
   NoteDestination,
   Outlook,
+  OutsidePlan,
   Part,
   PartNote,
   Passage,
   ProviderModelsView,
+  ProviderQuotasView,
   Role,
   RunThread,
   RunView,
   SideChat,
   ThreadEntry,
+  Visited,
   VoiceMessage,
   WrittenAmount,
 } from "../../protocol/generated";
@@ -50,6 +55,7 @@ export interface SentAnswer {
   notes?: PartNote[];
   answers?: Record<string, unknown>;
   model?: ModelPick;
+  outside_plan?: OutsidePlan;
   revision: number;
 }
 
@@ -59,6 +65,67 @@ export interface ShownHeader {
   calm?: string;
   menu?: string[];
   lines?: string[];
+}
+
+/** What a meter says, and how close it is to its limit. */
+export interface ShownMeter {
+  /** `$22.31 of $25`. */
+  amount: string;
+  level: MeterLevel;
+  /** What reads beside it with less weight. */
+  aside?: string;
+  left?: string;
+  /** What who hears it hears. */
+  reader?: string;
+}
+
+/** What one model used. */
+export interface ShownModelUse {
+  /** `Claude Code`. */
+  provider: string;
+  model: string;
+  used: string;
+  in_progress?: string;
+}
+
+/** A window of a plan a person has. */
+export interface ShownPlan {
+  provider: string;
+  name: string;
+  used: string;
+  level: MeterLevel;
+  resets_at?: number;
+}
+
+export interface ShownUsageCard {
+  meter?: ShownMeter;
+  /** `Spent $16.75`, in the order they stand. */
+  parts?: string[];
+  models?: ShownModelUse[];
+  plans?: ShownPlan[];
+  who_pays?: string;
+  /** It has the button `Raise the limit`. */
+  raises_the_limit?: boolean;
+}
+
+/** Where a grant leaves the limit it raises. An empty `line` states that nobody said it. */
+export interface ShownNewLimit {
+  /** `New limit $32, $5.55 left`. */
+  line: string;
+  /** What the meter would read. */
+  amount?: string;
+  /** The mark of the limit before it, in the unit of the bar. */
+  was?: number;
+}
+
+/** The notice that the rest of the plan may not fit. An empty `line` states that there is none. */
+export interface ShownPlanFit {
+  title?: string;
+  line: string;
+  /** What the meter under it reads. */
+  amount?: string;
+  /** How long the part that is an estimate is, in the unit of the bar. */
+  expected?: number;
 }
 
 export interface ShownButton {
@@ -79,6 +146,15 @@ interface WordsGo {
   amount?: WrittenAmount;
 }
 
+/** One way for the run to go on after the yes to a plan. */
+export interface ShownLeeway {
+  name: string;
+  says: string;
+  picked?: boolean;
+  /** Why nobody can pick it. */
+  blocked?: string;
+}
+
 export interface ShownNote {
   place: string;
   words: string;
@@ -93,10 +169,19 @@ export interface ShownBox {
   recipients?: string[];
   done?: string[];
   heading?: string;
+  /** How far the run goes by itself after the yes, the whole line. */
+  leeway?: string;
+  /** The ways it can go, while they show. */
+  leeway_options?: ShownLeeway[];
   details?: string[];
   unchecked_inputs?: Record<string, string>;
   which?: string;
   amount?: string;
+  /** The ones a person can tap, and which of them the field holds. */
+  amounts?: string[];
+  chosen?: string;
+  new_limit?: ShownNewLimit;
+  may_not_fit?: ShownPlanFit;
   notes?: ShownNote[];
   quote?: string;
   text?: string;
@@ -117,7 +202,12 @@ export interface ShownGoing {
 
 export interface ShownLimit {
   cap: CapKind;
+  /** The names of the limits it can raise. One left out may read anything. */
+  caps?: string[];
   amount: string;
+  amounts?: string[];
+  chosen?: string;
+  new_limit?: ShownNewLimit;
   placeholder: string;
   nodes: string[];
 }
@@ -130,6 +220,7 @@ export interface ShownConfirmation {
   notes?: ShownGoing[];
   unopened?: string[];
   accepted?: boolean;
+  new_limit?: ShownNewLimit;
   limit?: ShownLimit;
   signs?: string;
   confirm?: string;
@@ -197,6 +288,16 @@ export type ShownChatRow =
       offers: string[];
     };
 
+/** Who answers, and what it used. */
+export interface ShownChatCost {
+  /** Empty when nobody does, and then nothing stands there. */
+  answered_by: string;
+  /** `$0.02 of $1 today`. */
+  amount?: string;
+  /** Clear when a step leaves it out. */
+  level?: MeterLevel;
+}
+
 export interface ShownChatBox {
   about?: string;
   text?: string;
@@ -204,11 +305,11 @@ export interface ShownChatBox {
   off?: string;
   /** `Ask` can be pressed. */
   can_ask?: boolean;
-  cost?: string;
+  cost?: ShownChatCost;
 }
 
 export type ShownOpens =
-  "runs" | { run: { id: string; warnings?: string[] } } | { new_run: string };
+  "runs" | "usage" | { run: { id: string; warnings?: string[] } } | { new_run: string };
 
 export type Step =
   // What the person does.
@@ -228,12 +329,21 @@ export type Step =
   | { step: "remove_note"; place: string; words: string }
   | { step: "answer_question"; decision: string; question: string; answer?: string | null }
   | { step: "set_amount"; amount: string }
+  | { step: "show_leeway"; open: boolean }
+  | { step: "pick_leeway"; option: string }
+  /** Taps the amount that reads `amount`. */
+  | { step: "tap_amount"; amount: string }
   | { step: "press"; button: string }
   | { step: "pick"; item: string }
   | { step: "open_models" }
   | { step: "pick_model"; provider: string; model: string }
   | { step: "close_models" }
   | { step: "resume_from_checkpoint" }
+  /** Opens the card of the header's meter. */
+  | { step: "open_usage" }
+  | { step: "close_usage" }
+  | { step: "raise_the_limit" }
+  | { step: "open_usage_in_the_record" }
   | { step: "set_limit"; cap: CapKind; node?: string | null }
   | { step: "accept"; on: boolean }
   | { step: "confirm" }
@@ -263,6 +373,8 @@ export type Step =
   | { step: "fail_reads"; fix: string }
   | { step: "link"; state: Link["kind"]; reason?: string }
   | ({ step: "words_would_go" } & WordsGo)
+  /** Answers a `run.grant_preview` with `preview`. */
+  | { step: "grant_would_do"; preview: string }
   | { step: "accept_message" }
   | { step: "note_kept"; to: string }
   | { step: "refuse"; code: ErrorCode; fix: string }
@@ -288,6 +400,8 @@ export type Step =
   // What the screen sent and shows.
   | { step: "reads_sent"; methods: string[] }
   | { step: "words_read"; text?: string; notes?: PartNote[] }
+  /** A `run.grant_preview`, with the amount as the person wrote it. */
+  | { step: "grant_read"; cap: CapKind; node?: string; text?: string }
   /** `again` when it goes with the key it went with before. */
   | { step: "message_sent"; session: string; text: string; again?: boolean }
   | { step: "note_sent"; part: Part; passage?: Passage; text: string }
@@ -302,6 +416,12 @@ export type Step =
   | { step: "chat_waits"; waits: boolean }
   | { step: "marked_opened"; places: string[] }
   | ({ step: "header_shows" } & ShownHeader)
+  | ({ step: "meter_shows" } & ShownMeter)
+  | { step: "no_meter" }
+  | ({ step: "usage_card_shows" } & ShownUsageCard)
+  | { step: "no_usage_card" }
+  /** With `level`, it is what the agent of the step used of a limit of its own. */
+  | { step: "step_amount"; entry: string; says: string; level?: MeterLevel }
   | ({ step: "box_shows" } & ShownBox)
   | { step: "models_open"; open: boolean }
   | { step: "no_box"; words: string }
@@ -341,7 +461,10 @@ interface Script {
   run: RunView;
   /** What `provider.models` answers, but for the account a moment says ran out. */
   models: ProviderModelsView[];
+  /** What `provider.quotas` answers. */
+  quotas: ProviderQuotasView;
   entries: Record<string, ThreadEntry>;
+  visits: Record<string, Visited>;
   addressees: Record<string, Addressee>;
   /** What `decision.get` answers, but for the revision it is read at, which a moment says. */
   decisions: Record<string, Omit<DecisionView, "revision">>;
@@ -352,6 +475,7 @@ interface Script {
       outlook: Outlook;
       says: string;
       entries: string[];
+      visits?: string[];
       addressees: string[];
       decisions?: string[];
       /** The provider whose account has no quota left. */
@@ -362,6 +486,8 @@ interface Script {
   voices: Record<string, VoicePage>;
   /** What the side chat is. The one called `empty` is what a case starts with. */
   chats: Record<string, SideChat>;
+  /** What `run.grant_preview` answers. */
+  previews: Record<string, GrantProposalView>;
   cases: ScriptCase[];
 }
 
@@ -459,6 +585,7 @@ export function momentCalled(name: string): Moment {
       outlook: moment.outlook,
       moment: moment.says,
       entries: withCards(moment.entries.map((entry) => named(SCRIPT.entries, entry))),
+      visits: (moment.visits ?? []).map((visited) => named(SCRIPT.visits, visited)),
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },
     decisions: (moment.decisions ?? []).map((decision) => ({

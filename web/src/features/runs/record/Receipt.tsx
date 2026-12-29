@@ -1,7 +1,9 @@
-import { CheckCircle2, Download, TriangleAlert } from "lucide-react";
+import { Download } from "lucide-react";
 import { memo } from "react";
+import { Signed } from "../../../components/count/Total";
 import { ErrorBanner } from "../../../components/StateNotice";
 import { shortRunId } from "../../../lib/format";
+import { markOf } from "../../../lib/marks";
 import { YuntaRpcError } from "../../../protocol/client";
 import type { Receipt, RunView } from "../../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../../protocol/queries";
@@ -62,10 +64,8 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
     <>
       <section>
         <div role="status">
-          <h3 className="run-verdict" data-holds={holds}>
-            {holds === true ? <CheckCircle2 aria-hidden /> : null}
-            {holds === false ? <TriangleAlert aria-hidden /> : null}
-            {receiptSays(standing)}
+          <h3>
+            <Signed mark={markOf("ReceiptStanding", standing)}>{receiptSays(standing)}</Signed>
           </h3>
         </div>
         <p>

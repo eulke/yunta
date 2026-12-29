@@ -30,10 +30,17 @@ use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, Terminal, TerminalEnv};
 use surco_core::Document;
 use tokio::sync::broadcast;
+use yunta_domain::event::CapKind;
 use yunta_domain::id::Timestamp;
+use yunta_domain::mark::Marked;
+use yunta_domain::meter::Meter;
+use yunta_domain::spend::{Rate, Usd};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, Refresh, WorkflowUsageParams};
 use yunta_protocol::rpc::RpcNotification;
+use yunta_protocol::usage::{
+    ModelPriceView, ProviderPricesView, ProviderQuotasView, WorkflowUsageView,
+};
 use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 use yunta_render::plan::card::Reading;
 
@@ -41,7 +48,7 @@ use yunta_render::plan::card::Reading;
 pub use self::bridges::{install_bridge, remove_bridge, run_bridge};
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
-use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction};
+use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction, WorkflowAction};
 use crate::help::HelpStyle;
 
 /// Environment variable names consulted for Surco terminal policy detection.
@@ -351,6 +358,10 @@ impl<'a> CommandCtx<'a> {
         }
     }
 
+    pub(crate) fn reading(&self) -> Reading {
+        reading_of(self.flags, false, self.stream)
+    }
+
     pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
         draw_doc(doc, self.flags, is_stderr, self.stream)
     }
@@ -381,7 +392,7 @@ fn env_flag_truthy(val: Option<String>) -> bool {
 ///
 /// Always returns [`AutoOpenTarget::None`] when `--json`, `--tsv`, or `--no-tui` is set,
 /// stdin or stdout is not a TTY, `TERM=dumb`, `CI` is truthy, `YUNTA_NO_TUI` is truthy,
-/// or non-interactive flags (`--follow`, `--node`, `[option]`, `--decision`, `--note`,
+/// or non-interactive flags (`--follow`, `--node`, `--full`, `[option]`, `--decision`, `--note`,
 /// `--text`, `--answers`) are present.
 #[must_use]
 pub fn determine_auto_open_tui(
@@ -408,6 +419,7 @@ pub fn determine_auto_open_tui(
             run,
             follow: false,
             node: None,
+            full: false,
         }) => AutoOpenTarget::Run(run.clone()),
         Some(Command::Decide(args))
             if args.option.is_none()
@@ -458,6 +470,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::WorkflowCheck => Some("check"),
         Method::WorkflowGraph => Some("graph"),
         Method::WorkflowSave => Some("new"),
+        Method::WorkflowUsage => Some("workflow usage"),
         Method::DocumentShape => Some("schema"),
         Method::RunPreflight => Some("run"),
         Method::RunStart => Some("run"),
@@ -469,6 +482,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::RunDelete => Some("delete"),
         Method::RunPrune => Some("prune"),
         Method::RunGrant => Some("grant"),
+        Method::RunGrantPreview => Some("grant --preview"),
         Method::RunSync => Some("sync"),
         Method::RunEvents => Some("events"),
         Method::RunReceipt => Some("receipt"),
@@ -494,6 +508,8 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::PackNew => Some("pack new"),
         Method::ProviderList => Some("provider list"),
         Method::ProviderModels => Some("provider models"),
+        Method::ProviderPrices => Some("provider prices"),
+        Method::ProviderQuotas => Some("provider plans"),
         Method::ProviderStatus => Some("provider status"),
         Method::ProviderProbe => Some("provider probe"),
         Method::ConfigGet => Some("config show"),
@@ -705,6 +721,15 @@ async fn handle_list_runs(ctx: &CommandCtx<'_>, all: bool) -> CliOutput {
     ctx.format_output(Method::RunList, &val, None)
 }
 
+/// What `--refresh` asks for. Without it the daemon asks for what it has not looked at in a while.
+const fn asked_now(refresh: bool) -> Refresh {
+    if refresh {
+        Refresh::Now
+    } else {
+        Refresh::WhenOld
+    }
+}
+
 /// Executes an already-parsed [`Cli`] command against `transport`.
 pub async fn execute_parsed(
     cli: Cli,
@@ -774,8 +799,19 @@ pub async fn execute_parsed(
                 ctx.exec(Method::WorkflowList, json!({})).await
             }
         }
+        Command::Workflow {
+            action: WorkflowAction::Usage { workflow, project },
+        } => {
+            let params = WorkflowUsageParams { project, workflow };
+            ctx.exec(Method::WorkflowUsage, json!(params)).await
+        }
         Command::Run(args) => runs::handle_run(&ctx, args).await,
-        Command::Status { run, follow, node } => runs::handle_status(&ctx, run, follow, node).await,
+        Command::Status {
+            run,
+            follow,
+            node,
+            full,
+        } => runs::handle_status(&ctx, run, follow, node, full).await,
         Command::Read {
             run,
             step,
@@ -801,22 +837,20 @@ pub async fn execute_parsed(
             cap,
             runner,
             model,
-        } => runs::handle_resume(&ctx, run, grant.map(|amount| (cap, amount)), runner, model).await,
+        } => {
+            let grant = grant.map(|amount| {
+                let cap = cap.unwrap_or_else(|| CapKind::of_amount(&amount));
+                (cap, amount)
+            });
+            runs::handle_resume(&ctx, run, grant, runner, model).await
+        }
         Command::Grant {
             run,
             amount,
             cap,
             node,
-        } => {
-            let mut params = serde_json::Map::new();
-            params.insert("run_id".into(), json!(run));
-            params.insert("cap".into(), json!(cap));
-            params.insert("amount".into(), json!(amount));
-            if let Some(node) = node {
-                params.insert("node".into(), json!(node));
-            }
-            ctx.exec(Method::RunGrant, Value::Object(params)).await
-        }
+            preview,
+        } => runs::handle_grant(&ctx, run, amount, cap, node, preview).await,
         Command::Close { run } => ctx.exec(Method::RunClose, json!({ "run_id": run })).await,
         Command::Delete { run, force } => {
             ctx.exec(Method::RunDelete, json!({ "run_id": run, "force": force }))
@@ -871,6 +905,16 @@ pub async fn execute_parsed(
             ProviderAction::List => ctx.exec(Method::ProviderList, json!({})).await,
             ProviderAction::Models { refresh } => {
                 models::handle_provider_models(&ctx, refresh).await
+            }
+            ProviderAction::Prices { refresh } => {
+                let refresh = asked_now(refresh);
+                ctx.exec(Method::ProviderPrices, json!({ "refresh": refresh }))
+                    .await
+            }
+            ProviderAction::Plans { refresh } => {
+                let refresh = asked_now(refresh);
+                ctx.exec(Method::ProviderQuotas, json!({ "refresh": refresh }))
+                    .await
             }
             ProviderAction::Status => ctx.exec(Method::ProviderStatus, json!({})).await,
             ProviderAction::Probe {
@@ -1147,9 +1191,7 @@ pub fn format_method_output(
     }
 
     let is_err = exit_code != 0;
-    let now = Timestamp::from_millis(jiff::Timestamp::now().as_millisecond());
-    let width = terminal_of(flags, is_err, stream).width();
-    let reading = Reading::at(now).in_columns(usize::from(width));
+    let reading = reading_of(flags, is_err, stream);
     if let Some(doc) = yunta_render::views::render_method_result(method, val, reading) {
         let rendered = draw_doc(&doc, flags, is_err, stream);
         if is_err {
@@ -1188,6 +1230,27 @@ pub(super) fn tsv_line(fields: &[String]) -> String {
     format!("{}\n", escaped.join("\t"))
 }
 
+/// The prices of a rate, in the order `yunta provider prices --tsv` has them.
+const RATE_COLUMNS: [fn(&Rate) -> Usd; 5] = [
+    |rate| rate.input,
+    |rate| rate.cache_read,
+    |rate| rate.cache_write,
+    |rate| rate.cache_write_1h,
+    |rate| rate.output,
+];
+
+/// What `meter` says was used, whole: dollars, then tokens. The dollars are empty when some of
+/// the tokens have no price, hidden ones among them: the figure would pass for all of the cost.
+fn used_columns(meter: Option<&Meter>) -> [String; 2] {
+    let used = meter.map(|meter| meter.spent.plus(meter.in_progress));
+    let used = used.unwrap_or_default();
+    let cost = match used.unpriced_tokens {
+        0 => used.cost.to_string(),
+        _ => String::new(),
+    };
+    [cost, used.tokens.to_string()]
+}
+
 /// Formats protocol payloads into deterministic headerless TSV for `--tsv` pipelines.
 fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
     match method {
@@ -1200,7 +1263,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunSync
         | Method::DecisionResolve => {
             let run = runs::run_from_result(method, val)?;
-            let status = yunta_render::views::run_status_label(run.status).to_string();
+            let status = yunta_render::views::run_word(&run).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[
                 run.id.as_str().to_string(),
@@ -1217,7 +1280,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             .ok()?;
             let mut out = String::new();
             for run in yunta_render::views::ordered_runs(&page.items) {
-                let status = yunta_render::views::run_status_label(run.status).to_string();
+                let status = yunta_render::views::run_word(run).to_string();
                 let req = run.request.as_deref().unwrap_or("");
                 out.push_str(&tsv_line(&[
                     run.id.as_str().to_string(),
@@ -1260,7 +1323,9 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                     "node".to_string(),
                     n.id,
                     n.kind,
-                    n.status.unwrap_or_default(),
+                    n.standing
+                        .map(|standing| standing.mark().word().to_string())
+                        .unwrap_or_default(),
                     n.standby.to_string(),
                 ]));
             }
@@ -1364,6 +1429,65 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             }
             Some(out)
         }
+        Method::ProviderPrices => {
+            let prices = serde_json::from_value::<ProviderPricesView>(val.clone()).ok()?;
+            let line = |model: ModelPriceView| {
+                let mut fields = vec![
+                    model.provider.to_string(),
+                    model.model,
+                    tsv_scalar(&json!(model.over_context)),
+                    tsv_scalar(&json!(model.source)),
+                ];
+                fields.extend(RATE_COLUMNS.map(|kind| {
+                    let price = model.rate.as_ref().map(kind);
+                    price.map_or_else(String::new, |price| price.to_string())
+                }));
+                tsv_line(&fields)
+            };
+            Some(prices.models.into_iter().map(line).collect())
+        }
+        Method::ProviderQuotas => {
+            let quotas = serde_json::from_value::<ProviderQuotasView>(val.clone()).ok()?;
+            let mut out = String::new();
+            for quota in quotas.providers {
+                for window in quota.windows {
+                    out.push_str(&tsv_line(&[
+                        quota.provider.to_string(),
+                        window.id,
+                        window.used_percent.to_string(),
+                        tsv_scalar(&json!(window.resets_at)),
+                    ]));
+                }
+            }
+            Some(out)
+        }
+        Method::WorkflowUsage => {
+            let past = serde_json::from_value::<WorkflowUsageView>(val.clone()).ok()?;
+            let mut out = String::new();
+            for run in past.runs {
+                let [cost, tokens] = used_columns(run.meter.as_ref());
+                out.push_str(&tsv_line(&[
+                    "run".into(),
+                    run.run.to_string(),
+                    run.status.as_str().into(),
+                    cost,
+                    tokens,
+                ]));
+            }
+            for step in past.steps {
+                for session in step.sessions {
+                    let [cost, tokens] = used_columns(session.meter.as_ref());
+                    out.push_str(&tsv_line(&[
+                        "session".into(),
+                        session.run.to_string(),
+                        step.node.to_string(),
+                        cost,
+                        tokens,
+                    ]));
+                }
+            }
+            Some(out)
+        }
         Method::ProjectList => {
             let page =
                 serde_json::from_value::<yunta_protocol::views::Page<String>>(val.clone()).ok()?;
@@ -1433,10 +1557,11 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                 .ok()?;
             let mut out = String::new();
             for p in providers {
+                let said = yunta_render::model_picker::words_of_provider(&p);
                 out.push_str(&tsv_line(&[
                     p.id,
                     p.binary,
-                    if p.available { "available" } else { "missing" }.to_string(),
+                    said.to_owned(),
                     p.hosts.join(","),
                 ]));
             }
@@ -1502,9 +1627,21 @@ fn tsv_scalar(val: &Value) -> String {
             .join(","),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| format!("{k}={}", tsv_scalar(v)))
+            .flat_map(|(key, value)| tsv_pairs(key, value))
             .collect::<Vec<_>>()
             .join(";"),
+    }
+}
+
+/// `key=value`. What an object holds inside another is `key.inner=value`, so a script that splits a
+/// field on `;` and `=` finds each value with its place.
+fn tsv_pairs(key: &str, value: &Value) -> Vec<String> {
+    match value {
+        Value::Object(inner) if !inner.is_empty() => inner
+            .iter()
+            .flat_map(|(name, value)| tsv_pairs(&format!("{key}.{name}"), value))
+            .collect(),
+        _ => vec![format!("{key}={}", tsv_scalar(value))],
     }
 }
 
@@ -1593,6 +1730,13 @@ pub fn draw_doc(
     } else {
         format!("{rendered}\n")
     }
+}
+
+/// When a page of this command is read, and in how many columns.
+fn reading_of(flags: &GlobalFlags, is_stderr: bool, stream: StreamContext) -> Reading {
+    let now = Timestamp::from_millis(jiff::Timestamp::now().as_millisecond());
+    let width = terminal_of(flags, is_stderr, stream).width();
+    Reading::at(now).in_columns(usize::from(width))
 }
 
 /// The terminal a page of this command goes to.

@@ -1152,6 +1152,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("dev", Surface::Cli),
         )
@@ -1255,6 +1256,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("dev", Surface::Cli),
         )
@@ -1355,6 +1357,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("dev", Surface::Cli),
         )

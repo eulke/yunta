@@ -1,4 +1,4 @@
-## Plan stopped · 3 of 8 steps done
+## Plan stopped · 3 of 8 steps done, 1 stopped
 
 **Invoices get their own database, and customers can pay the whole time**
 
@@ -16,11 +16,11 @@ Invoices fill 71% of the main database, and its nightly backup takes 5 h 40 min.
 
 **Move**
 
-4. **Copy the 4.2 million old invoices** · `jobs/copy_invoices.rs` · days 1 to 3 · after 2 · not finished
+4. **Copy the 4.2 million old invoices** · `jobs/copy_invoices.rs` · days 1 to 3 · after 2 · stopped
 
 **Switch**
 
-5. **Read from the new one, 5% of customers first** · `config/flags.toml` · after 3 and 4 · not started
+5. **Read from the new one, 5% of customers first** · `config/flags.toml`, `src/invoices/read.rs` · after 3 and 4 · not started
 6. **Move the monthly report** · `src/reports/monthly.rs` · after 5 · not started
 
 **Clean up**
@@ -34,7 +34,7 @@ Invoices fill 71% of the main database, and its nightly backup takes 5 h 40 min.
 2          █████████████
 3                       █████████
 4                       ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
-█ done   ▄ not finished
+█ done   ▄ stopped
 ```
 
 ### Both databases run together until nothing depends on the old one
@@ -57,8 +57,8 @@ New                     writes · copies   writes · reads    writes · reads
 ```
 
 - **Time**: **3 days** (planned about 10 days)
-- **Cost**: **$11** (then $64 more a month)
-- **Touches**: **2 databases** (and 7 files)
+- **Cost**: **$11** (then $64 more a month, $4.10 for the agents)
+- **Touches**: **2 databases** (and 8 files)
 - **Undo**: **All of it** (one switch, in a minute)
 
 ### Today and after

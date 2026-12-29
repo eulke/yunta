@@ -74,6 +74,7 @@ function readMethod({ method, params }: Asked): string | null {
     case "run.voice":
     case "provider.models":
     case "provider.status":
+    case "provider.quotas":
       return method;
     case "decision.get":
       return params.text == null && !params.notes?.length ? method : null;
@@ -231,6 +232,9 @@ export class RunDaemon {
       case "provider.status":
         asked.answer([]);
         break;
+      case "provider.quotas":
+        asked.answer(SCRIPT.quotas);
+        break;
     }
   }
 
@@ -267,9 +271,22 @@ export class RunDaemon {
     return asked;
   }
 
+  /** Leaves what the person did after the first `count` acts for nobody to take or answer. */
+  forget(count: number): void {
+    const forgotten = this.sent.splice(count);
+    this.unanswered = this.unanswered.filter((asked) => !forgotten.includes(asked));
+  }
+
   /** Whether the side chat waits for more to be said. */
   get chatWaits(): boolean {
     return this.chatWait !== null && !this.chatWait.signal?.aborted;
+  }
+
+  /** Whether the page asked something of the side chat that has no answer. */
+  get chatIsAsked(): boolean {
+    const isOfTheChat = ({ method }: Asked) => method.startsWith("side_chat.");
+    const asked = [...this.unanswered, ...this.held].some(isOfTheChat);
+    return asked || this.chatWaits || this.chatOpens !== null;
   }
 
   /** The side chat opens with what is in it. */
@@ -437,7 +454,10 @@ export function renderRunApp(daemon: RunDaemon, at = "/work") {
     validateSearch: evidence,
     component: () => {
       const { runId } = run.useParams();
-      return <RunWindowPage key={runId} runId={runId} search={run.useSearch()} />;
+      const { raise, ...search } = run.useSearch() as EvidenceSearch & { raise?: string };
+      return (
+        <RunWindowPage key={runId} runId={runId} search={search} raisesLimit={raise === "limit"} />
+      );
     },
   });
   const decision = createRoute({
@@ -521,6 +541,8 @@ export async function paneIsRead() {
   await passes(1);
   await settle();
 }
+/** Long enough for the next frame of the page, in milliseconds. */
+export const FRAME = 20;
 
 /** The height every entry of the thread has here, and the pane that shows one of them. */
 export const ROW = 300;
@@ -546,26 +568,41 @@ export class Layout {
       elements.reduce((sum, { id }) => sum + (heights.get(id) ?? 0), 0);
     const heightOf = (entry: Element) => heights.get(entry.id) ?? (sumOf(blocksOf(entry)) || ROW);
     const entriesOf = (scroll: Element) => [...(scroll.firstElementChild?.children ?? [])];
-    const kept = (list: Element | null) =>
-      list instanceof HTMLElement ? Number.parseFloat(list.style.minHeight || "0") : 0;
     const total = (scroll: Element) =>
-      Math.max(
-        entriesOf(scroll).reduce((sum, entry) => sum + heightOf(entry), 0),
-        kept(scroll.firstElementChild),
-      );
+      entriesOf(scroll).reduce((sum, entry) => sum + heightOf(entry), 0);
+    const roomIn = ({ firstElementChild: list }: Element) =>
+      list instanceof HTMLElement
+        ? Number.parseFloat(list.style.getPropertyValue("--run-room") || "0")
+        : 0;
     const isThread = (element: Element) => element.classList.contains("run-scroll");
+    /** The height that an observer hears of. What stands nowhere always has another. */
+    const sizeOf = (element: Element) => {
+      if (isThread(element)) return layout.pane;
+      const { parentElement } = element;
+      return parentElement && isThread(parentElement) ? total(parentElement) : Number.NaN;
+    };
     const layout = this;
     const watched = this.watched;
     vi.stubGlobal(
       "ResizeObserver",
       class {
-        constructor(private readonly changed: () => void) {}
-        observe() {
-          watched.add(this.changed);
+        private readonly sizes = new Map<Element, number>();
+        private readonly tell: () => void;
+        constructor(changed: (sizes: never[]) => void) {
+          const { sizes } = this;
+          this.tell = () => {
+            const other = [...sizes].filter(([element, size]) => sizeOf(element) !== size);
+            for (const [element] of other) sizes.set(element, sizeOf(element));
+            if (other.length > 0) changed([]);
+          };
+        }
+        observe(element: Element) {
+          this.sizes.set(element, Number.NaN);
+          watched.add(this.tell);
         }
         unobserve() {}
         disconnect() {
-          watched.delete(this.changed);
+          watched.delete(this.tell);
         }
       },
     );
@@ -591,7 +628,7 @@ export class Layout {
       return new DOMRect(0, top, ROW, heightOf(entries[at] as Element));
     });
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
-      return isThread(this) ? Math.max(total(this), layout.pane) : 0;
+      return isThread(this) ? Math.max(total(this) + roomIn(this), layout.pane) : 0;
     });
     vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
       return isThread(this) ? layout.pane : 0;
@@ -647,7 +684,8 @@ export function onScreen({ byHand = false }: { byHand?: boolean } = {}): Sight {
     removeEventListener: () => {},
   }));
   vi.stubGlobal("scrollTo", () => {});
-  Element.prototype.scrollIntoView = () => {};
+  // A browser answers with a promise, which an effect cannot hand back as its way to clean up.
+  Element.prototype.scrollIntoView = () => Promise.resolve();
   Element.prototype.scrollBy = () => {};
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.releasePointerCapture = () => {};
@@ -689,6 +727,9 @@ export class Sight {
 }
 
 export function offScreen() {
+  // jsdom sets its next frame on this clock, and asks for no other while that one waits: left on a
+  // clock that goes away, it takes with it the frames of every test after this one.
+  vi.advanceTimersByTime(FRAME);
   onlineManager.setOnline(true);
   window.sessionStorage.clear();
   window.localStorage.clear();

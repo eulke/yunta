@@ -8,7 +8,7 @@ import { cleanup, screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { yuntaClient } from "../../protocol/client";
-import type { ModelRefresh, ProviderModelsView } from "../../protocol/generated";
+import type { ProviderModelsView, Refresh } from "../../protocol/generated";
 import { EFFORT, LOOK_FOR_NEW_MODELS } from "./modelPicker";
 import {
   bare,
@@ -44,7 +44,7 @@ export function atTheMoment(now: number) {
 /** How a daemon double answers `provider.models` in one case, at once or by the case's steps. */
 export class ScriptedLists {
   /** The questions no `models_asked` step took yet, oldest first. */
-  private readonly asked: ModelRefresh[] = [];
+  private readonly asked: Refresh[] = [];
   /** Answers the newest one. */
   private answer: ((changes?: Record<string, ListChange>) => void) | null = null;
 
@@ -56,7 +56,7 @@ export class ScriptedLists {
 
   readonly call = ({ refresh }: Record<string, unknown>): unknown => {
     if (!this.bySteps) return this.lists();
-    this.asked.push(refresh as ModelRefresh);
+    this.asked.push(refresh as Refresh);
     return new Promise((resolve) => {
       this.answer = (changes) => resolve(this.lists(changes));
     });

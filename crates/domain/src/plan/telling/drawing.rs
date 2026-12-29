@@ -35,7 +35,7 @@ impl Teller<'_> {
             },
             Drawing::Stages(stages) => self.stages(stages),
             Drawing::Lanes(lanes) => self.lanes(lanes),
-            Drawing::Calendar => Painted::Calendar(self.steps()),
+            Drawing::Calendar(_) => Painted::Calendar(self.steps()),
             Drawing::Route(it) => Painted::Route(route::draw(it)),
             Drawing::Amounts(amounts) => self.amounts(amounts),
             Drawing::Tree(tree) => self.tree(tree),

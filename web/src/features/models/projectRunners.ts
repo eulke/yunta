@@ -8,8 +8,8 @@
 import type {
   Config,
   KnownCli,
-  ModelRefresh,
   ProviderModelsView,
+  Refresh,
   RunnerConfig,
 } from "../../protocol/generated";
 import {
@@ -57,18 +57,15 @@ export class ProjectRunners {
   }
 
   /** The runners come on screen. Gives the `provider.models` to send. */
-  shown(): ModelRefresh | null {
+  shown(): Refresh | null {
     return this.lists.opened();
   }
 
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     return this.lists.listed(refresh, lists);
   }
 
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.lists.unanswered(refresh);
   }
 

@@ -1,12 +1,12 @@
- yunta / Runs / H0XNN0                                                                              Connected
+ yunta / Runs / 3AGZZ4                                                                              Connected
       Say in the guide when the wait stops growing
-      Stopped  It goes on when you resume it                                       r Record  a Side chat
-      ‖ change
+      Stopped  It goes on when you resume it                               $0.03   r Record  a Side chat
+      ■ change
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ‖ change builder · Opus 5.6 · High                                                               ▾
-      · You stopped the run
+      ■ change builder · Opus 5.6 · High                                                       $0.03   ▾
+      ■ You stopped the run
 
 
 
@@ -26,7 +26,7 @@
 
 
 
-     ┌ ‖ This run is stopped. ──────────────────────────────────────────────────────────────────────────┐
+     ┌ ■ This run is stopped. ──────────────────────────────────────────────────────────────────────────┐
      │   The change step was using Opus 5.6.                                                            │
      │ What should change?                                                                              │
      │ From a fresh base                                      [Start over]  Opus 5.6 · High ▾  [Resume] │

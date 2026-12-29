@@ -3,6 +3,7 @@ import { isShown, isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import type { Evidence } from "./evidence/evidence";
+import { closeLeeway } from "./Leeway";
 import type { LiveRun } from "./liveRun";
 import { nextUnopened, placeBeside, placesOf, unreadPart } from "./places";
 import type { RunScreen } from "./runScreen";
@@ -69,6 +70,7 @@ function goBack(at: Element | null, { live, evidence, closeEvidence, closeChat }
   const { sideChatIsOpen } = live.model;
   if (at?.closest(".run-chat") && sideChatIsOpen) closeChat();
   else if (document.getElementById(CONFIRMATION)?.contains(at)) live.act({ kind: "back" });
+  else if (!at?.closest(".run-side") && closeLeeway(live)) return true;
   else if (evidence) closeEvidence();
   else if (document.getElementById(CONFIRMATION)) live.act({ kind: "back" });
   else if (sideChatIsOpen) closeChat();

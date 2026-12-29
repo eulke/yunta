@@ -31,7 +31,7 @@ use yunta_domain::model::{Model, ModelPick};
 use yunta_domain::settings::{
     ConfigCatalog, ConfigEdit, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice,
 };
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{
     LaunchIssueView, ModelListSource, ProviderModelsView, ProviderStatusView, StoppedSessionView,
 };
@@ -210,7 +210,7 @@ pub enum Step {
     /// The oldest `provider.models` not yet taken asks with `refresh`. Only in a case whose lists
     /// come by step.
     ModelsAsked {
-        refresh: ModelRefresh,
+        refresh: Refresh,
     },
     ModelsOpen {
         open: bool,

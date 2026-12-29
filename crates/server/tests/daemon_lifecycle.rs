@@ -395,6 +395,7 @@ nodes:
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
+                    limit: Default::default(),
                 },
                 Actor {
                     kind: ActorKind::Person,

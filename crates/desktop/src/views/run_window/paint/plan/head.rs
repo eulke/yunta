@@ -13,11 +13,13 @@ use gpui::{
     Stateful, Window,
 };
 
-use super::super::super::plan::{control, Head};
+use super::super::super::piece::Stands;
+use super::super::super::plan::{Head, TITLE};
 use super::super::{chevron, round_as_its_card, COLUMN_WIDTH};
 use super::marks::letters;
 use super::{side_air, Fold, Piece, PlanSays, Row, RunWindowView, Sheet, Side};
 use crate::theme::DesktopTheme;
+use crate::views::signs::STEPS;
 
 /// How far from the end of the names one stays whole, since there they fade out.
 const FADES: f32 = 22.;
@@ -78,8 +80,7 @@ impl RunWindowView {
             return None;
         };
         let key = over(&row.key);
-        for press in &plan.presses {
-            let id = control(&key, &press.name);
+        for id in plan.controls(&key) {
             let handle = self.handle(&id, cx).tab_stop(false);
             self.handles.insert(id, handle);
         }
@@ -132,7 +133,7 @@ impl RunWindowView {
             line.map(|line| line.min_h(t.scaled(43.)).into_any_element())
         } else {
             let title = div()
-                .id(sheet.id("title"))
+                .id(sheet.id(TITLE))
                 .role(Role::Heading)
                 .aria_level(2)
                 .aria_label(head.title.clone())
@@ -152,9 +153,15 @@ impl RunWindowView {
                 .aria_label(says.clone())
                 .min_w_0()
                 .child(says.clone())
+                .into_any_element()
         });
+        let built = head.built.clone().map(|of| {
+            let stands = Stands::Filled { of, things: STEPS };
+            self.stands(&sheet.id(TITLE), &stands, t, cx)
+        });
+        let beside = built.or(says);
         // A title that says how the plan goes takes a row, and the names have the next one whole.
-        let in_two_rows = narrow && head.says.is_some() && !head.index.is_empty();
+        let in_two_rows = narrow && beside.is_some() && !head.index.is_empty();
         let names = (!head.index.is_empty()).then(|| self.names(sheet, head, in_two_rows, cx));
         letters(14., 21., t.ink_body(), t)
             .relative()
@@ -170,7 +177,7 @@ impl RunWindowView {
             .bg(t.surface_base())
             .when(in_two_rows, |header| header.pt(t.scaled(10.)))
             .child(title)
-            .children(says)
+            .children(beside)
             .children(names)
             .child(self.measures_the_header())
     }

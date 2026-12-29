@@ -282,6 +282,7 @@ pub const SMALL: &[(&str, &str)] = &[
     ("notes", NOTES),
     ("release", RELEASE),
     ("look", LOOK),
+    ("waits", WAITS),
     ("fix", FIX),
 ];
 
@@ -367,6 +368,31 @@ nodes:
   look: { kind: command, script: "echo nothing to change" }
 "#;
 
+/// A check sends the run to an agent until the table has its four rows, and nobody has a part in it.
+const WAITS: &str = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  write: { kind: agent, permissions: edit, scope: ["docs/**"], prompt: Write a table of waits. }
+  check:
+    kind: command
+    after: [write]
+    script: "rows=$(grep -c '^| ' docs/webhooks.md); echo \"$rows of 4 waits are in the table\"; test $rows -ge 4"
+    on_failure: { command: { to: fix, max: 5 }, "*": ask }
+  fix: { kind: agent, standby: true, permissions: edit, scope: ["docs/**"], prompt: Fix what the check found. }
+  publish:
+    kind: gate
+    after: [check]
+    ask: always
+    message: Publish the guide?
+    options: [{ id: publish, label: Publish }, { id: leave, label: Leave it }]
+"#;
+
+/// The guide with the waits of the first `attempts`.
+fn guide_with_waits(attempts: u32) -> String {
+    let rows = (0..attempts).map(|attempt| format!("| {attempt} | {} s |\n", 1 << attempt));
+    format!("{GUIDE}\n{}", rows.collect::<String>())
+}
+
 /// One agent plans and builds in the same step.
 const FIX: &str = r#"version: 1
 defaults: { runner: builder, on_failure: { "*": ask } }
@@ -375,13 +401,123 @@ nodes:
   fix: { kind: tasks, plan: self, prompt: "Plan and fix this: ${inputs.request}" }
 "#;
 
-/// How a session starts when somebody answered what the one before it asked.
-const ANSWERED: &str = "resolved as `";
+/// One agent plans for itself what it cannot finish alone: somebody else reads what it wrote, and
+/// the last two steps wait a day and a yes.
+pub const HISTORY: &str = r#"version: 1
+description: Plans a change, builds it and ships it.
+inputs: { request: { type: text } }
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  change: { kind: tasks, plan: self, prompt: "Plan and build this: ${inputs.request}" }
+  ship:
+    kind: gate
+    after: [change]
+    message: Ship the change as a pull request?
+    shows: [changes]
+    options:
+      - { id: ship, label: Ship pull request }
+      - { id: adjust, label: Ask for changes, to: change }
+"#;
+
+pub const HISTORY_REQUEST: &str = "Give the attempts of each webhook a log of their own";
+
+const LOG: &str = "/// Writes down one try of a delivery, in the new log and in the old one.
+pub fn attempt(delivery: &str, line: &str) {
+    crate::old_log::write(line);
+    crate::disk::append(&format!(\"attempts/{delivery}.log\"), line);
+}
+";
+
+pub fn history(scene: &Scene<'_>) -> Vec<Act> {
+    let builds = |step: &str| scene.is_told(&format!("### Current Task (`{step}`)"));
+    if builds("log") {
+        return vec![
+            writes("src/log.rs", LOG),
+            says("Each delivery has a file with its attempts now. The old log still gets them."),
+        ];
+    }
+    if builds("guide") {
+        let guide = format!("{GUIDE}\nEach delivery keeps its attempts in `attempts/`.\n");
+        return vec![
+            says("The guide says nothing of where the attempts are. I am adding a sentence."),
+            writes("docs/webhooks.md", &guide),
+            stays_in("guide", "grep -n 'attempts/' docs/webhooks.md"),
+            says("The guide names the folder."),
+        ];
+    }
+    vec![
+        says("The old log has readers I cannot ask. The plan leaves them to the support team, and waits a day before it stops writing there."),
+        submits("tasks", attempts_of_their_own()),
+        says("The plan has five steps. One is for the support team, and two wait for a yes."),
+    ]
+}
+
+fn attempts_of_their_own() -> Value {
+    let step = |id: &str, title: &str, file: &str, looks_for: &str, proves: &str| {
+        json!({
+            "id": id, "title": title, "scope": [file],
+            "criteria": [{ "cmd": format!("{looks_for} {file}"), "proves": proves, "proof": [] }],
+            "changes": [{ "at": file, "what": title }],
+        })
+    };
+    let mut log = step(
+        "log",
+        "Write each attempt to a log of its delivery",
+        "src/log.rs",
+        "grep -q 'attempts/'",
+        "Every delivery has a file with its attempts",
+    );
+    log["does"] = json!("The old log gets them too, so nobody loses a line on the way.");
+    let mut guide = step(
+        "guide",
+        "Say in the guide where the attempts are",
+        "docs/webhooks.md",
+        "grep -q 'attempts/'",
+        "The guide names the folder",
+    );
+    guide["depends_on"] = json!(["log"]);
+    let mut stop = step(
+        "stop-old",
+        "Stop writing to the old log",
+        "src/log.rs",
+        "grep -q 'in one log alone'",
+        "An attempt is written in one log alone",
+    );
+    stop["depends_on"] = json!(["support", "guide"]);
+    stop["ask_first"] = json!({
+        "what": "Let go of the old log", "when": "after a day with both", "wait": "1d",
+    });
+    let mut delete = step(
+        "delete-old",
+        "Delete the old log",
+        "docs/webhooks.md",
+        "grep -q 'The old log is gone'",
+        "The guide says that the old log is gone",
+    );
+    delete["depends_on"] = json!(["stop-old"]);
+    let support = json!({
+        "id": "support", "title": "Look for a delivery in the new log",
+        "does": "They take one that a customer asked about this week, and say if a line is missing.",
+        "who": "The support team", "leaves": "Their yes, or the line they miss",
+        "depends_on": ["log"],
+    });
+    plans::filled(json!({
+        "claim": "Every delivery has its own log, and the old one goes once nobody needs it.",
+        "how": { "text": "Both logs get every attempt for a day. The support team reads the new one, and then the old one can go." },
+        "steps": [log, support, guide, stop, delete],
+    }))
+}
+
+/// How a session starts when somebody answered the questions of the one before it.
+pub const ANSWERED: &str = "resolved as `";
+
+/// How it starts when the one before it asked for a file, and somebody answered.
+pub const ASKED_BEFORE: &str = "You asked for ";
 
 pub fn small(scene: &Scene<'_>) -> Vec<Act> {
     let asks = |questions: Value| Act::Calls("ask", json!({ "questions": questions }));
     // The answer of a person comes to another session of the same agent.
-    let is_answered = scene.is_told(ANSWERED);
+    let is_answered = scene.is_told(ANSWERED) || scene.is_told(ASKED_BEFORE);
     if scene.is_told("Write the brief for this") {
         if is_answered {
             return vec![
@@ -406,12 +542,9 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
         }
         vec![
             says("The guide lives in `docs/`, outside of what I may edit."),
-            Act::Calls(
-                "request_scope",
-                json!({
-                    "paths": ["docs/webhooks.md"],
-                    "reason": "The request changes a sentence of the guide, and it is in docs/webhooks.md.",
-                }),
+            Act::NeedsFile(
+                "docs/webhooks.md",
+                "The request changes a sentence of the guide, and it is in docs/webhooks.md.",
             ),
         ]
     } else if scene.is_told("Look for what the table of waits is missing") {
@@ -442,6 +575,18 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
             stays_in("change", "grep -rn 'delay' src"),
             says("One constant covers every wait."),
         ]
+    } else if scene.is_told("Write a table of waits") {
+        vec![
+            writes("docs/webhooks.md", &guide_with_waits(1)),
+            says("The table starts with the first attempt."),
+        ]
+    } else if scene.is_told("Fix what the check found") {
+        let is_visit = |visit: &u32| scene.is_told(&format!("Visit `fix` (visit #{visit})"));
+        let attempt = (1..).find(is_visit).unwrap_or_default();
+        vec![
+            writes("docs/webhooks.md", &guide_with_waits(attempt + 1)),
+            says(&format!("The wait of attempt {attempt} is in the table.")),
+        ]
     } else if scene.is_told("Read the release notes") {
         vec![
             says("I read the release notes. They name the cap and nothing else."),
@@ -469,4 +614,222 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
             message: format!("no script for this prompt:\n{}", scene.prompt),
         })]
     }
+}
+
+/// A plan that is built, reviewed by two and fixed, and a look that can ask for the review again.
+pub const BESIDE: &str = r#"version: 1
+description: Plans a change, has it reviewed and ships it.
+inputs: { request: { type: text } }
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  plan:
+    kind: agent
+    permissions: read
+    prompt: "Plan the cap: ${inputs.request}"
+    outputs: { tasks: tasks }
+  approve-plan:
+    kind: gate
+    ask: always
+    after: [plan]
+    message: Build it like this?
+    shows: [nodes.plan.tasks]
+    options:
+      - { id: approve, label: Approve plan }
+      - { id: adjust, label: Ask for changes, to: plan }
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    after: [approve-plan]
+    prompt: Build the step you are given.
+  review:
+    kind: agent
+    permissions: read
+    runners: [reviewer, reviewer-alt]
+    after: [implement]
+    context: [changes]
+    prompt: Review the whole change.
+  fix-findings:
+    kind: agent
+    permissions: edit
+    scope: tree
+    after: [review]
+    prompt: Fix what the review found.
+  ship:
+    kind: gate
+    ask: always
+    after: [fix-findings]
+    message: Ship the change as a pull request?
+    shows: [changes, findings]
+    options:
+      - { id: ship, label: Ship pull request }
+      - { id: again, label: Review it again, to: review }
+      - { id: adjust, label: Ask for changes, to: plan }
+  pr:
+    kind: pull_request
+    after: [ship]
+    title: Cap the wait between webhook retries
+"#;
+
+/// The same plan with nobody to review it.
+pub const BESIDE_ALONE: &str = r#"version: 1
+description: Plans a change and builds it.
+inputs: { request: { type: text } }
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  plan:
+    kind: agent
+    permissions: read
+    prompt: "Plan the cap: ${inputs.request}"
+    outputs: { tasks: tasks }
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    after: [plan]
+    prompt: Build the step you are given.
+"#;
+
+/// What the project had before the run, which no plan of [`beside`] names.
+pub const BESIDE_IT: [(&str, &str); 3] = [
+    ("tests/waits.sh", "# The tenth try waits 512 seconds.\n"),
+    ("tests/doubling.sh", "# Every wait is twice the last one.\n"),
+    ("docs/old-waits.md", "Waits: 1, 2, 4, 8 and 16 seconds.\n"),
+];
+
+/// How many files a step takes before somebody is asked, so each step here asks for its third.
+pub const TWO_BY_ITSELF: &str = "permissions: { outside_plan: { ask_after_files: 2 } }";
+
+/// The plan names two files. Building it takes more, and so does fixing what the review found.
+pub fn beside(scene: &Scene<'_>) -> Vec<Act> {
+    let step = |id: &str| scene.is_told(&format!("### Current Task (`{id}`)"));
+    if scene.is_told("Plan the cap") {
+        return vec![
+            submits("tasks", plan_of_the_cap()),
+            says("Two steps, and each one has a check that fails today."),
+        ];
+    }
+    let is_answered = scene.is_told(ASKED_BEFORE);
+    if step("cap") {
+        let mut acts = Vec::new();
+        if !is_answered {
+            acts.extend([
+                changes_test(
+                    "tests/waits.sh",
+                    "the tenth try after 512 seconds",
+                    Some("30"),
+                    "The plan caps every wait.",
+                ),
+                Act::NeedsFile("docs/limits.md", "The guide links to it."),
+                Act::NeedsFile("README.md", "It names the longest wait."),
+            ]);
+        }
+        acts.extend([
+            writes("src/retry.rs", CAPPED),
+            writes("tests/waits.sh", "# The tenth try waits 30 seconds.\n"),
+            writes("docs/limits.md", "A retry waits 40 seconds at most.\n"),
+            writes(
+                "README.md",
+                "# payments-api\n\nIt retries for 30 seconds.\n",
+            ),
+            says("Every wait stops at 30 seconds."),
+        ]);
+        return acts;
+    }
+    if step("guide") {
+        let mut acts = Vec::new();
+        if !is_answered {
+            acts.extend([
+                changes_test(
+                    "tests/doubling.sh",
+                    "each wait to be twice the last one",
+                    None,
+                    "Past the cap no wait doubles.",
+                ),
+                Act::NeedsFile("src/attempt.rs", "Attempt 64 overflows before the cap."),
+                Act::NeedsFile("ci/test.sh", "The new check could run there."),
+            ]);
+        }
+        acts.extend([
+            writes("docs/webhooks.md", &guide()),
+            Act::Writes("tests/doubling.sh", None),
+            writes("src/attempt.rs", &overflow()),
+            says("The guide names the cap."),
+        ]);
+        return acts;
+    }
+    if scene.is_told("Review the whole change") {
+        return reviews_the_tests(scene);
+    }
+    vec![
+        changes_test(
+            "tests/waits.sh",
+            "the tenth try after 30 seconds",
+            Some("the sixth to wait as long"),
+            "The cap starts at the sixth try.",
+        ),
+        Act::NeedsFile("docs/limits.md", "The number was wrong."),
+        Act::NeedsFile("docs/old-waits.md", "The guide has all of it."),
+        writes("tests/waits.sh", "# From the sixth try on, 30 seconds.\n"),
+        writes("docs/limits.md", "A retry waits 30 seconds at most.\n"),
+        Act::Writes("docs/old-waits.md", None),
+        says("The number is right now."),
+    ]
+}
+
+/// Takes a test that was there before the run. With nothing it expects now, it goes.
+pub fn changes_test(path: &str, expected: &str, expects: Option<&str>, why: &str) -> Act {
+    let mut test = json!({ "path": path, "expected": expected });
+    if let Some(expects) = expects {
+        test["expects"] = json!(expects);
+    }
+    Act::Calls("go_outside_plan", json!({ "files": [test], "why": why }))
+}
+
+pub fn agrees(path: &str, says: &str) -> Act {
+    let answer = json!({ "path": path, "agrees": true, "says": says });
+    Act::Calls("answer_test", answer)
+}
+
+/// Says that a test should not have changed, and leaves the finding that goes with it.
+pub fn does_not_agree(path: &str, says: &str, finding: &str) -> Act {
+    let finding = json!({ "title": finding, "severity": "major", "detail": says });
+    let answer = json!({ "path": path, "agrees": false, "says": says, "finding": finding });
+    Act::Calls("answer_test", answer)
+}
+
+/// One of the two misses the test that is gone. They look at each test every time they are asked.
+fn reviews_the_tests(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.model != "claude-opus-5-6" {
+        return vec![
+            stays_in("second review", "git log -1"),
+            agrees("tests/waits.sh", "30 seconds is what the plan says."),
+            agrees("tests/doubling.sh", "The cap takes its place."),
+            says("I found nothing else."),
+        ];
+    }
+    vec![
+        says("I am reading the tests that changed before the rest."),
+        stays_in("review", "git diff --stat"),
+        agrees("tests/waits.sh", "The cap makes 512 seconds wrong."),
+        does_not_agree(
+            "tests/doubling.sh",
+            "Nothing checks the short waits now.",
+            "No test checks the short waits",
+        ),
+        says("One test should not have gone."),
+    ]
+}
+
+fn plan_of_the_cap() -> Value {
+    plans::filled(json!({
+        "claim": "No retry waits longer than 30 seconds.",
+        "how": { "text": "One constant caps every wait, and the guide says so." },
+        "steps": [
+            { "id": "cap", "title": "Cap the delay at 30 seconds", "scope": ["src/retry.rs", "tests/**"],
+              "criteria": [{ "cmd": "grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs", "proves": "The tenth try waits 30 seconds", "proof": [] }],
+              "changes": [{ "at": "src/retry.rs", "what": "Take the smaller of the doubled wait and one constant" }] },
+            { "id": "guide", "title": "State the cap in the webhook guide", "depends_on": ["cap"], "scope": ["docs/webhooks.md"],
+              "criteria": [{ "cmd": "grep -q 'up to 30 seconds' docs/webhooks.md", "proves": "The guide names the cap", "proof": [] }],
+              "changes": [{ "at": "docs/webhooks.md", "what": "Name the longest wait" }] },
+        ],
+    }))
 }

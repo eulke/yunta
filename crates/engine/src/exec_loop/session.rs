@@ -15,13 +15,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId};
+use yunta_contract::session::contract;
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
+use yunta_domain::config::{Config, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{
-    Actor, CapKind, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
-    StopReason as RunStopReason,
+    Actor, CapKind, Event, EventBody, Failure, LimitStop,
+    SessionFailureCause as DomainSessionFailureCause, StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
@@ -29,9 +30,12 @@ use yunta_domain::id::{
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::outside_plan::OutsideRecord;
+use yunta_domain::plan::difference::ChangedTest;
 use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::protected::OpenedSettings;
 use yunta_domain::session_model::SessionModel;
+use yunta_domain::spend::{Spend, SpendLimit, Used};
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -42,9 +46,9 @@ use yunta_providers::launch::{
     RunToken, StateAccess,
 };
 use yunta_providers::port::{
-    DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
-    SessionEvent, SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
-    WhenFlagged,
+    DefaultPolicyBroker, ModelReport, ModelUsage, PermissionDecision, PolicyBroker, Session,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason as ProviderStopReason,
+    Turn, WhenFlagged,
 };
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
@@ -54,22 +58,21 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::closing::{
-    collect_findings_json, effective_session_scope, eval_criterion_command,
-    evaluate_closing_judgment, run_live_check, ClosingVerdict,
+    collect_findings_json, eval_criterion_command, evaluate_closing_judgment, run_live_check,
+    ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
     bind_provider_network, build_session_box, exemptible_protected_patterns,
     expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
-    resolve_declared_secrets, rules_that_grant_scope, unconditional_protected_patterns,
-    ProviderNetwork, SessionBoxInput,
+    resolve_declared_secrets, unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
     build_box_rules, build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
-    build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
-    resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
+    collect_carried_notes, collect_recommended_gate_menus, collect_resolved_parked_context,
+    line_of_the_step, load_and_render_prompt, load_node_skills, resolve_context_reads,
+    resolve_line, resolve_scope_patterns, ResolvedRunner,
 };
 use crate::exec_loop::session_policy::{SessionPolicy, TurnedDown};
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
@@ -77,15 +80,21 @@ use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::gap::Gap;
 use crate::model_picks::Reviewers;
 use crate::model_views::{asked_model, reviews_done, reviews_of, Reviews, UNSAID};
+use crate::outside::{Assignment, Outside, PlanInForce};
+use crate::owed_tests::Reviewer;
+use crate::quotas::Payer;
 use crate::reach::Place;
 use crate::refusal::LaunchFailure;
 use crate::session_links::{SessionLinks, Work};
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
 };
+use crate::tools::validate::PlanGoes;
 use crate::tools::RunToolServer;
+use crate::turn_spend::{Told, TurnSpend};
 
 /// Maximum extra steering turns honored inside a single session visit before capping.
 const MAX_STEERING_TURNS: u32 = 16;
@@ -397,7 +406,8 @@ pub async fn execute_run_agent(
         binding.as_deref(),
         None,
     );
-    if let Some(detail) = resolved_docs.plan_error.or(resolved_docs.spec_error) {
+    let unread = resolved_docs.plan_error.as_ref();
+    if let Some(detail) = unread.or(resolved_docs.spec_error.as_ref()) {
         return Err(ProtocolError::new(
             ErrorCode::Internal,
             Some("evidence_error"),
@@ -405,7 +415,7 @@ pub async fn execute_run_agent(
         ));
     }
     let base_commit = state.head_commit.clone();
-    if !engine.claim_visit(run_id, state, &node, visit)? {
+    if !engine.claim_visit(run_id, state, &node, visit, None)? {
         return Ok(false);
     }
     let launch_config = match engine.run_launch_config(state) {
@@ -436,7 +446,6 @@ pub async fn execute_run_agent(
                     failure: Failure::Session {
                         cause: DomainSessionFailureCause::RefusedFinal { detail },
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -447,14 +456,6 @@ pub async fn execute_run_agent(
         &super::budget::frame_node(&node),
         wf_node.common.timeout,
     );
-    let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
-        || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
-        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
-    {
-        Some(yunta_domain::config::AskPolicy::Always)
-    } else {
-        agent_node.ask.or(checked.workflow.defaults.ask)
-    };
     let node_attributes: BTreeMap<String, Vec<String>> = agent_node
         .attributes
         .iter()
@@ -471,8 +472,27 @@ pub async fn execute_run_agent(
             &run_changed,
         )
     };
-    let (granted_scope, decision_resolutions) =
-        collect_resolved_parked_context(engine, events, &node, None);
+    let mut outputs = agent_node.outputs.values();
+    let makes_a_plan =
+        outputs.any(|kind| matches!(kind, OutputType::Document(DocumentKind::Tasks)));
+    let plan = (!makes_a_plan)
+        .then(|| PlanInForce::find(&resolved_docs, &checked.workflow, &node, events))
+        .flatten();
+    let assignment = Assignment {
+        state,
+        workflow: &checked.workflow,
+        node: &node,
+        tree: &tree,
+    };
+    let outside = assignment.of_the_workflow(engine, &scope_patterns, plan)?;
+    let decision_resolutions = collect_resolved_parked_context(
+        engine,
+        events,
+        &node,
+        None,
+        resolved_docs.plan_origin,
+        &BTreeMap::new(),
+    );
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
@@ -504,6 +524,11 @@ pub async fn execute_run_agent(
             .zip(accepted_spec.as_ref())
             .map(|(d, s)| (d, accepted_spec_origin, accepted_spec_source.as_ref(), s)),
     );
+    let changed_tests = if wf_node.is_a_review() {
+        engine.changed_tests(run_id)?
+    } else {
+        Vec::new()
+    };
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -540,7 +565,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure: Failure::Infra { detail, retries: 0 },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -575,7 +599,6 @@ pub async fn execute_run_agent(
                     detail: "Review requires a clean checkout of the recorded candidate".into(),
                     retries: 0,
                 },
-                retry_at: None,
             },
         )?;
         return Ok(false);
@@ -587,7 +610,6 @@ pub async fn execute_run_agent(
             }
             engine.append_next_event(run_id,Actor::engine(),EventBody::NodeFailed {
                 node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0},
-                retry_at:None
             })?;
             Ok(false)
         };
@@ -633,7 +655,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure,
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -657,12 +678,16 @@ pub async fn execute_run_agent(
                     .iter()
                     .map(|n| (&n.key, &n.text))
                     .collect::<Vec<_>>(),
+                changed_tests
+                    .iter()
+                    .map(|test| (&test.path, &test.holds))
+                    .collect::<Vec<_>>(),
             ))
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
             })?,
         );
-        // A completed visit consumes its reports. A failed or interrupted attempt keeps
+        // A completed visit consumes its reports. A failed or interrupted one keeps
         // independently judged reports on the exact same inputs.
         let reviews_that_count = |events| {
             let mut reviews = reviews_of(events, &node, Some(visit));
@@ -691,7 +716,6 @@ pub async fn execute_run_agent(
                     failure: Failure::Independence {
                         reason: problem.message,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -699,36 +723,26 @@ pub async fn execute_run_agent(
         let mut pending = pending.as_slice();
         while !pending.is_empty() {
             let snapshot = engine.fold_run_state(run_id)?;
-            if snapshot.status != yunta_domain::event::RunStatus::Running {
+            if snapshot.asks_about_the_run() || !snapshot.works_at(&node, visit) {
                 return Ok(true);
             }
             if !ensure_candidate()? {
                 return Ok(false);
             }
-            let room = super::budget::ceiling(engine, &snapshot, false)
-                .map(|n| n.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new())));
-            let allocation =
-                super::budget::session_ceiling(&snapshot, &node, agent_node.max_weighted_tokens);
-            let slots = super::budget::review_width(room, pending.len(), allocation);
-            if slots == 0 {
+            let room = (engine.budgets).room(engine, run_id, false, &node, agent_node.limit)?;
+            if let Some(failure) = room.refusal(true) {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
                     EventBody::NodeFailed {
                         node,
                         visit,
-                        failure: Failure::Cap {
-                            cap: yunta_domain::event::CapKind::Tokens,
-                            used: snapshot.committed_and_reserved(&BTreeMap::new()),
-                            allowed: super::budget::ceiling(engine, &snapshot, false)
-                                .unwrap_or_default(),
-                        },
-                        retry_at: None,
+                        failure,
                     },
                 )?;
                 return Ok(false);
             }
-            let (batch, rest) = pending.split_at(slots);
+            let (batch, rest) = pending.split_at(room.whole_slots(pending.len()));
             pending = rest;
             let futs = batch.iter().map(|(role, chain, cut)| {
                 let inv = SessionInvocation {
@@ -740,8 +754,7 @@ pub async fn execute_run_agent(
                     visit,
                     node_kind: SessionNodeKind::Agent,
                     permissions: agent_node.permissions,
-                    scope_patterns: scope_patterns.clone(),
-                    granted_scope: granted_scope.clone(),
+                    outside: outside.clone(),
                     tree: tree.clone(),
                     base_commit: base_commit.clone(),
                     prior_proof_base: None,
@@ -763,13 +776,18 @@ pub async fn execute_run_agent(
                     recommended_gate_menus: recommended_gate_menus.clone(),
                     node_criteria: agent_node.criteria.clone(),
                     carried_notes: carried_notes.clone(),
+                    owed_tests: Reviewer {
+                        node: node.clone(),
+                        role: Some(role.clone()),
+                    }
+                    .owes(&changed_tests, events),
                     max_attempts: agent_node.attempts.max(1),
                     network: agent_node.network.clone(),
                     secrets: secrets.clone(),
                     mcp_hosts: mcp_hosts.clone(),
                     skills: skills.clone(),
                     loads,
-                    max_weighted_tokens: agent_node.max_weighted_tokens,
+                    limit: agent_node.limit,
                     spec_protected_files: Vec::new(),
                     closed_task_guards: super::tasks::ClosedTasks::default(),
                     approved_judge_paths: BTreeSet::new(),
@@ -777,11 +795,11 @@ pub async fn execute_run_agent(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
+                    called_off: None,
                     cut: cut.clone(),
                     knowledge_rag: agent_node.knowledge_rag.clone(),
                     run_starter_actor_kind: starter_actor_kind,
                     node_timeout,
-                    node_ask,
                     node_attributes: node_attributes.clone(),
                     allows_protected_proposal: allows_protected_proposal.clone(),
                 };
@@ -815,6 +833,7 @@ pub async fn execute_run_agent(
                 return Ok(true);
             }
             if let Some(failure) = failed {
+                let failure = engine.budgets.once_all_ended(engine, run_id, failure)?;
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -822,7 +841,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure,
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -840,7 +858,6 @@ pub async fn execute_run_agent(
                     node,
                     visit,
                     failure: Failure::Independence { reason: alike },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -857,7 +874,7 @@ pub async fn execute_run_agent(
             visit,
             &base_commit,
             None,
-            vec![(
+            &[(
                 Actor::engine(),
                 EventBody::NodeFinished {
                     node: node.clone(),
@@ -888,8 +905,7 @@ pub async fn execute_run_agent(
             visit,
             node_kind: SessionNodeKind::Agent,
             permissions: agent_node.permissions,
-            scope_patterns,
-            granted_scope,
+            outside,
             tree: tree.clone(),
             base_commit: base_commit.clone(),
             prior_proof_base: None,
@@ -911,13 +927,18 @@ pub async fn execute_run_agent(
             recommended_gate_menus,
             node_criteria: agent_node.criteria.clone(),
             carried_notes,
+            owed_tests: Reviewer {
+                node: node.clone(),
+                role: None,
+            }
+            .owes(&changed_tests, events),
             max_attempts: agent_node.attempts.max(1),
             network: agent_node.network.clone(),
             secrets,
             mcp_hosts,
             skills,
             loads,
-            max_weighted_tokens: agent_node.max_weighted_tokens,
+            limit: agent_node.limit,
             spec_protected_files: Vec::new(),
             closed_task_guards,
             approved_judge_paths: BTreeSet::new(),
@@ -925,11 +946,11 @@ pub async fn execute_run_agent(
             keep_open_for_integration: false,
             recovered_feedback: None,
             repairing_integration: false,
+            called_off: None,
             cut,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
             node_timeout,
-            node_ask,
             node_attributes,
             allows_protected_proposal,
         },
@@ -978,7 +999,6 @@ pub async fn execute_run_agent(
                     node,
                     visit,
                     failure,
-                    retry_at: None,
                 },
             )?;
             Ok(false)
@@ -999,9 +1019,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) visit: u32,
     pub(crate) node_kind: SessionNodeKind,
     pub(crate) permissions: PermissionsMode,
-    pub(crate) scope_patterns: Vec<String>,
-    /// Prior `ScopeDecided` grants carried across retries/visits, preserved even under `plan: self`.
-    pub(crate) granted_scope: Vec<String>,
+    /// What it may write, and what it owes for the rest. What it was let into is in the log.
+    pub(crate) outside: Outside,
     pub(crate) tree: PathBuf,
     pub(crate) base_commit: String,
     /// A revised assignment can already be integrated into its checkout.
@@ -1027,6 +1046,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
+    /// The tests from before the run that this review answers for.
+    pub(crate) owed_tests: Vec<ChangedTest>,
     pub(crate) max_attempts: u32,
     pub(crate) network: Option<NetworkSpec>,
     pub(crate) secrets: Vec<yunta_domain::id::SecretName>,
@@ -1034,7 +1055,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) skills: Vec<SkillSpec>,
     /// The `loads:` the step asks for; `providers.<id>.loads` replaces it for that provider.
     pub(crate) loads: LoadsPolicy,
-    pub(crate) max_weighted_tokens: Option<u64>,
+    /// What one session of the step may use, by the step itself.
+    pub(crate) limit: SpendLimit,
     pub(crate) spec_protected_files: Vec<PathBuf>,
     pub(crate) closed_task_guards: super::tasks::ClosedTasks,
     /// Exact judge paths permitted for writes during this session (empty for non-task agent nodes).
@@ -1043,14 +1065,32 @@ pub(crate) struct SessionInvocation {
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
     pub(crate) repairing_integration: bool,
+    /// Turns true when nothing of the visit may go on, also what other sessions do beside this
+    /// one. Absent for a session that has nobody beside it.
+    pub(crate) called_off: Option<tokio::sync::watch::Receiver<bool>>,
     /// The session whose work this visit goes on with. Absent when it begins the work.
     pub(crate) cut: Option<CutSession>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
     pub(crate) node_timeout: Option<Duration>,
-    pub(crate) node_ask: Option<AskPolicy>,
     pub(crate) node_attributes: BTreeMap<String, Vec<String>>,
     pub(crate) allows_protected_proposal: Vec<String>,
+}
+
+impl SessionInvocation {
+    fn is_called_off(&self) -> bool {
+        self.called_off.as_ref().is_some_and(|off| *off.borrow())
+    }
+}
+
+/// Waits until `off` says that the session was called off, for ever when nobody can.
+async fn until_called_off(off: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    if let Some(off) = off {
+        if off.wait_for(|off| *off).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Extracts the `ActorKind` from the initial `RunCreated` event (fail-closed `ActorKind::Engine`).
@@ -1076,6 +1116,7 @@ pub(crate) struct OpenTaskSession {
     writes_tree: bool,
     redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
+    payer: Payer,
     /// Owned for as long as the process lives, so ending the process hands back what they find.
     checks: SessionChecks,
     proxy: Option<EgressProxy>,
@@ -1088,9 +1129,9 @@ pub(crate) struct OpenTaskSession {
     prompt_parts: BTreeMap<String, u64>,
     attempt: u32,
     steering_turns: u32,
-    session_usage: Usage,
+    /// What its turns that ended used.
+    used: Used,
     review_role: Option<yunta_domain::id::RunnerName>,
-    session_token_cap: u64,
     requested_effort: Option<String>,
     voice_seq: u64,
     voice: crate::voice::Voice,
@@ -1148,29 +1189,43 @@ impl OpenTaskSession {
         }
     }
 
-    fn check_token_caps(
+    /// Publishes what the turn under way used so far, and answers why it has to stop, when that
+    /// passes a limit of the run or of this session.
+    fn passes_a_limit(
         &self,
         engine: &Engine,
         active: &super::budget::ActiveTurn,
-        weighted: u64,
+        turn: &TurnSpend,
     ) -> Result<Option<SessionFailureCause>, ProtocolError> {
-        let global = active.report(engine, weighted)?;
-        let used = self.session_usage.weighted_tokens;
-        let breached = global.or_else(|| {
-            (self.session_token_cap > 0 && used > self.session_token_cap)
-                .then_some((used, self.session_token_cap))
-        });
-        Ok(
-            breached.map(|(used, limit)| SessionFailureCause::CapExceeded {
-                cap: if global.is_some() {
-                    CapKind::Tokens
-                } else {
-                    CapKind::SessionTokens
-                },
-                used,
-                limit,
-            }),
-        )
+        let (node, own) = (&self.inv.node, self.inv.limit);
+        let passed = active.report(engine, turn.spent(), node, own, self.used)?;
+        Ok(passed.map(SessionFailureCause::CapExceeded))
+    }
+
+    /// The model the session runs, by the ID its provider gives it. `None` while nobody said
+    /// which one it is.
+    fn runs(&self) -> Option<&str> {
+        Some(self.model.now().id.as_str()).filter(|id| *id != UNSAID)
+    }
+
+    /// The project whose organization counts what the run uses.
+    fn spend_project(&self) -> &str {
+        let project = self.inv.state.project.as_ref();
+        project.map_or("default", yunta_domain::id::ProjectId::as_str)
+    }
+
+    fn turn_finished(
+        &self,
+        spent: Spend,
+        stop: Option<&ProviderStopReason>,
+        metrics: yunta_domain::event::TurnMetrics,
+    ) -> EventBody {
+        EventBody::TurnFinished {
+            session: self.session_id.clone(),
+            spent,
+            stop_reason: how_it_stopped(stop),
+            metrics: Some(metrics),
+        }
     }
 
     /// Takes in what the CLI says of its model, and gives back the one that the policy of the
@@ -1291,44 +1346,30 @@ impl OpenTaskSession {
 
         loop {
             // Stop immediately during graceful daemon shutdown without writing failure or stop events.
-            if engine.is_shutting_down() {
+            if engine.is_shutting_down() || self.inv.is_called_off() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
             // Stop immediately if the run was externally stopped, finished, or closed.
-            if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
-                if latest.status == yunta_domain::event::RunStatus::Stopped
-                    || latest.status.is_final()
-                {
-                    return Ok(SessionExit::Visit(VisitOutcome::Parked));
-                }
+            let latest = engine.fold_run_state(&self.inv.run_id)?;
+            if latest.status == yunta_domain::event::RunStatus::Stopped || latest.status.is_final()
+            {
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
             if let Some(model) = self.policy.turned_down() {
                 return Ok(SessionExit::turned_down(model));
             }
-            let project_id = self
-                .inv
-                .state
-                .project
-                .as_ref()
-                .map_or("default", yunta_domain::id::ProjectId::as_str);
-            if engine
-                .check_turn_spend_ceiling(&self.inv.run_id, project_id)
-                .is_err()
+            if let Some(limit) =
+                engine.project_limit_reached(&self.inv.run_id, self.spend_project())?
             {
                 return Ok(SessionExit::Visit(VisitOutcome::Stopped(
-                    RunStopReason::Cap {
-                        cap: yunta_domain::event::CapKind::Tokens,
-                    },
+                    RunStopReason::ProjectLimit(limit),
                 )));
             }
-            if self.session_token_cap > 0
-                && self.session_usage.weighted_tokens >= self.session_token_cap
-            {
-                return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
-                    cap: yunta_domain::event::CapKind::SessionTokens,
-                    used: self.session_usage.weighted_tokens,
-                    allowed: self.session_token_cap,
-                })));
+            let limit = latest.session_limit(&self.inv.node, self.inv.limit);
+            if let Some(reached) = limit.reached(&self.used) {
+                let cap = CapKind::of_session(reached.measure);
+                let stop = LimitStop::at(cap, reached.used, reached.allowed);
+                return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap(stop))));
             }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
@@ -1365,9 +1406,7 @@ impl OpenTaskSession {
                 task: self.inv.current_task.as_ref().map(|t| t.id.clone()),
                 role: self.review_role.clone(),
                 implementation: self.inv.node_kind == SessionNodeKind::Tasks,
-                tokens: self
-                    .session_token_cap
-                    .saturating_sub(self.session_usage.weighted_tokens),
+                reserved: limit.left(&self.used),
             };
             let mut active = match engine.budgets.begin(
                 engine,
@@ -1395,7 +1434,11 @@ impl OpenTaskSession {
             let mut failed_before_turned_down = false;
             let mut last_words = String::new();
             let mut terminal_fail = None;
+            // Interrupted because what it said so far passed a limit. What its CLI counts as it
+            // ends says whether it did.
+            let mut is_cut = false;
             let mut buffered = None;
+            let mut told_to_end = false;
             if let Err(err) = self
                 .session
                 .control
@@ -1416,7 +1459,7 @@ impl OpenTaskSession {
                         engine,
                         EventBody::TurnFinished {
                             session: self.session_id.clone(),
-                            usage: Default::default(),
+                            spent: Spend::default(),
                             stop_reason: "not_sent".into(),
                             metrics: Some(metrics),
                         },
@@ -1433,11 +1476,7 @@ impl OpenTaskSession {
                 buffered = Some(self.session.events.len());
             }
 
-            let previous_turns = self.session_usage;
-            let mut turn_usage = Usage::default();
-            let mut counters_reported = false;
-            let mut cost_reported = false;
-            let mut received_total = false;
+            let mut turn = TurnSpend::default();
             let mut turn_stop: Option<ProviderStopReason> = None;
             let mut tools = super::tool_calls::LiveTools::default();
             let mut stream_error = None;
@@ -1455,15 +1494,18 @@ impl OpenTaskSession {
                 } else {
                     tokio::select! {
                         biased;
-                        Ok(()) = active.limit.changed(), if terminal_fail.is_none() => {
-                            let breach = *active.limit.borrow_and_update();
-                            if let Some((used, limit)) = breach {
-                                terminal_fail = Some(SessionFailureCause::CapExceeded {
-                                    cap: CapKind::Tokens, used, limit,
-                                });
+                        Ok(()) = active.limit.changed(), if !is_cut && terminal_fail.is_none() => {
+                            is_cut = active.limit.borrow_and_update().is_some();
+                            if is_cut {
                                 // best-effort: a sibling crosses the shared ceiling while this provider streams.
                                 let _ = self.session.control.interrupt().await;
                             }
+                            continue;
+                        }
+                        () = until_called_off(self.inv.called_off.as_mut()), if !told_to_end => {
+                            told_to_end = true;
+                            // best-effort: the turn ends by itself when the provider does not hear it.
+                            let _ = self.session.control.interrupt().await;
                             continue;
                         }
                         () = async {
@@ -1478,9 +1520,8 @@ impl OpenTaskSession {
                                 .inv
                                 .node_timeout
                                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                            terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
-                                cap: CapKind::WallTime, used: limit, limit,
-                            });
+                            let stop = LimitStop::at(CapKind::WallTime, limit, limit);
+                            terminal_fail.get_or_insert(SessionFailureCause::CapExceeded(stop));
                             break;
                         }
                         () = async {
@@ -1498,6 +1539,7 @@ impl OpenTaskSession {
                         },
                     }
                 };
+                self.payer.hears(engine, &ev);
                 // A CLI writes on until the interrupt reaches it.
                 let is_of_the_end = matches!(
                     ev,
@@ -1552,30 +1594,19 @@ impl OpenTaskSession {
                         );
                         self.say(engine, frame);
                     }
-                    SessionEvent::Usage(u) => {
-                        cost_reported |= u.cost_usd.is_some_and(|cost| cost > 0.0);
-                        counters_reported |= !u.is_zero();
-                        turn_usage.saturating_add_assign(u);
-                        self.session_usage.weighted_tokens = previous_turns
-                            .weighted_tokens
-                            .saturating_add(turn_usage.weighted_tokens);
-                        let breach = match self.check_token_caps(
-                            engine,
-                            &active,
-                            turn_usage.weighted_tokens,
-                        ) {
-                            Ok(breach) => breach,
+                    SessionEvent::Usage(request) => {
+                        turn.hears(request, self.runs(), &engine.pricing());
+                        let passed = match self.passes_a_limit(engine, &active, &turn) {
+                            Ok(passed) => passed,
                             Err(err) => {
                                 stream_error = Some(err);
                                 break;
                             }
                         };
-                        if terminal_fail.is_none() {
-                            if let Some(cap_fail) = breach {
-                                // best-effort: signal interrupt to provider when token cap is reached.
-                                let _ = self.session.control.interrupt().await;
-                                terminal_fail = Some(cap_fail);
-                            }
+                        if passed.is_some() && !is_cut && terminal_fail.is_none() {
+                            is_cut = true;
+                            // best-effort: signal interrupt to provider when a limit is passed.
+                            let _ = self.session.control.interrupt().await;
                         }
                     }
                     SessionEvent::CapabilityDegraded(deg) => {
@@ -1601,12 +1632,16 @@ impl OpenTaskSession {
                             }
                         }
                         if turned_down.is_some() {
-                            failed_before_turned_down = terminal_fail.is_some();
+                            failed_before_turned_down = is_cut || terminal_fail.is_some();
                             // best-effort: end a turn that nothing more is taken of.
                             let _ = self.session.control.interrupt().await;
                         }
                     }
-                    SessionEvent::Notice { .. } | SessionEvent::Permission { .. } => {}
+                    // The payer heard the last two.
+                    SessionEvent::Notice { .. }
+                    | SessionEvent::Permission { .. }
+                    | SessionEvent::Quota(_)
+                    | SessionEvent::PaysWithAKey => {}
                     SessionEvent::TurnEnded { ref turn_id, .. } if *turn_id != expected_turn => {
                         continue
                     }
@@ -1616,51 +1651,10 @@ impl OpenTaskSession {
                         response_text,
                         ..
                     } => {
-                        // A price proves spend but cannot replace token counters, even
-                        // when the transport uses zero as the default for a missing field.
-                        cost_reported |= usage
-                            .and_then(|u| u.cost_usd)
-                            .is_some_and(|cost| cost > 0.0);
-                        if let Some(u) =
-                            usage.filter(|u| !u.is_zero() || (!u.uncertain && !cost_reported))
-                        {
-                            received_total = !u.uncertain;
-                            counters_reported = true;
-                            if !turn_usage.is_zero()
-                                && turn_usage.to_token_totals() != u.to_token_totals()
-                            {
-                                metrics.provisional = Some(turn_usage.to_token_totals());
-                            }
-                            turn_usage = u;
-                            self.session_usage = previous_turns;
-                            self.session_usage.saturating_add_assign(u);
-                            self.session_usage.weighted_tokens = previous_turns
-                                .weighted_tokens
-                                .saturating_add(u.weighted_tokens);
-                        }
-                        let breach = match self.check_token_caps(
-                            engine,
-                            &active,
-                            turn_usage.weighted_tokens,
-                        ) {
-                            Ok(breach) => breach,
-                            Err(err) => {
-                                stream_error = Some(err);
-                                break;
-                            }
-                        };
-                        if terminal_fail.is_none() {
-                            if let Some(cap_fail) = breach {
-                                terminal_fail = Some(cap_fail);
-                            }
+                        if let Some(usage) = usage {
+                            turn.ends(usage, self.runs(), &engine.pricing());
                         }
                         last_words = response_text;
-                        // How the process ended says more than a failure nobody could name.
-                        if let ProviderStopReason::Failed(cause) = &stop_reason {
-                            if cause.is_refusal() {
-                                terminal_fail.get_or_insert_with(|| cause.clone());
-                            }
-                        }
                         turn_stop = Some(stop_reason);
                         break;
                     }
@@ -1692,10 +1686,36 @@ impl OpenTaskSession {
                 return Err(err);
             }
 
+            // By what its CLI counted in the end: whoever is asked for more has to cover all of it.
+            let passed = self.passes_a_limit(engine, &active, &turn)?;
+            // A limit stops what comes next. A turn that ended by itself is done and paid, so its
+            // work is judged, and the next one finds no room to start.
+            let is_done =
+                matches!(turn_stop, Some(ProviderStopReason::EndTurn)) && turned_down.is_none();
+            if let Some(passed) = passed.filter(|_| !is_done) {
+                if is_cut {
+                    terminal_fail = Some(passed);
+                } else {
+                    terminal_fail.get_or_insert(passed);
+                }
+            }
+            // A cut that no limit needed is no failure, and a model turned down after it still is.
+            failed_before_turned_down &= terminal_fail.is_some();
+            if let Some(ProviderStopReason::Failed(cause)) = &turn_stop {
+                if cause.is_refusal() {
+                    // It says more than how the process ended.
+                    terminal_fail.get_or_insert_with(|| cause.clone());
+                } else if is_cut {
+                    // Some CLIs call an error what the interrupt did.
+                    turn_stop = Some(ProviderStopReason::Interrupted);
+                }
+            }
+
             // What waits behind the end of the turn can still name its model, or how the process
             // ended. Both are read before the turn and its reservation are recorded.
             let mut late_reports = Vec::new();
             while let Ok(buffered) = self.session.events.try_recv() {
+                self.payer.hears(engine, &buffered);
                 match buffered {
                     SessionEvent::Ended(SessionEnd::Failed(cause)) => {
                         terminal_fail.get_or_insert(cause);
@@ -1738,19 +1758,31 @@ impl OpenTaskSession {
             }
 
             let refused = (terminal_fail.as_ref()).is_some_and(SessionFailureCause::is_refusal);
-            // A clean end settles the observed counters even when their breakdown
-            // is uncertain. An interruption needs an authoritative total.
-            let confirmed = received_total
-                || (counters_reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn)));
-            let free_refusal = refused && !cost_reported && !counters_reported;
+            let spent = turn.spent();
+            // A clean end settles what the requests said even when the CLI does not vouch for the
+            // whole. An interruption needs a count of all of it.
+            let confirmed = match turn.told() {
+                Told::Whole => true,
+                Told::Part => matches!(turn_stop, Some(ProviderStopReason::EndTurn)),
+                Told::Nothing => false,
+            };
+            let free_refusal = refused && turn.told() == Told::Nothing && spent.is_empty();
             metrics.unsettled = !confirmed && !free_refusal;
             let unsettled = metrics.unsettled;
-            metrics.uncertain = turn_usage.uncertain || !counters_reported || metrics.unsettled;
-            metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
+            metrics.uncertain = turn.is_uncertain() || metrics.unsettled;
+            metrics.reasoning = turn.reasoning();
+            metrics.billing = self.payer.billing(engine);
             // Re-check graceful daemon shutdown right after the turn stream ends so an
-            // in-flight `let_go_of_the_runs` interrupt/close never writes `TurnFinished`,
-            // `NodeFailed`, `SessionLost`, or loops into a steering turn.
+            // in-flight `let_go_of_the_runs` interrupt/close never writes `NodeFailed` or
+            // `SessionLost`, or loops into a steering turn. What the turn used is written: the CLI
+            // that counted it is gone, and the next one may count from zero.
             if engine.is_shutting_down() {
+                if !spent.is_empty() {
+                    let used = spent.used();
+                    let ended = self.turn_finished(spent, turn_stop.as_ref(), metrics);
+                    active.finish_as_the_daemon_stops(engine, ended)?;
+                    engine.record_turn_spend(&self.inv.run_id, self.spend_project(), used);
+                }
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
@@ -1766,26 +1798,11 @@ impl OpenTaskSession {
                         // best-effort: a closing run can refuse one more event.
                         let _ = self.hears_model(engine, report, &decision);
                     }
+                    let used = spent.used();
+                    let ended = self.turn_finished(spent, turn_stop.as_ref(), metrics);
                     // best-effort: record final turn usage while run log is still non-final.
-                    let _ = active.finish(
-                        engine,
-                        EventBody::TurnFinished {
-                            session: self.session_id.clone(),
-                            usage: turn_usage.to_token_totals(),
-                            stop_reason: how_it_stopped(turn_stop.as_ref()),
-                            metrics: Some(metrics),
-                        },
-                    );
-                    engine.record_turn_spend(
-                        &self.inv.run_id,
-                        self.inv
-                            .state
-                            .project
-                            .as_ref()
-                            .map_or("default", yunta_domain::id::ProjectId::as_str),
-                        turn_usage.weighted_tokens,
-                        Some(&self.model.now().id),
-                    );
+                    let _ = active.finish(engine, ended);
+                    engine.record_turn_spend(&self.inv.run_id, self.spend_project(), used);
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
@@ -1799,27 +1816,16 @@ impl OpenTaskSession {
             if turned_down.is_none() && !last_words.is_empty() {
                 self.last_response_text = last_words;
             }
-            let ran = turned_down.as_ref().map(|it| &it.model);
-            let ran = ran.unwrap_or(&self.model.now().id);
-            active.finish(
-                engine,
-                EventBody::TurnFinished {
-                    session: self.session_id.clone(),
-                    usage: turn_usage.to_token_totals(),
-                    stop_reason: how_it_stopped(turn_stop.as_ref()),
-                    metrics: Some(metrics),
-                },
-            )?;
-            engine.record_turn_spend(
-                &self.inv.run_id,
-                self.inv
-                    .state
-                    .project
-                    .as_ref()
-                    .map_or("default", yunta_domain::id::ProjectId::as_str),
-                turn_usage.weighted_tokens,
-                Some(ran),
-            );
+            let used = spent.used();
+            let ended = self.turn_finished(spent, turn_stop.as_ref(), metrics);
+            active.finish(engine, ended)?;
+            self.used = self.used.plus(used);
+            engine.record_turn_spend(&self.inv.run_id, self.spend_project(), used);
+            // The step goes on from here in another visit, and what this turn came to is no
+            // verdict about it.
+            if self.inv.is_called_off() {
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
+            }
 
             if let Some(turned_down) = turned_down.filter(|_| !failed_before_turned_down) {
                 return Ok(SessionExit::turned_down(turned_down));
@@ -1860,12 +1866,8 @@ impl OpenTaskSession {
                             RunStopReason::ProviderLimit { come_back_at: ts },
                         )));
                     }
-                    SessionFailureCause::CapExceeded { cap, used, limit } => {
-                        return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
-                            cap,
-                            used,
-                            allowed: limit,
-                        })));
+                    SessionFailureCause::CapExceeded(stop) => {
+                        return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap(stop))));
                     }
                     other => {
                         let domain_cause = match other {
@@ -1924,9 +1926,12 @@ impl OpenTaskSession {
                     continue;
                 }
                 if matches!(turn_stop, Some(ProviderStopReason::Interrupted)) {
-                    next_turn_prompt =
+                    next_turn_prompt = if is_cut {
+                        "Your previous turn was cut short. Go on from where it stopped and complete the visit."
+                    } else {
                         "Your previous turn was interrupted. Wait for or follow updated instructions and complete the visit."
-                            .to_string();
+                    }
+                    .to_string();
                     continue;
                 }
             }
@@ -1958,6 +1963,9 @@ impl OpenTaskSession {
                 &mut self.last_red_criteria,
             ))
             .await?;
+            if self.inv.is_called_off() {
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
+            }
 
             match closing {
                 ClosingVerdict::Passed { needs_commit } => {
@@ -2277,7 +2285,7 @@ fn record_close(
         inv.visit,
         &inv.base_commit,
         Some(session),
-        batch,
+        &batch,
     )? {
         return Ok(true);
     }
@@ -2533,10 +2541,10 @@ fn commit_judged_tree(
     Ok(sha)
 }
 
-/// Only an interrupted task with the same plan, base and dirty checkout can
-/// bypass generation. It still runs the entire closing and integration path.
-/// What a session left there that ended because its CLI moved to a model the organization does
-/// not allow, or on a flagged request, is for another model to close.
+/// Only an interrupted task with the same plan and base can bypass generation, when its agent had
+/// said that it was done or left edits that pass every check. It still runs the entire closing and
+/// integration path. What a session left there that ended because its CLI moved to a model the
+/// organization does not allow, or on a flagged request, is for another model to close.
 pub(super) async fn check_recovered_task(
     engine: &Engine,
     inv: &mut SessionInvocation,
@@ -2576,6 +2584,8 @@ pub(super) async fn check_recovered_task(
     }
     let mut owner = None;
     let mut interrupted = false;
+    // The engine looks at the tree once the last turn of the agent ends well.
+    let mut was_done = false;
     for ev in events.iter().skip(start + 1) {
         match &ev.body {
             EventBody::SessionOpened {
@@ -2583,7 +2593,16 @@ pub(super) async fn check_recovered_task(
                 task: Some(id),
                 node,
                 ..
-            } if id == &task.id && node == &inv.node => owner = Some(session),
+            } if id == &task.id && node == &inv.node => {
+                owner = Some(session);
+                was_done = false;
+            }
+            EventBody::TurnStarted { session, .. } if owner == Some(session) => was_done = false,
+            EventBody::TreeAudited {
+                node,
+                task: Some(id),
+                ..
+            } if id == &task.id && node == &inv.node => was_done = owner.is_some(),
             EventBody::SessionLost {
                 session,
                 refusal:
@@ -2596,7 +2615,7 @@ pub(super) async fn check_recovered_task(
             EventBody::NodeFailed { node, failure, .. } if node == &inv.node => {
                 interrupted = matches!(
                     failure,
-                    Failure::Cap { .. } | Failure::Infra { .. } | Failure::Interrupted { .. }
+                    Failure::Cap(_) | Failure::Infra { .. } | Failure::Interrupted { .. }
                 )
             }
             EventBody::RunResumed { .. } | EventBody::RunStopped { .. } if owner.is_some() => {
@@ -2613,7 +2632,7 @@ pub(super) async fn check_recovered_task(
     };
     let git = engine.workspace().git();
     if git.rev_parse(&inv.tree, "HEAD").as_ref().ok() != Some(&inv.base_commit)
-        || !git.is_dirty(&inv.tree).unwrap_or(false)
+        || !(was_done || git.is_dirty(&inv.tree).unwrap_or(false))
     {
         return Ok(None);
     }
@@ -2627,25 +2646,26 @@ pub(super) async fn check_recovered_task(
         &mut Vec::new(),
     )
     .await?;
-    if engine.is_shutting_down()
-        || engine.fold_run_state(&inv.run_id)?.status != yunta_domain::event::RunStatus::Running
-    {
+    let goes_on = engine
+        .fold_run_state(&inv.run_id)?
+        .works_at(&inv.node, inv.visit);
+    if engine.is_shutting_down() || inv.is_called_off() || !goes_on {
         return Ok(Some(VisitOutcome::Parked));
     }
     match verdict {
-        ClosingVerdict::Passed { needs_commit: true } => {
-            let commit_sha = commit_judged_tree(engine, inv).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-            })?;
+        ClosingVerdict::Passed { needs_commit } => {
+            let commit_sha = match needs_commit {
+                true => commit_judged_tree(engine, inv).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+                })?,
+                false => None,
+            };
             Ok(Some(VisitOutcome::Finished {
                 outputs: BTreeMap::new(),
                 commit_sha,
                 live_session: None,
             }))
         }
-        ClosingVerdict::Passed {
-            needs_commit: false,
-        } => Ok(None),
         ClosingVerdict::Retryable { feedback, .. } => {
             inv.recovered_feedback = Some(feedback);
             Ok(None)
@@ -2820,7 +2840,6 @@ pub(super) fn fail_visit_on_host_config(
             failure: Failure::LaunchRefused {
                 issues: vec![layer.into()],
             },
-            retry_at: None,
         },
     )?;
     Ok(false)
@@ -2841,7 +2860,8 @@ fn conversation_dir(
     session_id: &SessionId,
 ) -> PathBuf {
     let origin = resume.map_or(session_id, |(handle, parked)| {
-        conversation_origin(events, provider, handle).unwrap_or(parked)
+        let mut held = sessions_of_conversation(events, provider, handle);
+        held.next().unwrap_or(parked)
     });
     data_dir
         .join("r")
@@ -2850,15 +2870,15 @@ fn conversation_dir(
         .join(origin.as_str())
 }
 
-/// The first session in log order that recorded `handle` for `provider`: opened with it, or
-/// closed with it after opening on that provider.
-fn conversation_origin<'a>(
+/// The sessions that recorded `handle` for `provider`, in log order and each time they did: opened
+/// with it, or closed with it after opening on that provider. They held one conversation.
+fn sessions_of_conversation<'a>(
     events: &'a [Event],
-    provider: &yunta_domain::id::ProviderId,
-    handle: &str,
-) -> Option<&'a SessionId> {
+    provider: &'a yunta_domain::id::ProviderId,
+    handle: &'a str,
+) -> impl Iterator<Item = &'a SessionId> {
     let mut opened_on: BTreeMap<&SessionId, &yunta_domain::id::ProviderId> = BTreeMap::new();
-    events.iter().find_map(|event| match &event.body {
+    events.iter().filter_map(move |event| match &event.body {
         EventBody::SessionOpened {
             session,
             provider: opened,
@@ -2879,24 +2899,54 @@ fn conversation_origin<'a>(
     })
 }
 
+/// What the log counted of the conversation `handle` of `provider`, by model, whichever sessions
+/// of the run held it. The turns that lost their CLI count too: the conversation has what they
+/// used, and a reader of the run counts it already. Each amount is the one the run counted, an
+/// estimate included, so a CLI that says what the whole conversation cost is charged for the rest.
+fn already_counted(
+    events: &[Event],
+    provider: &yunta_domain::id::ProviderId,
+    handle: &str,
+) -> Vec<ModelUsage> {
+    let state = events
+        .iter()
+        .fold(RunState::default(), yunta_domain::fold::fold);
+    let held: BTreeSet<&SessionId> = sessions_of_conversation(events, provider, handle).collect();
+    let mut counted: Vec<ModelUsage> = Vec::new();
+    for session in held {
+        let ended = state.sessions.get(session).map(|it| &it.spent);
+        let lost = state.partial_usage.get(session);
+        for entry in ended.into_iter().chain(lost).flatten() {
+            let amount = entry.amount().unwrap_or_default();
+            match counted.iter_mut().find(|it| it.model == entry.model) {
+                Some(known) => {
+                    known.tokens = known.tokens.plus(entry.tokens);
+                    known.reported = known.reported.map(|sum| sum.saturating_add(amount));
+                }
+                None => counted.push(ModelUsage {
+                    model: entry.model.clone(),
+                    tokens: entry.tokens,
+                    reported: Some(amount),
+                }),
+            }
+        }
+    }
+    counted
+}
+
 async fn run_assigned_session(
     engine: &Engine,
     inv: SessionInvocation,
     review: Option<ReviewAssignment>,
 ) -> Result<VisitOutcome, ProtocolError> {
     // Streaming observations or an interrupt request cannot guarantee a hard ceiling.
-    if inv.state.config.limits.strict_token_budget
-        && (inv.state.effective_token_cap() > 0
-            || super::budget::session_ceiling(
-                &inv.state,
-                &super::budget::frame_node(&inv.node),
-                inv.max_weighted_tokens,
-            )
-            .is_some()
-            || super::budget::ceiling(engine, &inv.state, false).is_some())
+    if inv.state.config.limits.strict_budget
+        && !(super::budget::run_limit(engine, &inv.state).is_none()
+            && inv.state.config.limits.session.is_none()
+            && inv.limit.is_none())
     {
         return Ok(VisitOutcome::Failed(Failure::Infra {
-            detail: "Strict weighted token limits require an enforceable provider ceiling".into(),
+            detail: super::budget::NO_EXACT_LIMIT.into(),
             retries: 0,
         }));
     }
@@ -2905,8 +2955,7 @@ async fn run_assigned_session(
         &inv.run_id,
         inv.node_kind == SessionNodeKind::Tasks,
         &inv.node,
-        inv.max_weighted_tokens,
-        review.is_some(),
+        inv.limit,
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
@@ -3092,6 +3141,18 @@ async fn run_assigned_session(
                 .await
                 .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
+            let writes_a_plan = inv
+                .declared_outputs
+                .values()
+                .any(|t| *t == OutputType::Document(DocumentKind::Tasks));
+            let plan_goes = if inv.plan_self {
+                PlanGoes::StepByStep
+            } else if writes_a_plan {
+                engine.where_a_plan_goes(&inv.run_id, &inv.node, &inv.checked)
+            } else {
+                PlanGoes::Nowhere
+            };
+
             // Build the authorized run-tool list from the node's session context.
             let tool_ctx = SessionToolContext {
                 node_kind: inv.node_kind,
@@ -3104,12 +3165,10 @@ async fn run_assigned_session(
                         .as_ref()
                         .is_some_and(|t| !t.criteria.is_empty()),
                 carries_notes: !inv.carried_notes.is_empty(),
+                owes_tests: !inv.owed_tests.is_empty(),
                 has_on_demand_knowledge,
-                is_planner: inv
-                    .declared_outputs
-                    .values()
-                    .any(|t| *t == OutputType::Document(DocumentKind::Tasks))
-                    || inv.plan_self,
+                is_planner: writes_a_plan || inv.plan_self,
+                plans_for_one_agent: plan_goes == PlanGoes::ToOneAgent,
                 is_spec_writer: inv
                     .declared_outputs
                     .values()
@@ -3124,40 +3183,27 @@ async fn run_assigned_session(
 
             let writes_tree =
                 inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
-            let scope = if writes_tree {
-                let test_paths = &inv.state.config.workspace.test_paths;
-                let only_tests = inv.state.effective_level == Some(0);
-                effective_session_scope(
-                    false,
-                    &inv.scope_patterns,
-                    &inv.granted_scope,
-                    None,
-                    &[],
-                    only_tests.then_some(test_paths.as_slice()),
-                )
+            let run_events = engine.events_for_run(&inv.run_id)?;
+            let let_in = OutsideRecord::of(&run_events, &inv.outside.asker).let_in();
+            let (scope, names) = if writes_tree {
+                let now = inv.outside.scope.let_into(let_in.clone());
+                (now.writes(), now.let_in())
             } else {
-                Vec::new()
+                Default::default()
             };
-            // The box does not change once the session is open, so it has open from the start what
-            // a rule can grant later.
-            let mut scope_of_the_box = scope.clone();
-            if writes_tree {
-                let by_rule = rules_that_grant_scope(&inv.state.config, inv.node_ask);
-                scope_of_the_box.extend(by_rule.iter().cloned());
-            }
-
+            let opened = [scope.as_slice(), &names].concat();
             // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
             // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
             // human-approved `approved_judge_paths`.
             let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
             let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
-            let mut spec_rel_paths = Vec::new();
-            for sp in &inv.spec_protected_files {
-                if let Ok(rel) = sp.strip_prefix(&inv.tree) {
-                    let rel_s = rel.to_string_lossy().replace('\\', "/");
-                    uncond_patterns.push(rel_s.clone());
-                    spec_rel_paths.push(rel_s);
-                }
+            let spec_rel_paths = crate::outside::within(&inv.tree, &inv.spec_protected_files);
+            uncond_patterns.extend(spec_rel_paths.iter().cloned());
+            // The box does not change once the session is open, so it has open from the start what
+            // the step can take later by itself.
+            let mut scope_of_the_box = opened.clone();
+            if writes_tree {
+                scope_of_the_box.extend(inv.outside.leeway.goes_on_in());
             }
             let mut protected_paths = expand_protected_paths_with_judges(
                 &inv.tree,
@@ -3176,7 +3222,7 @@ async fn run_assigned_session(
                 inv.approved_judge_paths.iter().cloned().collect();
             let policy = Arc::new(
                 DefaultPolicyBroker::new(inv.tree.clone(), &scope, protected_paths, true)
-                    .and_then(|b| b.with_protected_patterns(&uncond_patterns))
+                    .with_protected_patterns(&uncond_patterns)
                     .and_then(|b| b.with_judge_patterns(&exemptible_patterns, &approved_judge_list))
                     .map(|b| {
                         b.with_command_policy(
@@ -3184,12 +3230,12 @@ async fn run_assigned_session(
                             &inv.state.config.permissions.commands_deny,
                         )
                     })
+                    .and_then(|b| b.let_into(&names, || Ok(true)).map(|_| b))
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("policy"), e.to_string())
                     })?,
             );
 
-            let run_events = engine.events_for_run(&inv.run_id)?;
             let mut saved_instructions = VecDeque::new();
             for (digest, interrupt) in undelivered_messages(
                 &run_events,
@@ -3243,7 +3289,7 @@ async fn run_assigned_session(
             let tool_state = Arc::new(Mutex::new(initial_tool_state));
             let rt_handle = tokio::runtime::Handle::current();
 
-            // Wire callbacks for all 17 run tools against live engine state.
+            // Wire the callbacks of the run tools against live engine state.
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
             let session_plan = inv.checked.clone();
@@ -3252,6 +3298,12 @@ async fn run_assigned_session(
                 id: session_id.to_string(),
                 ..Actor::engine()
             });
+            // Of several reviewers, the log says which one posted a finding.
+            let signs = move |body: &EventBody| match body {
+                EventBody::FindingPosted { .. } => reviewer.clone().unwrap_or_else(Actor::engine),
+                _ => Actor::engine(),
+            };
+            let signs_together = signs.clone();
             let expected_reopen_parent = inv.node.parent();
             let append_event = Arc::new(move |body: EventBody| {
                 if let EventBody::DecisionOpened {
@@ -3300,13 +3352,8 @@ async fn run_assigned_session(
                         );
                     }
                 }
-                let actor = if matches!(body, EventBody::FindingPosted { .. }) {
-                    reviewer.clone().unwrap_or_else(Actor::engine)
-                } else {
-                    Actor::engine()
-                };
                 engine_ref
-                    .append_next_event(&run_id_ev, actor, body)
+                    .append_next_event(&run_id_ev, signs(&body), body)
                     .map_err(|e| e.to_string())
             });
 
@@ -3322,12 +3369,29 @@ async fn run_assigned_session(
                 collect_findings_json(&engine_find, &run_id_find, include_closed)
             });
 
-            let policy_expand = Arc::clone(&policy);
-            let expand_scope = Arc::new(move |extra: &[String]| {
-                policy_expand
-                    .add_writable_patterns(extra)
-                    .map_err(|e| e.to_string())
+            let engine_log = engine.runtime_handle();
+            let run_id_log = inv.run_id.clone();
+            let read_log = Arc::new(move || {
+                let events = engine_log.events_for_run(&run_id_log);
+                events.map_err(|e| e.to_string())
             });
+
+            let engine_take = engine.runtime_handle();
+            let run_id_take = inv.run_id.clone();
+            let policy_take = Arc::clone(&policy);
+            let append_together = Arc::new(
+                move |seen: u64, places: &[String], bodies: Vec<EventBody>| {
+                    engine_take.gaps.pass(Gap::BeforeTaken);
+                    let bodies = bodies.into_iter();
+                    let batch = bodies.map(|body| (signs_together(&body), body)).collect();
+                    let record = || {
+                        let appended = engine_take.append_right_after(&run_id_take, seen, batch);
+                        appended.map_err(|e| e.to_string())
+                    };
+                    let taken = policy_take.let_into(places, record);
+                    taken.map_err(|e| e.to_string())
+                },
+            );
 
             // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
             let engine_cmd = engine.runtime_handle();
@@ -3376,17 +3440,14 @@ async fn run_assigned_session(
             )));
             let live_check_ctx_chk = Arc::clone(&live_check_ctx);
             let cfg_chk = inv.launch_config.clone();
-            let scope_chk = inv.scope_patterns.clone();
-            let granted_scope_chk = inv.granted_scope.clone();
+            let outside_chk = inv.outside.clone();
+            let repairs_chk = inv.repairing_integration;
             let writes_chk = writes_tree;
             let task_chk = inv.current_task.clone();
             let spec_chk = inv.accepted_spec.clone();
             let spec_prot_chk = inv.spec_protected_files.clone();
             let node_criteria_chk = inv.node_criteria.clone();
-            let plan_self_chk = inv.plan_self;
             let approved_judges_chk = inv.approved_judge_paths.clone();
-            let level0_test_paths_chk = (inv.state.effective_level == Some(0))
-                .then(|| inv.state.config.workspace.test_paths.clone());
             let state_chk = Arc::clone(&tool_state);
             let live_check = Arc::new(move |filter: Option<&str>| {
                 let filter_owned = filter.map(String::from);
@@ -3400,35 +3461,19 @@ async fn run_assigned_session(
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 let cfg_c = cfg_chk.clone();
-                let scope_c = scope_chk.clone();
-                let granted_c = granted_scope_chk.clone();
+                let outside_c = outside_chk.clone();
                 let task_c = task_chk.clone();
                 let spec_c = spec_chk.clone();
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
-                let level0_c = level0_test_paths_chk.clone();
                 let st_c = Arc::clone(&state_chk);
                 rt_chk.block_on(async move {
-                    let (extra_scope, plan_self_tasks, submitted_spec) = st_c
+                    let (plan_self_tasks, submitted_spec) = st_c
                         .lock()
-                        .map(|g| {
-                            (
-                                g.granted_extra_scope.clone(),
-                                g.accepted_tasks.clone(),
-                                g.accepted_spec.clone(),
-                            )
-                        })
+                        .map(|g| (g.accepted_tasks.clone(), g.accepted_spec.clone()))
                         .unwrap_or_default();
                     let effective_spec = submitted_spec.or(spec_c);
-                    let full_scope = effective_session_scope(
-                        plan_self_chk,
-                        &scope_c,
-                        &granted_c,
-                        plan_self_tasks.as_ref(),
-                        &extra_scope,
-                        level0_c.as_deref(),
-                    );
                     let res = run_live_check(
                         &engine_c,
                         &run_id_c,
@@ -3437,8 +3482,8 @@ async fn run_assigned_session(
                         &cfg_c,
                         &tree_c,
                         &base_c,
-                        &full_scope,
-                        level0_c.as_deref(),
+                        &outside_c,
+                        repairs_chk,
                         writes_chk,
                         task_c.as_ref(),
                         plan_self_tasks.as_ref(),
@@ -3633,6 +3678,13 @@ async fn run_assigned_session(
             )
             .unwrap_or(u32::MAX);
 
+            let changed_files = {
+                let git = engine.workspace().git().clone();
+                let (tree, base) = (inv.tree.clone(), inv.base_commit.clone());
+                Arc::new(move || super::compute_run_changed_paths_with_git(&git, &tree, &base))
+                    as crate::tools::session_handler::ChangedFilesFn
+            };
+
             let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
                 session_id: session_id.clone(),
                 node: inv.node.clone(),
@@ -3653,6 +3705,7 @@ async fn run_assigned_session(
                 accepted_spec_session: inv.accepted_spec_session.clone(),
                 recommended_gate_menus: inv.recommended_gate_menus.clone(),
                 carried_notes: inv.carried_notes.clone(),
+                owed_tests: inv.owed_tests.clone(),
                 spec_protected_files: spec_rel_paths,
                 approved_judge_paths: inv.run_approved_judge_paths.clone(),
                 effective_level: inv
@@ -3665,11 +3718,7 @@ async fn run_assigned_session(
                     .nodes
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
-                builds_a_plan: engine
-                    .checked_workflow_for_run(&inv.run_id)
-                    .as_ref()
-                    .unwrap_or(&inv.checked)
-                    .builds_a_plan(),
+                plan_goes,
                 is_merge_repair: inv.state.merge_repair_item_id.is_some(),
                 gate_approvers: inv
                     .checked
@@ -3681,7 +3730,7 @@ async fn run_assigned_session(
                         _ => None,
                     })
                     .collect(),
-                node_ask: inv.node_ask,
+                outside: inv.outside.clone(),
                 allows_protected_proposal: inv.allows_protected_proposal.clone(),
                 contest_rounds_used,
                 blobs: Arc::clone(engine.blobs()),
@@ -3693,7 +3742,9 @@ async fn run_assigned_session(
                 eval_command,
                 live_check,
                 list_findings,
-                expand_scope,
+                read_log,
+                append_together,
+                changed_files,
                 state: Arc::clone(&tool_state),
             }));
 
@@ -3730,21 +3781,6 @@ async fn run_assigned_session(
 
             // A run token is minted for a session whose credential is the built-in gateway's.
             let run_token = if resolved.credential == CredentialSource::RunToken {
-                let effective_gateway_cap = {
-                    let base_cap = engine
-                        .fold_run_state(&inv.run_id)
-                        .map(|s| s.effective_token_cap())
-                        .unwrap_or_else(|_| inv.state.effective_token_cap());
-                    match active_policy
-                        .as_ref()
-                        .and_then(|p| p.max_tokens_per_run)
-                        .filter(|&c| c > 0)
-                    {
-                        Some(org_cap) if base_cap > 0 => base_cap.min(org_cap),
-                        Some(org_cap) => org_cap,
-                        None => base_cap,
-                    }
-                };
                 let run_starter_actor = run_events
                     .iter()
                     .find_map(|ev| {
@@ -3777,7 +3813,10 @@ async fn run_assigned_session(
                         cli: runner.declaration.builtin,
                         project: &knowledge.project_id,
                         actor: &run_starter_actor,
-                        max_tokens: effective_gateway_cap,
+                        max_tokens: {
+                            let run = engine.fold_run_state(&inv.run_id)?;
+                            super::budget::run_limit(engine, &run).tokens
+                        },
                         ttl_ms: session_ttl_ms,
                     })
                     .map(|(_, header, token)| RunToken { header, token })
@@ -3859,6 +3898,7 @@ async fn run_assigned_session(
             let built = build_session_box(&SessionBoxInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
+                git_folder: engine.workspace().git_folder(),
                 data_dir: engine.data_dir(),
                 session_dir: &sess_dir,
                 knowledge_ro_dir: &knowledge.ro_dir,
@@ -3988,13 +4028,13 @@ async fn run_assigned_session(
                 engine.runtime_handle().active_policy,
                 when_flagged,
             ));
-            let mut system_rules = build_system_rules(&offered_specs);
+            let mut system_rules = contract(&tool_ctx, &inv.declared_outputs);
             system_rules.push_str(&build_box_rules(
                 resolved.backend,
                 &launch.confinement,
                 &reached,
                 &unconditional_protected_patterns(&inv.launch_config.run),
-                &OpenedSettings::by(&scope).closed_at_the_root(),
+                &OpenedSettings::by(&opened).closed_at_the_root(),
             ));
             let session_spec = SessionSpec {
                 when_flagged,
@@ -4011,6 +4051,10 @@ async fn run_assigned_session(
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
                 reading_tools: Vec::new(),
+                already_counted: resume_handle
+                    .as_deref()
+                    .map(|handle| already_counted(&run_events, &runner.provider_id, handle))
+                    .unwrap_or_default(),
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -4224,15 +4268,10 @@ async fn run_assigned_session(
                     draft.as_deref(),
                     &knowledge.markdown,
                     handover.as_ref(),
+                    &let_in,
                 )
             };
 
-            let session_token_cap = super::budget::session_ceiling(
-                &inv.state,
-                &super::budget::frame_node(&inv.node),
-                inv.max_weighted_tokens,
-            )
-            .unwrap_or_default();
             // Keep one owner across provider handoff, integration and cleanup.
             // Moving this state by value expands every suspended close path.
             let mut open = Box::new(OpenTaskSession {
@@ -4250,6 +4289,7 @@ async fn run_assigned_session(
                 voice_due: None,
                 redactor: session_redactor,
                 session,
+                payer: engine.payer_of(&inv.launch_config.host, &resolved),
                 checks,
                 proxy,
                 #[cfg(unix)]
@@ -4261,8 +4301,7 @@ async fn run_assigned_session(
                 prompt_parts,
                 attempt: u32::from(inv.recovered_feedback.is_some()),
                 steering_turns: 0,
-                session_usage: Usage::default(),
-                session_token_cap,
+                used: Used::default(),
                 review_role: review.as_ref().map(|r| r.role.clone()),
                 requested_effort,
                 voice_seq: 0,
@@ -4539,13 +4578,13 @@ mod tests {
             opened(5, &resumed, &codex, Some("thread-a")),
         ];
 
-        assert_eq!(
-            conversation_origin(&events, &codex, "thread-a"),
-            Some(&first)
-        );
-        assert_eq!(conversation_origin(&events, &codex, "late"), Some(&second));
-        assert_eq!(conversation_origin(&events, &claude, "late"), Some(&other));
-        assert_eq!(conversation_origin(&events, &codex, "unknown"), None);
+        let held = |provider, handle| -> Vec<_> {
+            sessions_of_conversation(&events, provider, handle).collect()
+        };
+        assert_eq!(held(&codex, "thread-a"), [&first, &resumed]);
+        assert_eq!(held(&codex, "late"), [&second]);
+        assert_eq!(held(&claude, "late"), [&other]);
+        assert!(held(&codex, "unknown").is_empty());
         let data_dir = std::path::Path::new("/data");
         let fresh = SessionId::from_parts(1, 9);
         assert_eq!(
@@ -4594,7 +4633,7 @@ mod tests {
                         task: None,
                         role: Some(role),
                         implementation: false,
-                        tokens: 100,
+                        reserved: SpendLimit::NONE,
                     }),
                     carried_messages,
                 },
@@ -4653,7 +4692,7 @@ mod tests {
             Actor::engine(),
             EventBody::TurnFinished {
                 session: SessionId::from_parts(1, 3),
-                usage: Default::default(),
+                spent: Default::default(),
                 stop_reason: "not_sent".into(),
                 metrics: Some(yunta_domain::event::TurnMetrics {
                     start: Some(5),
@@ -4738,7 +4777,7 @@ mod tests {
             Actor::engine(),
             EventBody::TurnFinished {
                 session,
-                usage: Default::default(),
+                spent: Default::default(),
                 stop_reason: "not_sent".into(),
                 metrics: Some(yunta_domain::event::TurnMetrics {
                     start: Some(3),

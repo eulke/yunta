@@ -24,6 +24,7 @@ use std::num::NonZeroUsize;
 use jiff::civil::Date;
 
 use super::forecast::Pace;
+use super::order::{Before, Turn};
 use super::PlanDocument;
 use crate::id::{TaskId, SECS_PER_DAY};
 
@@ -196,7 +197,7 @@ impl Schedule {
         };
         let steps = given.steps.iter().zip(&soonest.starts);
         let mut on_a_day = steps.filter_map(|(step, start)| {
-            step.ask.as_ref()?.on?;
+            step.before.asks_on()?;
             Some((step.id, self.slot(step.id)?.asked?, start.as_ref()?.asked?))
         });
         soonest.end() <= self.end
@@ -210,7 +211,7 @@ impl Schedule {
     /// its end waits for. A day that something outside the plan sets is a wait, and frees nothing.
     fn kept_free(&self, given: &Given<'_>) -> Option<Free> {
         let kept = given.steps.iter().enumerate().filter_map(|(at, step)| {
-            let until = step.ask.as_ref()?.on?;
+            let until = step.before.asks_on()?;
             let asked = self.slot(step.id)?.asked?;
             // A question asked later than its day is late, and one with room of its own holds
             // nothing.
@@ -260,17 +261,9 @@ struct ToPlace<'a> {
     built: bool,
     /// The steps it waits for.
     after: Vec<usize>,
-    ask: Option<Ask>,
-    not_before: u64,
+    /// What comes after them and before its work.
+    before: Before<u64>,
     stands: Now<'a>,
-}
-
-/// The question before a step.
-struct Ask {
-    /// How long the plan lets pass before it.
-    wait: u64,
-    /// The day it was agreed for.
-    on: Option<u64>,
 }
 
 /// What already happened of a step.
@@ -331,11 +324,7 @@ impl<'a> Given<'a> {
                 },
                 built: step.is_built(),
                 after: after.collect(),
-                ask: step.ask_first.as_ref().map(|ask| Ask {
-                    wait: ask.wait.map_or(0, |wait| wait.as_secs()),
-                    on: ask.on.map(|on| moment(plan, on)),
-                }),
-                not_before: step.not_before.map_or(0, |day| moment(plan, day)),
+                before: Before::of(step, |day| moment(plan, day)),
                 stands: match lived.steps.get(&step.id) {
                     _ if lived.undone.contains(&step.id) => Now::Undone,
                     Some(began) => Now::Began(began),
@@ -381,7 +370,7 @@ impl<'a> Given<'a> {
     fn goes_on(&self, step: &ToPlace<'_>, began: &Began, takes: u64) -> Start {
         let from = began.failed.first().map_or(began.at, |first| first.from);
         // Whoever had to say yes to it did.
-        let answered = |_: &Ask| Asked {
+        let answered = Asked {
             since: from,
             at: from,
         };
@@ -389,7 +378,7 @@ impl<'a> Given<'a> {
         Start {
             from,
             to: began.ended.unwrap_or(goes_on),
-            asked: step.ask.as_ref().map(answered),
+            asked: step.before.asks().then_some(answered),
             takes_over: None,
         }
     }
@@ -417,15 +406,17 @@ impl Soonest {
         for before in &step.after {
             ready = self.starts.get(*before)?.as_ref()?.to.max(ready);
         }
-        let asked = step.ask.as_ref().map(|ask| {
-            let since = ready.saturating_add(ask.wait);
-            Asked {
-                since,
-                at: since.max(ask.on.unwrap_or(0)).max(now),
+        let mut asked: Option<Asked> = None;
+        let could = loop {
+            // A question that nobody answered yet is drawn as answered when it is asked.
+            match step.before.next(ready, asked.map(|asked| asked.at)) {
+                Turn::Ask { since, at } => {
+                    let at = at.max(now);
+                    asked = Some(Asked { since, at });
+                }
+                Turn::Work { at } => break at.max(now),
             }
-        });
-        let could = asked.map_or(ready, |asked| asked.at);
-        let could = could.max(step.not_before).max(now);
+        };
         let agent = self.agents.iter().min_by_key(|agent| agent.free);
         let agent = agent.filter(|agent| step.built && agent.free > could);
         let from = agent.map_or(could, |agent| agent.free);

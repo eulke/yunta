@@ -6,6 +6,7 @@
 // and `runWords.test.ts` proves that this one says the same.
 
 import { shortCommit } from "../../lib/format";
+import { counted } from "../../lib/words";
 import type {
   BaseCriterionView,
   BaseStatus,
@@ -20,9 +21,8 @@ import type {
   ThreadEntry,
   ThreadEntryBody,
 } from "../../protocol/generated";
-import { counted } from "../models/words";
 import { type PlanEntry, stepsOf } from "./plan/card";
-import { placeLabel, printedSays, type TonedLine } from "./runWindow";
+import { insideOf, placeLabel, printedSays, type TonedLine } from "./runWindow";
 
 export type Step = Extract<ThreadEntryBody, { kind: "step" }>;
 export type Decision = Extract<ThreadEntryBody, { kind: "decision" }>;
@@ -93,6 +93,7 @@ function howOf(criterion: TaskCriterion): string {
   return `no ${criterion.gone} in ${criterion.in}`;
 }
 
+// by hand: what a check gave before the work
 const BEFORE_THE_WORK: Readonly<Record<BaseStatus, string>> = {
   pending: "Nobody has judged it yet",
   red: "Fails before the work",
@@ -132,14 +133,21 @@ export function workOn(
   step: string,
 ): { readonly sessions: readonly string[]; readonly working: boolean } {
   const line = stepsOf(card.blocks).find((one) => one.step.id === step);
-  return { sessions: sessions?.[step] ?? [], working: line?.state === "working" };
+  return { sessions: sessions?.[step] ?? [], working: line?.state.kind === "running" };
 }
 
 // ---- What the reviewers found.
 
+/** Every row of the thread, the ones that others hold too: these before the one that holds them. */
+function everyRow(entries: Entries): readonly ThreadEntry[] {
+  return entries.flatMap((entry) => [...insideOf(entry), entry]);
+}
+
 /** Every finding of the run as its last review left it: the open ones first. */
 export function findingsOf(entries: Entries): readonly FindingView[] {
-  const found = entries.flatMap(({ body }) => (body.kind === "step" ? body.findings : []));
+  const found = everyRow(entries).flatMap(({ body }) =>
+    body.kind === "step" ? body.findings : [],
+  );
   const all = [...new Map(found.map((one) => [one.id, one])).values()];
   return [...all.filter(({ settled }) => !settled), ...all.filter(({ settled }) => settled)];
 }
@@ -274,8 +282,8 @@ function titleOf(part: string, entries: Entries): string {
 // ---- What a step and a file say.
 
 /** What stands in a step that has nothing inside. */
-export function emptySays({ does, state }: Step): string {
-  if (state === "working") {
+export function emptySays({ does, state }: Pick<Step, "does" | "state">): string {
+  if (state.kind === "running") {
     return does === "agent" ? "Its agent is starting." : "Nothing printed yet.";
   }
   return does === "agent" ? "Its agent said nothing." : printedSays(null);

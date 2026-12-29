@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { OperationInputs } from "../../components/OperationInputs";
+import { AmountToAdd, GrantedLimit } from "./AmountToAdd";
 import { evidenceAt } from "./evidence/evidence";
 import { Lines } from "./Lines";
 import { addressOf, cardPartAt } from "./places";
@@ -43,6 +44,7 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
       <div ref={text} className="run-to-sign" tabIndex={read ? undefined : 0}>
         <h2 id={heading}>{title}</h2>
         <Lines lines={lines} />
+        {confirmation.granted ? <GrantedLimit granted={confirmation.granted} /> : null}
         <OperationInputs compact title={UNCHECKED_INPUTS} inputs={uncheckedInputs} />
         <Lines lines={answers} />
         {notes.map((note) => (
@@ -199,49 +201,44 @@ function Limit({ limit: { caps, cap, nodes, node, amount, placeholder } }: { lim
   const { live } = useRunScreen();
   const id = useId();
   return (
-    <div className="run-limit">
-      <label htmlFor={`${id}-cap`}>Limit</label>
-      <select
-        id={`${id}-cap`}
-        value={cap}
-        onChange={({ target }) => {
-          const chosen = caps.find((one) => one.cap === target.value);
-          if (chosen) live.act({ kind: "set_limit", cap: chosen.cap, node });
-        }}
-      >
-        {caps.map((one) => (
-          <option key={one.cap} value={one.cap}>
-            {one.label}
-          </option>
-        ))}
-      </select>
-      {nodes.length > 0 ? (
-        <>
-          <label htmlFor={`${id}-node`}>For</label>
-          <select
-            id={`${id}-node`}
-            value={node ?? ""}
-            onChange={({ target }) =>
-              live.act({ kind: "set_limit", cap, node: target.value || null })
-            }
-          >
-            <option value="">The whole run</option>
-            {nodes.map((one) => (
-              <option key={one} value={one}>
-                {one}
-              </option>
-            ))}
-          </select>
-        </>
-      ) : null}
-      <label htmlFor={`${id}-amount`}>Add</label>
-      <input
-        id={`${id}-amount`}
-        type="text"
-        value={amount}
-        placeholder={placeholder}
-        onChange={({ target }) => live.act({ kind: "set_amount", amount: target.value })}
-      />
-    </div>
+    <>
+      <div className="run-limit">
+        <label htmlFor={`${id}-cap`}>Limit</label>
+        <select
+          id={`${id}-cap`}
+          value={cap}
+          onChange={({ target }) => {
+            const chosen = caps.find((one) => one.cap === target.value);
+            if (chosen) live.act({ kind: "set_limit", cap: chosen.cap, node });
+          }}
+        >
+          {caps.map((one) => (
+            <option key={one.cap} value={one.cap}>
+              {one.label}
+            </option>
+          ))}
+        </select>
+        {nodes.length > 0 ? (
+          <>
+            <label htmlFor={`${id}-node`}>For</label>
+            <select
+              id={`${id}-node`}
+              value={node ?? ""}
+              onChange={({ target }) =>
+                live.act({ kind: "set_limit", cap, node: target.value || null })
+              }
+            >
+              <option value="">The whole run</option>
+              {nodes.map((one) => (
+                <option key={one} value={one}>
+                  {one}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : null}
+      </div>
+      <AmountToAdd key={`${cap}:${node}`} field={amount} example={placeholder} />
+    </>
   );
 }

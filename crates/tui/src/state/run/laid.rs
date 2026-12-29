@@ -17,6 +17,7 @@ use std::sync::Arc;
 use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
 use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
+use yunta_domain::outside_plan::Choice;
 use yunta_domain::plan::card::PlanTarget;
 use yunta_domain::plan::PlanPlace;
 use yunta_protocol::thread::ThreadEntry;
@@ -43,6 +44,10 @@ impl RelayAt {
             nth: relay.nth,
         }
     }
+
+    pub(crate) fn entry(&self) -> &str {
+        &self.entry
+    }
 }
 
 /// Something a key opens, presses or writes in.
@@ -58,7 +63,10 @@ pub(crate) enum Stop {
     OtherRun(RunId),
     /// Words too long to show whole at first.
     Words(String),
-    Step(String),
+    /// A line that opens what it has inside: a step, or checks that show no card.
+    Row(String),
+    /// What a row says of the visits before it, which opens the rows they left.
+    Visits(String),
     FurtherBack(SessionId),
     Relay(RelayAt),
     /// Who takes over from a runner, in the open line of one that did.
@@ -120,12 +128,18 @@ pub(crate) enum Stop {
     },
     /// An open decision that is not in the box.
     Answer(DecisionId),
+    /// What an open question warns of, by the file whose change its words open.
+    Warning(String),
     Receipt,
 
     // The box.
     /// What the box has no room to show at once.
     ReadOn,
     OtherDecision(DecisionId),
+    /// The words that say how far the run goes by itself, which open the ways it can go.
+    Leeway,
+    /// One of those ways.
+    Way(Choice),
     OpenNote(usize),
     RemoveNote(usize),
     Amount,
@@ -200,7 +214,7 @@ impl Row {
 /// The name of a [`Piece`], which it keeps for as long as the run lives.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PieceId {
-    /// The first rows of an entry of the thread.
+    /// The first rows of an entry of the thread, or of a row inside one.
     Entry(String),
     /// What an agent said or did, under its step.
     Said {
@@ -223,6 +237,9 @@ pub(crate) enum PieceId {
     /// Rows that belong to no entry.
     Loose(&'static str),
 }
+
+/// The piece with the title of the ways a run can go, and the entry each of them is a part of.
+pub(crate) const WAYS: &str = "ways";
 
 impl PieceId {
     pub(crate) fn part(entry: &str, name: impl Into<String>) -> Self {
@@ -375,11 +392,11 @@ impl Roll {
             .map(|(row, _)| row)
     }
 
-    /// The rows of `stop`, with what a relay says under it.
+    /// The rows of `stop`, with what a relay or a way of the run says under it.
     pub(crate) fn rows_with(&self, stop: &Stop) -> Option<Range<usize>> {
         let row = self.row_with(stop)?;
         let end = match stop {
-            Stop::Relay(_) => {
+            Stop::Relay(_) | Stop::Way(_) => {
                 let at = self.piece_at(row)?;
                 self.starts.get(at)? + self.pieces.get(at)?.rows.len()
             }
@@ -389,6 +406,13 @@ impl Roll {
             }
         };
         Some(row..end)
+    }
+
+    /// The rows of all the ways the run can go, with their title.
+    pub(crate) fn rows_of_the_ways(&self) -> Option<Range<usize>> {
+        let is_way = |stop: &&Stop| matches!(stop, Stop::Way(_));
+        let last = self.stops().map(|(_, stop)| stop).filter(is_way).last()?;
+        Some(self.row_of(&PieceId::Loose(WAYS))?..self.rows_with(last)?.end)
     }
 
     /// What counts and starts in the rows from `top` on.
@@ -486,17 +510,20 @@ impl Position {
         }
     }
 
-    /// `piece` on top of `pane` once a frame paints it, for somebody who was at `before`. They stay
-    /// where they are if none does.
-    pub(crate) fn at_the_next(pane: &Pane, piece: PieceId, before: &Self) -> Self {
-        let (row, seen) = match Self::at(pane, pane.top, before) {
-            Self::At { row, seen, .. } => (row, seen),
-            Self::Tail | Self::PastTheStart(_) => (0, Arc::default()),
+    /// `piece` on top of `pane` in the next frame, for somebody who was at `before` there. The last
+    /// one may not have painted it, as when its list only now opens.
+    pub(crate) fn on(piece: PieceId, pane: &Pane, before: &Self) -> Self {
+        if let Some(row) = pane.roll.row_of(&piece) {
+            return Self::at(pane, row, before);
+        }
+        let seen = match Self::at(pane, pane.top, before) {
+            Self::At { seen, .. } => seen,
+            Self::Tail | Self::PastTheStart(_) => Arc::default(),
         };
         Self::At {
             piece,
             line: 0,
-            row,
+            row: pane.top,
             seen,
         }
     }
@@ -521,7 +548,11 @@ impl Position {
 #[derive(Debug, Clone, PartialEq)]
 enum PaintedFrom {
     Entry(Box<ThreadEntry>),
-    Talk(TalkLine),
+    Talk {
+        line: TalkLine,
+        /// The cells its rows start at, which change when its step goes inside another row.
+        inset: usize,
+    },
 }
 
 /// What decides how everything in a part of the window is painted.
@@ -532,12 +563,22 @@ pub(crate) struct Look {
     pub(crate) glyphs: GlyphSet,
 }
 
+/// The cells of what the steps of a run cost and of how long they took. One column for all of
+/// them, so a person compares them going down it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StepColumns {
+    pub(crate) amount: usize,
+    pub(crate) time: usize,
+}
+
 /// What decides how a piece looks besides what the run says: what is folded in it, and what the
 /// window offers there.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum How {
     /// Nothing in it folds.
     Still,
+    /// The line of a step that ended.
+    Step(StepColumns),
     Whole(bool),
     Relay {
         counts: bool,
@@ -607,11 +648,16 @@ impl Memo {
         &mut self,
         id: PieceId,
         line: &TalkLine,
+        inset: usize,
         how: How,
         paint: impl FnOnce() -> Vec<Piece>,
     ) -> &[Arc<Piece>] {
-        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk(held) if held == line);
-        self.piece(id, same, || PaintedFrom::Talk(line.clone()), how, paint)
+        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk { line: held, inset: at } if held == line && *at == inset);
+        let from = || PaintedFrom::Talk {
+            line: line.clone(),
+            inset,
+        };
+        self.piece(id, same, from, how, paint)
     }
 
     fn piece(

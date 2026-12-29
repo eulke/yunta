@@ -20,7 +20,7 @@ use yunta_domain::plan::card::PlanPanes;
 use yunta_domain::plan::{PlannedFile, PlannedPiece};
 use yunta_protocol::thread::RunChanges;
 use yunta_render::run_window::evidence::{
-    cut_says, heading, name_of_the_cost, steps_of, CHOOSE_A_LINE, NO_CHANGE, NO_LINES, NO_PLAN,
+    cut_says, heading, name_of_the_cost, CHOOSE_A_LINE, NO_CHANGE, NO_LINES, NO_PLAN,
 };
 use yunta_render::run_window::{moved_says, reading_says, unread_says, Quoting};
 
@@ -159,7 +159,7 @@ fn name_of_the_step(screen: &RunScreen, plan: PlanInThread, step: &TaskId) -> Op
     let mut panes = panes.flat_map(|panes| &panes.steps);
     let of_pane = panes.find(|pane| pane.step.id == *step);
     of_pane.map(|pane| pane.title.clone()).or_else(|| {
-        let line = steps_of(plan.card).find(|line| line.step.id == *step)?;
+        let line = plan.card.steps().find(|line| line.step.id == *step)?;
         Some(format!("{}. {}", line.step.number, line.title.text))
     })
 }

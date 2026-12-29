@@ -2,8 +2,10 @@
 //! knows (a summary, a headline, who answered); a count, a duration or a pair of facts that a
 //! row puts together is worded here once.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::mark::Marked;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::{
     ChangedFile, CheckFailure, ChecksState, DecisionState, ThreadEntryBody,
@@ -11,7 +13,6 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::PullRequestView;
 
 use crate::views::whose_change;
-use crate::words::counted;
 
 /// A minute, an hour and a day in seconds.
 const MINUTE: u64 = 60;
@@ -130,24 +131,29 @@ pub fn lines_changed(files: &[ChangedFile]) -> (usize, usize) {
     (added, removed)
 }
 
-/// The line of a run of the checks, or the title of its card when some failed.
+/// The line of a run of the checks: `tests · 1 check passed`, `Checks · 1 of 3 failed`.
 #[must_use]
-pub fn checks_say(label: &str, state: ChecksState, passed: usize) -> String {
+pub fn checks_say(label: &str, state: ChecksState, passed: usize, failed: usize) -> String {
+    let word = state.word();
     match state {
-        ChecksState::Working => format!("{label} · running"),
-        ChecksState::Failed => format!("{label} failed"),
+        ChecksState::Running => format!("{label} · {word}"),
         ChecksState::Passed => {
-            format!("{label} · {} passed", counted(passed, "check", "checks"))
+            format!("{label} · {} {word}", counted(passed, "check", "checks"))
         }
+        ChecksState::Asking | ChecksState::Failed => match passed.saturating_add(failed) {
+            // Its label is the name of the only one.
+            0 | 1 => format!("{label} {word}"),
+            all => format!("{label} · {failed} of {all} {word}"),
+        },
     }
 }
 
-/// How one check failed, beside its name: `exit 101 · attempt 1`.
+/// How one check failed, beside its name: `exit 101`.
 #[must_use]
-pub fn failure_says(failure: &CheckFailure, attempt: u32) -> String {
+pub fn failure_says(failure: &CheckFailure) -> String {
     match failure.exit_code {
-        Some(code) => format!("exit {code} · attempt {attempt}"),
-        None => format!("did not finish · attempt {attempt}"),
+        Some(code) => format!("exit {code}"),
+        None => "did not finish".to_string(),
     }
 }
 
@@ -166,6 +172,7 @@ pub fn message_says(to: &str, interrupts: bool) -> String {
 /// words when they wrote some. `None` while it is open.
 #[must_use]
 pub fn decision_says(state: &DecisionState) -> Option<String> {
+    // by hand: what was answered and by whom
     match state {
         DecisionState::Open { .. } => None,
         DecisionState::Closed => Some("Closed without a decision".to_string()),
@@ -191,6 +198,7 @@ pub fn outcome_rows(entry: &ThreadEntryBody) -> Vec<(&'static str, String)> {
     let ThreadEntryBody::Outcome {
         delivery,
         took_ms,
+        cost,
         decisions_by_reader,
         branch,
         pull_request,
@@ -219,9 +227,12 @@ pub fn outcome_rows(entry: &ThreadEntryBody) -> Vec<(&'static str, String)> {
     }
     let decided = match decisions_by_reader {
         0 => String::new(),
-        1 => ", 1 decision by you".to_string(),
-        decided => format!(", {decided} decisions by you"),
+        decided => {
+            let decided = counted(*decided as usize, "decision", "decisions");
+            format!(", {decided} by you")
+        }
     };
     rows.push(("Took", format!("{}{decided}", span(*took_ms))));
+    rows.extend(cost.clone().map(|cost| ("Cost", cost)));
     rows
 }

@@ -1,9 +1,12 @@
 //! Zero-phone-home organization metrics types, four-quadrant summaries
-//! (`flow`, `quality_rework`, `harness_health`, `economics`), what tokens cost
-//! ([`cents_of`]), and shared flaky test quarantine rules (`wasm32`-ready).
+//! (`flow`, `quality_rework`, `harness_health`, `economics`), and shared flaky
+//! test quarantine rules (`wasm32`-ready).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::spend::Usd;
+use crate::visits::RepeatVisits;
 
 /// Minimum observed failures within the window before a flaky test qualifies for quarantine.
 pub const FLAKY_QUARANTINE_MIN_FAILURES: u32 = 3;
@@ -76,7 +79,7 @@ pub struct FlowMetrics {
 /// Quality and rework quadrant summary metrics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QualityReworkMetrics {
-    pub total_reroutes: u64,
+    pub repeat_visits: RepeatVisits,
     pub open_findings: u64,
     pub quarantined_flaky_tests: u64,
     pub clean_delivery_rate_bps: u32,
@@ -91,14 +94,6 @@ pub struct HarnessHealthMetrics {
     pub engine_faults: u64,
 }
 
-/// Source of the aggregate cost estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CostBasis {
-    Recorded,
-    WeightedTokens,
-}
-
 /// Effective period after the organization applies retention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsWindow {
@@ -106,15 +101,20 @@ pub struct MetricsWindow {
     pub until_ms: Option<i64>,
 }
 
-/// Economics and token usage quadrant summary metrics.
+/// Economics quadrant summary metrics: what the runs of the period used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EconomicsMetrics {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_basis: Option<CostBasis>,
-    pub total_weighted_tokens: u64,
-    pub total_cache_read_tokens: u64,
-    pub avg_weighted_tokens_per_run: u64,
-    pub estimated_cost_cents: u64,
+    /// Of the tokens that have a price.
+    pub cost: Usd,
+    /// Every token, with a price or not.
+    pub tokens: u64,
+    /// The part of `tokens` nobody publishes a price for, which `cost` leaves out.
+    pub unpriced_tokens: u64,
+    /// Every token the models were sent, those read from the cache included.
+    pub input_tokens: u64,
+    /// The part of `input_tokens` that was read from the cache.
+    pub cache_read_tokens: u64,
+    pub avg_cost_per_run: Usd,
 }
 
 /// Four-quadrant organization metrics snapshot honoring `policy.metrics.groups.deny`.
@@ -130,30 +130,6 @@ pub struct MetricsSummaryView {
     pub harness_health: Option<HarnessHealthMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economics: Option<EconomicsMetrics>,
-}
-
-/// What a million weighted tokens cost, in cents: one round estimate for every model, because no
-/// provider's price list is kept here.
-pub const CENTS_PER_MILLION_TOKENS: u64 = 300;
-
-/// The tokens [`CENTS_PER_MILLION_TOKENS`] is the price of: providers write theirs by the million.
-const A_MILLION_TOKENS: u64 = 1_000_000;
-
-/// What `weighted_tokens` cost, in whole cents, where no provider said a price of its own. Every
-/// price Yunta says comes from here, so two screens never disagree about one run.
-#[must_use]
-pub const fn cents_of(weighted_tokens: u64) -> u64 {
-    weighted_tokens.saturating_mul(CENTS_PER_MILLION_TOKENS) / A_MILLION_TOKENS
-}
-
-/// Whether a policy that denies `denied_groups` lets a price show.
-#[must_use]
-pub fn shows_prices(denied_groups: &[String]) -> bool {
-    let priced = MetricsSummaryView {
-        economics: Some(EconomicsMetrics::default()),
-        ..MetricsSummaryView::default()
-    };
-    priced.apply_group_denies(denied_groups).economics.is_some()
 }
 
 impl MetricsSummaryView {
@@ -210,15 +186,5 @@ mod tests {
         assert_eq!(qualifies_for_quarantine(2, 10), (false, 2000));
         assert_eq!(qualifies_for_quarantine(3, 100), (false, 300));
         assert_eq!(qualifies_for_quarantine(3, 50), (true, 600));
-    }
-
-    #[test]
-    fn a_price_shows_unless_the_policy_denies_what_things_cost() {
-        assert!(shows_prices(&[]));
-        assert!(shows_prices(&["flow".to_string()]));
-        assert!(!shows_prices(&[
-            "flow".to_string(),
-            "economics".to_string()
-        ]));
     }
 }

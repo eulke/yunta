@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Session rule table, per-node run tool catalog, immutable-to-volatile contract builder, and document schemas."
+description = "The contract of a session: the tools it is offered, the rules it is refused by, and the shape of what it hands in."
 
 [dependencies]
 schemars.workspace = true

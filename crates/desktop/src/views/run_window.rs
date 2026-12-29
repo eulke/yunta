@@ -11,12 +11,14 @@
 //! and [`roll`] keeps each column where the person put it. Nothing is written again until what it
 //! is written from moves, see [`Written`].
 //!
-//! [`header`], [`writing`], [`going_on`] and [`confirming`] paint what does not scroll. [`keys`]
-//! holds every key and the way Tab goes, which has to cross rows that are not painted.
+//! [`header`], [`usage`], [`writing`], [`leeway`], [`going_on`] and [`confirming`] paint what does
+//! not scroll.
+//! [`keys`] holds every key and the way Tab goes, which has to cross rows that are not painted.
 //!
 //! The model asks for the focus with a count that grows, see [`Goal`]. The view moves its focus
 //! once per count, after the frame that paints what the focus goes to.
 
+mod amounts;
 mod choose;
 mod confirming;
 mod evidence;
@@ -24,6 +26,7 @@ mod fields;
 mod going_on;
 mod header;
 mod keys;
+mod leeway;
 mod paint;
 mod pane;
 mod piece;
@@ -36,6 +39,7 @@ mod roll;
 mod side_chat;
 mod text;
 mod thread;
+mod usage;
 mod writing;
 
 pub use keys::Key;
@@ -48,10 +52,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, list, prelude::*, AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity,
-    FocusHandle, FontWeight, Pixels, Render, Role, SharedString, Stateful, Task, Window,
+    FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, SharedString, Stateful, Task,
+    Window,
 };
+use jiff::tz::TimeZone;
 use yunta_domain::id::RunId;
-use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::ThreadEntry;
+use yunta_render::run_window::record::ReceiptStanding;
 use yunta_render::run_window::{reading_says, Action, Asks, ChatAct, Focus, Quoting, WritingBox};
 
 use super::arrival::{is_arriving, way_gone, KeptParts};
@@ -59,15 +66,13 @@ use super::components::{pane_width, Icon};
 use super::model_picker::ModelPanel;
 use super::picker::{focus_ring, PanelLeft};
 use crate::connection::DaemonConnection;
-use crate::inbox::ReceiptCheck;
-use crate::run_window::{Evidence, Goal, Pointed, RecordSection, RunScreen};
+use crate::run_window::{Evidence, Goal, Pointed, Reading, RecordSection, RunScreen};
 use crate::theme::{eased, DesktopTheme};
 use crate::windows::bring_main_window_forward;
 use crate::workspace::{DesktopStore, DiffViewMode, FactorySection, StatusNotice, WindowOrigin};
 use choose::{OpenList, Value};
 use confirming::Signing;
 use fields::{Field, TextField};
-use paint::TURN;
 use pane::Around;
 use piece::{Does, Piece};
 use pointing::{Lit, Pointing};
@@ -99,6 +104,10 @@ const CHAT_LEAST: f32 = 300.;
 /// An answer in a wider column is harder to read and takes room from the thread.
 const CHAT_MOST: f32 = 380.;
 
+/// Under this much width the meter of the run leaves no room beside it for what the run is doing,
+/// so both take a line under the buttons.
+const ONE_LINE_HEADER: f32 = 640.;
+
 /// Under this much width the talk of the window goes closer to its edges.
 const NARROW_TALK: f32 = 520.;
 
@@ -128,9 +137,6 @@ const ARRIVAL: Duration = Duration::from_millis(220);
 
 /// How far under its place it starts.
 const ARRIVAL_RISE: f32 = 8.;
-
-/// Between two steps of a mark that turns: [`TURN`] of them make a turn in less than a second.
-const TURNS_EVERY: Duration = Duration::from_millis(80);
 
 /// How long a button says `Copied`.
 const COPIED: Duration = Duration::from_secs(2);
@@ -212,8 +218,7 @@ struct Written {
     evidence: Option<Evidence>,
     split: bool,
     narrow: Narrowed,
-    receipt: Option<ReceiptCheck>,
-    shows_prices: Option<bool>,
+    receipt: ReceiptStanding,
     copied: Option<String>,
 }
 
@@ -286,10 +291,15 @@ pub struct RunWindowView {
     /// How tall the box is while a person writes in it.
     box_height: Rc<Cell<Pixels>>,
     list: Option<OpenList>,
+    leeway: leeway::Leeway,
     rail: header::Rail,
+    /// Where the card of what the run used is read.
+    usage_scroll: ScrollHandle,
     models: ModelPanel,
     models_left: PanelLeft,
     signing: Option<Signing>,
+    /// The last amount somebody raised a limit by moved a bar.
+    grants_show_a_bar: bool,
     selection: Option<Selection>,
 
     cards: Cards,
@@ -300,12 +310,6 @@ pub struct RunWindowView {
     arrived: BTreeMap<SharedString, Instant>,
     relays: Relays,
     copied: Option<(String, Instant)>,
-    /// How far the marks that turn went.
-    turn: usize,
-    /// A mark that turns was painted.
-    turns: Cell<bool>,
-    /// The costs were asked for, whatever came of it.
-    asked_for_costs: bool,
     waits: Waits,
 }
 
@@ -315,7 +319,6 @@ type KeptFrom = Entity<super::new_run::NewRunView>;
 /// The timers of the window, each of which paints it again.
 #[derive(Default)]
 struct Waits {
-    turning: Option<Task<()>>,
     copied: Option<Task<()>>,
     arming: Option<Task<()>>,
 }
@@ -387,10 +390,13 @@ impl RunWindowView {
             texts: Vec::new(),
             box_height: Rc::default(),
             list: None,
+            leeway: leeway::Leeway::default(),
             rail: header::Rail::default(),
+            usage_scroll: ScrollHandle::new(),
             models: ModelPanel::new(theme, window, cx),
             models_left: PanelLeft::default(),
             signing: None,
+            grants_show_a_bar: true,
             selection: None,
             cards,
             cases: Cases::default(),
@@ -399,9 +405,6 @@ impl RunWindowView {
             arrived: BTreeMap::new(),
             relays: Relays::default(),
             copied: None,
-            turn: 0,
-            turns: Cell::new(false),
-            asked_for_costs: false,
             waits: Waits::default(),
         }
     }
@@ -468,6 +471,10 @@ impl RunWindowView {
                     self.uncover_the_box(cx);
                 }
                 self.act(action.clone(), cx);
+            }
+            Does::ShowTheRest { row, first } => {
+                self.turn_row(row, true, cx);
+                self.handle(first, cx).focus(window, cx);
             }
             Does::Turn { row, open } => {
                 if !open && self.went_past(row) {
@@ -640,16 +647,13 @@ impl RunWindowView {
         }
     }
 
-    /// Takes the person to an entry of the thread, open if it is a step.
+    /// Takes the person to a row of the thread, open if it is a step, also where another holds it.
     fn go_to(&mut self, entry: SharedString, cx: &mut Context<Self>) {
         self.uncover_the_thread(cx);
-        let is_a_step = self
-            .entries(cx)
-            .iter()
-            .any(|held| *held.id == *entry && matches!(held.body, ThreadEntryBody::Step { .. }));
-        if is_a_step {
-            self.turn_row(&entry, true, cx);
-        }
+        let run = self.run.clone();
+        self.connection.update(cx, |connection, cx| {
+            connection.bring_run_row(&run, &entry, cx);
+        });
         self.goes_to = Some(Aim::Entry(entry));
         cx.notify();
     }
@@ -755,8 +759,9 @@ impl RunWindowView {
             cases: self.cases.clone(),
             split: s.diff_mode == DiffViewMode::Split && self.shares.evidence_width() >= SPLIT_FITS,
             narrow: self.narrow.clone(),
-            receipt: run.and_then(|run| s.inbox.check(run)).cloned(),
-            shows_prices: record::shows_prices(s),
+            receipt: run.map_or(ReceiptStanding::NotVerified, |run| {
+                s.inbox.receipt_of(run).0
+            }),
             copied: self.copied.as_ref().map(|(words, _)| words.clone()),
             evidence,
         };
@@ -984,17 +989,6 @@ impl RunWindowView {
         if self.marked.is_some() || !self.arrived.is_empty() || relays_come {
             window.request_animation_frame();
         }
-        if self.turns.take() && self.waits.turning.is_none() && !cx.reduce_motion() {
-            self.waits.turning = Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(TURNS_EVERY).await;
-                // best-effort: a window that closed turns nothing.
-                let _ = view.update(cx, |view, cx| {
-                    view.turn = (view.turn + 1) % TURN;
-                    view.waits.turning = None;
-                    cx.notify();
-                });
-            }));
-        }
     }
 
     // The columns.
@@ -1055,6 +1049,23 @@ impl RunWindowView {
         Some(canvas(shows, |_, (), _, _| {}).absolute())
     }
 
+    /// The list learns that the person is back at its end while it is laid out, after the window
+    /// told who reads it and counted what came. It goes after the list.
+    fn hears_who_came_back(&self, cx: &Context<Self>) -> impl IntoElement {
+        let list = self.thread.list.clone();
+        let followed = list.is_following_tail();
+        let view = cx.entity().downgrade();
+        let hears = move |_: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+            if list.is_following_tail() != followed {
+                cx.defer(move |cx| {
+                    // best-effort: a window that closed counts nothing.
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
+        };
+        canvas(hears, |_, (), _, _| {}).absolute()
+    }
+
     fn thread(&mut self, t: &DesktopTheme, cx: &Context<Self>) -> Div {
         let fresh = self.thread.fresh();
         let column = self.column(
@@ -1071,7 +1082,8 @@ impl RunWindowView {
             .size_full()
             .min_h_0()
             .child(column)
-            .children(header);
+            .children(header)
+            .child(self.hears_who_came_back(cx));
         if fresh > 0 {
             let words = SharedString::from(format!("{fresh} new"));
             let handle = self.handle(&"run-fresh".into(), cx);
@@ -1312,22 +1324,6 @@ impl RunWindowView {
             .child(kinds)
     }
 
-    /// The costs of a run come with the metrics of every run, which nobody reads before somebody
-    /// looks at them.
-    fn ask_for_the_costs(&mut self, cx: &mut Context<Self>) {
-        let looks = self.screen(cx).and_then(RunScreen::evidence)
-            == Some(&Evidence::Record(RecordSection::Usage));
-        let s = self.store.read(cx);
-        let knows = s.metrics_summary.is_some() || s.health_policy_off.is_some();
-        if !looks || knows || std::mem::replace(&mut self.asked_for_costs, true) {
-            return;
-        }
-        let connection = self.connection.clone();
-        cx.defer(move |cx| {
-            connection.update(cx, |connection, cx| connection.load_health_metrics(cx));
-        });
-    }
-
     fn part_of_a_text(&self, text: &SharedString, part: usize) -> Option<SharedString> {
         let sides = [Side::Thread, Side::Evidence, Side::Chat].into_iter();
         let mut parts = sides.map(|side| part_of_a_text(self.roll(side).rows(), text, part));
@@ -1417,7 +1413,7 @@ impl Render for RunWindowView {
         let shown = self.screen(cx).map(|screen| {
             let now = self.store.read(cx).clock.now();
             (
-                screen.window.header(now),
+                screen.window.header(now, &TimeZone::system()),
                 screen.window.writing_box(now),
                 screen.evidence().is_some(),
                 screen.window.side_chat_is_open(),
@@ -1450,12 +1446,15 @@ impl Render for RunWindowView {
         self.short = is_short(height, t.zoom);
         let width = self.width(window, cx) / t.zoom;
         self.shares = Shares::of(width, self.short, evidence, chat);
-        let reads = !self.thread.list.is_following_tail()
-            || (self.thread_focus.contains_focused(window, cx)
-                && !self.thread_focus.is_focused(window));
+        let on = self.focused_control(window);
+        let on = on.and_then(|on| self.thread.row(self.thread.row_of(&on)?));
+        let reading = Reading {
+            over_the_end: !self.thread.list.is_following_tail(),
+            on: on.map(|row| row.of.to_string()),
+        };
         let run = self.run.clone();
         self.store
-            .update(cx, |s, _| s.reading_run_thread(&run, reads));
+            .update(cx, |s, _| s.reading_run_thread(&run, reading));
         if (self.zoom - t.zoom).abs() > f32::EPSILON {
             self.zoom = t.zoom;
             for side in [Side::Thread, Side::Evidence, Side::Chat] {
@@ -1494,7 +1493,6 @@ impl Render for RunWindowView {
         self.follow(window, cx);
         self.keep_moving(window, cx);
         self.looks_where_a_person_points(window);
-        self.ask_for_the_costs(cx);
 
         let gone = self.way_gone(&t, cx);
         let covers = self.shares.evidence == Lies::Over;

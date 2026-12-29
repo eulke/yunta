@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::picture::ScreenItemKind;
 use super::{PlanPlace, PlannedFile, Touch, Wording};
+use crate::event::DecisionKind;
 use crate::id::{TaskId, Timestamp};
 
 /// A plan, ready to paint. Not [`PlanDocument`](super::PlanDocument), which is what its author
@@ -24,14 +25,54 @@ use crate::id::{TaskId, Timestamp};
 pub struct PlanCard {
     /// `Plan`, `Plan in progress`, `Plan done`.
     pub title: String,
-    /// `round 2`, `1 of 3 steps done`, `2 things differ`. Absent when the title says it all.
+    pub standing: PlanStanding,
+    /// `round 2`, `1 of 3 steps done, 1 failed`, `2 things differ`. Absent when the title says it
+    /// all. While the plan is built, a screen with signs counts [`Self::steps`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub says: Option<String>,
-    /// The round that took its place. A person has nothing left to do with this one, so a screen
-    /// shows it folded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replaced_by: Option<u32>,
     pub blocks: Vec<PlanBlock>,
+}
+
+/// How a plan stands. Not how one of its steps goes, which is a [`PlanStepState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStanding {
+    /// Nobody builds it: it waits for a yes, or this run leaves it to somebody else.
+    Proposed,
+    Building,
+    /// The run ended before its steps did.
+    Stopped,
+    Built,
+    /// A later round took its place. A person has nothing left to do with it, so a screen shows it
+    /// folded.
+    Replaced,
+}
+
+impl PlanStanding {
+    /// Whether its steps count, some done and some not.
+    #[must_use]
+    pub const fn is_counted(self) -> bool {
+        matches!(self, Self::Building | Self::Stopped)
+    }
+}
+
+impl PlanCard {
+    /// Every line about a step, in the order the card has them.
+    pub fn steps(&self) -> impl Iterator<Item = &StepLine> {
+        let views = self.blocks.iter().filter_map(|block| match &block.body {
+            PlanBlockBody::Steps(view)
+            | PlanBlockBody::Picture {
+                painted: Painted::Calendar(view),
+                ..
+            } => Some(view),
+            _ => None,
+        });
+        let rows = views.flat_map(|view| &view.rows);
+        rows.filter_map(|row| match row {
+            StepRow::Step(line) => Some(line),
+            _ => None,
+        })
+    }
 }
 
 /// One part of the card.
@@ -297,6 +338,15 @@ pub enum OutcomeStands {
     Dropped,
 }
 
+impl OutcomeStands {
+    /// Whether something said if it came true. A sign goes only before that: of the rest the words
+    /// of the row say all there is.
+    #[must_use]
+    pub const fn is_judged(self) -> bool {
+        matches!(self, Self::Holds | Self::Fails)
+    }
+}
+
 /// The steps in their order, with when each one happens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StepsView {
@@ -338,6 +388,15 @@ impl Share {
         let part = u128::from(part.min(whole)) * u128::from(Self::WHOLE.0);
         let share = part.checked_div(u128::from(whole)).unwrap_or_default();
         Self(u16::try_from(share).unwrap_or(Self::WHOLE.0))
+    }
+
+    /// The place that is as far along the stretch between two others.
+    #[must_use]
+    pub(super) fn within(self, from: Self, to: Self) -> Self {
+        let long = u32::from(to.0.saturating_sub(from.0));
+        let part = u32::from(self.0) * long / u32::from(Self::WHOLE.0);
+        let part = u16::try_from(part).unwrap_or(Self::WHOLE.0);
+        Self(from.0.saturating_add(part))
     }
 
     /// The same as a fraction of one, for whoever paints it.
@@ -454,22 +513,44 @@ pub struct StepLine {
     pub bars: Vec<LaneBar>,
 }
 
-/// How a step of a plan goes.
+/// How a step of a plan goes, on its card and wherever else a run shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanStepState {
-    /// Nobody said yes to the plan yet.
+    /// Nobody builds the plan yet.
     Proposed,
-    Waiting,
-    Working,
-    /// It stands still until a person answers.
-    NeedsYou,
-    Done,
-    Failed,
-    /// It began, and the run ended before it did.
+    /// The run builds the plan, and nobody works on it.
+    Pending,
+    Running,
+    /// A person must answer something about it, or say how to go on after its failure.
+    Waiting {
+        on: DecisionKind,
+    },
+    /// The run stopped halfway through it.
     Stopped,
-    /// Nobody builds it: a person left it out, or one it waits for.
+    Done,
+    /// It failed and nobody is asked.
+    Failed,
+    /// Nobody builds it any more: a person left it out, or one it waits for.
     LeftOut,
+}
+
+impl PlanStepState {
+    /// Whether an agent works on it or stands still for an answer. Not one that failed, which may
+    /// wait for an answer too.
+    #[must_use]
+    pub fn is_under_way(self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Waiting { on } => on != DecisionKind::Failure,
+            Self::Proposed
+            | Self::Pending
+            | Self::Stopped
+            | Self::Done
+            | Self::Failed
+            | Self::LeftOut => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -982,6 +1063,15 @@ pub struct UnplannedView {
     pub review: Option<String>,
 }
 
+/// The files a run changed that no plan of it names, for whoever decides on the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NotInThePlan {
+    /// `Two files were not in the plan. One is an existing test.`
+    pub says: String,
+    /// The path of the one whose change those words open: a test before any other file.
+    pub opens: String,
+}
+
 /// `What it touches`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TouchesPane {
@@ -993,7 +1083,7 @@ pub struct TouchesPane {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TouchRow {
-    /// `new`, `changes`, `reads`.
+    /// `new`, `changes`, `reads`. Once the plan is built, what came of it: `added`, `not changed`.
     pub says: String,
     pub touch: Touch,
     pub what: String,

@@ -6,11 +6,14 @@
 
 use std::fmt::{self, Write as _};
 
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
 use jiff::{Span, ToSpan as _};
 
 use super::written::Amount;
-use crate::id::{SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE};
+use crate::breakdown::counted;
+use crate::id::{Timestamp, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE};
+use crate::spend::Usd;
 
 /// Work is planned by the half hour when it takes a morning, and by the minute when it takes less.
 const HALF_HOUR: u64 = SECS_PER_HOUR / 2;
@@ -24,6 +27,8 @@ const HOURS_UNTIL: u64 = 36 * SECS_PER_HOUR;
 const DAYS_UNTIL: u64 = 14;
 /// A plan this long, or shorter, is told by its weekdays, since none of them comes twice.
 pub(super) const DAYS_OF_A_WEEK: u64 = 7;
+/// The months of the calendar.
+const MONTHS_OF_A_YEAR: i64 = 12;
 
 /// What a plan counts its time in. Its lanes, its steps and its facts share it, so a reader never
 /// adds minutes to days.
@@ -39,9 +44,11 @@ pub enum Scale {
 }
 
 impl Scale {
-    /// The one for a plan of `length` seconds, which `dated` says whether it has dates.
+    /// The one for a plan of `length` seconds, which `dated` says whether it has dates. All that
+    /// happens on one day has the same one, which would tell no step from another.
     #[must_use]
     pub const fn of(length: u64, dated: bool) -> Self {
+        let dated = dated && length > SECS_PER_DAY;
         match length {
             _ if dated && length <= DAYS_OF_A_WEEK * SECS_PER_DAY => Self::Week,
             _ if dated => Self::Dates,
@@ -154,7 +161,7 @@ pub fn to_spare(seconds: u64, scale: Scale) -> Option<String> {
         0 => None,
         _ if grain == SECS_PER_DAY && days >= DAYS_UNTIL => {
             let weeks = usize::try_from(days / DAYS_OF_A_WEEK).unwrap_or(usize::MAX);
-            Some(format!("{} to spare", counted(weeks, "week")))
+            Some(format!("{} to spare", counted(weeks, "week", "weeks")))
         }
         _ => Some(format!("{} to spare", said(whole, grain))),
     }
@@ -165,14 +172,14 @@ pub fn to_spare(seconds: u64, scale: Scale) -> Option<String> {
 #[must_use]
 pub fn late(seconds: u64) -> Option<String> {
     let days = usize::try_from(seconds / SECS_PER_DAY).unwrap_or(usize::MAX);
-    (days > 0).then(|| format!("{} late", counted(days, "day")))
+    (days > 0).then(|| format!("{} late", counted(days, "day", "days")))
 }
 
 /// `seconds`, a whole count of `grain`, in the unit a person counts it in.
 fn said(seconds: u64, grain: u64) -> String {
     if grain == SECS_PER_DAY {
         let days = usize::try_from(seconds / SECS_PER_DAY).unwrap_or(usize::MAX);
-        return counted(days, "day");
+        return counted(days, "day", "days");
     }
     let (hours, minutes) = (
         seconds / SECS_PER_HOUR,
@@ -197,6 +204,23 @@ pub fn day_after(first: Date, days: u64) -> Date {
         .ok()
         .and_then(|days| Span::new().try_days(days).ok());
     first.saturating_add(span.unwrap_or_else(|| 0.days()))
+}
+
+/// How many months begin after `first` and up to `last`.
+pub(super) fn months_between(first: Date, last: Date) -> u64 {
+    let month = |date: Date| i64::from(date.year()) * MONTHS_OF_A_YEAR + i64::from(date.month());
+    u64::try_from(month(last) - month(first)).unwrap_or(0)
+}
+
+/// How many days after `first` begins the month that is `months` after its own.
+pub(super) fn days_to_month(first: Date, months: u64) -> u64 {
+    let span = i64::try_from(months).ok();
+    let span = span.and_then(|months| Span::new().try_months(months).ok());
+    let begins = first
+        .first_of_month()
+        .saturating_add(span.unwrap_or_default());
+    let days = first.until(begins).map_or(0, |span| span.get_days());
+    u64::try_from(days).unwrap_or(0)
 }
 
 /// `4 Jan`, with its year when it is not `year`.
@@ -247,6 +271,34 @@ pub fn weekday(date: Date) -> String {
     date.strftime("%A").to_string()
 }
 
+/// What a run held until `at` says to whoever reads it at `now` in `zone`: `Resumes Friday at
+/// 9:30`. A day that begins says no hour, and one a week away or more says its date.
+#[must_use]
+pub fn resumes(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let there = |moment: Timestamp| {
+        let moment = jiff::Timestamp::from_millisecond(moment.as_millis()).ok()?;
+        Some(moment.to_zoned_datetime(zone.clone()).datetime())
+    };
+    let (Some(then), Some(today)) = (there(at).filter(|_| at > now), there(now)) else {
+        return "Resumes any moment".to_owned();
+    };
+    let (then, hour) = (then.date(), then.time());
+    let days = today
+        .date()
+        .until(then)
+        .map_or(i32::MAX, |span| span.get_days());
+    let day = match days {
+        0 => "today".to_owned(),
+        1 => "tomorrow".to_owned(),
+        2..=6 => weekday(then),
+        _ => weekday_and_day(then, today.year()),
+    };
+    match hour == Time::midnight() {
+        true => format!("Resumes {day}"),
+        false => format!("Resumes {day} at {}", hour.strftime("%-H:%M")),
+    }
+}
+
 /// `Mon`.
 #[must_use]
 pub fn short_weekday(date: Date) -> String {
@@ -274,35 +326,21 @@ pub fn money(sign: &str, amount: Amount) -> String {
 /// A cost nobody paid yet, as finely as a person would guess it: to 5 cents under a dollar, to 10
 /// under ten, and to the dollar over that.
 #[must_use]
-pub const fn rough(amount: Amount) -> Amount {
-    let cents = amount.hundredths();
-    let size = cents.unsigned_abs();
-    let grain = match size {
+pub const fn rough(cost: Usd) -> Amount {
+    let cents = cost.as_read().micros() / Usd::CENT.micros();
+    let grain = match cents {
         0..100 => 5,
         100..1_000 => 10,
         _ => 100,
     };
-    let whole = (size + grain / 2) / grain * grain;
+    let whole = (cents + grain / 2) / grain * grain;
     // What costs something is never said to cost nothing.
-    let whole = if whole == 0 && size > 0 { grain } else { whole };
-    Amount::from_hundredths(if cents < 0 {
-        0_i64.saturating_sub_unsigned(whole)
+    let whole = if whole == 0 && !cost.is_zero() {
+        grain
     } else {
-        0_i64.saturating_add_unsigned(whole)
-    })
-}
-
-/// `1 file`, `3 files`, `9 people`. `one` is the name of one of them.
-#[must_use]
-pub fn counted(count: usize, one: &str) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        _ => format!("{} {}", crate::grant::grouped(as_u64(count)), plural(one)),
-    }
-}
-
-fn as_u64(count: usize) -> u64 {
-    u64::try_from(count).unwrap_or(u64::MAX)
+        whole
+    };
+    Amount::from_hundredths(0_i64.saturating_add_unsigned(whole))
 }
 
 /// The name of several of them, from the name of one: only its last word changes.

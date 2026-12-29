@@ -44,6 +44,7 @@ const choices: Record<string, Record<string, Choice>> = {
     run: { label: "Run", effect: "Keep personal CLI settings out of the session." },
     person: { label: "Person", effect: "Load the user's CLI settings." },
   },
+  // by hand: the ways to read of a setting, one of which is named as a state is
   "permissions.read.mode": {
     "private-home": {
       label: "Private home",
@@ -51,11 +52,6 @@ const choices: Record<string, Record<string, Choice>> = {
     },
     allowlist: { label: "Allowed paths only", effect: "Limit reads to approved paths." },
     open: { label: "Open", effect: "Let the process read the host home directory." },
-  },
-  "permissions.scope_requests.mode": {
-    rules: { label: "Apply rules", effect: "Use the configured rules to evaluate extra paths." },
-    ask: { label: "Ask for approval", effect: "Let a reviewer decide on additional files." },
-    deny: { label: "Deny requests", effect: "Keep the original file scope." },
   },
   "merge_queue.mode": {
     pr_api_strict: {

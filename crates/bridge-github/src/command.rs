@@ -15,7 +15,7 @@ use yunta_bridge::domain::ingestion::{
 };
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 use yunta_bridge::protocol::methods::IngestionSubmitResult;
-use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, Commander};
+use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, status_is_private, Commander};
 use yunta_bridge::render::plan::{lines_after_command, Applied};
 use yunta_bridge::written_command::{code_items, RunChoice, RunQuestion, WrittenCommand};
 
@@ -101,6 +101,9 @@ impl GitHub {
         let written = WrittenCommand::read(command.written)?;
         if let BridgeCommand::Run(asked) = written.command {
             return Ok(Relayed::Submitted(self.submit(command, asked).await?));
+        }
+        if written.command == BridgeCommand::Status {
+            return Err(status_is_private());
         }
         if self.bridge.has_workspaces().await? {
             return Err(runs_of_teams());

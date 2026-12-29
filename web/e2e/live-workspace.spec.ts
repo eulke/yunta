@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { capture } from "./capture";
 import { mintLocalOpenUrl } from "./daemon";
 import { newRunOf } from "./newRun";
-import { accessible, overflowOf, runWindow } from "./runWindow";
+import { accessible, lostOnScreen, overflowOf, runWindow } from "./runWindow";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
 const AUTH_URL = process.env.YUNTA_E2E_AUTH_URL ?? "";
@@ -1022,7 +1022,7 @@ nodes:
         }
         if (typeof body.receipt === "string") body.receipt = mapSlot("RECEIPT", body.receipt);
         if (body.checked_revision !== undefined) body.checked_revision = "<CHECKED>";
-        for (const k of ["expires_at", "retry_at", "from", "until"]) {
+        for (const k of ["expires_at", "come_back_at", "from", "until"]) {
           if (body[k] !== undefined && body[k] !== null) {
             body[k] = "<TS>";
           }
@@ -1160,12 +1160,14 @@ nodes:
     );
     const { box, signs } = runWindow(page);
     await expect(
-      box.getByRole("heading", { name: "sort reached a limit. How should the run go on?" }),
+      box.getByRole("heading", {
+        name: "The run reached its limit of visits. How should it go on?",
+      }),
     ).toBeVisible();
-    await expect(box.getByText("3 visits, at its limit of 3.")).toBeVisible();
+    await expect(box.getByText("3 visits, at the run's limit of 3: 3 to sort.")).toBeVisible();
     await expect(box.getByRole("textbox").first()).toHaveValue(amount);
     await signs(label);
-    await expect(box.getByText(/^Granted sort /)).toBeVisible({ timeout: 10_000 });
+    await expect(box.getByText(/^Granted the run /)).toBeVisible({ timeout: 10_000 });
 
     // The granted visit runs the node again, which fails again: the run then stops.
     answered.push(decisionId);
@@ -1200,6 +1202,10 @@ nodes:
     kind: command
     script: |
       test -s ${proof} || { echo 'Missing receipt' >&2; exit 7; }
+  tell:
+    kind: command
+    after: [check]
+    script: "true"
 `,
   );
   const token = await mintFreshWebToken();
@@ -1216,7 +1222,7 @@ nodes:
     ask_always: true,
   });
   expect(failed.failures.map((f) => f.exit_code)).toEqual([7, 7]);
-  const bell = page.getByRole("link", { name: /Review failures/ });
+  const bell = page.getByRole("link", { name: /failed.*Review/ });
   await expect(bell).toBeVisible({ timeout: 10000 });
   await expect(text).toBeFocused();
   await expect(text).toHaveValue(written);
@@ -1230,9 +1236,52 @@ nodes:
   // It leads to the window of that run, which says what broke and how to go on.
   await bell.click();
   await page.waitForURL(new RegExp(`/runs/${failed.id}`));
-  await expect(thread.getByText("exit 7 · attempt 1")).toBeVisible();
+  await expect(thread.getByText("exit 7").first()).toBeVisible();
   await expect(thread.getByText("Missing receipt").first()).toBeVisible();
   await capture(page, "failure-review");
+
+  // The step it came back to says how its visits went to who listens, to who moves the focus to it
+  // and to who points at it, in either theme and on the narrowest screen.
+  const steps = page.getByRole("list", { name: "Steps" });
+  await expect(steps.getByRole("listitem")).toHaveCount(2);
+  const stopOfCheck = steps.getByRole("button", {
+    // Chromium puts a space before a text that only a screen reader gets.
+    name: /^check ?, failed\. Visited 2 times: failed both times$/,
+  });
+  const card = page.locator(".count-card");
+  for (const [colorScheme, ask] of [
+    ["light", () => stopOfCheck.focus()],
+    ["dark", () => stopOfCheck.hover()],
+  ] as const) {
+    await page.emulateMedia({ colorScheme });
+    await ask();
+    await expect(card).toHaveText("Visited 2 timesfailed both times");
+    await accessible(page);
+    await page.keyboard.press("Escape");
+    await expect(card).toBeHidden();
+  }
+  // The colors of the system paint over every background, and the widest spacing that a person may
+  // ask for makes every text longer. The card, the signs and the lines between the steps stay.
+  await page.emulateMedia({ colorScheme: null, forcedColors: "active" });
+  const wide = await page.addStyleTag({
+    content:
+      "* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; }",
+  });
+  // The pointer is still on the step, and only one that comes to it opens the card.
+  await page.mouse.move(0, 0);
+  await stopOfCheck.hover();
+  await expect(card).toHaveText("Visited 2 timesfailed both times");
+  expect(await lostOnScreen(card)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await wide.evaluate((style) => (style as HTMLStyleElement).remove());
+  await page.emulateMedia({ forcedColors: null });
+  expect((await stopOfCheck.boundingBox())?.height).toBeGreaterThanOrEqual(24);
+  const screen = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(stopOfCheck).toBeInViewport();
+  expect(await overflowOf(page)).toBeLessThanOrEqual(0);
+  if (screen) await page.setViewportSize(screen);
+
   await picks("Stop run…");
   const stop = confirmation.getByRole("button", { name: "Stop run" });
   await expect(stop).toBeEnabled();

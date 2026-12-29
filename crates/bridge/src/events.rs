@@ -15,7 +15,6 @@ use std::future::Future;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -39,20 +38,22 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// Times an event is tried when its tool keeps failing, before it is left behind for the others.
 const TRIES: u32 = 5;
 
-/// What tells `event` from every other one, to name the message that tells it.
+/// What tells `event` from every other one, to name the message that tells it: its run, its position
+/// and when it happened.
 ///
-/// Its run and its position do not. A server that goes back to an earlier copy of its store gives
-/// the positions after it to other events, and their messages would be taken for told.
+/// Its position alone does not. A server that goes back to an earlier copy of its store gives the
+/// positions after it to other events, and their messages would be taken for told. What the event
+/// says is left out. It says something else once an organization hides its prices, and its message
+/// would be told again.
 #[must_use]
 pub fn event_name(event: &PublicEventRecord) -> String {
     let PublicEventRecord {
         position,
-        kind,
+        at_ms,
         run_id,
-        payload,
+        ..
     } = event;
-    let what = Sha256::digest(format!("{kind} {payload}"));
-    format!("{run_id}/{position}/{}", const_hex::encode(what))
+    format!("{run_id}/{position}/{at_ms}")
 }
 
 /// Whether an event that is refused with `code` is refused again however many times it is tried.
@@ -217,8 +218,8 @@ mod tests {
 
     /// A server that has the events of one run, and the place it keeps of its reader.
     struct Server {
-        /// What happened, from position 1 on.
-        kinds: Vec<&'static str>,
+        /// What happened and when, from position 1 on.
+        happened: Vec<(&'static str, i64)>,
         place: usize,
         /// Whether it is away the next time it is told a place.
         misses_a_place: bool,
@@ -237,24 +238,26 @@ mod tests {
                 self.place = number("cursor").unwrap();
                 return Ok(json!({ "ok": true }));
             }
-            let last = self.kinds.len();
+            let last = self.happened.len();
             let since = number("since").filter(|since| *since <= last);
-            let event = |(before, kind): (usize, &&str)| {
+            let event = |(before, (kind, at)): (usize, &(&str, i64))| {
                 let run = yunta_domain::id::RunId::example();
-                json!({ "position": before + 1, "kind": kind, "run_id": run, "payload": {} })
+                let position = before + 1;
+                json!({ "position": position, "at_ms": at, "kind": kind, "run_id": run, "payload": {} })
             };
-            let after = self.kinds.iter().enumerate();
+            let after = self.happened.iter().enumerate();
             let after = after.skip(since.unwrap_or(self.place)).map(event);
             Ok(json!({ "events": after.collect::<Vec<_>>(), "next_cursor": last }))
         }
     }
 
     /// A server that goes back to an earlier copy of its store gives the positions after it to other
-    /// events. Each is told, also when there are more of them by then than the bridge knew of.
+    /// events. Each is told, also one like the event that had its position, and when there are more of
+    /// them by then than the bridge knew of.
     #[tokio::test]
     async fn what_happens_after_a_server_goes_back_is_told() {
         let server = Arc::new(Mutex::new(Server {
-            kinds: Vec::new(),
+            happened: Vec::new(),
             place: 1,
             misses_a_place: false,
         }));
@@ -277,15 +280,16 @@ mod tests {
         };
         let mut progress = Progress::default();
         let (_stop, stopping) = watch::channel(false);
-        for (is_back, kinds) in [
-            (false, &["run_started", "run_stopped"][..]),
-            (true, &["run_started"]),
-            (false, &["run_started", "run_closed"]),
-            (true, &["run_started", "run_resumed", "run_finished"]),
+        let start = ("run_started", 1);
+        for (is_back, happened) in [
+            (false, &[start, ("run_stopped", 2)][..]),
+            (true, &[start]),
+            (false, &[start, ("run_stopped", 3)]),
+            (true, &[start, ("run_resumed", 4), ("run_finished", 5)]),
         ] {
             {
                 let mut server = server.lock().unwrap();
-                server.kinds = kinds.to_vec();
+                server.happened = happened.to_vec();
                 if is_back {
                     server.place = 1;
                 }
@@ -296,7 +300,7 @@ mod tests {
         let told = told.into_inner().unwrap();
         assert_eq!(
             told,
-            ["run_stopped", "run_closed", "run_resumed", "run_finished"]
+            ["run_stopped", "run_stopped", "run_resumed", "run_finished"]
         );
     }
 
@@ -304,7 +308,7 @@ mod tests {
     #[tokio::test]
     async fn an_event_is_handled_once_when_the_server_misses_it() {
         let server = Arc::new(Mutex::new(Server {
-            kinds: vec!["run_started", "run_stopped"],
+            happened: vec![("run_started", 1), ("run_stopped", 2)],
             place: 0,
             misses_a_place: true,
         }));

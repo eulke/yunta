@@ -7,7 +7,7 @@ use serde_json::json;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_protocol::methods::Role;
-use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
 use yunta_protocol::views::VoiceMessage;
 
 use crate::daemon::ScriptDaemon;
@@ -231,7 +231,7 @@ fn a_row_at_rest_says_with_a_sign_that_its_model_changed() -> Outcome {
             } = &mut entry.body
             {
                 *by = Some(who.to_string());
-                *state = StepState::Done;
+                *state = VisitState::Done;
                 *summary = says.to_string();
                 *ended_at = Some(at);
                 *model_changed = model_changes;

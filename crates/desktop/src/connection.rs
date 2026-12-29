@@ -14,6 +14,7 @@ mod bridges;
 mod link;
 mod models;
 mod new_run;
+mod plans_and_prices;
 mod run_window;
 mod workspaces_rpc;
 
@@ -51,11 +52,13 @@ use yunta_protocol::views::{
     PackSummary, Page, ProjectInitView, ProviderStatusView, RunView, RunViewSurface,
     SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::run_window::record::ReceiptStanding;
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice, TabKind,
-    WindowOrigin, WorkflowEditorState,
+    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WindowOrigin,
+    WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -2415,10 +2418,7 @@ impl DaemonConnection {
             || !s
                 .connected_role
                 .is_some_and(|role| role.can_invoke(Method::RunVerify))
-            || matches!(
-                s.inbox.check(run),
-                Some(crate::inbox::ReceiptCheck::Checking)
-            )
+            || s.inbox.receipt_of(run).0 == ReceiptStanding::Checking
         {
             return;
         }
@@ -3914,7 +3914,9 @@ impl DaemonConnection {
         let seq = s.config_scope_seq(scope);
         let params = ConfigEditParams {
             scope: scope.api_scope().into(),
-            project: s.config_target(scope),
+            // A person's layer counts as much as the one of the project they look at, and only
+            // beside it can the daemon say which of the two is stricter.
+            project: s.config_project.clone(),
             source: editor.draft_source.clone(),
             edits: Vec::new(),
         };
@@ -4266,6 +4268,7 @@ impl DaemonConnection {
             // The sample has all the rest from the start.
             if section == FactorySection::Providers {
                 self.read_provider_models(false, cx);
+                self.read_plans_and_prices(cx);
             }
             return;
         }
@@ -4298,7 +4301,9 @@ impl DaemonConnection {
                     });
                     (sc, keep)
                 };
-                if !preserve_local_draft {
+                if preserve_local_draft {
+                    self.preview_settings(active, cx);
+                } else {
                     self.load_config_scope(active, cx);
                 }
                 self.load_migration_plan(cx);
@@ -5027,10 +5032,11 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads what the Providers page shows: what `provider.status` says of each one, and its
-    /// models.
+    /// Loads what the Providers page shows: what `provider.status` says of each one, its models,
+    /// what is left of the person's plans and what each model costs.
     pub fn load_providers(&self, cx: &mut Context<Self>) {
         self.read_provider_models(false, cx);
+        self.read_plans_and_prices(cx);
         self.load_provider_statuses(cx);
     }
 

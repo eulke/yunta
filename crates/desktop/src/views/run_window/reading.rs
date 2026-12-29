@@ -20,6 +20,7 @@ use gpui::{
 };
 use yunta_domain::document::Part;
 use yunta_domain::id::DecisionId;
+use yunta_domain::plan::card::PlanStanding;
 use yunta_render::run_window::{Action, WritingBox};
 
 use super::paint::Names;
@@ -121,7 +122,7 @@ impl RunWindowView {
     pub(super) fn go_to_part(&mut self, part: CardPart, cx: &mut Context<Self>) {
         self.uncover_the_thread(cx);
         let was_replaced = plans(self.entries(cx))
-            .any(|plan| plan.entry == part.entry && plan.card.replaced_by.is_some());
+            .any(|plan| plan.entry == part.entry && plan.card.standing == PlanStanding::Replaced);
         if was_replaced {
             self.turn_row(&part.entry.clone().into(), true, cx);
         }

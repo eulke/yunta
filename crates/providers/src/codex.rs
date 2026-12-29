@@ -3,8 +3,13 @@
 //! Performs the `initialize` / `initialized` handshake, registers session-scoped
 //! skills via `skills/extraRoots/set`, opens or resumes a thread (`thread/start`
 //! or `thread/resume`), defers `turn/interrupt` cleanly if a turn id has not yet
-//! arrived, enforces closed-on-doubt approval handling, emits monotonic token
-//! usage deltas, and records file writes only on clean `item/completed`.
+//! arrived, enforces closed-on-doubt approval handling, says what each request used
+//! (`usage`), and records file writes only on clean `item/completed`.
+//!
+//! An agent that the thread starts reports on the same connection as a thread of its own. What it
+//! does and what it uses count, and its words and the end of its turns are not the session's.
+
+mod usage;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,14 +26,16 @@ use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
+use self::usage::CodexUsage;
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::launch::{write_launch_files, PrivateFiles, StateAccess};
 use crate::port::{
     classify_exit_failure, classify_provider_error, name_at, BoxFuture, LastReport, ModelReport,
     PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, ReadingTool, Session,
     SessionControl, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason,
-    ToolPhase, Turn, Usage,
+    ToolPhase, Turn,
 };
+use crate::quota;
 use crate::skills::materialize_skills;
 use crate::transport::{
     bounded_line_reader, finalize_session_process, parse_jsonrpc_line, spawn_session_watchdog,
@@ -92,10 +99,16 @@ impl CodexModel {
         }
     }
 
+    /// Whether a notification with `params` is of the session's thread, and not of one that an
+    /// agent it started runs in.
+    fn is_of_the_thread(&self, params: &Value) -> bool {
+        let thread = params.get("threadId").and_then(Value::as_str);
+        thread.is_none_or(|thread| thread == self.thread)
+    }
+
     /// What the notification `method` says of the model, when it is news.
     fn hears(&mut self, method: &str, params: &Value) -> Option<ModelReport> {
-        let thread = params.get("threadId").and_then(Value::as_str);
-        if thread != Some(self.thread.as_str()) {
+        if !self.is_of_the_thread(params) {
             return None;
         }
         let report = match method {
@@ -415,6 +428,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let turn_state_bg = Arc::clone(&turn_state_arc);
     let model_arc = Arc::new(Mutex::new(CodexModel::default()));
     let model_bg = Arc::clone(&model_arc);
+    let usage_arc = Arc::new(Mutex::new(CodexUsage::default()));
+    let usage_bg = Arc::clone(&usage_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let activity_bg = activity.clone();
@@ -428,8 +443,6 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut lines = bounded_line_reader(stdout);
         let mut turn_text = String::new();
         let mut voice_redactor = redactor.streaming();
-        let mut prev_usage = Usage::default();
-        let mut current_usage = None::<Usage>;
         let mut started_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut framing_error: Option<String> = None;
@@ -490,8 +503,23 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .send(SessionEvent::model(policy.as_ref(), report))
                             .await;
                     }
+                    let used = usage_bg
+                        .lock()
+                        .ok()
+                        .and_then(|mut usage| usage.hears(&method, &params));
+                    if let Some(used) = used {
+                        // best-effort: receiver may have dropped on session close.
+                        let _ = tx_bg.send(SessionEvent::Usage(used)).await;
+                    }
+                    if let Some(reading) = quota::codex::hears(&method, &params) {
+                        // best-effort: receiver may have dropped on session close.
+                        let _ = tx_bg.send(SessionEvent::Quota(reading)).await;
+                    }
+                    let is_own = model_bg
+                        .lock()
+                        .map_or(true, |model| model.is_of_the_thread(&params));
                     match method.as_str() {
-                        "item/agentMessage/delta" => {
+                        "item/agentMessage/delta" if is_own => {
                             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                                 turn_text.push_str(delta);
                                 let safe_delta = voice_redactor.push(delta);
@@ -556,17 +584,6 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 let _ = tx_bg.send(event).await;
                             }
                         }
-                        "thread/tokenUsage/updated" => {
-                            if let Some(delta_usage) =
-                                parse_codex_usage_delta(&params, &mut prev_usage)
-                            {
-                                current_usage
-                                    .get_or_insert_default()
-                                    .saturating_add_assign(delta_usage);
-                                // best-effort: emit monotonic token delta.
-                                let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
-                            }
-                        }
                         "notice" | "warning" | "codex/event/warning" => {
                             let msg = params
                                 .get("message")
@@ -580,7 +597,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 })
                                 .await;
                         }
-                        "turn/completed" => {
+                        "turn/completed" if is_own => {
                             started_file_items.clear();
                             pending_file_items.clear();
                             let turn = params.get("turn").unwrap_or(&params);
@@ -608,14 +625,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             // Redact the full assembled response text so secrets split across deltas cannot leak.
                             let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
-                            // Codex reports thread totals before completion, including
-                            // interrupted turns. Only deltas since the last boundary belong here.
-                            // A complete thread snapshot can confirm an earlier partial
-                            // report even if the counters themselves do not advance.
-                            let usage = current_usage.take().map(|mut usage| {
-                                usage.uncertain = prev_usage.uncertain;
-                                usage
-                            });
+                            let used = usage_bg.lock().ok().and_then(|mut it| it.ends());
                             match status {
                                 "interrupted" | "cancelled" => {
                                     // best-effort: emit interrupted turn end.
@@ -623,7 +633,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         .send(SessionEvent::TurnEnded {
                                             turn_id: logical_turn_id,
                                             stop_reason: StopReason::Interrupted,
-                                            usage,
+                                            usage: used,
                                             response_text,
                                         })
                                         .await;
@@ -646,7 +656,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         .send(SessionEvent::TurnEnded {
                                             turn_id: logical_turn_id,
                                             stop_reason: StopReason::Failed(cause),
-                                            usage,
+                                            usage: used,
                                             response_text,
                                         })
                                         .await;
@@ -657,7 +667,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         .send(SessionEvent::TurnEnded {
                                             turn_id: logical_turn_id,
                                             stop_reason: StopReason::EndTurn,
-                                            usage,
+                                            usage: used,
                                             response_text,
                                         })
                                         .await;
@@ -761,6 +771,15 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         }
 
+        // A launch that names its model provider brings the key itself.
+        if spec.provider.codex_model_provider().is_none() {
+            let account = rpc.call(quota::codex::ACCOUNT, json!({}), timeout);
+            if (account.await).is_ok_and(|account| quota::codex::pays_with_a_key(&account)) {
+                // best-effort: receiver may have dropped on session close.
+                let _ = tx.send(SessionEvent::PaysWithAKey).await;
+            }
+        }
+
         let mut base_instructions = spec.system_prompt.clone().unwrap_or_default();
         if let Some(extra) = &prompt_appendix {
             base_instructions.push_str(extra);
@@ -843,6 +862,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             let of_openai = pinned.filter(|_| spec.provider.gateway.is_none());
             let of_openai = of_openai.map(|it| it.provider_key);
             model.opened(&thread_id, &thread_resp, of_openai.as_deref());
+        }
+        if let Ok(mut usage) = usage_arc.lock() {
+            usage.opened(&thread_id, &thread_resp);
         }
 
         Ok((thread_id, native_skills))
@@ -1421,53 +1443,6 @@ fn posix_shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
-    let total = params
-        .get("tokenUsage")
-        .and_then(|u| u.get("total"))
-        .or_else(|| params.get("total"))?;
-    let input = total
-        .get("inputTokens")
-        .or_else(|| total.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output = total
-        .get("outputTokens")
-        .or_else(|| total.get("output_tokens"))
-        .and_then(Value::as_u64);
-    let incomplete = input.is_none() || output.is_none();
-    let total_input = input.unwrap_or(
-        prev.uncached_input
-            .saturating_add(prev.cache_read)
-            .saturating_add(prev.cache_write),
-    );
-    let output = output.unwrap_or(prev.output);
-    let cache_read = total
-        .get("cachedInputTokens")
-        .or_else(|| total.get("cache_read_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(prev.cache_read);
-    let cache_write = total
-        .get("cacheWriteTokens")
-        .or_else(|| total.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(prev.cache_write);
-    // OpenAI/Codex `inputTokens` includes cached input tokens; subtract cache counters
-    // so cached reads are never double-counted as uncached input.
-    let uncached_input = total_input
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_write);
-    let mut snapshot = Usage::from_counters(uncached_input, cache_write, cache_read, output, None);
-    snapshot.reasoning = total
-        .get("reasoningOutputTokens")
-        .or_else(|| total.get("reasoning_output_tokens"))
-        .and_then(Value::as_u64)
-        .map(|n| n.min(output));
-    snapshot.uncertain = incomplete || snapshot.corrects(prev);
-    let delta = snapshot.delta_from(prev);
-    // A provider can disclose the breakdown after reporting all output.
-    (!delta.is_zero() || delta.reasoning.is_some_and(|n| n > 0)).then_some(delta)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1557,49 +1532,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_thread_counters_need_confirmation_even_when_the_delta_is_zero() {
-        let mut prev = Usage::default();
-        let partial =
-            parse_codex_usage_delta(&json!({"total":{"inputTokens":35}}), &mut prev).unwrap();
-        assert!(partial.uncertain && prev.uncertain);
-        assert!(parse_codex_usage_delta(
-            &json!({"total":{"inputTokens":35,"outputTokens":0}}),
-            &mut prev
-        )
-        .is_none());
-        assert!(!prev.uncertain);
-        assert_eq!(prev.uncached_input, 35);
-    }
-
-    #[test]
-    fn usage_deltas_stay_monotonic_and_avoid_double_counting_cached_input() {
-        let mut prev = Usage::default();
-        let d1 = parse_codex_usage_delta(
-            &json!({"tokenUsage": {"total": {"inputTokens": 120, "outputTokens": 40, "cachedInputTokens": 20}}}),
-            &mut prev,
-        )
-        .unwrap();
-        assert_eq!(d1.uncached_input, 100);
-        assert_eq!(d1.cache_read, 20);
-        assert_eq!(d1.output, 40);
-
-        let breakdown = json!({"total": {"reasoningOutputTokens": 25}});
-        let detail = parse_codex_usage_delta(&breakdown, &mut prev).unwrap();
-        assert_eq!(detail.reasoning, Some(25));
-        assert_eq!(detail.weighted_tokens, 0);
-        assert!(parse_codex_usage_delta(&breakdown, &mut prev).is_none());
-
-        let d2 = parse_codex_usage_delta(
-            &json!({"tokenUsage": {"total": {"inputTokens": 175, "outputTokens": 30, "cachedInputTokens": 25}}}),
-            &mut prev,
-        )
-        .unwrap();
-        assert_eq!(d2.uncached_input, 50);
-        assert_eq!(d2.output, 0);
-        assert_eq!(d2.cache_read, 5);
-    }
-
-    #[test]
     fn format_codex_toml_override_roundtrips_paths_with_spaces_quotes_and_backslashes() {
         let raw_path = r#"C:\Users\dev "one"\yunta.sock"#;
         let arg = format_codex_toml_override(
@@ -1627,7 +1559,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy: Arc<dyn PolicyBroker> = Arc::new(
             DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap()
                 .with_command_policy(&["cargo test*".into()], &["rm -rf*".into()]),
         );
 
@@ -1823,7 +1754,6 @@ mod tests {
         //    all be denied under both allow+deny AND deny-only policies.
         let deny_only_policy: Arc<dyn PolicyBroker> = Arc::new(
             DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap()
                 .with_command_policy(&[], &["rm -rf*".into()]),
         );
         for (id, cmd) in [
@@ -2103,10 +2033,12 @@ mod tests {
         }
         // Under default empty allow/deny policies, legitimate POSIX shell forms (such as `$1`
         // positional args or `bash -O globstar`) must be allowed consistently with Claude/ACP.
-        let default_policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap(),
-        );
+        let default_policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            dir.path().to_path_buf(),
+            &["src/**".into()],
+            vec![],
+            true,
+        ));
         for (id, cmd) in [
             (
                 "default-pos-arg",
@@ -2346,9 +2278,13 @@ for line in sys.stdin:
                 skills: Vec::new(),
                 reading_tools: Vec::new(),
                 resume_handle: resume,
-                policy: Arc::new(
-                    DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
-                ),
+                already_counted: Vec::new(),
+                policy: Arc::new(DefaultPolicyBroker::new(
+                    tree.clone(),
+                    &[],
+                    Vec::new(),
+                    false,
+                )),
                 redactor: SecretRedactor::new(Vec::new()),
             }
         };
@@ -2541,10 +2477,13 @@ for line in sys.stdin:
                     reading_tools: vec![shout],
                     when_flagged: crate::port::WhenFlagged::CliChooses,
                     resume_handle: None,
-                    policy: Arc::new(
-                        DefaultPolicyBroker::new(self.tree.clone(), &[], Vec::new(), false)
-                            .unwrap(),
-                    ),
+                    already_counted: Vec::new(),
+                    policy: Arc::new(DefaultPolicyBroker::new(
+                        self.tree.clone(),
+                        &[],
+                        Vec::new(),
+                        false,
+                    )),
                     redactor: SecretRedactor::new(Vec::new()),
                 })
                 .await

@@ -1,29 +1,44 @@
 //! Inbox and Runs share a queue and a selection preview. Only the highlighted case
 //! gets a detailed inspection. The list stays in view while the preview moves
 //! below it on narrow terminals. Delivery and initiatives use the same shell.
+//!
+//! A row starts with the sign of its case. Its word stands at the other side only where the heading
+//! over it does not say the same, and always in the row under the cursor, whose sign has no weight
+//! of its own on a terminal with no color.
 
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
+use yunta_domain::breakdown::{counted, Breakdown};
 use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::id::{NodePath, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::meter::Meter;
 use yunta_domain::relay::Figure;
+use yunta_domain::spend::Measure;
+use yunta_domain::visits::VisitsSign;
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::DecisionSummaryView;
+use yunta_protocol::usage::LimitReachedView;
+use yunta_protocol::views::{DecisionSummaryView, NodeFailureView, RunView, StepStanding};
+use yunta_render::mark::{step_word, tone_of};
 use yunta_render::next_model::same_model_button;
 use yunta_render::relay::{conversation_of, role_of};
 use yunta_render::views::{
-    checks_failed, decision_kind_label, run_status_label, run_status_tone, stop_reason_label,
+    checks_failed, decision_kind_label, how_it_failed, review_reports_of, run_mark, run_word,
+    stop_reason_label, RunGroup,
 };
 
 use super::figure::{rows, Inks};
+use super::text_box::wrapped;
+use super::totals;
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::inbox::{Row, Section};
-use crate::state::{ScreenId, TuiApp, WorkTab};
+use crate::state::{ScreenId, TuiApp, WorkTab, MIN_FULL_COLS};
 use crate::theme::TuiTheme;
 use crate::views::{
-    compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar,
+    compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar, usage,
 };
 
 /// At 80 cells both a two-line case and a complete run identifier fit side by side.
@@ -31,6 +46,25 @@ const SIDE_SPLIT_MIN_COLS: u16 = 80;
 
 /// The cells a fact's name takes: the longest one and two spaces.
 const FIELD_CELLS: usize = 10;
+
+/// The part of a row that its word may take, so that the id and the workflow are always there.
+const WORD_PART: usize = 2;
+
+/// The cells between a summary and what is counted apart from it.
+const APART: usize = 4;
+
+/// The cells before the second line of a case: under the first letter of its name.
+const UNDER_NAME: usize = 4;
+
+/// The cells of a bar in the list: enough to see how much of the limit is left, and it leaves the
+/// rest of the row to what the run is.
+const LIST_BAR: usize = 10;
+
+/// The fewest cells what a run is keeps beside its bar: `The run reached its limit.` whole.
+const FEWEST_WORDS: usize = UNDER_NAME + 26;
+
+/// The rows from which a detail has room for the bar of what the run used and its parts.
+const DETAIL_BAR_ROWS: u16 = 14;
 
 /// The cells of a decision's id where there is no room for all of it: its last ones tell the
 /// decisions of a run apart.
@@ -42,30 +76,70 @@ pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         return;
     }
     let inbox = app.inbox();
-    let mut summary = if inbox.needs_you == 0 {
-        "Nothing needs your action".to_string()
-    } else {
-        format!("Needs you: {}", inbox.needs_you)
+    let needs_you = match inbox.cases.total() {
+        0 => "Nothing needs your action".to_string(),
+        cases => counted(
+            cases as usize,
+            "case needs your attention",
+            "cases need your attention",
+        ),
     };
-    let running = app
-        .runs
-        .iter()
-        .filter(|r| r.status == RunStatus::Running)
-        .count();
-    for (count, label) in [(running, "running"), (inbox.stopped, "stopped")] {
-        if count > 0 {
-            summary.push_str(&format!(" {} {count} {label}", theme.sep()));
-        }
+    let mut summary = vec![Span::styled(needs_you, theme.muted())];
+    for part in totals::beside_needs_you(&inbox.cases) {
+        let sep = format!(" {} ", theme.sep());
+        summary.push(Span::styled(sep, theme.muted()));
+        summary.extend(totals::part(part, theme));
     }
+    let apart = (inbox.stopped_by_a_person > 0).then(|| {
+        let runs = counted(inbox.stopped_by_a_person, "run", "runs");
+        format!("{runs} stopped by a person")
+    });
+    let summary = Summary {
+        says: summary,
+        apart,
+    };
     render_queue(
         frame,
         area,
         app,
         theme,
-        &summary,
+        summary,
         &inbox.rows,
         inbox.selected,
     );
+}
+
+/// What stands beside the title of a list.
+struct Summary {
+    says: Vec<Span<'static>>,
+    /// Counted apart from the rest. It gives way where there is no room for it, because the list
+    /// has a heading for it.
+    apart: Option<String>,
+}
+
+impl Summary {
+    /// In exactly `width` cells.
+    fn in_cells(self, width: usize, theme: &TuiTheme) -> Vec<Span<'static>> {
+        let cells = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
+        let mut spans = self.says;
+        if let Some(apart) = self.apart {
+            if cells(&spans) + APART + display_width(&apart) <= width {
+                spans.push(Span::raw(" ".repeat(APART)));
+                spans.push(Span::styled(apart, theme.muted()));
+            }
+        }
+        while cells(&spans) > width {
+            let over = cells(&spans) - width;
+            let Some(last) = spans.pop() else { break };
+            let left = last.width().saturating_sub(over);
+            if left > 0 {
+                let words = truncate_to_width(&last.content, left, theme.ellipsis());
+                spans.push(Span::styled(words, last.style));
+            }
+        }
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(cells(&spans)))));
+        spans
+    }
 }
 
 fn render_practice(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
@@ -134,7 +208,11 @@ fn render_runs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme
         "Show all"
     };
     let summary = format!("{scope} {}/{}  a {toggle}", rows.len(), app.runs.len());
-    render_queue(frame, area, app, theme, &summary, &rows, selected);
+    let summary = Summary {
+        says: vec![Span::styled(summary, theme.muted())],
+        apart: None,
+    };
+    render_queue(frame, area, app, theme, summary, &rows, selected);
 }
 
 fn queue_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, title: &str, theme: &TuiTheme) {
@@ -203,7 +281,7 @@ fn render_queue(
     area: Rect,
     app: &TuiApp,
     theme: &TuiTheme,
-    summary: &str,
+    summary: Summary,
     rows: &[Row<'_>],
     selected: usize,
 ) {
@@ -231,18 +309,11 @@ fn render_queue(
         "/ Filter"
     };
     let lead = format!("{title}  ");
-    lines.push(Line::from(vec![
-        Span::styled(lead.clone(), theme.primary()),
-        Span::styled(
-            pad_to_width(
-                summary,
-                w.saturating_sub(lead.len() + filter.len() + 1),
-                theme.ellipsis(),
-            ),
-            theme.muted(),
-        ),
-        Span::styled(format!(" {filter}"), theme.tone(Tone::Accent)),
-    ]));
+    let room = w.saturating_sub(lead.len() + filter.len() + 1);
+    let mut head = vec![Span::styled(lead, theme.primary())];
+    head.extend(summary.in_cells(room, theme));
+    head.push(Span::styled(format!(" {filter}"), theme.tone(Tone::Accent)));
+    lines.push(Line::from(head));
     if let Some(message) = app
         .last_error
         .as_ref()
@@ -284,7 +355,17 @@ fn render_queue(
     frame.render_widget(Paragraph::new(lines), summary_area);
     let list_w = body.width / 2 - body.width / 25;
     let width = if wide { list_w - 1 } else { body.width };
-    let (mut list, cursor) = queue_lines(rows, selected, width, !wide && rows.len() > 2, theme);
+    let list = QueueList {
+        rows,
+        selected,
+        inbox,
+        compact: !wide && rows.len() > 2,
+        bars: area.width >= MIN_FULL_COLS,
+        width: usize::from(width),
+        now: app.now,
+        theme,
+    };
+    let (mut list, cursor) = list.lines();
     let filters = !app.run_filter.is_empty();
     if list.is_empty() {
         let empty = if filters {
@@ -452,7 +533,7 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
             actions.push(("d", "Review"));
         } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
             actions.push(("u", same_model_button(run)));
-        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
+        } else if run.status.goes_on_by_itself() && app.can(Method::RunStop) {
             actions.push(("x", "Stop"));
         }
         actions
@@ -463,102 +544,267 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
     actions
 }
 
-fn queue_lines(
-    rows: &[Row<'_>],
+/// The cases of a list, under the heading of each group.
+struct QueueList<'a> {
+    rows: &'a [Row<'a>],
     selected: usize,
-    width: u16,
+    /// Inbox groups by what the reader can do, and Runs by how a run stands.
+    inbox: bool,
+    /// Only the row under the cursor has its second line.
     compact: bool,
-    theme: &TuiTheme,
-) -> (Vec<Line<'static>>, Option<usize>) {
-    let mut group = None;
-    let mut lines = Vec::new();
-    let mut cursor = None;
-    let w = usize::from(width);
-    for (i, row) in rows.iter().enumerate() {
-        if group != Some(row.section) {
-            let name = match row.section {
-                Section::NeedsYou => "Needs a decision",
-                Section::Recovery => "Paused or stopped / needs you",
-                Section::ReadOnly => "Read only",
-                Section::Active => "In progress",
-                Section::Stopped => "Paused or stopped",
-                Section::Receipt => "Verify receipts",
-                Section::History => "History",
-            };
-            lines.push(Line::styled(name, theme.muted()));
-            group = Some(row.section);
+    /// Whether the terminal is wide enough for a bar beside an amount.
+    bars: bool,
+    width: usize,
+    now: Timestamp,
+    theme: &'a TuiTheme,
+}
+
+/// The cells at the end of a row for what each run used, whose amounts line up at their end.
+#[derive(Clone, Copy)]
+struct UsageColumns {
+    /// A bar and what keeps it apart from the amount. None where there is no room for bars.
+    bar: usize,
+    amount: usize,
+}
+
+impl QueueList<'_> {
+    /// Its lines, and the one the cursor is on.
+    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
+        let columns = self.usage_columns();
+        let mut lines = Vec::new();
+        let mut cursor = None;
+        let mut at = 0;
+        let together = |one: &Row<'_>, next: &Row<'_>| self.heading(one) == self.heading(next);
+        for group in self.rows.chunk_by(together) {
+            lines.extend(
+                group
+                    .first()
+                    .map(|row| self.title(self.heading(row), group)),
+            );
+            for row in group {
+                if at == self.selected {
+                    cursor = Some(lines.len());
+                }
+                lines.extend(self.case(row, at == self.selected, columns));
+                at += 1;
+            }
         }
-        let active = i == selected;
-        if active {
-            cursor = Some(lines.len());
+        (lines, cursor)
+    }
+
+    /// Wide enough for the widest amount of the list.
+    fn usage_columns(&self) -> UsageColumns {
+        let meters = || self.rows.iter().filter_map(|row| self.meter(row));
+        let figures = meters().map(|meter| usage::cells(&usage::figure(meter, self.theme)));
+        let amount = figures.max().map_or(0, |cells| cells + usage::GAP);
+        let bar = LIST_BAR + usage::GAP;
+        let has_bars = self.bars && meters().any(|meter| meter.bar.is_some());
+        let fits = self.width >= FEWEST_WORDS + bar + amount;
+        UsageColumns {
+            bar: if has_bars && fits { bar } else { 0 },
+            amount,
         }
+    }
+
+    fn heading(&self, row: &Row<'_>) -> &'static str {
+        if self.inbox {
+            row.section.says()
+        } else {
+            RunGroup::of(row.run).says()
+        }
+    }
+
+    /// `Needs you 7  ✕ 3 failed`. Inbox counts its cases beside its own title.
+    fn title(&self, heading: &str, rows: &[Row<'_>]) -> Line<'static> {
+        let theme = self.theme;
+        if self.inbox {
+            return Line::styled(heading.to_string(), theme.muted());
+        }
+        let total = Breakdown::of(rows.iter().map(|row| row.mark));
+        let title = format!("{heading} {}", total.total());
+        let mut title = vec![Span::styled(title, theme.muted())];
+        if let Some(failed) = totals::failed(&total) {
+            title.push(Span::raw("  "));
+            title.extend(totals::part(failed, theme));
+        }
+        Line::from(title)
+    }
+
+    /// What the row shows an amount of. A case of the Inbox is about the limit it reached, which
+    /// can be the project's or one step's.
+    fn meter<'r>(&self, row: &Row<'r>) -> Option<&'r Meter> {
+        let reached = row.limit_reached().filter(|_| self.inbox);
+        let reached = reached.and_then(|limit| limit.meter.as_ref());
+        reached.or(row.run.usage.meter.as_ref())
+    }
+
+    /// The bar and the amount of `row` in the cells of `columns`.
+    fn spent(&self, row: &Row<'_>, columns: UsageColumns) -> Vec<Span<'static>> {
+        let theme = self.theme;
+        let meter = self.meter(row);
+        let bar = meter.filter(|_| columns.bar > 0);
+        let mut spans = bar.map_or_else(Vec::new, |meter| usage::bar(meter, LIST_BAR, theme));
+        let amount = meter.map_or_else(Vec::new, |meter| usage::figure(meter, theme));
+        let taken = usage::cells(&spans) + usage::cells(&amount);
+        let blank = (columns.bar + columns.amount).saturating_sub(taken);
+        spans.push(Span::raw(" ".repeat(blank)));
+        spans.extend(amount);
+        spans
+    }
+
+    fn case(&self, row: &Row<'_>, active: bool, columns: UsageColumns) -> Vec<Line<'static>> {
+        let theme = self.theme;
         let run = row.run;
         let id = run
             .target
             .as_ref()
             .and_then(|t| t.work_item.as_deref())
             .unwrap_or_else(|| run.id.short_id());
-        let state = if row.section == Section::Receipt {
-            "verify"
-        } else {
-            run_status_label(run.status)
-        };
-        let mut heading = format!(
-            "{} {id}  {}",
-            if active { theme.cursor_glyph() } else { " " },
-            run.workflow
-        );
-        if compact && !active {
+        let one_line = self.compact && !active;
+        let mut name = format!(" {id}  {}", run.workflow);
+        if one_line {
             if let Some(d) = row.decision {
-                heading.push_str(&format!(" / {}", d.node));
+                name.push_str(&format!(" / {}", d.node));
             }
         }
-        let description = if let Some(d) = row.decision {
-            format!(
-                "  {}  {}",
-                d.node,
-                run.request
-                    .as_deref()
-                    .unwrap_or_else(|| decision_kind_label(d.kind))
-            )
-        } else if let Some(request) = &run.request {
-            format!("  {request}")
-        } else if let Some(reason) = &run.stop_reason {
-            format!("  Stopped by {}", stop_reason_label(reason))
-        } else {
-            format!(
-                "  {}  rev {}",
-                run.project.as_deref().unwrap_or(run.id.short_id()),
-                run.revision
-            )
-        };
         let style = if active {
             theme.selected()
         } else {
             theme.body()
         };
-        lines.push(Line::from(vec![
-            Span::styled(
-                pad_to_width(
-                    &heading,
-                    w.saturating_sub(state.len() + 2),
-                    theme.ellipsis(),
-                ),
-                style,
-            ),
-            Span::styled(
-                format!(" {state} "),
-                style.patch(theme.tone(run_status_tone(run.status))),
-            ),
-        ]));
-        if !compact || active {
-            lines.push(Line::styled(
-                pad_to_width(&description, w, theme.ellipsis()),
+        let on_the_row = |mut spans: Vec<Span<'static>>| {
+            for span in spans.iter_mut().filter(|_| active) {
+                span.style = style.patch(span.style);
+            }
+            spans
+        };
+        let heading = self.heading(row);
+        // The headings over what waits say for whom, and `Stopped by a person` says who did it.
+        let waits = row.decision.is_some() && row.mark == Mark::NeedsYou;
+        let is_said = waits
+            || row.mark == Mark::Running
+            || heading.to_ascii_lowercase().starts_with(row.word);
+        let word = if active || !is_said { row.word } else { "" };
+        let mut word = truncate_to_width(word, self.width / WORD_PART, theme.ellipsis());
+        if !word.is_empty() {
+            word = format!(" {word} ");
+        }
+        // In one line the amount goes before the word, where the names of the run end.
+        let beside = if one_line {
+            self.spent(row, UsageColumns { bar: 0, ..columns })
+        } else {
+            Vec::new()
+        };
+        let cursor = if active { theme.cursor_glyph() } else { " " };
+        let before = format!("{cursor} ");
+        let sign = theme.glyph(row.mark);
+        let used = display_width(&before) + display_width(sign);
+        let after = usage::cells(&beside) + display_width(&word);
+        let room = self.width.saturating_sub(used + after);
+        let mut first = vec![
+            Span::styled(before, style),
+            Span::styled(sign, style.patch(theme.sign(row.mark))),
+            Span::styled(pad_to_width(&name, room, theme.ellipsis()), style),
+        ];
+        first.extend(on_the_row(beside));
+        first.push(Span::styled(
+            word,
+            style.patch(theme.tone(tone_of(row.mark))),
+        ));
+        let mut lines = vec![Line::from(first)];
+        if !one_line {
+            // Only a bar needs the amounts in a column. Without one each row keeps for its words
+            // all that its own amount leaves.
+            let columns = if columns.bar > 0 {
+                columns
+            } else {
+                let amount = self.meter(row).map(|meter| usage::figure(meter, theme));
+                UsageColumns {
+                    bar: 0,
+                    amount: amount.map_or(0, |amount| usage::cells(&amount) + 1),
+                }
+            };
+            let beside = self.spent(row, columns);
+            // The words end a cell before what stands beside them.
+            let room = self.width.saturating_sub(usage::cells(&beside) + 1);
+            let about = self.about(row, room.saturating_sub(UNDER_NAME));
+            let about = format!("{}{about}", " ".repeat(UNDER_NAME));
+            let about = format!("{} ", pad_to_width(&about, room, theme.ellipsis()));
+            let mut second = vec![Span::styled(
+                about,
                 if active { style } else { theme.muted() },
-            ));
+            )];
+            second.extend(on_the_row(beside));
+            lines.push(Line::from(second));
+        }
+        lines
+    }
+    /// The second line of a case: the limit it reached, what is asked, or what the run is for. It
+    /// says as much of a limit and of a failure as `room` takes whole.
+    fn about(&self, row: &Row<'_>, room: usize) -> String {
+        let theme = self.theme;
+        let run = row.run;
+        if let Some(limit) = row.limit_reached() {
+            let again = crate::inbox::starts_again(limit, self.now);
+            let again = again.map_or_else(String::new, |again| format!(" {again}"));
+            let (title, whole) = (&limit.title, limit.in_a_line());
+            let ways = [
+                format!("{whole}.{again}"),
+                format!("{title}.{again}"),
+                whole,
+            ];
+            let mut fit = ways.into_iter().filter(|says| display_width(says) <= room);
+            return fit.next().unwrap_or_else(|| title.clone());
+        }
+        if let Some(d) = row.decision {
+            if let Some(checks) = checks_failed(&d.node, d.about_the_checks) {
+                return checks;
+            }
+            let step = step_with_visits(&d.node, sign_of_step(run, &d.node), theme);
+            if d.kind == DecisionKind::Failure {
+                let failed = failure_of(run, &d.node);
+                let failed = failed.map(|failure| theme.words(&how_it_failed(failure)));
+                let failed = failed.unwrap_or_else(|| decision_kind_label(d.kind).to_string());
+                let sep = format!(" {} ", theme.sep());
+                let whole = format!("{step}{sep}{failed}");
+                // The code it ended with gives way before the rest is cut.
+                match whole.rsplit_once(&sep) {
+                    Some((shorter, _)) if display_width(&whole) > room && shorter != step => {
+                        shorter.to_owned()
+                    }
+                    _ => whole,
+                }
+            } else {
+                let asks = run.request.as_deref();
+                format!("{step}  {}", asks.unwrap_or(decision_kind_label(d.kind)))
+            }
+        } else if let Some(request) = &run.request {
+            request.clone()
+        } else if let Some(reason) = &run.stop_reason {
+            format!("Stopped by {}", stop_reason_label(reason))
+        } else {
+            let project = run.project.as_deref().unwrap_or(run.id.short_id());
+            format!("{project}  rev {}", run.revision)
         }
     }
-    (lines, cursor)
+}
+
+/// The name of a step, and its visits once the run had to come back to it: `upload ↻ 4`.
+fn step_with_visits(node: &NodePath, sign: Option<&VisitsSign>, theme: &TuiTheme) -> String {
+    match sign {
+        Some(sign) => format!("{node} {}", theme.visits(sign.total)),
+        None => node.to_string(),
+    }
+}
+
+fn sign_of_step<'a>(run: &'a RunView, node: &NodePath) -> Option<&'a VisitsSign> {
+    let mut steps = run.route.nodes.iter();
+    steps.find(|step| step.path == *node)?.sign.as_ref()
+}
+
+fn failure_of<'a>(run: &'a RunView, node: &NodePath) -> Option<&'a NodeFailureView> {
+    let mut last_first = run.failures.iter().rev();
+    last_first.find(|failure| failure.node == *node)
 }
 
 /// What the panel says of a run, each fact behind its name.
@@ -586,6 +832,53 @@ impl Facts<'_> {
         for mut row in rows(figure, room, Inks::of(self.theme), self.theme) {
             let under = " ".repeat(field.len());
             let before = std::mem::replace(&mut field, under);
+            row.spans
+                .insert(0, Span::styled(before, self.theme.muted()));
+            self.lines.push(row);
+        }
+    }
+
+    /// What the run used of its limit, and what it is made of where there is room for more than
+    /// one row.
+    fn add_usage(&mut self, meter: &Meter, roomy: bool) {
+        let theme = self.theme;
+        let field = Self::field(match meter.measure {
+            Measure::Cost => "Cost",
+            Measure::Tokens => "Used",
+        });
+        let room = self.width.saturating_sub(field.len());
+        let mut rows = usage::whole(meter, room, theme);
+        if roomy {
+            let parts = usage::made_of(meter);
+            let parts = parts.map_or_else(Vec::new, |parts| wrapped(&parts, room));
+            rows.extend((parts.into_iter()).map(|row| Line::styled(row, theme.muted())));
+        } else {
+            rows.truncate(1);
+        }
+        self.add_rows(field, rows);
+    }
+
+    /// Who reached `limit`, how far it got, and when it starts again if nobody raises it.
+    fn add_limit(&mut self, limit: &LimitReachedView, now: Timestamp) {
+        let field = Self::field("Stopped");
+        let room = self.width.saturating_sub(field.len());
+        let again = crate::inbox::starts_again(limit, now);
+        let (warning, body) = (self.theme.tone(Tone::Warning), self.theme.body());
+        let title = wrapped(&format!("{}.", limit.title), room).into_iter();
+        let says = [Some(format!("{}.", limit.says)), again];
+        let says = says.into_iter().flatten().flat_map(|it| wrapped(&it, room));
+        let rows = title
+            .map(|row| (row, warning))
+            .chain(says.map(|row| (row, body)));
+        let rows = rows.map(|(row, ink)| Line::from(Span::styled(row, ink)));
+        self.add_rows(field, rows);
+    }
+
+    /// `rows` after the name of their field, which only the first one says.
+    fn add_rows(&mut self, mut field: String, rows: impl IntoIterator<Item = Line<'static>>) {
+        let under = " ".repeat(field.len());
+        for mut row in rows {
+            let before = std::mem::replace(&mut field, under.clone());
             row.spans
                 .insert(0, Span::styled(before, self.theme.muted()));
             self.lines.push(row);
@@ -638,49 +931,35 @@ fn render_inspector(
             "",
             format!(
                 "{target} / {} {sep} {}",
-                d.node,
+                step_with_visits(&d.node, sign_of_step(run, &d.node), theme),
                 decision_kind_label(d.kind)
             ),
             Tone::Muted,
         );
     } else {
-        facts.add(
-            "",
-            format!("{target} {sep} {}", run_status_label(run.status)),
-            Tone::Muted,
-        );
+        facts.add("", format!("{target} {sep} {}", run_word(run)), Tone::Muted);
     }
     let checks = |d: &DecisionSummaryView| checks_failed(&d.node, d.about_the_checks);
     if let Some(checks) = row.decision.and_then(checks) {
         facts.add("", checks, Tone::Danger);
-    } else if let Some(failure) = run.failures.iter().rev().find(|failure| {
-        row.decision
-            .is_none_or(|d| d.kind == DecisionKind::Failure && d.node == failure.node)
-    }) {
-        if let Some(at) = failure.retry_at.filter(|_| row.section == Section::Active) {
-            let delay = at.as_millis().saturating_sub(failure.at.as_millis()).max(0);
-            facts.add(
-                "",
-                format!("Retry scheduled after {delay} ms"),
-                Tone::Warning,
-            );
+    } else if let Some(d) = row.decision {
+        // The line above names the step.
+        let failed = (d.kind == DecisionKind::Failure).then(|| failure_of(run, &d.node));
+        if let Some(failure) = failed.flatten() {
+            facts.add("", theme.words(&how_it_failed(failure)), Tone::Danger);
         }
-        facts.add("", crate::inbox::failure_summary(failure), Tone::Danger);
+    } else if let Some(failure) = run.failures.last() {
+        let step = step_with_visits(&failure.node, failure.sign.as_ref(), theme);
+        let says = format!("{step} {sep} {}", theme.words(&how_it_failed(failure)));
+        facts.add("", says, Tone::Danger);
+    }
+    if let Some(limit) = row.limit_reached() {
+        facts.add_limit(limit, app.now);
     }
     if let Some(d) = row.decision {
         let open = run.findings.iter().filter(|f| !f.settled).count();
-        let visit = run
-            .route
-            .nodes
-            .iter()
-            .find(|n| n.path == d.node)
-            .map(|n| format!("visit {} {sep} ", n.visits))
-            .unwrap_or_default();
-        facts.add(
-            "Review",
-            format!("{visit}{} notes", d.note_count),
-            Tone::Default,
-        );
+        let notes = counted(d.note_count, "note", "notes");
+        facts.add("Review", notes, Tone::Default);
         if let Some(finding) = run.findings.iter().find(|f| !f.settled) {
             facts.add(
                 "Findings",
@@ -695,9 +974,9 @@ fn render_inspector(
                 Tone::Warning,
             );
         }
-        if let Some(step) = run.route.nodes.iter().rev().find(|n| {
-            n.in_walk && matches!(n.status.as_str(), "done" | "finished") && n.path != d.node
-        }) {
+        let mut steps = run.route.steps().rev();
+        if let Some(step) = steps.find(|it| it.standing == StepStanding::Done && it.path != d.node)
+        {
             facts.add("Complete", step.path.to_string(), Tone::Success);
         }
         let decision = if w < FIELD_CELLS + d.id.as_str().len() {
@@ -707,7 +986,10 @@ fn render_inspector(
         };
         facts.add("Decision", decision.to_string(), Tone::Muted);
     } else if let Some(reason) = &run.stop_reason {
-        facts.add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
+        if run.limit_reached.is_none() {
+            let tone = tone_of(run_mark(run));
+            facts.add("Stopped", stop_reason_label(reason).into(), tone);
+        }
         facts.add("Base", run.base_sha.clone(), Tone::Muted);
     } else if let Some(digest) = &run.receipt {
         let verdict = match app.verification(run) {
@@ -723,16 +1005,9 @@ fn render_inspector(
             facts.add("Session", session, Tone::Default);
             facts.add_models("Model", &talk.figure());
         }
-        let cap = if run.usage.cap > 0 {
-            format!(" / {}", run.usage.cap)
-        } else {
-            String::new()
-        };
-        facts.add(
-            "Tokens",
-            format!("{}{cap} weighted", run.usage.weighted_tokens),
-            Tone::Default,
-        );
+    }
+    if let Some(meter) = &run.usage.meter {
+        facts.add_usage(meter, area.height >= DETAIL_BAR_ROWS);
     }
     if let Some(follows) = &run.follows {
         facts.add("Follows", follows.run.to_string(), Tone::Muted);
@@ -747,6 +1022,7 @@ fn render_inspector(
         if let Some(target) = &run.target {
             lines.extend(super::target_lines(target, w, theme));
             if !target.changed_paths.is_empty() || !target.rejected_paths.is_empty() {
+                // by hand: whether what the audit saw reached a branch
                 let state = if run.outcome == Some(yunta_domain::event::RunOutcome::Delivered) {
                     "observed"
                 } else {
@@ -762,12 +1038,11 @@ fn render_inspector(
                 ));
             }
         }
-        let (done, required) = run.review_progress();
-        if required > 0 {
-            lines.push(Line::styled(
-                format!("Reviews {done}/{required}"),
-                theme.body(),
-            ));
+        let reports = review_reports_of(run);
+        if reports.total() > 0 {
+            let mut reviews = vec![Span::styled("Reviews  ", theme.muted())];
+            reviews.extend(totals::filled(&reports, theme));
+            lines.push(Line::from(reviews));
         }
         // A clipped graph can hide the selected gate or half of an edge.
         let room = usize::from(area.height).saturating_sub(lines.len() + 1);
@@ -780,24 +1055,15 @@ fn render_inspector(
         if let Some(diagram) = diagram {
             lines.extend(diagram.into_iter().map(|l| Line::styled(l, theme.body())));
         } else {
-            lines.extend(
-                run.route
-                    .nodes
-                    .iter()
-                    .filter(|n| n.in_walk)
-                    .take(room)
-                    .map(|n| {
-                        let waiting = n.status != "failed"
-                            && run.decisions.iter().any(|d| d.open && d.node == n.path);
-                        let state = if waiting {
-                            "waiting"
-                        } else {
-                            n.status.as_str()
-                        };
-                        let text = format!("{} {}  {state}", theme.node_glyph(state), n.path);
-                        Line::styled(truncate_to_width(&text, w, theme.ellipsis()), theme.body())
-                    }),
-            );
+            lines.extend(run.route.steps().take(room).map(|step| {
+                let mark = step.standing.mark();
+                let sign = Span::styled(theme.glyph(mark), theme.sign(mark));
+                let name = step_with_visits(&step.path, step.sign.as_ref(), theme);
+                let word = step_word(run, &step.path, step.standing);
+                let says = format!(" {name}  {word}");
+                let says = truncate_to_width(&says, w.saturating_sub(1), theme.ellipsis());
+                Line::from(vec![sign, Span::styled(says, theme.body())])
+            }));
         }
     }
     let actions = row_actions(&row, app, inbox);
@@ -882,47 +1148,48 @@ fn render_merge_queue(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         }
         Some(mq) if mq.items.is_empty() => {
             lines.push(Line::from(Span::styled(
-                format!(
-                    "Merge queue is empty (paused: {}).",
-                    if mq.paused { "yes" } else { "no" }
-                ),
+                "The merge queue is empty.",
                 theme.muted(),
             )));
         }
         Some(mq) => {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!(
-                        "Items: {}   Paused: {}",
-                        mq.items.len(),
-                        if mq.paused { "yes" } else { "no" }
-                    ),
-                    inner_w,
-                    theme.ellipsis(),
-                ),
-                theme.muted(),
-            )));
+            let total = mq.to_merge();
+            let title = format!("{} in the queue", total.total());
+            let mut title = vec![Span::styled(title, theme.muted())];
+            for part in total.exceptions() {
+                title.push(Span::styled(format!(" {} ", theme.sep()), theme.muted()));
+                title.extend(totals::part(part, theme));
+            }
+            if mq.paused {
+                title.push(Span::styled("    The queue is paused", theme.muted()));
+            }
+            lines.push(Line::from(title));
             let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(mq.items.len());
             for (idx, item) in mq.items.iter().enumerate() {
                 let selected = idx == app.selected_queue_item;
                 let cursor = if selected { theme.cursor_glyph() } else { " " };
+                let mark = item.state.mark();
+                let before = format!("{cursor} ");
+                let sign = theme.glyph(mark);
+                let room = inner_w.saturating_sub(display_width(&before) + display_width(sign));
                 let row = format!(
-                    "{cursor} #{}  {}  {} -> {}  [{}]",
+                    " #{}  {}  {} -> {}  {}",
                     item.pr_number,
                     item.item_id,
                     item.branch_name,
                     item.target_branch,
-                    item.state.as_str()
+                    item.state.word()
                 );
                 let style = if selected {
                     theme.selected()
                 } else {
                     theme.body()
                 };
-                body_lines.push(Line::from(Span::styled(
-                    pad_to_width(&row, inner_w, theme.ellipsis()),
-                    style,
-                )));
+                body_lines.push(Line::from(vec![
+                    Span::styled(before, style),
+                    Span::styled(sign, style.patch(theme.sign(mark))),
+                    Span::styled(pad_to_width(&row, room, theme.ellipsis()), style),
+                ]));
             }
             let body_h = inner_h.saturating_sub(1);
             let sel = (!mq.items.is_empty()).then_some(app.selected_queue_item);

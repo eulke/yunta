@@ -144,6 +144,19 @@ export class Draft {
       );
       return;
     }
+    if (call.kind === "read_usage") {
+      const { workflow } = call.params;
+      const answered = (tell: () => void) =>
+        this.land(() => {
+          tell();
+          this.changed();
+        });
+      yuntaClient.call("workflow.usage", call.params).then(
+        (usage) => answered(() => this.model.usageRead(workflow, usage)),
+        () => answered(() => this.model.usageUnread(workflow)),
+      );
+      return;
+    }
     const { question, params } = call;
     this.unanswered = question;
     const answered = (tell: () => Reaction) =>

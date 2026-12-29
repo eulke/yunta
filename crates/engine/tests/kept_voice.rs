@@ -22,9 +22,9 @@ use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
     SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
-    Usage,
 };
 use yunta_testkit::agent_double::says_model;
+use yunta_testkit::usage::{request_of, turn_of};
 use yunta_workspace::git::HermeticGit;
 
 /// Reached only by a broken test.
@@ -32,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 const CONFIG: &str = "version: 1
 limits:
-  weighted_tokens_per_session: 500
+  tokens_per_session: 500
 runners:
   builder: { provider: claude, model: sonnet }
 ";
@@ -141,11 +141,13 @@ impl SessionControl for Strings {
     }
 }
 
+/// A turn that was interrupted ends with no count: what its requests used is all there is.
 fn turn_ended(stop_reason: StopReason) -> SessionEvent {
+    let is_whole = stop_reason != StopReason::Interrupted;
     SessionEvent::TurnEnded {
         turn_id: "turn-1".to_string(),
         stop_reason,
-        usage: Some(Usage::from_counters(1, 0, 0, 1, None)),
+        usage: is_whole.then(|| turn_of(2)),
         response_text: String::new(),
     }
 }
@@ -449,7 +451,7 @@ async fn the_last_words_of_a_turn_are_kept_however_it_ends() {
                 assert_eq!(run.status, RunStatus::Stopped);
             }
             "capped" => {
-                let spent = SessionEvent::Usage(Usage::from_counters(600, 0, 0, 0, None));
+                let spent = SessionEvent::Usage(request_of(600));
                 stage.puppet.events.send(spent).await.unwrap();
             }
             "lost" => {

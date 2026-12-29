@@ -4,14 +4,14 @@
 use tokio_postgres::Client;
 
 use crate::migrations::{
-    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL,
-    INCIDENT_REQUESTS_SQL, PROJECTION_VERSION, RUN_EXTERNAL_REFS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL,
-    WORKSPACE_EVENTS_SQL,
+    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, HELD_TASKS_SQL, INCIDENTS_BY_WORK_SQL,
+    INCIDENT_REQUESTS_SQL, PLACES_INDEX_SQL, PROJECTION_VERSION, REAL_SPEND_SQL,
+    RUN_EXTERNAL_REFS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
 };
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 10;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 13;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -588,8 +588,30 @@ const UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL: &str = "DO $$ BEGIN IF NOT EXISTS (
 ) THEN
 ";
 
-/// The parts of each migration, which run as one batch.
-const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
+/// The same for the tables that hold what was spent. The columns of the old units say that they are
+/// not there yet.
+const UNLESS_REAL_SPEND_IS_KEPT_SQL: &str = "DO $$ BEGIN IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'runs' AND column_name = 'weighted_tokens'
+) THEN
+";
+
+/// The columns start at zero. The log has the visits of each run, and the rebuild of the
+/// projections writes them.
+const REPEAT_VISITS_SQL: &str = r#"
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repeat_visits_after_failure BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repeat_visits_sent_back BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs DROP COLUMN IF EXISTS reroutes;
+"#;
+
+/// How each run goes on. An older schema marker can come back over the tables of today.
+const HOW_A_RUN_GOES_ON_SQL: &str = "
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS holds_place BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE runs SET holds_place = TRUE WHERE status = 'running';";
+
+/// Every schema change by its version, in the order they apply. The parts of each one run as one
+/// batch.
+pub const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
     (1, &[POSTGRES_MIGRATION_1_SQL]),
     (2, &[POSTGRES_MIGRATION_2_SQL]),
     (3, &[POSTGRES_MIGRATION_3_SQL]),
@@ -609,6 +631,19 @@ const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
             RUN_EXTERNAL_REFS_SQL,
             DROP_ACTIVE_BRANCHES_SQL,
         ],
+    ),
+    (
+        11,
+        &[
+            UNLESS_REAL_SPEND_IS_KEPT_SQL,
+            REAL_SPEND_SQL,
+            "\nEND IF; END $$;",
+        ],
+    ),
+    (12, &[REPEAT_VISITS_SQL]),
+    (
+        13,
+        &[HELD_TASKS_SQL, HOW_A_RUN_GOES_ON_SQL, PLACES_INDEX_SQL],
     ),
 ];
 
@@ -879,6 +914,12 @@ pub(crate) async fn apply_migrations_locked(
         });
     }
 
+    if projection_version > 0 && !allow_pending_projection_rebuild {
+        // Servers of the earlier release may still write the schema as it is, so one that will
+        // not serve leaves it alone.
+        refuse_pending_rebuild(client, projection_version, target_projection_version).await?;
+    }
+
     let now_ms = jiff::Timestamp::now().as_millisecond();
     for &(version, parts) in POSTGRES_MIGRATIONS {
         if version <= current_version {
@@ -994,22 +1035,33 @@ pub(crate) async fn apply_migrations_locked(
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
         projection_version = stamped;
     }
-    if projection_version < target_projection_version && !allow_pending_projection_rebuild {
-        let raw_events: i64 = client
-            .query_one("SELECT COUNT(*) FROM events", &[])
-            .await
-            .map_err(|e| StoreError::Postgres(e.to_string()))?
-            .get(0);
-        let pending_rebuild_events = u64::try_from(raw_events).unwrap_or(0);
-        return Err(StoreError::MaintenanceRequired {
-            reason: format!(
-                "PostgreSQL projection version {projection_version} requires explicit operator rebuild to version {target_projection_version}; run `yunta migrate --apply --postgres-url <DSN>` during a maintenance window"
-            ),
-            pending_rebuild_events,
-        });
+    if !allow_pending_projection_rebuild {
+        refuse_pending_rebuild(client, projection_version, target_projection_version).await?;
     }
 
     Ok(())
+}
+
+/// Only an operator rebuilds the projections of a server that other replicas share.
+async fn refuse_pending_rebuild(
+    client: &Client,
+    projection_version: u32,
+    target_projection_version: u32,
+) -> Result<(), StoreError> {
+    if projection_version >= target_projection_version {
+        return Ok(());
+    }
+    let raw_events: i64 = client
+        .query_one("SELECT COUNT(*) FROM events", &[])
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?
+        .get(0);
+    Err(StoreError::MaintenanceRequired {
+        reason: format!(
+            "PostgreSQL projection version {projection_version} requires explicit operator rebuild to version {target_projection_version}; run `yunta migrate --apply --postgres-url <DSN>` during a maintenance window"
+        ),
+        pending_rebuild_events: u64::try_from(raw_events).unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -1059,6 +1111,18 @@ mod tests {
             (
                 10u32,
                 "9d8abcf94eb225212eeb6f0175cb273993bf17c1b1eb910b026a4b3b553965a3",
+            ),
+            (
+                11u32,
+                "1a188c8d58ec4ed9cbed9f7f95275186953db7561f5e9e82a9b2274dfe73c1fc",
+            ),
+            (
+                12u32,
+                "e2d041ad27366a0b73246872fc51b65c169218d6e9f36ceb3ab2043909d41c26",
+            ),
+            (
+                13u32,
+                "a1970378ff70ed0414881cb151ca2cd5cd8e787a75f1f1d71ba020a288957d16",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

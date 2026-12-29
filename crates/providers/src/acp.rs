@@ -6,6 +6,8 @@
 //! advertises ACP `fs` or `terminal` client capabilities so the confined agent
 //! cannot escape OS confinement through the daemon.
 
+mod usage;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,12 +25,13 @@ use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
+use self::usage::AcpUsage;
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
     classify_exit_failure, classify_provider_error, BoxFuture, ModelReport, PermissionDecision,
     PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
-    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, TurnUsage,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -50,23 +53,6 @@ impl ProviderRuntime for AcpDriver {
     fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
         Box::pin(open_acp(spec))
     }
-}
-
-/// Tracks cumulative ACP usage counters and high-water cost so partial `usage_update`
-/// frames never re-add prior `thoughtTokens` or double-count monotonic cost.
-#[derive(Default)]
-struct AcpUsageState {
-    prev: Usage,
-    settled: Usage,
-    last_input: u64,
-    last_output_base: u64,
-    last_snapshot: Usage,
-    last_thought: u64,
-    last_cost_usd: f64,
-    settled_cost: f64,
-    cache_separate: Option<bool>,
-    thought_separate: Option<bool>,
-    unknown_scope: bool,
 }
 
 /// The model and the level the agent runs, as it said last. It says every option of the session
@@ -178,7 +164,8 @@ struct AcpControl {
     events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
     voice_redactor: Arc<Mutex<StreamingRedactor>>,
-    prev_usage: Arc<Mutex<AcpUsageState>>,
+    model: Arc<Mutex<AcpModel>>,
+    usage: Arc<Mutex<AcpUsage>>,
     first_turn_prefix: Arc<Mutex<Option<String>>>,
     activity: ActivityTracker,
     redactor: SecretRedactor,
@@ -229,7 +216,8 @@ impl SessionControl for AcpControl {
             let events_tx = self.events_tx.clone();
             let turn_text_arc = Arc::clone(&self.turn_text);
             let voice_redactor_arc = Arc::clone(&self.voice_redactor);
-            let prev_usage_arc = Arc::clone(&self.prev_usage);
+            let model = Arc::clone(&self.model);
+            let usage = Arc::clone(&self.usage);
             let redactor = self.redactor.clone();
             let turn_id = turn.id;
             tokio::spawn(async move {
@@ -260,20 +248,9 @@ impl SessionControl for AcpControl {
                                 })
                                 .await;
                         }
-                        let (remainder, turn_usage) = prev_usage_arc
-                            .lock()
-                            .map(|mut state| {
-                                let delta = resp
-                                    .usage
-                                    .as_ref()
-                                    .and_then(|u| parse_acp_schema_usage_delta(u, &mut state));
-                                (delta, state.finish_turn(resp.usage.is_some()))
-                            })
-                            .unwrap_or_default();
-                        if let Some(delta) = remainder {
-                            // best-effort: emit remaining turn-end usage delta.
-                            let _ = events_tx.send(SessionEvent::Usage(delta)).await;
-                        }
+                        let counted = (resp.usage.as_ref())
+                            .and_then(|counted| serde_json::to_value(counted).ok());
+                        let used = ends_turn(&usage, &model, counted.as_ref());
                         let raw_text = turn_text_arc
                             .lock()
                             .map(|mut g| std::mem::take(&mut *g))
@@ -284,7 +261,7 @@ impl SessionControl for AcpControl {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason,
-                                usage: turn_usage,
+                                usage: used,
                                 response_text: text,
                             })
                             .await;
@@ -310,6 +287,7 @@ impl SessionControl for AcpControl {
                                 .await;
                         }
                         let cause = classify_provider_error(&redactor.redact(&err.message));
+                        let used = ends_turn(&usage, &model, None);
                         let raw_text = turn_text_arc
                             .lock()
                             .map(|mut g| std::mem::take(&mut *g))
@@ -320,7 +298,7 @@ impl SessionControl for AcpControl {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason: StopReason::Failed(cause),
-                                usage: None,
+                                usage: used,
                                 response_text: text,
                             })
                             .await;
@@ -451,10 +429,11 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let session_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_text_arc = Arc::new(Mutex::new(String::new()));
     let voice_redactor_arc = Arc::new(Mutex::new(spec.redactor.streaming()));
-    let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState {
-        unknown_scope: spec.provider.declaration.builtin.is_none() || spec.resume_handle.is_some(),
-        ..Default::default()
-    }));
+    let usage_arc = Arc::new(Mutex::new(AcpUsage::new(
+        spec.provider.declaration.builtin,
+        spec.resume_handle.is_some(),
+        &spec.already_counted,
+    )));
     let pending_writes_arc: Arc<Mutex<HashMap<String, Vec<PathBuf>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -532,7 +511,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let pending_writes_upd = Arc::clone(&pending_writes_arc);
     let turn_text_upd = Arc::clone(&turn_text_arc);
     let voice_redactor_upd = Arc::clone(&voice_redactor_arc);
-    let prev_usage_upd = Arc::clone(&prev_usage_arc);
+    let usage_upd = Arc::clone(&usage_arc);
     let redactor_upd = spec.redactor.clone();
     let model_arc = Arc::new(Mutex::new(AcpModel::default()));
     let model_upd = Arc::clone(&model_arc);
@@ -594,7 +573,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                             &pending_writes_upd,
                             &turn_text_upd,
                             &voice_redactor_upd,
-                            &prev_usage_upd,
+                            &usage_upd,
                             &redactor_upd,
                             &model_upd,
                             &tx_upd,
@@ -910,7 +889,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
         voice_redactor: voice_redactor_arc,
-        prev_usage: prev_usage_arc,
+        model: model_arc,
+        usage: usage_arc,
         first_turn_prefix: Arc::new(Mutex::new(first_turn_prefix)),
         activity,
         redactor: spec.redactor.clone(),
@@ -1253,7 +1233,7 @@ async fn handle_acp_update(
     pending_writes: &Arc<Mutex<HashMap<String, Vec<PathBuf>>>>,
     turn_text: &Arc<Mutex<String>>,
     voice_redactor: &Arc<Mutex<StreamingRedactor>>,
-    prev_usage: &Arc<Mutex<AcpUsageState>>,
+    usage: &Arc<Mutex<AcpUsage>>,
     redactor: &SecretRedactor,
     model: &Arc<Mutex<AcpModel>>,
     tx: &mpsc::Sender<SessionEvent>,
@@ -1310,17 +1290,8 @@ async fn handle_acp_update(
                 // best-effort: enrich the same call when input and output arrive separately.
                 let _ = tx.send(event).await;
             }
-            acp_schema::SessionUpdate::UsageUpdate(uu) => {
-                let update_json = params.get("update").unwrap_or(params);
-                let cost_fallback = uu.cost.map(|c| c.amount);
-                let delta = prev_usage
-                    .lock()
-                    .ok()
-                    .and_then(|mut st| parse_acp_usage_delta(update_json, cost_fallback, &mut st));
-                if let Some(usage) = delta {
-                    // best-effort: emit monotonic token and/or cost delta.
-                    let _ = tx.send(SessionEvent::Usage(usage)).await;
-                }
+            acp_schema::SessionUpdate::UsageUpdate(_) => {
+                hears_usage(params.get("update").unwrap_or(params), usage, model, tx).await;
             }
             acp_schema::SessionUpdate::ConfigOptionUpdate(update) => {
                 let report = AcpModel::of(model).hears(&update.config_options);
@@ -1360,16 +1331,7 @@ async fn handle_acp_update(
         .and_then(Value::as_str)
         .unwrap_or("");
     match kind {
-        "usage_update" => {
-            let delta = prev_usage
-                .lock()
-                .ok()
-                .and_then(|mut prev| parse_acp_usage_delta(update, None, &mut prev));
-            if let Some(usage) = delta {
-                // best-effort: emit monotonic usage delta.
-                let _ = tx.send(SessionEvent::Usage(usage)).await;
-            }
-        }
+        "usage_update" => hears_usage(update, usage, model, tx).await,
         "notice" => {
             let msg = update
                 .get("message")
@@ -1387,210 +1349,40 @@ async fn handle_acp_update(
     }
 }
 
+/// Says what a `usage_update` counts that no message did before.
+async fn hears_usage(
+    update: &Value,
+    usage: &Mutex<AcpUsage>,
+    model: &Mutex<AcpModel>,
+    tx: &mpsc::Sender<SessionEvent>,
+) {
+    let model = AcpModel::of(model).model.clone();
+    let used = usage
+        .lock()
+        .ok()
+        .and_then(|mut usage| usage.hears(update, model));
+    if let Some(used) = used {
+        // best-effort: receiver may have dropped on session close.
+        let _ = tx.send(SessionEvent::Usage(used)).await;
+    }
+}
+
+/// What the turn that ends used, with what the answer to its prompt says of it.
+fn ends_turn(
+    usage: &Mutex<AcpUsage>,
+    model: &Mutex<AcpModel>,
+    answer: Option<&Value>,
+) -> Option<TurnUsage> {
+    let model = AcpModel::of(model).model.clone();
+    usage.lock().ok()?.ends(answer, model)
+}
+
 fn notice_severity_label(severity: acp_schema::NoticeSeverity) -> &'static str {
     match severity {
         acp_schema::NoticeSeverity::Warning => "warning",
         acp_schema::NoticeSeverity::Error => "error",
         _ => "info",
     }
-}
-
-impl AcpUsageState {
-    /// ACP reports session counters. Use the reported sum to distinguish a
-    /// breakdown from an additional charge. Context occupancy is not a total.
-    fn observe(&mut self, total: Option<u64>, read: u64, write: u64) -> Usage {
-        let input = self.last_input;
-        let output = self.last_output_base;
-        let thought = self.last_thought;
-        let cached = read.saturating_add(write);
-        let mut value = Usage::from_counters(
-            if self.cache_separate == Some(true) || cached > input {
-                input
-            } else {
-                input.saturating_sub(cached)
-            },
-            write,
-            read,
-            if self.thought_separate == Some(false) {
-                output
-            } else {
-                output.saturating_add(thought)
-            },
-            None,
-        );
-        if let Some(total) = total {
-            let mut matched = None;
-            let mut ambiguous = false;
-            for fresh in [input.checked_sub(cached), Some(input)]
-                .into_iter()
-                .flatten()
-            {
-                for billed in [
-                    (thought <= output).then_some(output),
-                    output.checked_add(thought),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if fresh
-                        .checked_add(cached)
-                        .and_then(|i| i.checked_add(billed))
-                        == Some(total)
-                    {
-                        let pair = (fresh, billed);
-                        ambiguous |= matched.is_some_and(|previous| previous != pair);
-                        matched = Some(pair);
-                    }
-                }
-            }
-            if let Some((fresh, billed)) = matched {
-                value = Usage::from_counters(fresh, write, read, billed, None);
-                if !ambiguous {
-                    if cached > 0 {
-                        self.cache_separate = Some(fresh == input);
-                    }
-                    if thought > 0 {
-                        self.thought_separate = Some(billed != output);
-                    }
-                }
-            }
-            value.uncertain = ambiguous || matched.is_none();
-        } else {
-            value.uncertain = (cached > 0 && self.cache_separate.is_none())
-                || (thought > 0 && self.thought_separate.is_none());
-        }
-        value.uncertain |= self.unknown_scope;
-        self.last_snapshot = value;
-        value
-    }
-
-    /// Reconcile against the previous closed turn even if a partial report used
-    /// a different breakdown. A session counter reset needs explicit evidence.
-    fn finish_turn(&mut self, has_final: bool) -> Option<Usage> {
-        let total = if has_final {
-            self.last_snapshot
-        } else {
-            self.prev
-        };
-        let mut turn = total.delta_from(&mut self.settled);
-        // A cancelled response can carry only a partial stream or a cost.
-        turn.uncertain |= !has_final || total.corrects(&self.settled) || self.unknown_scope;
-        if self.last_cost_usd > self.settled_cost {
-            turn.cost_usd = Some(self.last_cost_usd - self.settled_cost);
-            self.settled_cost = self.last_cost_usd;
-        }
-        self.prev = self.settled;
-        (has_final || !turn.is_zero() || turn.cost_usd.is_some()).then_some(turn)
-    }
-}
-
-fn parse_acp_schema_usage_delta(
-    usage: &acp_schema::Usage,
-    state: &mut AcpUsageState,
-) -> Option<Usage> {
-    state.last_input = usage.input_tokens;
-    state.last_output_base = usage.output_tokens;
-    state.last_thought = usage.thought_tokens.unwrap_or(state.last_thought);
-    let mut snapshot = state.observe(
-        Some(usage.total_tokens),
-        usage.cached_read_tokens.unwrap_or(state.prev.cache_read),
-        usage.cached_write_tokens.unwrap_or(state.prev.cache_write),
-    );
-    snapshot.reasoning = usage.thought_tokens.or(state.prev.reasoning);
-    let correction = snapshot.corrects(&state.prev);
-    state.last_snapshot = snapshot;
-    let delta = snapshot.delta_from(&mut state.prev);
-    (!correction && !delta.is_zero()).then_some(delta)
-}
-
-fn parse_acp_usage_delta(
-    update: &Value,
-    cost_fallback: Option<f64>,
-    state: &mut AcpUsageState,
-) -> Option<Usage> {
-    state.last_input = update
-        .get("inputTokens")
-        .or_else(|| update.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(state.last_input);
-    let output_base = update
-        .get("outputTokens")
-        .or_else(|| update.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(state.last_output_base);
-    let thought = update
-        .get("thoughtTokens")
-        .or_else(|| update.get("thought_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(state.last_thought);
-    state.last_output_base = output_base;
-    state.last_thought = thought;
-    let cache_read = update
-        .get("cachedReadTokens")
-        .or_else(|| update.get("cachedInputTokens"))
-        .or_else(|| update.get("cache_read_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(state.prev.cache_read);
-    let cache_write = update
-        .get("cachedWriteTokens")
-        .or_else(|| update.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(state.prev.cache_write);
-    let cumulative_cost = update
-        .get("costUsd")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            update
-                .get("cost")
-                .and_then(|c| c.get("amount"))
-                .and_then(Value::as_f64)
-        })
-        .or(cost_fallback);
-    let cost_delta = cumulative_cost.and_then(|c| {
-        if c.is_finite() && c > state.last_cost_usd {
-            let delta = c - state.last_cost_usd;
-            state.last_cost_usd = c;
-            Some(delta)
-        } else {
-            None
-        }
-    });
-    let total = update
-        .get("totalTokens")
-        .or_else(|| update.get("total_tokens"))
-        .and_then(Value::as_u64);
-    if total.is_none()
-        && ![
-            "inputTokens",
-            "input_tokens",
-            "outputTokens",
-            "output_tokens",
-            "thoughtTokens",
-            "thought_tokens",
-            "cachedReadTokens",
-            "cachedInputTokens",
-            "cache_read_tokens",
-            "cachedWriteTokens",
-            "cache_write_tokens",
-        ]
-        .iter()
-        .any(|key| update.get(*key).is_some_and(Value::is_u64))
-    {
-        return cost_delta.map(|cost| Usage {
-            cost_usd: Some(cost),
-            ..Usage::default()
-        });
-    }
-    let mut snapshot = state.observe(total, cache_read, cache_write);
-    snapshot.reasoning = update
-        .get("thoughtTokens")
-        .or_else(|| update.get("thought_tokens"))
-        .and_then(Value::as_u64)
-        .or(state.prev.reasoning);
-    state.last_snapshot = snapshot;
-    let mut delta = snapshot.delta_from(&mut state.prev);
-    delta.cost_usd = cost_delta;
-    (!delta.is_zero() || delta.cost_usd.is_some()).then_some(delta)
 }
 
 /// What the options of a session say of its model.
@@ -1749,128 +1541,6 @@ mod tests {
     }
 
     #[test]
-    fn acp_token_totals_disambiguate_cache_and_reasoning() {
-        let mut state = AcpUsageState::default();
-        let update = json!({"totalTokens": 33226, "inputTokens": 15506,
-            "cachedReadTokens": 17235, "cachedWriteTokens": 0,
-            "outputTokens": 485, "thoughtTokens": 336});
-        let u = parse_acp_usage_delta(&update, None, &mut state).unwrap();
-        assert_eq!(
-            (u.uncached_input, u.cache_read, u.output, u.reasoning),
-            (15506, 17235, 485, Some(336))
-        );
-        let end = serde_json::from_value(update).unwrap();
-        assert!(parse_acp_schema_usage_delta(&end, &mut state).is_none());
-        assert_eq!(state.finish_turn(true), Some(u));
-        let next = json!({"totalTokens": 33243, "inputTokens": 15509,
-            "cachedReadTokens": 17240, "cachedWriteTokens": 2,
-            "outputTokens": 492, "thoughtTokens": 337});
-        let end = serde_json::from_value(next).unwrap();
-        let delta = parse_acp_schema_usage_delta(&end, &mut state).unwrap();
-        assert_eq!(
-            (
-                delta.uncached_input,
-                delta.cache_read,
-                delta.cache_write,
-                delta.output,
-                delta.reasoning
-            ),
-            (3, 5, 2, 7, Some(1))
-        );
-        assert_eq!(state.finish_turn(true), Some(delta));
-        let mut state = AcpUsageState::default();
-        let inclusive = json!({"totalTokens": 113, "inputTokens": 100,
-            "cachedReadTokens": 50, "cachedWriteTokens": 5, "outputTokens": 10,
-            "thoughtTokens": 3});
-        let u = parse_acp_usage_delta(&inclusive, None, &mut state).unwrap();
-        assert_eq!(
-            (u.uncached_input, u.cache_read, u.cache_write, u.output),
-            (45, 50, 5, 13)
-        );
-    }
-
-    #[test]
-    fn cost_and_occupancy_do_not_reinterpret_previous_counters() {
-        let mut state = AcpUsageState::default();
-        parse_acp_usage_delta(
-            &json!({"totalTokens":110,"inputTokens":100,"outputTokens":10,"thoughtTokens":4}),
-            None,
-            &mut state,
-        )
-        .unwrap();
-        assert!(parse_acp_usage_delta(&json!({"used":120}), None, &mut state).is_none());
-        assert!(parse_acp_usage_delta(&json!({}), Some(0.5), &mut state)
-            .unwrap()
-            .is_zero());
-        let end =
-            serde_json::from_value(json!({"totalTokens":110,"inputTokens":100,"outputTokens":10}))
-                .unwrap();
-        assert!(parse_acp_schema_usage_delta(&end, &mut state).is_none());
-        let u = state.finish_turn(true).unwrap();
-        assert_eq!(
-            (u.output, u.reasoning, u.cost_usd),
-            (10, Some(4), Some(0.5))
-        );
-        let u = parse_acp_usage_delta(
-            &json!({"outputTokens":12,"thoughtTokens":6}),
-            None,
-            &mut state,
-        )
-        .unwrap();
-        assert_eq!((u.output, u.reasoning), (2, Some(2)));
-        assert_eq!(
-            state.finish_turn(false),
-            Some(Usage {
-                uncertain: true,
-                ..u
-            })
-        );
-    }
-
-    #[test]
-    fn missing_final_token_counters_do_not_release_an_allocation() {
-        let mut interrupted = AcpUsageState::default();
-        parse_acp_usage_delta(
-            &serde_json::json!({"inputTokens": 35}),
-            None,
-            &mut interrupted,
-        )
-        .unwrap();
-        let partial = interrupted.finish_turn(false).unwrap();
-        assert_eq!(partial.uncached_input, 35);
-        assert!(partial.uncertain);
-        let mut cost_only = AcpUsageState::default();
-        parse_acp_usage_delta(
-            &serde_json::json!({"used": 50, "size": 200}),
-            Some(0.5),
-            &mut cost_only,
-        )
-        .unwrap();
-        let cost = cost_only.finish_turn(false).unwrap();
-        assert!(cost.is_zero() && cost.uncertain);
-        assert_eq!(cost.cost_usd, Some(0.5));
-    }
-
-    #[test]
-    fn reasoning_is_a_subset_of_output_even_with_repeated_snapshots() {
-        let mut state = AcpUsageState::default();
-        let update = serde_json::json!({"inputTokens":200,"cachedReadTokens":100,"outputTokens":20,"thoughtTokens":30});
-        let u = parse_acp_usage_delta(&update, None, &mut state).unwrap();
-        assert_eq!(
-            (u.reasoning, u.output, u.weighted_tokens),
-            (Some(30), 50, 360)
-        );
-        assert!(parse_acp_usage_delta(&update, None, &mut state).is_none());
-        let next =
-            parse_acp_usage_delta(&serde_json::json!({"thoughtTokens":32}), None, &mut state)
-                .unwrap();
-        assert_eq!(
-            (next.reasoning, next.output, next.weighted_tokens),
-            (Some(2), 2, 10)
-        );
-    }
-
-    #[test]
     fn initialize_params_advertise_zero_fs_or_terminal_capabilities() {
         let req = acp_initialize_request();
         assert!(!req.client_capabilities.fs.read_text_file);
@@ -1901,7 +1571,7 @@ mod tests {
         let [desk, elsewhere] = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
         let broker = || {
             let tree = desk.path().to_path_buf();
-            DefaultPolicyBroker::new(tree, &[], vec![], false).unwrap()
+            DefaultPolicyBroker::new(tree, &[], vec![], false)
         };
         let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
         let some = broker().with_reads_only_in([desk.path().to_path_buf()]);

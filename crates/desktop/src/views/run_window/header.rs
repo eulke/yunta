@@ -6,23 +6,25 @@ use gpui::{
     App, Background, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, ScrollHandle,
     SharedString, Stateful, Window,
 };
+use yunta_domain::mark::Marked;
 use yunta_domain::outline::current_stop;
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::{
-    Action, ChatAct, Header, MenuAct, MenuItem, Standing, TonedLine, RESUME_FROM_CHECKPOINT,
+    Action, ChatAct, Header, MenuAct, MenuItem, TonedLine, RESUME_FROM_CHECKPOINT,
 };
 
 use super::choose::Value;
 use super::paint::ink_of;
 use super::piece::Does;
 use super::text::{Spot, Words};
-use super::{RunWindowView, Side, NARROW_TALK};
+use super::{RunWindowView, Side, ONE_LINE_HEADER};
 use crate::run_window::{Evidence, RecordSection};
 use crate::theme::DesktopTheme;
 use crate::views::components::{icon_button, run_identity, Icon};
 use crate::views::factory_views::run_destination;
 use crate::views::picker::focus_ring;
 use crate::views::route_rail::pressable_rail;
+use crate::views::signs::ink_of as sign_ink;
 use crate::views::writing_box::COLUMN_WIDTH;
 
 /// The air around the rail that the ring of a stop with the focus paints on.
@@ -102,18 +104,6 @@ fn fade(angle: f32, over: Hsla) -> Background {
     linear_gradient(angle, from, linear_color_stop(over, 1.))
 }
 
-fn ink_of_standing(standing: Standing, t: &DesktopTheme) -> Hsla {
-    match standing {
-        Standing::Running => t.tone_accent_fg(),
-        Standing::NeedsYou => t.tone_warning_fg(),
-        Standing::Stopped => t.tone_danger_fg(),
-        Standing::Delivered => t.tone_success_fg(),
-        Standing::WaitingForApprover | Standing::FinishedWithoutChanges | Standing::Closed => {
-            t.ink_muted()
-        }
-    }
-}
-
 /// What a screen reader says of `parts`, without a pause for the empty ones.
 pub(super) fn sentences(parts: &[&str]) -> SharedString {
     let said = parts.iter().filter(|part| !part.is_empty());
@@ -124,8 +114,8 @@ pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ink_of_standing(header.standing, t))
-        .child(header.standing.words())
+        .text_color(sign_ink(header.standing.mark(), t))
+        .child(SharedString::from(header.says.clone()))
 }
 
 fn crumbs(run: &RunView, t: &DesktopTheme) -> Div {
@@ -176,7 +166,7 @@ impl RunWindowView {
         let standing = div()
             .id("run-status")
             .role(Role::Status)
-            .aria_label(header.standing.words())
+            .aria_label(SharedString::from(header.says.clone()))
             .aria_description(sentences(&[&header.calm, &moment]))
             .debug_selector(|| "run-status".to_string())
             .flex()
@@ -186,6 +176,7 @@ impl RunWindowView {
             .text_color(t.ink_muted())
             .child(SharedString::from(header.calm.clone()));
         let ways = self.ways_out_of_the_thread(&header.menu, t, cx);
+        let used = (header.meter.as_ref()).map(|meter| self.header_meter(meter, t, cx));
         let mut meta = div()
             .w_full()
             .flex()
@@ -195,12 +186,32 @@ impl RunWindowView {
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.))
             .child(standing);
-        let narrow = self.shares.talk < NARROW_TALK;
-        let calm = if narrow {
+        let under = if self.shares.talk < ONE_LINE_HEADER {
             meta = meta.child(div().flex_1());
-            (!header.calm.is_empty()).then_some(calm)
+            let says = !header.calm.is_empty() || used.is_some();
+            says.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x(t.scaled(8.))
+                    .text_size(t.scaled(13.))
+                    .line_height(t.scaled(20.))
+                    .child(calm)
+                    .children(used.map(|used| div().min_w_0().mr(t.scaled(-10.)).child(used)))
+            })
         } else {
-            meta = meta.child(calm.flex_1());
+            // The room around the words of the meter is part of the gap to what stands beside it,
+            // so what the run waits for keeps to one line.
+            let used = used.map(|used| {
+                div()
+                    .min_w_0()
+                    .ml(t.scaled(-4.))
+                    .mr(t.scaled(-6.))
+                    .child(used)
+            });
+            meta = meta.child(calm.flex_1()).children(used);
             None
         };
         let meta = meta.children(ways);
@@ -233,7 +244,7 @@ impl RunWindowView {
                             .child(title),
                     )
                     .child(meta)
-                    .children(calm.map(|calm| calm.text_size(t.scaled(13.)))),
+                    .children(under),
             )
             .children(rail)
             .children(lines);
@@ -265,8 +276,8 @@ impl RunWindowView {
         let mut entries = Vec::new();
         let mut focused = None;
         for (at, stop) in stops.iter().enumerate() {
-            let held = self.screen(cx).map(|screen| &screen.window);
-            let entry = (stop.node.as_ref()).and_then(|node| held?.entry_of(node));
+            let held = self.screen(cx);
+            let entry = (stop.node.as_ref()).and_then(|node| held?.window.row_of(node));
             let entry = entry.map(|entry| SharedString::from(entry.to_string()));
             let id = SharedString::from(format!("run-stop-{at}"));
             let handle = entry.is_some().then(|| self.handle(&id, cx));
@@ -283,18 +294,20 @@ impl RunWindowView {
         let mut entries = entries.into_iter();
         let rail = pressable_rail(
             "run",
-            stops,
+            run,
             |item, _| {
                 let Some((entry, handle)) = entries.next().flatten() else {
-                    return item;
+                    return (item, None);
                 };
-                item.role(Role::Link)
+                let item = item
+                    .role(Role::Link)
                     .track_focus(&handle)
                     .cursor_pointer()
                     .rounded(t.scaled(4.))
                     .hover(|item| item.text_decoration_1().underline())
                     .focus_visible(|item| item.shadow(focus_ring(t)))
-                    .on_click(cx.listener(move |view, _, _, cx| view.go_to(entry.clone(), cx)))
+                    .on_click(cx.listener(move |view, _, _, cx| view.go_to(entry.clone(), cx)));
+                (item, Some(handle))
             },
             t,
         )

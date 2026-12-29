@@ -50,16 +50,16 @@ fn sections(lists: &ModelLists, providers: Vec<Provider>) -> Vec<Section> {
 #[test]
 fn the_lists_are_asked_for_once_at_a_time() {
     let mut lists = ModelLists::default();
-    assert_eq!(lists.opened(), Some(ModelRefresh::Never));
+    assert_eq!(lists.opened(), Some(Refresh::Never));
     assert_eq!(lists.opened(), None, "it is on its way");
-    let next = lists.listed(ModelRefresh::Never, Vec::new());
-    assert_eq!(next, Some(ModelRefresh::WhenOld));
-    assert_eq!(lists.look_for_new(), Some(ModelRefresh::Now));
+    let next = lists.listed(Refresh::Never, Vec::new());
+    assert_eq!(next, Some(Refresh::WhenOld));
+    assert_eq!(lists.look_for_new(), Some(Refresh::Now));
     assert_eq!(lists.look_for_new(), None);
     assert!(lists.is_checking());
-    assert_eq!(lists.listed(ModelRefresh::Now, Vec::new()), None);
+    assert_eq!(lists.listed(Refresh::Now, Vec::new()), None);
     assert!(!lists.is_checking());
-    assert_eq!(lists.opened(), Some(ModelRefresh::WhenOld));
+    assert_eq!(lists.opened(), Some(Refresh::WhenOld));
 }
 
 /// The answer to an older question is painted while a newer one is on its way, and dropped once
@@ -67,24 +67,24 @@ fn the_lists_are_asked_for_once_at_a_time() {
 #[test]
 fn an_older_answer_never_replaces_a_newer_one() {
     let mut lists = listed(vec![list("claude", "Claude Code")]);
-    assert_eq!(lists.opened(), Some(ModelRefresh::WhenOld));
-    assert_eq!(lists.look_for_new(), Some(ModelRefresh::Now));
+    assert_eq!(lists.opened(), Some(Refresh::WhenOld));
+    assert_eq!(lists.look_for_new(), Some(Refresh::Now));
     let first = vec![list("codex", "Codex")];
-    assert_eq!(lists.listed(ModelRefresh::WhenOld, first), None);
+    assert_eq!(lists.listed(Refresh::WhenOld, first), None);
     assert_eq!(lists.providers()[0].provider_name, "Codex");
     assert!(lists.is_checking(), "the newer one is still on its way");
-    let _ = lists.listed(ModelRefresh::Now, vec![list("claude", "Claude Code")]);
-    let _ = lists.listed(ModelRefresh::WhenOld, vec![list("codex", "Codex")]);
+    let _ = lists.listed(Refresh::Now, vec![list("claude", "Claude Code")]);
+    let _ = lists.listed(Refresh::WhenOld, vec![list("codex", "Codex")]);
     assert_eq!(lists.providers()[0].provider_name, "Claude Code");
 }
 
 #[test]
 fn a_question_with_no_answer_keeps_what_the_lists_said() {
     let mut lists = listed(vec![list("claude", "Claude Code")]);
-    assert_eq!(lists.look_for_new(), Some(ModelRefresh::Now));
-    lists.unanswered(ModelRefresh::WhenOld);
+    assert_eq!(lists.look_for_new(), Some(Refresh::Now));
+    lists.unanswered(Refresh::WhenOld);
     assert!(lists.is_checking(), "that one was not waited for");
-    lists.unanswered(ModelRefresh::Now);
+    lists.unanswered(Refresh::Now);
     assert!(!lists.is_checking());
     assert_eq!(lists.providers().len(), 1);
 }
@@ -160,6 +160,41 @@ fn a_provider_no_list_names_comes_after_the_listed_ones() {
         .map(|section| section.name.as_str())
         .collect();
     assert_eq!(names, ["Codex", "Claude Code", "Local agent"]);
+}
+
+/// The same cases as the web's.
+#[test]
+fn a_provider_says_whether_it_can_be_used_in_the_words_of_the_picker() {
+    let provider = |code: Option<&str>| ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: code != Some("provider_binary_not_found"),
+        hosts: Vec::new(),
+        loopback_ipc: false,
+        runner_models: BTreeMap::new(),
+        gateway: None,
+        issues: code
+            .map(|code| LaunchIssueView {
+                code: code.into(),
+                message: "nothing starts".into(),
+                fix: "fix it".into(),
+            })
+            .into_iter()
+            .collect(),
+    };
+    let cases = [
+        (None, "Available"),
+        (Some("provider_binary_not_found"), "Not installed"),
+        (Some("provider_login_missing"), "Not signed in"),
+        (
+            Some("policy_provider_denied"),
+            "Not allowed by your organization",
+        ),
+        (Some("gateway_unavailable"), "Not ready"),
+    ];
+    for (code, words) in cases {
+        assert_eq!(words_of_provider(&provider(code)), words, "{code:?}");
+    }
 }
 
 #[test]

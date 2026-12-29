@@ -1,33 +1,38 @@
-// What the record of a run says: what it spent, its steps, its receipt and where it works, from the
+// What the record of a run says: what each session used, its steps, its receipt and where it works, from the
 // types of the protocol to words and data. No painting and no reads.
 //
 // `crates/render/src/run_window/record.rs` is its twin, which the terminal and the desktop read.
 // `crates/testkit/data/run_words.json` holds what that one says of every recorded state of a run,
 // and `runWords.test.ts` proves that this one says the same.
 
-import { shortCommit } from "../../lib/format";
+import { type Breakdown, breakdownOf, type Noun, STEPS, totalOf } from "../../lib/breakdown";
+import { microsOf, shortCommit } from "../../lib/format";
+import { answererOf, markedAs, markWord, type SCREEN_MARKS } from "../../lib/marks";
+import { grouped } from "../../lib/words";
 import type {
   AcceptedDeviation,
   DecisionSummaryView,
   Event,
-  NodeFailureView,
   NodeRouteView,
   Receipt,
   RunTarget,
+  RunThread,
   RunView,
-  SessionAccounting,
   SessionView,
   TaskView,
   ThreadEntry,
+  VisitLine,
 } from "../../protocol/generated";
-import { baselineCents } from "../health/healthHistory";
-import { grouped } from "../models/words";
-import { stepState } from "./runView";
+import { alone, figureOf, plainFigure } from "../models/relay";
+import { capital } from "../models/words";
+import { stepStands, taskStands, tasksOf } from "./runView";
 import type { TonedLine } from "./runWindow";
+import { partsOf, TOKEN_KINDS, type TokenKind, UNCERTAIN, usedBy, usedSays } from "./usageWords";
 
 /** The sentences that take no data. */
 export const SENTENCES = {
-  uncertain: "A provider did not say what one of its turns spent, so the count can be higher.",
+  uncertain: UNCERTAIN,
+  nothing_used: "This run used nothing yet.",
   output_counts_reasoning: "The output of a finished turn counts its reasoning too.",
   record:
     "The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.",
@@ -37,113 +42,153 @@ export const SENTENCES = {
   no_events: "No events match these filters.",
 } as const;
 
-export interface RecordFact {
-  readonly name: string;
-  readonly value: string;
+export type RecordFact = { readonly name: string } & (
+  | { readonly words: string }
   /** A commit, a branch or an id, which reads as code. */
-  readonly code: boolean;
+  | { readonly code: string }
+  /** A total that fills up: `✓ 2/3`. */
+  | { readonly filled: Breakdown; readonly noun: Noun }
+);
+
+function fact(name: string, words: string | null | undefined): RecordFact[] {
+  return words ? [{ name, words }] : [];
 }
 
-function fact(name: string, value: string | null | undefined, code = false): RecordFact[] {
-  return value ? [{ name, value, code }] : [];
+function codeFact(name: string, code: string | null | undefined): RecordFact[] {
+  return code ? [{ name, code }] : [];
+}
+
+function filledFact(name: string, filled: Breakdown, noun: Noun): RecordFact[] {
+  return totalOf(filled) > 0 ? [{ name, filled, noun }] : [];
 }
 
 // ---- Usage.
 
-/** What the run spent, against its limit. `shows` is whether the policy lets a price show. */
-export function usageFacts(run: RunView, shows: boolean | null): readonly RecordFact[] {
-  const { weighted_tokens: spent, cap } = run.usage;
-  const sum = (count: (counts: SessionAccounting) => number) =>
-    run.sessions.reduce((total, { accounting }) => total + (accounting ? count(accounting) : 0), 0);
-  const live = sum((counts) => counts.in_flight_weighted);
-  const reserved = sum((counts) => counts.reserved_weighted ?? 0);
-  const left = Math.max(0, cap - spent - live - reserved);
-  const passed = run.tasks.filter(({ status }) => status === "passed").length;
-  const reports = run.route.nodes
-    .filter(({ in_walk }) => in_walk)
-    .flatMap(({ review_roles }) => Object.values(review_roles ?? {}));
-  const done = reports.filter(Boolean).length;
+/**
+ * The rows `By session` starts with: what cost most is in the first ones, and all of them push the
+ * rest of the record away.
+ */
+export const SESSIONS_SHOWN = 5;
+
+export interface SessionUse {
+  readonly session: SessionView;
+  /** The step of the plan it was at, the reviewer it was, or its step of the workflow. */
+  readonly about: string;
+  /** What tells it from the others: `reviewed`, `uncertain`. */
+  readonly marks: readonly string[];
+  /** `$2.48`, or its tokens where they have no price. `null` when it used nothing. */
+  readonly cost: string | null;
+  /**
+   * How many tokens of each kind its turns used. `null` is what nobody said: the turn under way
+   * says its kinds when it ends.
+   */
+  readonly counts: Readonly<Record<TokenKind, number | null>>;
+  /** `overflow · Opus 5.6 · High · visit 1 · reviewed`. */
+  readonly title: string;
+  /**
+   * What its row opens, a line each: its amounts, every kind of token to the last one, what it did,
+   * and the text it was given.
+   */
+  readonly lines: readonly string[];
+}
+
+/**
+ * What each session of the run used, the one that cost most first. One that counted nothing is left
+ * out. A screen starts with `SESSIONS_SHOWN` of them, and `showAll` is the button that brings the
+ * rest.
+ */
+export function bySession({ sessions, head_commit: head }: RunView): readonly SessionUse[] {
+  const used = (session: SessionView) => usedBy(session) ?? { cost: "0", tokens: 0 };
+  return sessions
+    .toSorted((one, other) => {
+      const [a, b] = [used(one), used(other)];
+      return microsOf(b.cost) - microsOf(a.cost) || b.tokens - a.tokens;
+    })
+    .flatMap((session) => useOf(session, head));
+}
+
+/** `Show all 28`, when there are more sessions than the ones shown first. */
+export function showAll(sessions: number): string | null {
+  return sessions > SESSIONS_SHOWN ? `Show all ${grouped(sessions)}` : null;
+}
+
+function useOf(session: SessionView, head: string): SessionUse[] {
+  const { accounting, node, visit } = session;
+  if (!accounting) return [];
+  const { meter, tokens, reasoning, prompt_bytes: bytes, prompt_parts: parts = {} } = accounting;
+  const used = usedBy(session);
+  const cost = used && (used.tokens > 0 || microsOf(used.cost) > 0) ? usedSays(used) : null;
+  const isAnOpenTurn = cost !== null && TOKEN_KINDS.every(({ tokens: of }) => of(tokens) === 0);
+  const counts = TOKEN_KINDS.map(
+    ({ kind, name, tokens: of }) => [kind, name, isAnOpenTurn ? null : of(tokens)] as const,
+  );
+  const about = accounting.task ?? accounting.review_role ?? node;
+  const marks = [
+    ...(accounting.reviewed_commit === head ? ["reviewed"] : []),
+    ...(accounting.uncertain ? ["uncertain"] : []),
+  ];
+  const amounts = meter ? partsOf(meter).map(({ name, says }) => [name, says] as const) : [];
+  const read = Object.entries(parts).map(([part, count]) => `${part} ${grouped(count)}`);
   return [
-    ...fact("Weighted tokens", grouped(spent)),
-    ...fact("Limit", cap > 0 ? `${grouped(cap)}, ${grouped(left)} left` : "None"),
-    ...fact("In progress", live > 0 ? grouped(live) : null),
-    ...fact("Reserved", reserved > 0 ? grouped(reserved) : null),
-    ...fact("Cost", costSays(shows, spent)),
-    ...fact("Steps", run.tasks.length > 0 ? `${passed} of ${run.tasks.length} passed` : null),
-    ...fact(
-      "Review reports",
-      reports.length > 0 ? `${done} of ${reports.length} on this candidate` : null,
-    ),
+    {
+      session,
+      about,
+      marks,
+      cost,
+      counts: Object.fromEntries(counts.map(([kind, , count]) => [kind, count])) as Record<
+        TokenKind,
+        number | null
+      >,
+      title: [about, plainFigure(figureOf(alone(session))), `visit ${visit}`, ...marks].join(" · "),
+      lines: [
+        ...(amounts.length > 0 ? [inALine(amounts)] : []),
+        inALine([
+          ...counts.map(([, name, count]) => [name, countSays(count)] as const),
+          ["Reasoning", countSays(reasoning)],
+        ]),
+        inALine([
+          ["Turns", grouped(accounting.turns)],
+          ["Repairs", grouped(accounting.repair_turns)],
+          ["Tools", grouped(accounting.tool_calls)],
+          ["Tool errors", grouped(accounting.tool_errors)],
+        ]),
+        `Prompt ${grouped(bytes)} bytes${read.length > 0 ? `: ${read.join(", ")}` : ""}`,
+      ],
+    },
   ];
 }
 
-/** The price of `tokens`. `shows` is `null` until the policy of this machine is read. */
-export function costSays(shows: boolean | null, tokens: number): string {
-  if (shows === null) return "Reading…";
-  if (!shows) return "Not shown on this machine";
-  if (tokens === 0) return "Nothing spent yet";
-  const cents = Math.floor(baselineCents(tokens));
-  const [dollars, rest] = [grouped(Math.floor(cents / 100)), String(cents % 100).padStart(2, "0")];
-  return `About $${dollars}.${rest}, at $3 per million weighted tokens`;
+function countSays(count: number | null | undefined): string {
+  return count == null ? "not reported" : grouped(count);
 }
 
-export interface SessionCounts {
-  readonly session: SessionView;
-  readonly accounting: SessionAccounting;
-  /** The step of the plan it was at, the reviewer it was, or its step of the workflow. */
-  readonly about: string;
-  readonly marks: readonly string[];
-  /** In the order of `COUNT_NAMES`. `null` is what the provider did not say. */
-  readonly counts: readonly (number | null)[];
-  readonly prompt: string;
-}
-
-const COUNTS: readonly (readonly [
-  string,
-  (counts: SessionAccounting, session: SessionView) => number | null | undefined,
-])[] = [
-  ["Visit", (_, { visit }) => visit],
-  ["Turns", ({ turns }) => turns],
-  ["Repairs", ({ repair_turns }) => repair_turns],
-  ["Weighted", ({ tokens }) => tokens.weighted_tokens],
-  ["In progress", ({ in_flight_weighted }) => in_flight_weighted],
-  ["Reserved", ({ reserved_weighted }) => reserved_weighted ?? 0],
-  ["New input", ({ tokens }) => tokens.uncached_input],
-  ["Cache read", ({ tokens }) => tokens.cache_read],
-  ["Cache write", ({ tokens }) => tokens.cache_write],
-  ["Output", ({ tokens }) => tokens.output],
-  ["Reasoning", ({ reasoning }) => reasoning],
-  ["Tools", ({ tool_calls }) => tool_calls],
-  ["Tool errors", ({ tool_errors }) => tool_errors],
-];
-
-export const COUNT_NAMES: readonly string[] = COUNTS.map(([name]) => name);
-
-/** What each session of the run spent, in the order they started. */
-export function sessionCounts({ sessions, head_commit: head }: RunView): readonly SessionCounts[] {
-  return sessions.flatMap((session) => {
-    const { accounting: counts } = session;
-    if (!counts) return [];
-    const reviewed = counts.reviewed_commit === head;
-    return [
-      {
-        session,
-        accounting: counts,
-        about: counts.task ?? counts.review_role ?? session.node,
-        marks: [...(reviewed ? ["reviewed"] : []), ...(counts.uncertain ? ["uncertain"] : [])],
-        counts: COUNTS.map(([, count]) => count(counts, session) ?? null),
-        prompt: promptSays(counts),
-      },
-    ];
-  });
-}
-
-function promptSays({ prompt_bytes: bytes, prompt_parts: parts = {} }: SessionAccounting): string {
-  const each = Object.entries(parts).map(([part, count]) => `${part} ${grouped(count)}`);
-  return `Prompt ${grouped(bytes)} bytes${each.length > 0 ? `: ${each.join(", ")}` : ""}`;
+function inALine(named: readonly (readonly [string, string])[]): string {
+  return named
+    .map(([name, value], at) => `${at === 0 ? name : name.toLowerCase()} ${value}`)
+    .join(" · ");
 }
 
 // ---- Steps.
+
+/** Over the steps of the run's plans, before how many of them are done. The record has the steps of
+ *  the workflow under `Steps`. */
+export const PLAN_STEPS = "Steps of the plan";
+
+/** How far the run is, over its steps: the steps of its plans that are done, and the reports that
+ *  the reviewers owe on the commit it is at. */
+export function stepsFacts(run: RunView): readonly RecordFact[] {
+  return [
+    ...filledFact(PLAN_STEPS, tasksOf(run), STEPS),
+    ...filledFact("Review reports", reviewReportsOf(run), ["review report", "review reports"]),
+  ];
+}
+
+function reviewReportsOf({ route }: RunView): Breakdown {
+  const reports = route.nodes
+    .filter(({ in_walk }) => in_walk)
+    .flatMap(({ review_roles }) => Object.values(review_roles ?? {}));
+  return breakdownOf(reports.map((by) => markedAs(by ? "done" : "not_started")));
+}
 
 /** The steps as the rail of the window has them, and after them the ones it leaves out. */
 export function stepsInOrder({ route: { nodes, stops = [] } }: RunView): readonly NodeRouteView[] {
@@ -154,23 +199,31 @@ export function stepsInOrder({ route: { nodes, stops = [] } }: RunView): readonl
   return nodes.toSorted((one, other) => order(one) - order(other));
 }
 
-/** How a step stands, how many times the run came to it, and why the run left it out. */
-export function stepSays(run: RunView, { path, visits, excluded_reason: why }: NodeRouteView) {
-  return [
-    stepState(run, path),
-    ...(visits > 1 ? [`${visits} visits`] : []),
-    ...(why ? [why] : []),
-  ].join(" · ");
+/** How a step stands, and why when the run did not enter it: `done`, `not needed · the plan has no
+ *  docs`. */
+export function stepSays(run: RunView, { path, standing, excluded_reason: why }: NodeRouteView) {
+  const { word } = stepStands(run, path, standing);
+  return why ? `${word} · ${why}` : word;
 }
 
-/** When the run came to the step at `path`, when it came more than once. */
-export function visitsSay(path: string, events: readonly Event[]): string {
-  const began = events.flatMap(({ seq, body }) =>
-    body.kind === "node_started" && body.node === path
-      ? [`Visit ${body.visit} at event ${seq}`]
-      : [],
+/** The visits of a step that tell more than how it stands: all of them once the run came to it
+ *  again, and a single one that failed, which has its exit code. */
+export function visitsOf(
+  { visits }: Pick<RunThread, "visits">,
+  step: string,
+): readonly VisitLine[] {
+  const ofTheStep = visits?.find(
+    ({ target }) => (target.kind === "step" || target.kind === "check") && target.node === step,
   );
-  return began.length > 1 ? began.join(" · ") : "";
+  const [first, ...rest] = ofTheStep?.visits ?? [];
+  if (!first) return [];
+  const isWorthALine = rest.length > 0 || markWord(first.mark) === markWord("failed");
+  return isWorthALine ? [first, ...rest] : [];
+}
+
+/** `at event 91`. */
+export function atEvent(seq: number): string {
+  return `at event ${seq}`;
 }
 
 /** After what a decision came to, where the record of the run has it. */
@@ -178,21 +231,23 @@ export function decidedAt(decision: string, events: readonly Event[]): string {
   const resolved = events.find(
     ({ body }) => body.kind === "decision_resolved" && body.decision === decision,
   );
-  return resolved ? ` at event ${resolved.seq}` : "";
+  return resolved ? ` ${atEvent(resolved.seq)}` : "";
 }
 
 /**
- * What a decision of a step came to, by the name of the option as the thread says it. A thread that
- * is not read yet, or is older than the run, cannot tell.
+ * What a decision of a step came to, as the thread says it, or what one that is open asks. One that
+ * the thread does not have, not read yet or older than the run, can tell neither.
  */
 export function decisionCame(
-  { id, open }: DecisionSummaryView,
+  { id, open, can_resolve }: DecisionSummaryView,
   entries: readonly ThreadEntry[],
 ): string {
-  if (open) return "Open decision";
-  const [state] = entries.flatMap(({ body }) =>
-    body.kind === "decision" && body.decision === id ? [body.state] : [],
+  const [told] = entries.flatMap(({ body }) =>
+    body.kind === "decision" && body.decision === id ? [body] : [],
   );
+  if (open) return told?.question ?? capital(markWord("needs_you", answererOf(can_resolve)));
+  const { state } = told ?? {};
+  // by hand: what was answered
   switch (state?.kind) {
     case "answered":
       return `Decided: ${state.answer}`;
@@ -203,27 +258,18 @@ export function decisionCame(
   }
 }
 
-/** A task under its title: `overflow · passed · 8b3e2f2`. */
-export function taskSays({ id, status, commit }: TaskView): string {
-  return [id, status, ...(commit ? [shortCommit(commit)] : [])].join(" · ");
-}
-
-/** An attempt that failed, without its time, which each screen tells by its own clock. */
-export function failedAttempt({ node, visit, kind, exit_code: exit }: NodeFailureView): {
-  readonly title: string;
-  readonly says: string;
-} {
-  return {
-    title: `${node} · attempt ${visit}`,
-    says: `${kind.replaceAll("_", " ")}${exit == null ? "" : ` · exit ${exit}`}`,
-  };
+/** A step of a plan under its title: `overflow · done · 8b3e2f2`. */
+export function taskSays(run: RunView, { id, state, commit }: TaskView): string {
+  const { word } = taskStands(run, state);
+  return [id, word, ...(commit ? [shortCommit(commit)] : [])].join(" · ");
 }
 
 // ---- The receipt.
 
 /** How a receipt stands on this machine. */
-export type ReceiptStanding = "not_verified" | "checking" | "verified" | "unavailable" | "failed";
+export type ReceiptStanding = keyof typeof SCREEN_MARKS.ReceiptStanding;
 
+// by hand: the title of a card, whose subject is the receipt
 const RECEIPT_SAYS: Readonly<Record<ReceiptStanding, string>> = {
   not_verified: "Not verified on this machine yet",
   checking: "Verifying the receipt…",
@@ -279,10 +325,10 @@ export function detailsFacts(run: RunView, onlyReads: boolean): readonly RecordF
     ...fact("Repository", target?.repository ?? target?.repository_id),
     ...fact("Work item", target?.work_item),
     ...fact("Workflow", run.workflow),
-    ...fact("Branch", run.branch, true),
-    ...fact("Base", run.base_sha, true),
-    ...fact("Commit", run.head_commit, true),
-    ...fact("Run", run.id, true),
+    ...codeFact("Branch", run.branch),
+    ...codeFact("Base", run.base_sha),
+    ...codeFact("Commit", run.head_commit),
+    ...codeFact("Run", run.id),
     ...fact("Revision", String(run.revision)),
     ...fact("Control", onlyReads ? "You can read this run" : "You can control this run"),
     ...fact(
@@ -296,6 +342,7 @@ export function detailsFacts(run: RunView, onlyReads: boolean): readonly RecordF
   ];
 }
 
+// by hand: what a run may read, which is no state of anything
 const READ_MODES = {
   open: "open",
   "private-home": "private home",

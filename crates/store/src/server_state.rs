@@ -10,13 +10,16 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::{Deserialize, Serialize};
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{Actor, Event};
-use yunta_domain::fold::RunState;
+use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
+use yunta_domain::project_limit::LimitPeriod;
+use yunta_domain::spend::Used;
 
 use crate::migrations::{
     verify_recorded_checksums, verify_sqlite_schema_contract_for_version, PROJECTION_VERSION,
     SCHEMA_VERSION,
 };
+use crate::spend::{used_in_row, used_to_columns};
 use crate::sqlite::{deserialize_event_body, SqliteStore};
 use crate::traits::StoreError;
 
@@ -465,29 +468,7 @@ impl SqliteStore {
     /// so callers fall back cleanly to full replay from `events`.
     pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
         let conn = self.lock()?;
-        let row: Option<(String, i64)> = conn
-            .prepare_cached(
-                "SELECT state_json, snapshot_version FROM run_snapshots WHERE run_id = ?1",
-            )?
-            .query_row([run_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        let Some((json, snap_ver)) = row else {
-            return Ok(None);
-        };
-        if snap_ver != i64::from(PROJECTION_VERSION) {
-            return Ok(None);
-        }
-        match serde_json::from_str::<RunState>(&json) {
-            Ok(state) => Ok(Some(state)),
-            Err(err) => {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %err,
-                    "ignoring unparseable run_snapshots row; falling back to full event replay"
-                );
-                Ok(None)
-            }
-        }
+        run_snapshot(&conn, run_id)
     }
 
     /// Reads events for `run` strictly after `after_seq`, ordered by `seq ASC`.
@@ -497,36 +478,7 @@ impl SqliteStore {
         after_seq: u64,
     ) -> Result<Vec<Event>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, at_ms, actor_json, body_json
-             FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(
-            params![run.as_str(), i64::try_from(after_seq).unwrap_or(i64::MAX)],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq_i, at_ms, actor_json, body_json) = row?;
-            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
-            let actor: Actor = serde_json::from_str(&actor_json)?;
-            let body = deserialize_event_body(&body_json)?;
-            out.push(Event {
-                run: run.clone(),
-                seq,
-                at: Timestamp::from_millis(at_ms),
-                actor,
-                body,
-            });
-        }
-        Ok(out)
+        events_after(&conn, run, after_seq)
     }
 
     /// Reads one paginated slice of events for `run` strictly after `after_seq`, ordered by
@@ -1834,73 +1786,88 @@ impl SqliteStore {
         clear_policy_bundle_on_conn(&conn)
     }
 
-    /// Atomically increments daily and monthly UTC spend buckets for `project_id` and returns `(day_cents, month_cents)`.
-    pub fn record_spend_cents(
+    /// Adds `used` to a UTC day and month of `project_id`, and answers what both add up to.
+    pub fn record_spend(
         &self,
         project_id: &str,
         day_key: &str,
         month_key: &str,
-        cents: u64,
-    ) -> Result<(u64, u64), StoreError> {
+        used: &Used,
+    ) -> Result<(Used, Used), StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let add_i = i64::try_from(cents).unwrap_or(i64::MAX);
-        for (kind, key) in [("day", day_key), ("month", month_key)] {
-            tx.prepare_cached(
-                "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(project_id, bucket_kind, bucket_key) DO UPDATE SET
-                   cents = spend_totals.cents + excluded.cents",
-            )?
-            .execute(params![project_id, kind, key, add_i])?;
-        }
-        let day: i64 = tx
-            .prepare_cached(
-                "SELECT COALESCE(cents, 0) FROM spend_totals
-                 WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
-            )?
-            .query_row(params![project_id, day_key], |r| r.get(0))?;
-        let month: i64 = tx
-            .prepare_cached(
-                "SELECT COALESCE(cents, 0) FROM spend_totals
-                 WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
-            )?
-            .query_row(params![project_id, month_key], |r| r.get(0))?;
+        let [cost_micros, tokens, unpriced_tokens] = used_to_columns(used);
+        let add = |period: LimitPeriod, key: &str| -> Result<Used, StoreError> {
+            Ok(tx
+                .prepare_cached(
+                    "INSERT INTO spend_totals
+                       (project_id, bucket_kind, bucket_key, cost_micros, tokens, unpriced_tokens)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(project_id, bucket_kind, bucket_key) DO UPDATE SET
+                       cost_micros = spend_totals.cost_micros + excluded.cost_micros,
+                       tokens = spend_totals.tokens + excluded.tokens,
+                       unpriced_tokens = spend_totals.unpriced_tokens + excluded.unpriced_tokens
+                     RETURNING cost_micros, tokens, unpriced_tokens",
+                )?
+                .query_row(
+                    params![
+                        project_id,
+                        period.noun(),
+                        key,
+                        cost_micros,
+                        tokens,
+                        unpriced_tokens
+                    ],
+                    used_in_row,
+                )?)
+        };
+        let totals = (
+            add(LimitPeriod::Day, day_key)?,
+            add(LimitPeriod::Month, month_key)?,
+        );
         tx.commit()?;
+        Ok(totals)
+    }
+
+    /// What a UTC day and month of `project_id` add up to.
+    pub fn get_spend(
+        &self,
+        project_id: &str,
+        day_key: &str,
+        month_key: &str,
+    ) -> Result<(Used, Used), StoreError> {
+        let conn = self.lock()?;
+        let read = |period: LimitPeriod, key: &str| -> Result<Used, StoreError> {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT cost_micros, tokens, unpriced_tokens FROM spend_totals
+                     WHERE project_id = ?1 AND bucket_kind = ?2 AND bucket_key = ?3",
+                )?
+                .query_row(params![project_id, period.noun(), key], used_in_row)
+                .optional()?
+                .unwrap_or_default())
+        };
         Ok((
-            u64::try_from(day).unwrap_or(0),
-            u64::try_from(month).unwrap_or(0),
+            read(LimitPeriod::Day, day_key)?,
+            read(LimitPeriod::Month, month_key)?,
         ))
     }
 
-    /// Reads current UTC daily and monthly spend totals in USD cents for `project_id`.
-    pub fn get_spend_cents(
+    /// What each project that used something in the `period` of `key` used, by its name.
+    pub fn spend_by_project(
         &self,
-        project_id: &str,
-        day_key: &str,
-        month_key: &str,
-    ) -> Result<(u64, u64), StoreError> {
+        period: LimitPeriod,
+        key: &str,
+    ) -> Result<Vec<(String, Used)>, StoreError> {
         let conn = self.lock()?;
-        let day: i64 = conn
-            .prepare_cached(
-                "SELECT cents FROM spend_totals
-                 WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
-            )?
-            .query_row(params![project_id, day_key], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0);
-        let month: i64 = conn
-            .prepare_cached(
-                "SELECT cents FROM spend_totals
-                 WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
-            )?
-            .query_row(params![project_id, month_key], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0);
-        Ok((
-            u64::try_from(day).unwrap_or(0),
-            u64::try_from(month).unwrap_or(0),
-        ))
+        let mut read = conn.prepare_cached(
+            "SELECT cost_micros, tokens, unpriced_tokens, project_id FROM spend_totals
+             WHERE bucket_kind = ?1 AND bucket_key = ?2 ORDER BY project_id",
+        )?;
+        let rows = read.query_map(params![period.noun(), key], |row| {
+            Ok((row.get(3)?, used_in_row(row)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 
@@ -2152,7 +2119,7 @@ impl SqliteStore {
 
     /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
     /// A capped addition reserves capacity until settlement. An uncapped addition records spend.
-    /// Returns `(total_weighted_tokens, allowed)` where `allowed == false` when the addition
+    /// Returns `(total_tokens, allowed)` where `allowed == false` when the addition
     /// would exceed `limit_tokens` (and the stored total is left unchanged).
     pub fn add_gateway_run_usage(
         &self,
@@ -2164,7 +2131,7 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_i: i64 = tx
-            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
@@ -2182,10 +2149,10 @@ impl SqliteStore {
             0
         };
         tx.prepare_cached(
-            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms, reserved_tokens)
+            "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms, reserved_tokens)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(run_id) DO UPDATE SET
-               weighted_tokens = excluded.weighted_tokens,
+               tokens = excluded.tokens,
                reserved_tokens = gateway_run_usage.reserved_tokens + excluded.reserved_tokens,
                updated_at_ms = excluded.updated_at_ms",
         )?
@@ -2206,7 +2173,7 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_i: i64 = tx
-            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
@@ -2217,10 +2184,10 @@ impl SqliteStore {
         let next_i = i64::try_from(next).unwrap_or(i64::MAX);
         let released = i64::try_from(reserved_tokens).unwrap_or(i64::MAX);
         tx.prepare_cached(
-            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+            "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO UPDATE SET
-               weighted_tokens = excluded.weighted_tokens,
+               tokens = excluded.tokens,
                reserved_tokens = MAX(0, gateway_run_usage.reserved_tokens - ?4),
                updated_at_ms = excluded.updated_at_ms",
         )?
@@ -2229,11 +2196,11 @@ impl SqliteStore {
         Ok(next)
     }
 
-    /// Reads the accumulated gateway weighted token count for `run_id`.
+    /// Reads the accumulated gateway token count for `run_id`.
     pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
         let conn = self.lock()?;
         let current_i: i64 = conn
-            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
@@ -2250,16 +2217,16 @@ impl SqliteStore {
         let conn = self.lock()?;
         let floor_i = i64::try_from(floor_tokens).unwrap_or(i64::MAX);
         conn.prepare_cached(
-            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+            "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO UPDATE SET
-               weighted_tokens = MAX(gateway_run_usage.weighted_tokens,
-                 MIN(9223372036854775807, excluded.weighted_tokens + gateway_run_usage.reserved_tokens)),
+               tokens = MAX(gateway_run_usage.tokens,
+                 MIN(9223372036854775807, excluded.tokens + gateway_run_usage.reserved_tokens)),
                updated_at_ms = MAX(gateway_run_usage.updated_at_ms, excluded.updated_at_ms)",
         )?
         .execute(params![run_id, floor_i, now_ms])?;
         let current_i: i64 = conn
-            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
@@ -2558,6 +2525,7 @@ pub(crate) fn append_public_event_in_tx(
         mirror_decision_id_field(&mut payload_val);
         let record_json = serde_json::to_string(&serde_json::json!({
             "position": pos,
+            "at_ms": at_ms,
             "kind": kind,
             "run_id": run_id,
             "payload": payload_val,
@@ -2584,6 +2552,70 @@ pub fn mirror_decision_id_field(val: &mut serde_json::Value) {
             }
         }
     }
+}
+
+/// The state of `run` with every event `conn` sees, those of its open transaction included.
+pub(crate) fn run_state(conn: &Connection, run: &RunId) -> Result<RunState, StoreError> {
+    let state = run_snapshot(conn, run)?.unwrap_or_default();
+    let events = events_after(conn, run, state.last_seq)?;
+    Ok(events.iter().fold(state, fold))
+}
+
+fn run_snapshot(conn: &Connection, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
+    let row: Option<(String, i64)> = conn
+        .prepare_cached("SELECT state_json, snapshot_version FROM run_snapshots WHERE run_id = ?1")?
+        .query_row([run_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((json, snap_ver)) = row else {
+        return Ok(None);
+    };
+    if snap_ver != i64::from(PROJECTION_VERSION) {
+        return Ok(None);
+    }
+    match serde_json::from_str::<RunState>(&json) {
+        Ok(state) => Ok(Some(state)),
+        Err(err) => {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %err,
+                "ignoring unparseable run_snapshots row; falling back to full event replay"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn events_after(conn: &Connection, run: &RunId, after_seq: u64) -> Result<Vec<Event>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, at_ms, actor_json, body_json
+         FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![run.as_str(), i64::try_from(after_seq).unwrap_or(i64::MAX)],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq_i, at_ms, actor_json, body_json) = row?;
+        let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
+        let actor: Actor = serde_json::from_str(&actor_json)?;
+        let body = deserialize_event_body(&body_json)?;
+        out.push(Event {
+            run: run.clone(),
+            seq,
+            at: Timestamp::from_millis(at_ms),
+            actor,
+            body,
+        });
+    }
+    Ok(out)
 }
 
 fn map_token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedTokenRow> {

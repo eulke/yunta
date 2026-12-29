@@ -13,7 +13,10 @@
 mod cards;
 mod daemon;
 mod desk;
+mod leeway;
 mod plan;
 mod relay;
 mod script;
+mod usage;
+mod visits;
 mod window;

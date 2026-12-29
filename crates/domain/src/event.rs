@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{KnownCli, RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
-    Receipt, RejudgmentReceipt, SpecDocument, TokenTotals,
+    Receipt, RejudgmentReceipt, SpecDocument,
 };
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
@@ -21,14 +21,20 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
+use crate::outside_plan::{AnsweredBy, OutsideAnswer, OutsideFile, PickedForPlan};
+use crate::project_limit::ProjectLimit;
 use crate::session_model::{ModelSaid, RelayCause, StandInView};
+use crate::spend::{Billing, Measure, Spend, SpendLimit};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Running,
+    /// A person is asked, also while other steps work.
     Waiting,
+    /// Nobody is asked and nothing works: a day has to come, and the run goes on by itself.
+    Held,
     Stopped,
     Finished,
     Closed,
@@ -40,12 +46,29 @@ impl RunStatus {
         matches!(self, Self::Finished | Self::Closed)
     }
 
+    /// Whether the run is neither stopped nor over: it works, asks a person or waits for a day.
+    /// Not whether something of it works now, which [`Self::Running`] says.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        match self {
+            Self::Running | Self::Waiting | Self::Held => true,
+            Self::Stopped | Self::Finished | Self::Closed => false,
+        }
+    }
+
+    /// Whether the run goes on with nobody to answer: it works, or a day has to come.
+    #[must_use]
+    pub const fn goes_on_by_itself(self) -> bool {
+        matches!(self, Self::Running | Self::Held)
+    }
+
     /// Canonical lowercase snake_case wire label of this status.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Held => "held",
             Self::Stopped => "stopped",
             Self::Finished => "finished",
             Self::Closed => "closed",
@@ -58,9 +81,32 @@ impl RunStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopReason {
     Person,
-    Cap { cap: CapKind },
-    ProviderLimit { come_back_at: Timestamp },
-    EngineFault { fault_id: String },
+    /// Somebody answered that the run stops at a limit of its own, or of one of its steps.
+    Cap {
+        cap: CapKind,
+    },
+    /// The organization's limit for the project. No grant to the run raises it.
+    ProjectLimit(ProjectLimit),
+    ProviderLimit {
+        come_back_at: Timestamp,
+    },
+    EngineFault {
+        fault_id: String,
+    },
+}
+
+impl StopReason {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        match self {
+            Self::ProjectLimit(limit) => Self::ProjectLimit(limit.without_prices()),
+            Self::Person
+            | Self::Cap { .. }
+            | Self::ProviderLimit { .. }
+            | Self::EngineFault { .. } => self,
+        }
+    }
 }
 
 /// Terminal outcome of a finished run.
@@ -200,6 +246,7 @@ pub enum FailureKind {
     Document,
     Findings,
     Notes,
+    TestsOwed,
     Command,
     Merge,
     Forge,
@@ -225,6 +272,7 @@ impl FailureKind {
             Self::Document => "document",
             Self::Findings => "findings",
             Self::Notes => "notes",
+            Self::TestsOwed => "tests_owed",
             Self::Command => "command",
             Self::Merge => "merge",
             Self::Forge => "forge",
@@ -250,6 +298,7 @@ impl FailureKind {
             "document" => Some(Self::Document),
             "findings" => Some(Self::Findings),
             "notes" => Some(Self::Notes),
+            "tests_owed" => Some(Self::TestsOwed),
             "command" => Some(Self::Command),
             "merge" => Some(Self::Merge),
             "forge" => Some(Self::Forge),
@@ -283,6 +332,7 @@ impl FailureKind {
             | Self::Forge => FailureRouteOwner::Workflow,
             Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
             Self::Notes
+            | Self::TestsOwed
             | Self::Independence
             | Self::Contested
             | Self::Cap
@@ -428,14 +478,17 @@ impl SessionFailureCause {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CapKind {
-    /// The run's weighted token budget.
+    /// Millionths of a dollar the run may cost.
+    Cost,
+    /// Tokens the run may use.
     Tokens,
-    /// A per-session allowance of weighted tokens, including a tighter ceiling supplied by the
-    /// node.
+    /// Millionths of a dollar one session may cost, by the run's limit or by its step's own.
+    SessionCost,
+    /// Tokens one session may use, by the run's limit or by its step's own.
     SessionTokens,
     /// Milliseconds a node's turns or its session's process may run.
     WallTime,
-    /// Node visits the run makes.
+    /// The visits the run makes to all its nodes.
     Visits,
     /// Bytes of memory a session's process may hold.
     Memory,
@@ -446,16 +499,58 @@ pub enum CapKind {
 }
 
 impl CapKind {
-    /// Whether the cap is the run's alone, so a grant of it never names a node: the token
-    /// budget is shared by every node, and a node's own allowance is `session_tokens`.
+    /// Whether the cap is the run's alone, so a grant of it never names a node. Every node takes from
+    /// what the run may use, and what one session may use is a cap of its own. Every visit counts
+    /// toward the same number, so one granted to a node alone would leave the next node at the
+    /// limit.
     #[must_use]
     pub const fn belongs_to_run(self) -> bool {
-        matches!(self, Self::Tokens)
+        matches!(self, Self::Cost | Self::Tokens | Self::Visits)
+    }
+
+    /// The cap of what a whole run may use, in `measure`.
+    #[must_use]
+    pub const fn of_run(measure: Measure) -> Self {
+        match measure {
+            Measure::Cost => Self::Cost,
+            Measure::Tokens => Self::Tokens,
+        }
+    }
+
+    /// The cap of what one session may use, in `measure`.
+    #[must_use]
+    pub const fn of_session(measure: Measure) -> Self {
+        match measure {
+            Measure::Cost => Self::SessionCost,
+            Measure::Tokens => Self::SessionTokens,
+        }
+    }
+
+    /// The cap of the whole run that `amount`, as a person writes it, raises when nobody names one:
+    /// what the run may cost when it is in dollars, as `$7`, and its tokens otherwise.
+    #[must_use]
+    pub fn of_amount(amount: &str) -> Self {
+        Self::of_run(match amount.trim_start().starts_with('$') {
+            true => Measure::Cost,
+            false => Measure::Tokens,
+        })
+    }
+
+    /// What it counts, when it is a cap of what agents use.
+    #[must_use]
+    pub const fn measure(self) -> Option<Measure> {
+        match self {
+            Self::Cost | Self::SessionCost => Some(Measure::Cost),
+            Self::Tokens | Self::SessionTokens => Some(Measure::Tokens),
+            Self::WallTime | Self::Visits | Self::Memory | Self::Processes | Self::Disk => None,
+        }
     }
 
     /// Every cap, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
+        Self::Cost,
         Self::Tokens,
+        Self::SessionCost,
         Self::SessionTokens,
         Self::WallTime,
         Self::Visits,
@@ -468,7 +563,9 @@ impl CapKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Cost => "cost",
             Self::Tokens => "tokens",
+            Self::SessionCost => "session_cost",
             Self::SessionTokens => "session_tokens",
             Self::WallTime => "wall_time",
             Self::Visits => "visits",
@@ -543,6 +640,11 @@ pub enum Failure {
     Notes {
         unanswered: Vec<NoteKey>,
     },
+    /// A review said nothing of tests from before the run that changed or are gone. Not
+    /// `Criteria`: no test failed.
+    TestsOwed {
+        paths: Vec<String>,
+    },
     Command {
         exit_code: Option<i32>,
         output: Option<Digest>,
@@ -570,11 +672,7 @@ pub enum Failure {
         criterion: String,
         reason: String,
     },
-    Cap {
-        cap: CapKind,
-        used: u64,
-        allowed: u64,
-    },
+    Cap(LimitStop),
     Checkout {
         expected: String,
         found: String,
@@ -599,6 +697,16 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// The limit that stopped the step, when one did.
+    #[must_use]
+    pub const fn limit_stop(&self) -> Option<LimitStop> {
+        if let Self::Cap(stop) = self {
+            Some(*stop)
+        } else {
+            None
+        }
+    }
+
     /// Returns the [`FailureKind`] discriminant for routing and checking.
     pub fn kind(&self) -> FailureKind {
         match self {
@@ -610,6 +718,7 @@ impl Failure {
             Self::Document { .. } => FailureKind::Document,
             Self::Findings { .. } => FailureKind::Findings,
             Self::Notes { .. } => FailureKind::Notes,
+            Self::TestsOwed { .. } => FailureKind::TestsOwed,
             Self::Command { .. } => FailureKind::Command,
             Self::Merge { .. } => FailureKind::Merge,
             Self::Forge { .. } => FailureKind::Forge,
@@ -697,12 +806,56 @@ pub struct CriterionJudgment {
 pub enum DecisionKind {
     Gate,
     Questions,
-    Scope,
+    /// Whether a step takes a file its plan does not name.
+    OutsidePlan,
     Contest,
     JudgeChange,
     Failure,
     Cap,
     Reopen,
+    /// Whether a step of a plan starts, asked where the plan says a person says so.
+    StartStep,
+    /// Whether a step somebody else does is done.
+    StepDone,
+}
+
+/// One step of the plan a node builds. Not a `StepId`, which names a move of the scheduler.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct TaskRef {
+    pub node: NodePath,
+    pub task: TaskId,
+    /// Sequence of the `DocumentAccepted` the plan comes from, which is what tells this step from
+    /// one of the same name in the plan that replaces it.
+    pub plan: Seq,
+}
+
+/// What a step that waits for a time waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldCause {
+    /// The time the plan leaves after the steps before it.
+    AfterSteps,
+    /// A day the plan names.
+    Day,
+}
+
+/// Who closed a step of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum TaskCloser {
+    /// The engine, which judged its criteria.
+    #[default]
+    Engine,
+    /// A person who said that a step somebody else does is done. It has no commit.
+    Person { decision: DecisionId },
+}
+
+impl TaskCloser {
+    fn is_engine(&self) -> bool {
+        *self == Self::Engine
+    }
 }
 
 /// One option offered (or withheld with reason) on an opened decision menu.
@@ -717,6 +870,14 @@ pub struct DecisionOption {
     pub to: Option<NodePath>,
 }
 
+impl DecisionOption {
+    /// Whether to pick it is to say yes: the run goes on from here and sends nothing back.
+    #[must_use]
+    pub const fn says_yes(&self) -> bool {
+        self.offered && self.to.is_none()
+    }
+}
+
 /// How a decision was resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -729,6 +890,10 @@ pub enum DecisionResolutionHow {
     Rule,
     Expiry,
 }
+
+/// What the engine answers to a question about a step of a plan, once the node works on another
+/// plan. No menu offers it.
+pub const PLAN_REPLACED: &str = "replaced";
 
 impl DecisionResolutionHow {
     /// Canonical lowercase label for how a decision was resolved.
@@ -746,15 +911,83 @@ impl DecisionResolutionHow {
     }
 }
 
+/// What took the run from one step to another. The log has it as text: `command` for a step that
+/// failed that way and whose `on_failure` names the other, `gate:adjust` for the option of a
+/// decision that leads to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub enum RouteRule {
+    Failure(FailureKind),
+    Option {
+        of: RoutingDecision,
+        option: OptionId,
+    },
+}
+
+/// A decision with options that lead to a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingDecision {
+    Gate,
+    /// A gate that nobody answered in time, which took its default.
+    GateExpiry,
+    Failure,
+    Reopen,
+}
+
+impl RoutingDecision {
+    const ALL: [Self; 4] = [Self::Gate, Self::GateExpiry, Self::Failure, Self::Reopen];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::GateExpiry => "gate_expiry",
+            Self::Failure => "failure",
+            Self::Reopen => "reopen",
+        }
+    }
+}
+
+impl std::fmt::Display for RouteRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failure(kind) => f.write_str(kind.as_str()),
+            Self::Option { of, option } => write!(f, "{}:{option}", of.as_str()),
+        }
+    }
+}
+
+impl From<RouteRule> for String {
+    fn from(rule: RouteRule) -> Self {
+        rule.to_string()
+    }
+}
+
+impl TryFrom<String> for RouteRule {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let rule = match text.split_once(':') {
+            None => FailureKind::parse(&text).map(Self::Failure),
+            Some((decision, option)) => {
+                let mut each = RoutingDecision::ALL.into_iter();
+                let of = each.find(|each| each.as_str() == decision);
+                let option = OptionId::parse(option).ok();
+                of.zip(option)
+                    .map(|(of, option)| Self::Option { of, option })
+            }
+        };
+        rule.ok_or_else(|| format!("`{text}` names no failure and no option of a decision"))
+    }
+}
+
 /// Kind of scheduled deadline that fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeadlineKind {
     DecisionExpiry,
     ComeBack,
-    RetryWait,
-    ParkAffinity,
-    PreemptGrace,
+    /// The time a held step waits for, which its `task_held` event says.
+    TaskHold,
 }
 
 /// Hook lifecycle moment.
@@ -842,9 +1075,9 @@ pub struct TurnMetrics {
     /// Provider counters do not reconcile or the turn ends without a usage report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncertain: bool,
-    /// Estimate visible before the provider supplies its final turn totals.
+    /// Who pays for it. Absent when nothing its CLI said tells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provisional: Option<TokenTotals>,
+    pub billing: Option<Billing>,
     /// Bytes of supplied context by source. Includes no document content.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_parts: BTreeMap<String, u64>,
@@ -870,7 +1103,10 @@ pub struct TurnAllocation {
     pub role: Option<RunnerName>,
     /// Includes a writer planning its own work before individual tasks exist.
     pub implementation: bool,
-    pub tokens: u64,
+    /// What the turn sets aside of the run's limit until it says what it used. Nothing in a
+    /// session with no limit of its own.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub reserved: SpendLimit,
 }
 
 /// Reference to a previously accepted document passed into a `kind: call` sub-workflow input.
@@ -1055,8 +1291,6 @@ pub enum EventBody {
         #[serde(default)]
         reads: Vec<ReadBinding>,
         #[serde(default)]
-        owed_by_route: Option<Seq>,
-        #[serde(default)]
         run_changed_digest: Option<Digest>,
     },
     NodeFinished {
@@ -1069,14 +1303,12 @@ pub enum EventBody {
         node: NodePath,
         visit: u32,
         failure: Failure,
-        #[serde(default)]
-        retry_at: Option<Timestamp>,
     },
     NodeRouted {
         from: NodePath,
         to: NodePath,
         round: u32,
-        rule: String,
+        rule: RouteRule,
     },
     /// Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,
     /// pack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.
@@ -1166,7 +1398,10 @@ pub enum EventBody {
     },
     TurnFinished {
         session: SessionId,
-        usage: TokenTotals,
+        /// What it used, by model and price. An older log has the counts of the whole turn, under
+        /// another name.
+        #[serde(alias = "usage")]
+        spent: Spend,
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics: Option<TurnMetrics>,
@@ -1231,7 +1466,10 @@ pub enum EventBody {
         binding_seq: Option<u64>,
         node: NodePath,
         task: TaskId,
-        attempt: u32,
+        /// The visit its step is in.
+        // An older log has it under another name.
+        #[serde(alias = "attempt")]
+        visit: u32,
         base_commit: String,
     },
     JudgmentStarted {
@@ -1276,6 +1514,32 @@ pub enum EventBody {
         /// Originating `DocumentAccepted` sequence of `spec_digest`, when any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_origin: Option<u64>,
+        #[serde(default, skip_serializing_if = "TaskCloser::is_engine")]
+        closed_by: TaskCloser,
+    },
+    /// A step waits for `until`, a time computed once. `deadline_reached` with this sequence says
+    /// it came.
+    TaskHeld {
+        task: TaskRef,
+        until: Timestamp,
+        because: HoldCause,
+    },
+    /// A person chose that the step is not done. What depends on it is not done either, and that
+    /// follows from the plan, so no event says it.
+    TaskLeftOut {
+        task: TaskRef,
+        decision: DecisionId,
+    },
+    /// Every step left of the plan waits for a person or for a day. The visit goes on, and nobody
+    /// works at it until `tasks_taken_up`.
+    TasksRested {
+        node: NodePath,
+        visit: u32,
+    },
+    /// Work goes on in a visit that rested.
+    TasksTakenUp {
+        node: NodePath,
+        visit: u32,
     },
     CriterionContested {
         /// Binds the request to its reply even when concurrent tasks interleave events.
@@ -1308,24 +1572,36 @@ pub enum EventBody {
         decision: DecisionId,
         accepted_criterion: Option<String>,
     },
-    ScopeRequested {
-        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
+    /// A step needs files its plan does not name, or changed them already.
+    OutsideAsked {
+        /// The question a person reads, absent where a rule answers in the same append.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<DecisionId>,
         session: SessionId,
-        paths: Vec<String>,
-        reason: String,
+        node: NodePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+        /// The plan it works on, as in [`TaskRef::plan`]. Absent in a run without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<Seq>,
+        files: Vec<OutsideFile>,
+        why: String,
+        /// A person is asked only because one of the files is a setting of their tools: the
+        /// choices in force go on with the others.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_a_setting: bool,
     },
-    ScopeDecided {
-        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision: Option<DecisionId>,
+    /// What a step may do with the files of its last request, or of the question `by` names.
+    OutsideDecided {
         session: SessionId,
-        granted: bool,
-        by: String,
+        answer: OutsideAnswer,
+        by: AnsweredBy,
     },
     TreeAudited {
         node: NodePath,
+        /// The step of a plan whose work it looked at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
         changed_paths: Vec<String>,
         out_of_scope: Vec<String>,
         silencers: Vec<String>,
@@ -1371,6 +1647,10 @@ pub enum EventBody {
         /// `None` means an earlier event that must recover approver rules from the workflow).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_approvers: Option<Vec<String>>,
+        /// The step of a plan the question is about. The rest of the run goes on while it is
+        /// open. `None` asks about the run, which waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<TaskRef>,
     },
     DecisionNoted {
         decision: DecisionId,
@@ -1389,6 +1669,23 @@ pub enum EventBody {
         followed: bool,
         text: Digest,
     },
+    /// What a review thinks of a test that was there before the run and changed.
+    TestAnswered {
+        node: NodePath,
+        visit: u32,
+        session: SessionId,
+        path: String,
+        /// The content it looked at, by the name git gives it. Absent for a test that is gone.
+        /// The answer counts while the test holds this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        /// Whether the approved plan asks for the change.
+        agrees: bool,
+        says: String,
+        /// What it posted, or had posted, when it does not agree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finding: Option<FindingId>,
+    },
     DecisionResolved {
         decision: DecisionId,
         option: OptionId,
@@ -1398,6 +1695,10 @@ pub enum EventBody {
         /// Revision verified before the complete transaction, including any worker release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checked_revision: Option<u64>,
+        /// How far the steps of the plan go by themselves, when the answer said yes to a plan
+        /// and chose it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outside_plan: Option<PickedForPlan>,
     },
     TreeLeased {
         lease_id: LeaseId,
@@ -1424,6 +1725,12 @@ pub enum EventBody {
         #[serde(default)]
         task: Option<TaskId>,
         step: StepId,
+    },
+    /// What the run changed up to `commit`, kept while git can still say it. `change` is a
+    /// [`RunChange`](crate::run_change::RunChange).
+    ChangeRecorded {
+        commit: String,
+        change: Digest,
     },
     WorkerLeased {
         worker_id: WorkerId,
@@ -1567,10 +1874,14 @@ impl EventBody {
             Self::CriteriaJudged { .. } => "criteria_judged",
             Self::DeliveryJudged { .. } => "delivery_judged",
             Self::TaskClosed { .. } => "task_closed",
+            Self::TaskHeld { .. } => "task_held",
+            Self::TaskLeftOut { .. } => "task_left_out",
+            Self::TasksRested { .. } => "tasks_rested",
+            Self::TasksTakenUp { .. } => "tasks_taken_up",
             Self::CriterionContested { .. } => "criterion_contested",
             Self::ContestResolved { .. } => "contest_resolved",
-            Self::ScopeRequested { .. } => "scope_requested",
-            Self::ScopeDecided { .. } => "scope_decided",
+            Self::OutsideAsked { .. } => "outside_asked",
+            Self::OutsideDecided { .. } => "outside_decided",
             Self::TreeAudited { .. } => "tree_audited",
             Self::FindingPosted { .. } => "finding_posted",
             Self::FindingUpdated { .. } => "finding_updated",
@@ -1580,12 +1891,14 @@ impl EventBody {
             Self::DecisionOpened { .. } => "decision_opened",
             Self::DecisionNoted { .. } => "decision_noted",
             Self::NoteAnswered { .. } => "note_answered",
+            Self::TestAnswered { .. } => "test_answered",
             Self::DecisionResolved { .. } => "decision_resolved",
             Self::TreeLeased { .. } => "tree_leased",
             Self::TreeReleased { .. } => "tree_released",
             Self::BranchBound { .. } => "branch_bound",
             Self::BranchRebound { .. } => "branch_rebound",
             Self::CommitRecorded { .. } => "commit_recorded",
+            Self::ChangeRecorded { .. } => "change_recorded",
             Self::WorkerLeased { .. } => "worker_leased",
             Self::WorkerReleased { .. } => "worker_released",
             Self::WorkerLost { .. } => "worker_lost",
@@ -1634,6 +1947,7 @@ impl EventBody {
             }),
             Self::RunStopped { reason } => Some(PublicEvent::RunStopped {
                 reason: reason.clone(),
+                says: None,
             }),
             Self::RunResumed { .. } => Some(PublicEvent::RunResumed),
             Self::RunFinished { outcome, receipt } => Some(PublicEvent::RunFinished {
@@ -1658,6 +1972,8 @@ impl EventBody {
                 node: node.clone(),
                 visit: *visit,
                 failure_kind: failure.kind(),
+                limit: failure.limit_stop(),
+                says: None,
             }),
             Self::DecisionOpened {
                 decision,
@@ -1697,6 +2013,46 @@ impl EventBody {
         }
     }
 
+    /// Takes the dollars out of this event, for who may not see prices: what a turn used and set
+    /// aside, the limits the run froze, the amounts of a stop and of a grant, which read as
+    /// nothing, and the one an option offers to grant. How close a run is to its limit is in its
+    /// view and not in its events.
+    pub fn redact_prices(&mut self) {
+        match self {
+            Self::RunCreated { config, .. } => config.limits.redact_prices(),
+            Self::TurnStarted {
+                allocation: Some(turn),
+                ..
+            } => turn.reserved = turn.reserved.without_prices(),
+            Self::TurnFinished { spent, .. } => *spent = spent.without_prices(),
+            Self::NodeFailed {
+                failure: Failure::Cap(stop),
+                ..
+            } if stop.cap.measure() == Some(Measure::Cost) => {
+                *stop = LimitStop::at(stop.cap, 0, 0);
+            }
+            Self::GrantRecorded {
+                cap: CapKind::Cost | CapKind::SessionCost,
+                amount,
+                ..
+            } => *amount = 0,
+            Self::RunStopped {
+                reason: StopReason::ProjectLimit(limit),
+            } => *limit = limit.without_prices(),
+            // The engine writes these labels, and only an amount of dollars has the sign.
+            Self::DecisionOpened {
+                decision_kind: DecisionKind::Cap,
+                menu,
+                ..
+            } => {
+                for option in menu.iter_mut().filter(|it| it.label.contains('$')) {
+                    option.label = "Grant more".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Takes out of this event what a remote reader may not see: an origin a host command
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
     /// the gateway host a host command printed that a session's certificate cause names, and
@@ -1732,6 +2088,45 @@ impl EventBody {
     }
 }
 
+/// The limit a step stopped at, its own or the run's, in the unit of `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LimitStop {
+    pub cap: CapKind,
+    pub used: u64,
+    /// The whole limit, also for a step that could not use all of it.
+    pub allowed: u64,
+    /// What of `allowed` the run keeps for the steps after its tasks, when it was a task that
+    /// stopped: it had that much less.
+    #[serde(default, skip_serializing_if = "crate::spend::is_zero")]
+    pub kept: u64,
+    /// What the turn that could not start would have set aside. Absent when the cap stopped
+    /// something under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<u64>,
+}
+
+impl LimitStop {
+    /// Something under way that went to `used` of all it was `allowed`.
+    #[must_use]
+    pub const fn at(cap: CapKind, used: u64, allowed: u64) -> Self {
+        Self {
+            cap,
+            used,
+            allowed,
+            kept: 0,
+            wanted: None,
+        }
+    }
+
+    /// Whether what it stopped can go on: people raised the limit past what is taken of it.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        let taken = self.used.saturating_add(self.kept);
+        let next = taken.saturating_add(self.wanted.unwrap_or(0));
+        taken < self.allowed && next <= self.allowed
+    }
+}
+
 /// The 12 coarse externalizable public events served on the global `public_events` cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1741,6 +2136,11 @@ pub enum PublicEvent {
     },
     RunStopped {
         reason: StopReason,
+        /// Who reached the limit that stopped it. The daemon writes it as it sends the event, for
+        /// whoever reads it: `The project reached its daily limit: $50.20, over the project's
+        /// limit of $50 a day. It starts again 2026-12-28 00:00 UTC.`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        says: Option<String>,
     },
     RunResumed,
     RunFinished {
@@ -1760,6 +2160,14 @@ pub enum PublicEvent {
         node: NodePath,
         visit: u32,
         failure_kind: FailureKind,
+        /// The limit it stopped at. Absent for any other failure, and for a limit of dollars when
+        /// whoever reads may not see prices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<LimitStop>,
+        /// Who reached that limit and how far they got, written as [`PublicEvent::RunStopped`] has
+        /// it: `The run reached its limit: $26.45, over the run's limit of $25`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        says: Option<String>,
     },
     DecisionOpened {
         decision: DecisionId,
@@ -1867,6 +2275,60 @@ pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
 mod tests {
     use super::*;
 
+    /// A run that was building the tasks of a plan when its daemon was replaced goes on, so its log
+    /// has to read whole: a run with an event that nobody can read is never driven.
+    #[test]
+    fn a_task_of_an_older_log_says_the_visit_of_its_step() {
+        let started = EventBody::TaskStarted {
+            repair: None,
+            isolated: false,
+            binding_seq: None,
+            node: NodePath::parse("build").unwrap(),
+            task: TaskId::parse("retry").unwrap(),
+            visit: 2,
+            base_commit: "a".repeat(40),
+        };
+        let mut older = serde_json::to_value(&started).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        let visit = fields.remove("visit").unwrap();
+        fields.insert("attempt".into(), visit);
+        assert_eq!(serde_json::from_value::<EventBody>(older).unwrap(), started);
+    }
+
+    /// The log keeps one word for a failure, and the decision with its option for a decision.
+    #[test]
+    fn what_routed_a_run_is_text_in_the_log() {
+        let chosen = |of, option| RouteRule::Option {
+            of,
+            option: OptionId::parse(option).unwrap(),
+        };
+        for (text, rule) in [
+            ("command", RouteRule::Failure(FailureKind::Command)),
+            ("gate:adjust", chosen(RoutingDecision::Gate, "adjust")),
+            (
+                "gate_expiry:approve",
+                chosen(RoutingDecision::GateExpiry, "approve"),
+            ),
+            (
+                "failure:route-fix",
+                chosen(RoutingDecision::Failure, "route-fix"),
+            ),
+            ("reopen:adjust", chosen(RoutingDecision::Reopen, "adjust")),
+        ] {
+            assert_eq!(serde_json::to_value(&rule).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<RouteRule>(text.into()).unwrap(),
+                rule
+            );
+        }
+        for text in ["", "adjust", "gate:", "cap:grant"] {
+            assert!(
+                serde_json::from_value::<RouteRule>(text.into()).is_err(),
+                "{text}"
+            );
+        }
+    }
+
     /// A session's certificate cause names the host to this machine's readers; a remote reader
     /// sees the host only when the configuration shows it (a literal or built-in gateway, or a
     /// CLI's public host), never one a host command printed.
@@ -1889,7 +2351,6 @@ mod tests {
                         gateway,
                     },
                 },
-                retry_at: None,
             };
             body.redact_launch_for_remote();
             let EventBody::NodeFailed {
@@ -1980,6 +2441,121 @@ mod tests {
         };
         assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
         assert_eq!(config.forge.remote, "origin");
+    }
+
+    /// What a run spent, what it could spend, and what people granted it are dollars in its log.
+    /// Who may not see prices reads those events with their tokens and none of the amounts.
+    #[test]
+    fn an_event_without_prices_keeps_its_tokens_and_no_dollars() {
+        let cost = |micros| SpendLimit {
+            tokens: Some(40),
+            ..SpendLimit::only(Measure::Cost, micros)
+        };
+        let of_tokens = SpendLimit::only(Measure::Tokens, 40);
+        let node = || NodePath::parse("sort").unwrap();
+        let stop = |cap| EventBody::NodeFailed {
+            node: node(),
+            visit: 1,
+            failure: Failure::Cap(LimitStop {
+                kept: 77,
+                wanted: Some(77),
+                ..LimitStop::at(cap, 777, 700)
+            }),
+        };
+        let grant = |cap| EventBody::GrantRecorded {
+            cap,
+            amount: 777,
+            node: None,
+        };
+        let mut started = EventBody::TurnStarted {
+            allocation: Some(TurnAllocation {
+                node: node(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: false,
+                reserved: cost(777),
+            }),
+            session: SessionId::example(),
+            step: StepId::example(),
+            carried_messages: Vec::new(),
+        };
+        let mut finished = EventBody::TurnFinished {
+            session: SessionId::example(),
+            spent: [crate::spend::ModelSpend {
+                model: Some("claude-opus-5-6".to_string()),
+                tokens: crate::spend::TokenTotals {
+                    output: 40,
+                    ..crate::spend::TokenTotals::default()
+                },
+                cost: crate::spend::Cost::Reported {
+                    amount: crate::spend::Usd::from_micros(777),
+                    rate: None,
+                },
+            }]
+            .into_iter()
+            .collect(),
+            stop_reason: "end_turn".to_string(),
+            metrics: None,
+        };
+        let asks = |cap| EventBody::DecisionOpened {
+            decision: DecisionId::example(),
+            decision_kind: DecisionKind::Cap,
+            node: node(),
+            menu: vec![DecisionOption {
+                id: OptionId::parse("grant").unwrap(),
+                label: crate::grant::GrantProposal {
+                    amount: 777_000_000,
+                    ..crate::grant::GrantProposal::for_cap(&LimitStop::at(cap, 1, 1), &node())
+                }
+                .label(crate::spend::Prices::Shown),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            }],
+            commit: None,
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+            about: None,
+        };
+        let (mut stopped, mut granted) = (stop(CapKind::Cost), grant(CapKind::SessionCost));
+        let mut asked = asks(CapKind::Cost);
+        for body in [
+            &mut started,
+            &mut finished,
+            &mut stopped,
+            &mut granted,
+            &mut asked,
+        ] {
+            assert!(serde_json::to_string(body).unwrap().contains("777"));
+            body.redact_prices();
+            let wire = serde_json::to_string(body).unwrap();
+            assert!(!wire.contains("777"), "{wire}");
+        }
+        let EventBody::TurnStarted {
+            allocation: Some(turn),
+            ..
+        } = started
+        else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(turn.reserved, of_tokens);
+        let EventBody::TurnFinished { spent, .. } = finished else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(spent.used().tokens, 40);
+
+        for mut tokens in [
+            stop(CapKind::Tokens),
+            grant(CapKind::SessionTokens),
+            asks(CapKind::Tokens),
+        ] {
+            let as_recorded = tokens.clone();
+            tokens.redact_prices();
+            assert_eq!(tokens, as_recorded);
+        }
     }
 
     #[test]

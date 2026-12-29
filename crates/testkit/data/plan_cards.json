@@ -77,7 +77,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "cap",
                     "number": 1
@@ -110,7 +112,9 @@
                     "after 1",
                     "working now"
                   ],
-                  "state": "working",
+                  "state": {
+                    "kind": "running"
+                  },
                   "step": {
                     "id": "attempt",
                     "number": 2
@@ -145,7 +149,9 @@
                     "after 1",
                     "working now"
                   ],
-                  "state": "working",
+                  "state": {
+                    "kind": "running"
+                  },
                   "step": {
                     "id": "guide",
                     "number": 3
@@ -663,6 +669,7 @@
           }
         ],
         "says": "1 of 3 steps done",
+        "standing": "building",
         "title": "Plan in progress"
       },
       "plan": "fix"
@@ -878,7 +885,7 @@
                   },
                   "name": "Touches",
                   "small": "2 not in the plan",
-                  "value": "5 files"
+                  "value": "6 files"
                 },
                 {
                   "name": "Undo",
@@ -1025,7 +1032,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "cap",
                     "number": 1
@@ -1057,7 +1066,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "attempt",
                     "number": 2
@@ -1091,7 +1102,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "guide",
                     "number": 3
@@ -1377,6 +1390,7 @@
           }
         ],
         "says": "2 things differ",
+        "standing": "built",
         "title": "Plan done"
       },
       "panes": {
@@ -1563,7 +1577,7 @@
           "rows": [
             {
               "note": "Takes the smaller of the doubled wait and a limit. The limit is 30 seconds in the first hour and 10 minutes after it.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "cap",
@@ -1575,7 +1589,7 @@
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "cap",
@@ -1591,7 +1605,7 @@
             },
             {
               "note": "Checks the doubling. When the number no longer fits, it uses the largest one, and the limit of step 1 applies.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "attempt",
@@ -1603,7 +1617,7 @@
             },
             {
               "note": "Tells customers how long the waits get and when the tries stop.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "guide",
@@ -1990,7 +2004,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "cap",
                     "number": 1
@@ -2022,7 +2038,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "attempt",
                     "number": 2
@@ -2060,7 +2078,9 @@
                     "after 1",
                     "4 min to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "guide",
                     "number": 3
@@ -2445,6 +2465,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -3098,7 +3119,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "cap",
                     "number": 1
@@ -3132,7 +3155,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "attempt",
                     "number": 2
@@ -3170,7 +3195,9 @@
                     "after 1",
                     "3 min to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "guide",
                     "number": 3
@@ -3562,6 +3589,7 @@
           }
         ],
         "says": "round 2",
+        "standing": "proposed",
         "title": "Plan"
       },
       "plan": "fix-round-2"
@@ -3962,7 +3990,7 @@
                     "kind": "cost"
                   },
                   "name": "Cost",
-                  "small": "then $64 more a month",
+                  "small": "then $64 more a month, $7.65 for the agents",
                   "value": "$11"
                 },
                 {
@@ -3970,7 +3998,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 14 files, 4 not in the plan",
+                  "small": "and 16 files, 4 not in the plan",
                   "value": "2 databases"
                 },
                 {
@@ -4171,7 +4199,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -4205,7 +4235,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -4239,7 +4271,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -4277,7 +4311,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -4315,7 +4351,8 @@
                     }
                   ],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -4327,7 +4364,9 @@
                   "says": [
                     "after 3 and 4"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -4359,7 +4398,9 @@
                   "says": [
                     "after 5"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -4389,7 +4430,9 @@
                   "says": [
                     "left out"
                   ],
-                  "state": "left_out",
+                  "state": {
+                    "kind": "left_out"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -4415,7 +4458,9 @@
                   "says": [
                     "left out with 7"
                   ],
-                  "state": "left_out",
+                  "state": {
+                    "kind": "left_out"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -4788,12 +4833,14 @@
           }
         ],
         "says": "5 things differ",
+        "standing": "built",
         "title": "Plan done"
       },
       "panes": {
         "cost": {
           "notes": [
-            "Then $64 more a month."
+            "Then $64 more a month.",
+            "Besides, $7.65 for the agents."
           ],
           "rows": [
             {
@@ -5223,19 +5270,19 @@
           "rows": [
             {
               "note": "Creates the database with the same columns, plus one index the monthly report needs.",
-              "says": "changes",
+              "says": "added",
               "steps": [
                 {
                   "id": "create",
                   "number": 1
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "migrations/0081_invoices.sql"
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "create",
@@ -5247,7 +5294,7 @@
             },
             {
               "note": "Writes to the old one first. If the second write fails, the payment stands and step 3 reports it.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "write-both",
@@ -5259,7 +5306,7 @@
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "write-both",
@@ -5271,7 +5318,7 @@
             },
             {
               "note": "Counts and sums the invoices of the last hour in both, and lists the ones that differ.",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "compare",
@@ -5283,7 +5330,7 @@
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "compare",
@@ -5295,19 +5342,19 @@
             },
             {
               "note": "Runs at night in groups of 5,000 and pauses when the site slows down.",
-              "says": "changes",
+              "says": "added",
               "steps": [
                 {
                   "id": "copy",
                   "number": 4
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "jobs/copy_invoices.rs"
             },
             {
               "note": "One switch decides who reads from where. All customers move after a day without errors.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "read-new",
@@ -5319,7 +5366,7 @@
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "read-new",
@@ -5331,7 +5378,7 @@
             },
             {
               "note": "The report asks the new database. December is built from both and compared line by line.",
-              "says": "changes",
+              "says": "changed",
               "steps": [
                 {
                   "id": "report",
@@ -5343,7 +5390,7 @@
             },
             {
               "note": "The test of this step",
-              "says": "new",
+              "says": "added",
               "steps": [
                 {
                   "id": "report",
@@ -5352,6 +5399,17 @@
               ],
               "touch": "new",
               "what": "tests/reports.rs"
+            },
+            {
+              "says": "changed",
+              "steps": [
+                {
+                  "id": "read-new",
+                  "number": 5
+                }
+              ],
+              "touch": "changes",
+              "what": "src/invoices/read.rs"
             },
             {
               "note": "Without it the monthly report took 40 seconds.",
@@ -5480,7 +5538,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -5512,7 +5572,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -5544,7 +5606,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -5580,7 +5644,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -5622,7 +5688,8 @@
                     }
                   ],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -5633,9 +5700,12 @@
                   },
                   "says": [
                     "after 3 and 4",
-                    "waits for you"
+                    "needs you"
                   ],
-                  "state": "needs_you",
+                  "state": {
+                    "kind": "waiting",
+                    "on": "start_step"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -5667,7 +5737,9 @@
                   "says": [
                     "after 5"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -5726,7 +5798,9 @@
                   "says": [
                     "after 6"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -5758,7 +5832,9 @@
                   "says": [
                     "after 7"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -6053,7 +6129,7 @@
                     "kind": "cost"
                   },
                   "name": "Cost",
-                  "small": "then $64 more a month",
+                  "small": "then $64 more a month, $4.10 for the agents",
                   "value": "$11"
                 },
                 {
@@ -6061,7 +6137,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 7 files",
+                  "small": "and 8 files",
                   "value": "2 databases"
                 },
                 {
@@ -6563,7 +6639,8 @@
             "id": "source"
           }
         ],
-        "says": "4 of 8 steps done",
+        "says": "4 of 8 steps done, 1 needs you",
+        "standing": "building",
         "title": "Plan in progress"
       },
       "plan": "move"
@@ -6874,7 +6951,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 7 files",
+                  "small": "and 8 files",
                   "value": "2 databases"
                 },
                 {
@@ -7148,7 +7225,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -7180,7 +7259,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -7218,7 +7299,9 @@
                     "after 1",
                     "1 day to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -7254,7 +7337,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -7296,7 +7381,8 @@
                     }
                   ],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -7308,7 +7394,9 @@
                   "says": [
                     "after 3 and 4"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -7340,7 +7428,9 @@
                   "says": [
                     "after 5"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -7399,7 +7489,9 @@
                   "says": [
                     "after 6"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -7431,7 +7523,9 @@
                   "says": [
                     "after 7"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -7891,6 +7985,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -8297,14 +8392,14 @@
           "rows": [
             {
               "note": "Creates the database with the same columns, plus one index the monthly report needs.",
-              "says": "changes",
+              "says": "new",
               "steps": [
                 {
                   "id": "create",
                   "number": 1
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "migrations/0081_invoices.sql"
             },
             {
@@ -8373,14 +8468,14 @@
             },
             {
               "note": "Runs at night in groups of 5,000 and pauses when the site slows down.",
-              "says": "changes",
+              "says": "new",
               "steps": [
                 {
                   "id": "copy",
                   "number": 4
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "jobs/copy_invoices.rs"
             },
             {
@@ -8433,15 +8528,27 @@
             },
             {
               "note": "Frees 433 GB of the main database.",
-              "says": "changes",
+              "says": "new",
               "steps": [
                 {
                   "id": "delete-old",
                   "number": 8
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "migrations/0084_drop_invoices.sql"
+            },
+            {
+              "note": "where it may write",
+              "says": "may change",
+              "steps": [
+                {
+                  "id": "read-new",
+                  "number": 5
+                }
+              ],
+              "touch": "changes",
+              "what": "src/invoices/read.rs"
             }
           ]
         }
@@ -8489,7 +8596,7 @@
                 },
                 {
                   "mark": "stopped",
-                  "says": "not finished"
+                  "says": "stopped"
                 }
               ],
               "kind": "steps",
@@ -8518,7 +8625,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -8550,7 +8659,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -8582,7 +8693,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -8617,9 +8730,11 @@
                   },
                   "says": [
                     "after 2",
-                    "not finished"
+                    "stopped"
                   ],
-                  "state": "stopped",
+                  "state": {
+                    "kind": "stopped"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -8637,7 +8752,8 @@
                   "also": [],
                   "bars": [],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -8650,7 +8766,9 @@
                     "after 3 and 4",
                     "not started"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -8677,7 +8795,9 @@
                     "after 5",
                     "not started"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -8708,7 +8828,9 @@
                     "after 6",
                     "not started"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -8735,7 +8857,9 @@
                     "after 7",
                     "not started"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -9030,7 +9154,7 @@
                     "kind": "cost"
                   },
                   "name": "Cost",
-                  "small": "then $64 more a month",
+                  "small": "then $64 more a month, $4.10 for the agents",
                   "value": "$11"
                 },
                 {
@@ -9038,7 +9162,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 7 files",
+                  "small": "and 8 files",
                   "value": "2 databases"
                 },
                 {
@@ -9540,7 +9664,8 @@
             "id": "source"
           }
         ],
-        "says": "3 of 8 steps done",
+        "says": "3 of 8 steps done, 1 stopped",
+        "standing": "stopped",
         "title": "Plan stopped"
       },
       "plan": "move"
@@ -9851,7 +9976,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 8 files",
+                  "small": "and 9 files",
                   "value": "2 databases"
                 },
                 {
@@ -9917,7 +10042,7 @@
                     }
                   },
                   "what": "Step 7 changes an existing test.",
-                  "why": "`tests/old_table.rs`: It counts the invoices of the new table"
+                  "why": "`tests/old_table.rs`: It counts the invoices of the new table."
                 },
                 {
                   "links": [
@@ -10147,7 +10272,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -10179,7 +10306,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -10217,7 +10346,9 @@
                     "after 1",
                     "1 day to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -10253,7 +10384,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -10295,7 +10428,8 @@
                     }
                   ],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -10307,7 +10441,9 @@
                   "says": [
                     "after 3 and 4"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -10339,7 +10475,9 @@
                   "says": [
                     "after 5"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -10399,7 +10537,9 @@
                   "says": [
                     "after 6"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -10431,7 +10571,9 @@
                   "says": [
                     "after 7"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -10891,6 +11033,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "plan": "move"
@@ -10974,7 +11117,9 @@
                     }
                   },
                   "says": [],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "create",
                     "number": 1
@@ -11006,7 +11151,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "write-both",
                     "number": 2
@@ -11038,7 +11185,9 @@
                   "says": [
                     "after 1"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "compare",
                     "number": 3
@@ -11074,7 +11223,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "copy",
                     "number": 4
@@ -11112,7 +11263,8 @@
                     }
                   ],
                   "files": [
-                    "config/flags.toml"
+                    "config/flags.toml",
+                    "src/invoices/read.rs"
                   ],
                   "kind": "step",
                   "place": {
@@ -11124,7 +11276,9 @@
                   "says": [
                     "after 3 and 4"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "read-new",
                     "number": 5
@@ -11156,7 +11310,9 @@
                   "says": [
                     "after 5"
                   ],
-                  "state": "done",
+                  "state": {
+                    "kind": "done"
+                  },
                   "step": {
                     "id": "report",
                     "number": 6
@@ -11216,7 +11372,9 @@
                   "says": [
                     "after 6"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "stop-old",
                     "number": 7
@@ -11248,7 +11406,9 @@
                   "says": [
                     "after 7"
                   ],
-                  "state": "waiting",
+                  "state": {
+                    "kind": "pending"
+                  },
                   "step": {
                     "id": "delete-old",
                     "number": 8
@@ -11543,7 +11703,7 @@
                     "kind": "cost"
                   },
                   "name": "Cost",
-                  "small": "then $64 more a month",
+                  "small": "then $64 more a month, $7.20 for the agents",
                   "value": "$11"
                 },
                 {
@@ -11551,7 +11711,7 @@
                     "kind": "touches"
                   },
                   "name": "Touches",
-                  "small": "and 7 files",
+                  "small": "and 8 files",
                   "value": "2 databases"
                 },
                 {
@@ -12054,6 +12214,7 @@
           }
         ],
         "says": "6 of 8 steps done",
+        "standing": "building",
         "title": "Plan in progress"
       },
       "plan": "move"
@@ -12745,7 +12906,9 @@
                   "says": [
                     "13 min to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "panel",
                     "number": 1
@@ -12775,7 +12938,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "build",
                     "number": 2
@@ -12807,7 +12972,9 @@
                   "says": [
                     "after 2"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "email",
                     "number": 3
@@ -12845,7 +13012,9 @@
                     "after 2",
                     "3 min to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "clean",
                     "number": 4
@@ -13220,6 +13389,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -13524,14 +13694,14 @@
             },
             {
               "note": "A daily job deletes the files older than 7 days, and their links with them.",
-              "says": "changes",
+              "says": "new",
               "steps": [
                 {
                   "id": "clean",
                   "number": 4
                 }
               ],
-              "touch": "changes",
+              "touch": "new",
               "what": "jobs/clean_exports.rs"
             }
           ]
@@ -13617,7 +13787,9 @@
                       "Marta",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "check-place",
                       "number": 1
@@ -13666,7 +13838,9 @@
                       "You",
                       "after 1"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "keys",
                       "number": 2
@@ -13703,7 +13877,9 @@
                       "after 2",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "permit",
                       "number": 3
@@ -13734,7 +13910,9 @@
                       "Pablo",
                       "after 2"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "building",
                       "number": 4
@@ -13765,7 +13943,9 @@
                       "Marta",
                       "after 2"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "oven",
                       "number": 5
@@ -13802,7 +13982,9 @@
                       "after 2",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "hire",
                       "number": 6
@@ -13833,7 +14015,9 @@
                       "Pablo",
                       "after 4 and 5"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "inspection",
                       "number": 7
@@ -13882,7 +14066,9 @@
                       "Ana",
                       "after 3, 6 and 7"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "stock",
                       "number": 8
@@ -13913,7 +14099,9 @@
                       "Everyone",
                       "after 8"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "open",
                       "number": 9
@@ -14653,6 +14841,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "plan": "shop"
@@ -14735,7 +14924,9 @@
                       "Marta",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "check-place",
                       "number": 1
@@ -14784,7 +14975,9 @@
                       "You",
                       "after 1"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "keys",
                       "number": 2
@@ -14821,7 +15014,9 @@
                       "after 2",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "permit",
                       "number": 3
@@ -14852,7 +15047,9 @@
                       "Pablo",
                       "after 2"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "building",
                       "number": 4
@@ -14883,7 +15080,9 @@
                       "Marta",
                       "after 2"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "oven",
                       "number": 5
@@ -14920,7 +15119,9 @@
                       "after 2",
                       "1 day to spare"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "hire",
                       "number": 6
@@ -14951,7 +15152,9 @@
                       "Pablo",
                       "after 4 and 5"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "inspection",
                       "number": 7
@@ -15000,7 +15203,9 @@
                       "Ana",
                       "after 3, 6 and 7"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "stock",
                       "number": 8
@@ -15031,7 +15236,9 @@
                       "Everyone",
                       "after 8"
                     ],
-                    "state": "proposed",
+                    "state": {
+                      "kind": "proposed"
+                    },
                     "step": {
                       "id": "open",
                       "number": 9
@@ -15702,6 +15909,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -16357,7 +16565,9 @@
                     "Analyst agent",
                     "2 days to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "read-data",
                     "number": 1
@@ -16405,7 +16615,9 @@
                   "says": [
                     "Research agent"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "email",
                     "number": 2
@@ -16436,7 +16648,9 @@
                     "Lucía",
                     "after 2"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "talk",
                     "number": 3
@@ -16467,7 +16681,9 @@
                     "Analyst agent",
                     "after 1 and 3"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "conclude",
                     "number": 4
@@ -16877,6 +17093,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -17509,7 +17726,9 @@
                     "Booking agent",
                     "10 weeks to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "hold",
                     "number": 1
@@ -17545,7 +17764,9 @@
                     "Booking agent",
                     "7 weeks to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "ask",
                     "number": 2
@@ -17582,7 +17803,9 @@
                     "after 2",
                     "7 weeks to spare"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "book",
                     "number": 3
@@ -17631,7 +17854,9 @@
                     "Booking agent",
                     "after 1 and 3"
                   ],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "pay",
                     "number": 4
@@ -18072,6 +18297,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -18429,7 +18655,9 @@
                     }
                   },
                   "says": [],
-                  "state": "proposed",
+                  "state": {
+                    "kind": "proposed"
+                  },
                   "step": {
                     "id": "word",
                     "number": 1
@@ -18480,6 +18708,7 @@
             "id": "source"
           }
         ],
+        "standing": "proposed",
         "title": "Plan"
       },
       "panes": {
@@ -18663,8 +18892,8 @@
       "kind": "amounts",
       "rows": [
         {
-          "after": "US$640,000",
-          "after_bar": 2580,
+          "after": "US$98,640,000.25",
+          "after_bar": 9742,
           "steps": [
             {
               "id": "first-week",
@@ -18675,21 +18904,21 @@
               "number": 2
             }
           ],
-          "today": "US$1,250,000",
-          "today_bar": 5039,
+          "today": "US$101,250,000.50",
+          "today_bar": 10000,
           "what": "Databases, with the copy of every night"
         },
         {
           "after": "US$2,480,500",
-          "after_bar": 10000,
+          "after_bar": 244,
           "steps": [],
           "today": "US$2,480,500",
-          "today_bar": 10000,
+          "today_bar": 244,
           "what": "Servers"
         },
         {
           "after": "US$118,250",
-          "after_bar": 476,
+          "after_bar": 11,
           "steps": [
             {
               "id": "accounts",
@@ -18710,12 +18939,12 @@
             }
           ],
           "today": "US$86,400",
-          "today_bar": 348,
+          "today_bar": 8,
           "what": "Mail"
         },
         {
           "after": "US$398,750",
-          "after_bar": 1607,
+          "after_bar": 39,
           "steps": [
             {
               "id": "half-hour",
@@ -18723,15 +18952,15 @@
             }
           ],
           "today": "US$412,000",
-          "today_bar": 1660,
+          "today_bar": 40,
           "what": "Searching"
         },
         {
           "after": "US$1,020,000",
-          "after_bar": 4112,
+          "after_bar": 100,
           "steps": [],
           "today": "US$975,300",
-          "today_bar": 3931,
+          "today_bar": 96,
           "what": "Support"
         },
         {
@@ -18749,10 +18978,10 @@
         }
       ],
       "total": {
-        "after": "US$4,657,501",
+        "after": "US$102,657,501.25",
         "after_bar": 0,
         "steps": [],
-        "today": "US$5,204,201",
+        "today": "US$105,204,201.50",
         "today_bar": 0,
         "what": "A year, for the three countries"
       }

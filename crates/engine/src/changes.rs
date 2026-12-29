@@ -5,21 +5,29 @@
 //! kept in memory. When the repository no longer holds those commits, the diff a gate stored
 //! when it opened stands in for it, if the run committed nothing after. What an agent edits and
 //! has not committed is not a change of the run yet.
+//!
+//! A run with a plan also writes down which files changed
+//! ([`Engine::with_its_change_kept`]), without their lines: it tells what differs from the plan long
+//! after its branch is gone. The driver does it before it starts each step, so whoever works next,
+//! or is asked, finds it there.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use yunta_domain::event::{Event, EventBody};
+use yunta_domain::document::DocumentKind;
+use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::RunId;
+use yunta_domain::id::{RunId, Seq};
+use yunta_domain::run_change::RunChange;
+use yunta_domain::test_files::is_test;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind, FileChange, RunChanges};
 use yunta_store::traits::BlobStore;
 use yunta_workspace::diff::{parse_unified_diff, DiffLine, FileDiff};
 
 use crate::engine::Engine;
-use crate::projection::gate_diffs;
+use crate::projection::{gate_diffs, ReadBlob};
 use crate::recent::Recent;
 
 /// Most lines of one file: past them a person reads the file itself, and an answer stays well
@@ -34,6 +42,52 @@ pub(crate) type RecentDiffs = Recent<(String, String), Vec<FileDiff>>;
 
 pub(crate) fn recent_diffs() -> RecentDiffs {
     Recent::within(KEPT_DIFF_BYTES)
+}
+
+/// The names of the files of a few large repositories, or of one of a hundred thousand (16 MiB).
+const KEPT_NAMES_BYTES: usize = 16 * 1024 * 1024;
+
+/// What a run found when it started.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    pub(crate) files: BTreeSet<String>,
+    pub(crate) tests: BTreeSet<String>,
+}
+
+/// What each commit holds, by where its project keeps its tests.
+pub(crate) type RecentlyFound = Recent<(String, Vec<String>), Found>;
+
+pub(crate) fn recently_found() -> RecentlyFound {
+    Recent::within(KEPT_NAMES_BYTES)
+}
+
+/// A few hundred test files of the usual size (4 MiB), more than the plans that people read in a
+/// day write again.
+const KEPT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a file says at a commit, by the commit and its path.
+pub(crate) type RecentTexts = Recent<(String, String), String>;
+
+pub(crate) fn recent_texts() -> RecentTexts {
+    Recent::within(KEPT_TEXT_BYTES)
+}
+
+/// The last change the run kept, with the event that says so. One that committed nothing has none
+/// to keep, and all its log says that it changed nothing.
+pub(crate) fn kept_change(
+    events: &[Event],
+    state: &RunState,
+    read: ReadBlob<'_>,
+) -> Option<(Seq, RunChange)> {
+    if state.head_commit == state.base_sha && !state.base_sha.is_empty() {
+        return Some((events.last()?.seq, RunChange::default()));
+    }
+    events.iter().rev().find_map(|event| match &event.body {
+        EventBody::ChangeRecorded { change, .. } => {
+            Some((event.seq, serde_json::from_slice(&read(change)?).ok()?))
+        }
+        _ => None,
+    })
 }
 
 /// Why nobody can say what a run changed.
@@ -76,33 +130,133 @@ impl Engine {
         })
     }
 
-    /// Every file the run found when it started. `None` when no repository here holds that commit.
-    pub(crate) fn files_at_base(
+    /// What the run found when it started. `None` when no repository here holds that commit.
+    pub(crate) fn found_by(&self, run_id: &RunId, state: &RunState) -> Option<Arc<Found>> {
+        let gone = || ProtocolError::not_found("commit", &state.base_sha);
+        let tree = || self.tree_that_holds(run_id, &[&state.base_sha]);
+        self.found_in(state, || tree().ok_or_else(gone)).ok()
+    }
+
+    /// The same, from the tree `within` gives. Nobody asks for it while what it holds is at hand.
+    pub(crate) fn found_in(
+        &self,
+        state: &RunState,
+        within: impl FnOnce() -> Result<PathBuf, ProtocolError>,
+    ) -> Result<Arc<Found>, ProtocolError> {
+        let test_paths = &state.config.workspace.test_paths;
+        let named = (state.base_sha.clone(), test_paths.clone());
+        self.recently_found.get(named, |(base, test_paths)| {
+            let files = self.workspace().git().files_at(&within()?, base);
+            let files = files.map_err(|err| ProtocolError::internal(err.to_string()))?;
+            let size = files.iter().map(String::len).sum();
+            let tests = files.iter().filter(|file| is_test(file, test_paths));
+            let found = Found {
+                tests: tests.cloned().collect(),
+                files: files.into_iter().collect(),
+            };
+            Ok((found, size))
+        })
+    }
+
+    /// What the file at `path` said when the run started. `None` when no repository here holds it.
+    pub(crate) fn text_found_by(
         &self,
         run_id: &RunId,
-        events: &[Event],
-    ) -> Option<BTreeSet<String>> {
-        let base = events.iter().find_map(|event| match &event.body {
-            EventBody::RunCreated { base_sha, .. } => Some(base_sha.as_str()),
+        state: &RunState,
+        path: &str,
+    ) -> Option<Arc<String>> {
+        let named = (state.base_sha.clone(), path.to_owned());
+        let text = self.recent_texts.get(named, |(base, path)| {
+            let git = self.workspace().git();
+            let mut trees = self.trees_of(run_id);
+            let text = trees.find_map(|tree| git.show_file_at_rev(&tree, base, path).ok());
+            let sized = |text: String| {
+                let size = text.len();
+                (text, size)
+            };
+            text.map(sized).ok_or(())
+        });
+        text.ok()
+    }
+
+    /// The run as its log leaves it, once the log says which files it changed: what the driver
+    /// starts each step from.
+    pub(crate) fn with_its_change_kept(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        if !state.goes_on() {
+            return Ok(state);
+        }
+        let Some(kept) = self.change_to_keep(run_id, &state)? else {
+            return Ok(state);
+        };
+        self.append_next_event(run_id, Actor::engine(), kept)?;
+        self.fold_run_state(run_id)
+    }
+
+    /// Which files the run changed, when it has a plan and its head moved since it last said so. A
+    /// repository git cannot read stops nobody: what the steps asked for still tells it.
+    fn change_to_keep(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+    ) -> Result<Option<EventBody>, ProtocolError> {
+        if state.base_sha == state.head_commit {
+            return Ok(None);
+        }
+        let events = self.events_for_run(run_id)?;
+        let has_a_plan = events.iter().any(|event| {
+            matches!(
+                event.body,
+                EventBody::DocumentAccepted {
+                    doc_kind: DocumentKind::Tasks,
+                    ..
+                }
+            )
+        });
+        let kept = events.iter().rev().find_map(|event| match &event.body {
+            EventBody::ChangeRecorded { commit, .. } => Some(commit),
             _ => None,
-        })?;
-        let tree = self.tree_that_holds(run_id, &[base])?;
-        let files = self.workspace().git().files_at(&tree, base).ok()?;
-        Some(files.into_iter().collect())
+        });
+        if !has_a_plan || kept == Some(&state.head_commit) {
+            return Ok(None);
+        }
+        let (base, head) = (state.base_sha.as_str(), state.head_commit.as_str());
+        let Some(tree) = self.tree_that_holds(run_id, &[base, head]) else {
+            return Ok(None);
+        };
+        let changes = match self.workspace().git().changes_between(&tree, base, head) {
+            Ok(changes) => changes,
+            Err(error) => {
+                tracing::warn!(run = %run_id, %error, "git cannot tell what the run changed");
+                return Ok(None);
+            }
+        };
+        let change = RunChange::of(changes, &state.config.workspace.test_paths);
+        let change =
+            serde_json::to_vec(&change).map_err(|err| ProtocolError::internal(err.to_string()))?;
+        let change = self.blobs().put(&change, u64::MAX);
+        let change = change.map_err(|err| ProtocolError::internal(err.to_string()))?;
+        let commit = state.head_commit.clone();
+        Ok(Some(EventBody::ChangeRecorded { commit, change }))
     }
 
     /// The worktree of the run, or its project, when git reads every one of `commits` there.
     fn tree_that_holds(&self, run_id: &RunId, commits: &[&str]) -> Option<PathBuf> {
         let git = self.workspace().git();
+        // A repository git cannot read holds none.
+        self.trees_of(run_id).find(|tree| {
+            let mut commits = commits.iter();
+            commits.all(|commit| git.commit_exists(tree, commit).unwrap_or(false))
+        })
+    }
+
+    /// Where the commits of a run can be: its worktree, and its project once that is gone.
+    fn trees_of(&self, run_id: &RunId) -> impl Iterator<Item = PathBuf> {
         let trees = [
             self.run_worktree_path(run_id),
             Some(self.project_root().to_path_buf()),
         ];
-        // A repository git cannot read holds none.
-        trees.into_iter().flatten().find(|tree| {
-            let mut commits = commits.iter();
-            commits.all(|commit| git.commit_exists(tree, commit).unwrap_or(false))
-        })
+        trees.into_iter().flatten()
     }
 
     pub(crate) fn run_diff(
@@ -434,6 +588,64 @@ mod tests {
 
         std::fs::rename(project.root.join(".git"), project.root.join("moved")).unwrap();
         assert_eq!(project.engine.run_changes(&run, None).unwrap(), first);
+    }
+
+    /// The driver asks before every step, and most of them commit nothing. What it keeps is read
+    /// long after git forgot the commits.
+    #[test]
+    fn a_run_with_a_plan_keeps_what_it_changed_once_for_each_commit() {
+        let project = Project::holding(&[("kept.txt", b"before\n")]);
+        project.write("kept.txt", b"after\n");
+        let head = project.commit();
+        let plan = body(json!({
+            "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+            "doc_kind": "tasks", "digest": Digest::of_bytes(b"a plan"),
+        }));
+        let run = project.run(&project.base, vec![works_up_to(&head), plan]);
+        let engine = &project.engine;
+        let kept = || {
+            let events = engine.events_for_run(&run).unwrap();
+            let kept = events.iter().filter_map(|event| match &event.body {
+                EventBody::ChangeRecorded { commit, .. } => Some(commit.clone()),
+                _ => None,
+            });
+            (kept.collect::<Vec<_>>(), events)
+        };
+        for _ in 0..2 {
+            let state = engine.with_its_change_kept(&run).unwrap();
+            assert_eq!(kept().0, [head.as_str()]);
+            assert_eq!(state.last_seq, 4, "the state holds what was just kept");
+        }
+
+        // Git cannot tell this one, and the run goes on with what it kept before.
+        let lost = Event {
+            run: run.clone(),
+            seq: Seq::new(5).unwrap(),
+            at: Timestamp::from_millis(0),
+            actor: Actor::engine(),
+            body: works_up_to(&"9".repeat(40)),
+        };
+        engine.store_arc().append(&lost).unwrap();
+        engine.with_its_change_kept(&run).unwrap();
+        let (commits, events) = kept();
+        assert_eq!(commits, [head.as_str()]);
+        let read = |digest: &Digest| engine.blobs().get(digest).ok();
+        let state = engine.fold_run_state(&run).unwrap();
+        let (seq, change) = kept_change(&events, &state, &read).unwrap();
+        assert_eq!(seq.get(), 4);
+        let files: Vec<&str> = change.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(files, ["kept.txt"]);
+    }
+
+    #[test]
+    fn a_run_with_no_plan_keeps_nothing_of_what_it_changed() {
+        let project = Project::holding(&[("kept.txt", b"before\n")]);
+        project.write("kept.txt", b"after\n");
+        let run = project.run(&project.base, vec![works_up_to(&project.commit())]);
+        assert_eq!(
+            project.engine.with_its_change_kept(&run).unwrap().last_seq,
+            2
+        );
     }
 
     #[test]

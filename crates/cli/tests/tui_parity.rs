@@ -301,25 +301,36 @@ nodes:
                     assert_eq!(sha2.len(), 40);
                 }
                 (
+                    EventBody::ChangeRecorded {
+                        commit: sha1,
+                        change: c1,
+                    },
+                    EventBody::ChangeRecorded {
+                        commit: sha2,
+                        change: c2,
+                    },
+                ) => {
+                    assert_eq!(c1, c2, "both runs changed the same files");
+                    assert_eq!(sha1.len(), 40);
+                    assert_eq!(sha2.len(), 40);
+                }
+                (
                     EventBody::NodeStarted {
                         node: n1,
                         visit: visit_a,
                         reads: r1,
-                        owed_by_route: o1,
                         ..
                     },
                     EventBody::NodeStarted {
                         node: n2,
                         visit: visit_b,
                         reads: r2,
-                        owed_by_route: o2,
                         ..
                     },
                 ) => {
                     assert_eq!(n1, n2);
                     assert_eq!(visit_a, visit_b);
                     assert_eq!(r1, r2);
-                    assert_eq!(o1, o2);
                 }
                 (
                     EventBody::DeliveryJudged {

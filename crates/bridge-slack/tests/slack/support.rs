@@ -250,7 +250,8 @@ impl Slack {
         self.interaction(bridge, by, click).await
     }
 
-    /// The answer of `by` to `dialog`, as Slack has it from what the bridge opened.
+    /// The answer of `by` to `dialog`, as Slack has it from what the bridge opened. Slack takes an
+    /// error only about a field that the dialog has.
     pub async fn confirms(&self, bridge: &RunningBridge, by: At<'_>, dialog: &Value) -> Value {
         let confirms = json!({
             "type": "view_submission",
@@ -262,6 +263,16 @@ impl Slack {
         let (status, answer) = self.interaction(bridge, by, confirms).await;
         // Slack shows what is wrong in a dialog only from an answer that says 200.
         assert_eq!(status, 200, "{answer}");
+        let blocks = dialog["blocks"].as_array().unwrap().iter();
+        let fields = blocks.filter(|block| block["type"] == "input");
+        let fields: Vec<_> = fields
+            .filter_map(|field| field["block_id"].as_str())
+            .collect();
+        let mut errors = answer["errors"].as_object().into_iter().flatten();
+        assert!(
+            errors.all(|(about, _)| fields.contains(&about.as_str())),
+            "the fields are {fields:?}: {answer}"
+        );
         answer
     }
 }
@@ -275,11 +286,17 @@ pub fn seen() -> (u16, Value) {
 /// The id of the user the bridge writes as.
 const BOT: &str = "U_BOT";
 
-/// What a dialog answers that shows `why` in the field for a note.
+/// Why a dialog did not take its answer: beside the field for a note, or on top of the dialog that
+/// grants an amount, which has no field.
 pub fn told_in_the_dialog(answer: &Value) -> &str {
-    assert_eq!(answer["response_action"], "errors", "{answer}");
-    let why = answer["errors"]["yunta_confirm_note"].as_str();
-    why.unwrap_or_else(|| panic!("{answer}"))
+    let why = if answer["response_action"] == "update" {
+        assert_ne!(answer["view"]["title"]["text"], "Decision recorded");
+        &answer["view"]["blocks"][0]["text"]["text"]
+    } else {
+        assert_eq!(answer["response_action"], "errors", "{answer}");
+        &answer["errors"]["yunta_confirm_note"]
+    };
+    why.as_str().unwrap_or_else(|| panic!("{answer}"))
 }
 
 /// The Web API of Slack. It keeps what the bridge sends, by method.

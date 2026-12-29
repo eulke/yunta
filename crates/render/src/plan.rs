@@ -13,16 +13,21 @@ pub mod drawing;
 mod literal;
 mod opened;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{Block, CodeLine, CodeLineRole, Document, ListItem, RichText};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::code_folds::{self, Fold};
 use yunta_domain::document::{
-    split_lines, FindingSeverity, Part, Passage, QuestionType, QuestionsDocument,
+    split_lines, FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion,
 };
+use yunta_domain::event::DecisionKind;
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::model::ExactModel;
 use yunta_domain::outline::BaseStatus;
+use yunta_domain::outside_plan::OutsidePlan;
+use yunta_domain::plan::approval::LeewayOption;
 use yunta_domain::plan::card::{PlanBlockBody, PlanCard};
 use yunta_domain::plan::telling::{Around, Telling};
 use yunta_domain::plan::{PlanDocument, PlannedPiece};
@@ -31,17 +36,19 @@ use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
-    FindingView, LaunchIssueView, NoteDestination, NoteState, NoteView, PartDiffState,
-    PreflightReport, RoundComparisonView, RunnerChangeView,
+    FindingView, GrantProposalView, LaunchIssueView, NoteDestination, NoteState, NoteView,
+    PartDiffState, PreflightReport, RoundComparisonView, RunnerChangeView, WrittenAmount,
 };
 
 use self::card::{Reader, Reading};
 use self::opened::Opened;
-use crate::blocks::{fix_line, kv, kv_block, note, prose, section, section_toned, titled_doc};
+use crate::blocks::{
+    fix_line, kv, kv_block, list_block, note, prose, section, section_toned, titled_doc,
+};
 use crate::method_views::truncate_preview;
+use crate::method_views::usage::{grant_choices, plan_fit_blocks};
 use crate::model_picker::ModelChoice;
 use crate::views::{decision_kind_label, error_title};
-use crate::words::counted;
 
 /// The lines of a piece of a change its step shows, and more only for a note past them.
 const LINES_OF_A_CHANGE: usize = 20;
@@ -151,10 +158,11 @@ fn change_block(path: &str, piece: &PlannedPiece, part: &Part, notes: &[NoteView
     let caption = match lines.len() - shown {
         0 => None,
         more => Some(format!(
-            "showing lines {}..{} of {} ({more} more lines)",
+            "showing lines {}..{} of {} ({})",
             number(0),
             number(shown - 1),
             number(lines.len() - 1),
+            counted(more, "more line", "more lines"),
         )),
     };
     code_block(path, caption, lines.into_iter().take(shown), &[], &notes)
@@ -263,7 +271,12 @@ pub struct ReviewBrief {
     /// look at first.
     pub plan: Vec<String>,
     pub attention: Vec<String>,
+    /// What a yes to the plan starts, and how far the run goes by itself from there. Whoever
+    /// answers from a brief takes what is in force.
+    pub approval: Vec<String>,
     pub choices: Vec<String>,
+    /// At a limit, the amounts a person can grant and where each one leaves it.
+    pub amounts: Vec<String>,
     pub needs_answers: bool,
 }
 
@@ -275,8 +288,18 @@ impl ReviewBrief {
         for line in &self.plan {
             doc = doc.with(Block::paragraph(literal::said(line)));
         }
-        for line in self.attention.iter().chain(&self.choices) {
+        for line in &self.attention {
             doc = doc.with(prose(line));
+        }
+        for line in &self.approval {
+            doc = doc.with(Block::paragraph(literal::said(line)));
+        }
+        for line in &self.choices {
+            doc = doc.with(prose(line));
+        }
+        if !self.amounts.is_empty() {
+            let amounts = list_block(false, self.amounts.clone());
+            doc = doc.with(section("You can grant", vec![amounts]));
         }
         doc
     }
@@ -285,7 +308,7 @@ impl ReviewBrief {
 /// Limits a preview to a few lines while leaving room for choices in narrow clients.
 const BRIEF_LINE_CHARS: usize = 240;
 
-fn brief_line(raw: &str) -> String {
+pub(crate) fn brief_line(raw: &str) -> String {
     let mut text: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = text.char_indices().nth(BRIEF_LINE_CHARS) {
         text.truncate(end);
@@ -319,11 +342,18 @@ fn plan_lines(view: &DecisionView) -> Vec<String> {
     lines
 }
 
+/// What the decision offers to grant, when a limit is what the run stopped at.
+#[must_use]
+pub fn limit_to_raise(view: &DecisionView) -> Option<&GrantProposalView> {
+    let mut offered = view.menu.iter().filter(|entry| entry.offered);
+    offered.find_map(|entry| entry.grant.as_ref())
+}
+
 /// Summarizes the risk before the choices. An approval and an observed check are
 /// independent facts, even when the reviewer asks for the same outcome as a check.
 #[must_use]
 pub fn review_brief(view: &DecisionView) -> ReviewBrief {
-    let failure = view.kind == yunta_domain::event::DecisionKind::Failure;
+    let failure = view.kind == DecisionKind::Failure;
     let question = if !view.operation_inputs.is_empty() && !failure {
         "Review the submitted operation inputs privately in Yunta.".into()
     } else if failure {
@@ -333,7 +363,9 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
     } else {
         brief_line(&view.question)
     };
-    let mut attention = Vec::new();
+    // What the plan says of the step is all there is to look at. The rest of it was approved.
+    let of_a_step = matches!(view.kind, DecisionKind::StartStep | DecisionKind::StepDone);
+    let mut attention: Vec<String> = view.detail.iter().map(|it| brief_line(it)).collect();
     let open = view.findings.iter().filter(|f| !f.settled);
     let total = open.clone().count();
     if total > 0 || !view.notes.is_empty() {
@@ -348,6 +380,9 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             attention.push("Review the open findings and the candidate before approving.".into());
         }
     }
+    if let Some(fit) = &view.may_not_fit {
+        attention.push(fit.line.clone());
+    }
     let required = view
         .questions
         .iter()
@@ -360,6 +395,7 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
         ));
     }
     if !failure
+        && !of_a_step
         && (view.plan.is_some()
             || required > 0
             || !view.diff_files.is_empty()
@@ -381,10 +417,13 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
                 choice.recommended = false;
             }
             let mut line = format_menu_entry(index + 1, &choice, view);
+            if let Some(leads) = where_a_grant_leads(&choice) {
+                line.push_str(&format!(" · {leads}"));
+            }
             if failure {
                 match entry.option.as_str() {
                     "retry" => line.push_str(" · Retry on the same base"),
-                    "stop" => line.push_str(" · Stop this attempt"),
+                    "stop" => line.push_str(" · Stop the run"),
                     _ => {}
                 }
             }
@@ -392,11 +431,23 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
         })
         .collect();
     let shared = !failure && view.operation_inputs.is_empty();
+    let approval = view.approval.as_ref().filter(|_| shared);
+    let amounts = limit_to_raise(view)
+        .filter(|_| view.open)
+        .iter()
+        .flat_map(|grant| &grant.choices)
+        .map(|choice| format!("{}: {}", choice.amount, choice.line))
+        .collect();
     ReviewBrief {
         question,
-        plan: if shared { plan_lines(view) } else { Vec::new() },
+        plan: match shared && !of_a_step {
+            true => plan_lines(view),
+            false => Vec::new(),
+        },
         attention,
+        approval: approval.map_or_else(Vec::new, |plan| plan.lines(None).into()),
         choices,
+        amounts,
         needs_answers: required > 0,
     }
 }
@@ -405,7 +456,11 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
 /// can answer.
 #[must_use]
 pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
-    let state_label = if view.open { "open" } else { "resolved" };
+    // Whoever has the page may not be who answers it, and the view does not say.
+    let state_label = match view.open {
+        true => Answerer::Unknown.word(Mark::NeedsYou),
+        false => "resolved",
+    };
     let mut doc = titled_doc(format!(
         "Decision {} ({}, {}, node {})",
         view.id.as_str(),
@@ -414,6 +469,10 @@ pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
         view.node.as_str()
     ))
     .with(prose(&view.question));
+
+    if let Some(detail) = &view.detail {
+        doc = doc.with(prose(detail));
+    }
 
     if !view.operation_inputs.is_empty() {
         doc = doc.with(build_operation_inputs_block(&view.operation_inputs));
@@ -427,11 +486,15 @@ pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
         doc = doc.with(build_config_drift_block(drift));
     }
 
-    for proposed in view
-        .base_criteria
-        .iter()
-        .filter(|c| c.base_status == BaseStatus::Pending)
-    {
+    if let Some(prior) = &view.previous_round {
+        doc = doc.with(build_prior_round_block(prior));
+    }
+
+    if let Some(plan) = &view.plan {
+        doc = with_shown_plan(doc, view, plan, reading);
+    }
+
+    for proposed in proposed_checks(view) {
         doc = doc.with(section(
             format!("Proposed check {}", proposed.criterion_id),
             vec![
@@ -439,14 +502,6 @@ pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
                 kv_block(vec![kv("command", &proposed.command)]),
             ],
         ));
-    }
-
-    if let Some(prior) = &view.previous_round {
-        doc = doc.with(build_prior_round_block(prior));
-    }
-
-    if let Some(plan) = &view.plan {
-        doc = with_shown_plan(doc, view, plan, reading);
     }
 
     if let Some(qdoc) = &view.questions {
@@ -461,7 +516,56 @@ pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
         doc = doc.with(build_notes_block(&view.notes));
     }
 
-    doc.with(build_decision_foot_block(view))
+    if let Some(fit) = &view.may_not_fit {
+        doc = doc.with(section_toned(
+            Tone::Warning,
+            "the plan may not fit",
+            plan_fit_blocks(fit),
+        ));
+    }
+
+    let foot = build_decision_foot_block(view);
+    let Some(approval) = &view.approval else {
+        return doc.with(foot);
+    };
+    let lines = approval.lines(None);
+    let lines = lines
+        .iter()
+        .map(|line| Block::paragraph(literal::said(line)));
+    let ways = approval.options.iter().map(leeway_line).map(note);
+    lines
+        .fold(doc, Document::with)
+        .with(foot)
+        .with(section(approval.title.clone(), ways.collect()))
+}
+
+/// The checks nobody ran yet that the plan of the decision does not say itself, in the proof of the
+/// step each one is about.
+fn proposed_checks(view: &DecisionView) -> impl Iterator<Item = &BaseCriterionView> {
+    let steps = view.plan.iter().flat_map(|plan| &plan.steps);
+    let said = steps.flat_map(|step| {
+        let criteria = step.criteria.iter();
+        criteria.filter_map(|criterion| match criterion {
+            TaskCriterion::Cmd { cmd, .. } => Some((step.id.as_str(), cmd.as_str())),
+            TaskCriterion::Run { .. } | TaskCriterion::Gone { .. } => None,
+        })
+    });
+    let said: BTreeSet<(&str, &str)> = said.collect();
+    let ahead = view.base_criteria.iter();
+    let ahead = ahead.filter(|check| check.base_status == BaseStatus::Pending);
+    ahead.filter(move |check| !said.contains(&(check.task_id.as_str(), check.command.as_str())))
+}
+
+/// One way to go on with what a plan does not name, for whoever types its value, as in
+/// `yunta decide <run> approve --outside-plan never`: its name, its value and what it does, or why
+/// nobody can pick it here.
+fn leeway_line(option: &LeewayOption) -> String {
+    let LeewayOption { name, value, .. } = option;
+    let now = if option.in_force { " (now)" } else { "" };
+    match &option.blocked {
+        Some(why) => format!("{name} ({value}) [unavailable: {why}]"),
+        None => format!("{name} ({value}){now} - {}", option.says),
+    }
 }
 
 /// What the configuration says now that differs from what the run froze, in the engine's words:
@@ -627,7 +731,7 @@ fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
         children.push(note(format!(
             "{prefix} {} -> {}: {}",
             n.part,
-            note_state_label(n.state),
+            n.state.word(),
             n.text
         )));
     }
@@ -720,22 +824,25 @@ pub fn render_run_plan(shown: &RunPlan, reading: Reading) -> Document {
 
 /// What checks said of the base commit. One that has not run on it is counted as such: a plan
 /// whose checks are all ahead would otherwise read as one whose proofs pass without the change.
+/// A test that somebody wrote for a step and that runs a command of its plan is that same check.
 fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView>) -> String {
     let (mut red, mut guards, mut judged, mut ahead) = (0_usize, 0_usize, 0_usize, 0_usize);
-    for check in checks {
+    let mut met = BTreeSet::new();
+    let checks = checks.into_iter();
+    for check in checks.filter(|it| met.insert((&it.task_id, &it.command))) {
         match (check.is_guard, check.base_status) {
-            (_, BaseStatus::Pending) => {
+            (_, BaseStatus::Pending | BaseStatus::Skipped) => {
                 ahead += 1;
                 continue;
             }
             (false, BaseStatus::Red) => red += 1,
             (true, BaseStatus::Green) => guards += 1,
-            (_, BaseStatus::Red | BaseStatus::Green)
-            | (_, BaseStatus::Skipped | BaseStatus::NoResult) => {}
+            (_, BaseStatus::Red | BaseStatus::Green | BaseStatus::NoResult) => {}
         }
         judged += 1;
     }
-    let said = format!("{red} red on base, {guards} guards green");
+    let guards = counted(guards, "guard", "guards");
+    let said = format!("{red} red on base, {guards} green");
     match (judged, ahead) {
         (_, 0) => said,
         (0, _) => format!("{ahead} not run on the base"),
@@ -815,7 +922,7 @@ fn build_notes_block(notes: &[NoteView]) -> Block {
         };
         children.push(kv_block(vec![
             kv(author_note_label(&n.author), header),
-            kv("state", note_state_label(n.state)),
+            kv("state", n.state.word()),
         ]));
         for (ln, text) in &n.quoted_lines {
             children.push(note(format!("  {ln}: {text}")));
@@ -842,6 +949,7 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
     let mut children = Vec::new();
     for (idx, entry) in view.menu.iter().enumerate() {
         children.push(note(format_menu_entry(idx + 1, entry, view)));
+        children.extend(entry.grant.as_ref().and_then(grant_choices));
     }
     let recommended = view
         .recommendation
@@ -896,6 +1004,8 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
         parts.push(detail);
     }
 
+    parts.extend(entry.leaves_undone.clone());
+
     if !entry.note_routing.is_empty() {
         let carried = entry
             .note_routing
@@ -904,13 +1014,11 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
             .count();
         let unreached = entry.note_routing.len().saturating_sub(carried);
         if carried > 0 {
-            let unit = if carried == 1 { "note" } else { "notes" };
-            parts.push(format!("forwards {carried} {unit}"));
+            parts.push(format!("forwards {}", counted(carried, "note", "notes")));
         }
-        match unreached {
-            0 => {}
-            1 => parts.push("1 note stays in this review".into()),
-            n => parts.push(format!("{n} notes stay in this review")),
+        if unreached > 0 {
+            let (one, many) = ("note stays", "notes stay");
+            parts.push(format!("{} in this review", counted(unreached, one, many)));
         }
     }
 
@@ -932,6 +1040,15 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
     }
 
     parts.join(" - ")
+}
+
+/// Where the amount `entry` proposes leaves its limit: `New limit $32, $5.55 left`. `None` for an
+/// option that grants nothing, or whose amount a person has to write.
+fn where_a_grant_leads(entry: &DecisionMenuEntry) -> Option<&str> {
+    let grant = entry.grant.as_ref()?;
+    let mut choices = grant.choices.iter();
+    let proposed = choices.find(|choice| choice.amount == grant.amount)?;
+    Some(&proposed.line)
 }
 
 /// What a note is on, with the lines it quotes.
@@ -979,16 +1096,39 @@ pub(crate) fn what_a_retry_repeats(view: &DecisionView) -> String {
     }
 }
 
-/// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, what
-/// it repeats, where each note goes, the findings it accepts and what of the plan stayed unread.
+/// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, the
+/// amount it grants, what it repeats, what a yes to a plan starts and how far the run goes then,
+/// with `picked` for that plan, where each note goes, the findings it accepts and what of the plan
+/// stayed unread.
 #[must_use]
 pub fn format_confirm_consequences(
     ordinal: usize,
     entry: &DecisionMenuEntry,
     view: &DecisionView,
+    picked: Option<&OutsidePlan>,
     unopened_places: &[String],
 ) -> Vec<String> {
-    let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    let written = entry
+        .grant
+        .as_ref()
+        .and_then(|grant| grant.written.as_ref());
+    let mut lines = match written {
+        Some(WrittenAmount::Grants { label, line, .. }) => {
+            let chosen = DecisionMenuEntry {
+                label: label.clone(),
+                ..entry.clone()
+            };
+            vec![format_menu_entry(ordinal, &chosen, view), line.clone()]
+        }
+        Some(WrittenAmount::Refused { reason }) => vec![format!("Grants nothing: {reason}")],
+        None => {
+            let leads = where_a_grant_leads(entry).map(str::to_owned);
+            let option = format_menu_entry(ordinal, entry, view);
+            [option].into_iter().chain(leads).collect()
+        }
+    };
+    let approval = crate::run_window::approved_by(view, &entry.option);
+    lines.extend(approval.into_iter().flat_map(|plan| plan.lines(picked)));
     if view.kind == yunta_domain::event::DecisionKind::Failure {
         match entry.option.as_str() {
             "retry" => lines.push(what_a_retry_repeats(view)),
@@ -1035,17 +1175,6 @@ pub fn format_confirm_consequences(
         lines.push(format!("{label}: {}.", unopened_places.join(", ")));
     }
     lines
-}
-
-/// Human-facing label for [`NoteState`].
-#[must_use]
-pub const fn note_state_label(state: NoteState) -> &'static str {
-    match state {
-        NoteState::Pending => "pending",
-        NoteState::WaitingForTask => "waiting for step",
-        NoteState::Carried => "carried",
-        NoteState::ReachedNoSession => "reached no session",
-    }
 }
 
 /// Human-facing label for [`FindingSeverity`].
@@ -1217,6 +1346,7 @@ mod tests {
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
             question: "Approve untrusted external input before opening any agent session?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").unwrap(),
                 offered: true,
@@ -1231,10 +1361,12 @@ mod tests {
                 recommended: false,
                 label: "Approve".into(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
             card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -1251,6 +1383,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         };
 
         let doc = render_decision(&view, Reading::at(Timestamp::example()));
@@ -1296,7 +1429,7 @@ mod tests {
             );
         }
 
-        let consequences = format_confirm_consequences(1, &view.menu[0], &view, &[]);
+        let consequences = format_confirm_consequences(1, &view.menu[0], &view, None, &[]);
         assert!(consequences
             .iter()
             .any(|line| line.contains("order-id = \"42\"")));
@@ -1318,7 +1451,7 @@ mod tests {
         );
         assert!(!empty_md.contains("Operation inputs"), "{empty_md}");
         let empty_consequences =
-            format_confirm_consequences(1, &empty_view.menu[0], &empty_view, &[]);
+            format_confirm_consequences(1, &empty_view.menu[0], &empty_view, None, &[]);
         assert!(
             !empty_consequences
                 .iter()

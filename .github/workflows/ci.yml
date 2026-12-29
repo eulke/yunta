@@ -53,6 +53,8 @@ jobs:
       run: cargo xtask sdk --check
     - name: committed Surco web tokens match surco-tokens
       run: cargo xtask tokens --check
+    - name: built-in price list is as its command writes it
+      run: cargo xtask prices --check
     - name: smell counts have not risen
       run: cargo xtask smells --check
     - name: agent and living docs hold
@@ -200,6 +202,7 @@ jobs:
         cargo nextest run --profile ci -p yunta-store --test postgres_s3_contract --locked
         cargo nextest run --profile ci -p yunta-server --test factory_services_contract --locked
         cargo nextest run --profile ci -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked
+        cargo nextest run --profile ci -p yunta-server --test two_daemons --locked
         cargo nextest run --profile ci -p yunta-engine --test side_chat postgres_ --locked
         '
   test-macos:

@@ -38,7 +38,7 @@ export function stepsOf(blocks: readonly PlanBlock[]): readonly CardStep[] {
 
 /** Whether a later round took the place of the plan of `card`. */
 export function isReplaced(card: PlanCard): boolean {
-  return typeof card.replaced_by === "number";
+  return card.standing === "replaced";
 }
 
 // ---- Its places, for the decision that shows it.

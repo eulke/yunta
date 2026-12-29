@@ -902,7 +902,8 @@ async fn a_comment_about_a_run_names_its_project_and_workflow() {
         comments.iter().filter(named).count()
     };
     until("both runs asking to be let in", || {
-        comments_that("gate waiting", &shop) == 1 && comments_that("gate waiting", &mobile) == 1
+        comments_that("waits for an answer", &shop) == 1
+            && comments_that("waits for an answer", &mobile) == 1
     })
     .await;
 
@@ -954,12 +955,12 @@ async fn a_run_is_told_on_its_issue_and_on_its_pull_request_in_another_repositor
 
     let run = server.run_of("ship", 8, "mobile").await;
     until("the issue told that the run waits", || {
-        told("gate waiting") == [("app", 1), ("mobile", 0), ("none", 1), ("other", 0)]
+        told("waits for an answer") == [("app", 1), ("mobile", 0), ("none", 1), ("other", 0)]
     })
     .await;
     server.decide(&run, "approve-run").await;
     until("both told of the question about the pull request", || {
-        told("gate waiting") == [("app", 2), ("mobile", 1), ("none", 2), ("other", 0)]
+        told("waits for an answer") == [("app", 2), ("mobile", 1), ("none", 2), ("other", 0)]
     })
     .await;
     let opened = server

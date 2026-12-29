@@ -8,13 +8,16 @@ use std::collections::BTreeSet;
 
 use super::super::card::{PlanEvidence, PlanFact, UndoLook};
 use super::super::figures::{
-    counted, key_date, late, length, money, rough, to_spare, weekday, whole_day, Range, Scale,
+    key_date, late, length, money, plural, rough, to_spare, weekday, whole_day, Range, Scale,
 };
 use super::super::forecast::{Forecast, Pace};
 use super::super::schedule::{moment, Lived, Schedule};
-use super::super::{Amount, PlanDocument, PlanStep, Touch, Undo};
+use super::super::{Amount, Budget, PlanDocument, PlanStep, Touch, Undo};
 use super::{enumeration, Stands, Teller};
+use crate::breakdown::counted;
+use crate::grant::grouped;
 use crate::id::SECS_PER_DAY;
+use crate::spend::{Measure, Prices, Usd};
 
 /// The sign of what the agents' work costs: every provider's price is in dollars.
 const DOLLAR: &str = "$";
@@ -30,7 +33,7 @@ pub(super) enum Cost<'a> {
     /// What it pays for, which its author knows.
     Paid { sign: &'a str, amount: Amount },
     /// The work of the agents, which nobody knows before.
-    Work(Amount),
+    Work(Usd),
     /// The same with nothing to count it by, and why.
     Unknown(&'static str),
     /// The same on a machine that says no prices.
@@ -144,18 +147,10 @@ impl Teller<'_> {
         if let Some(forecast) = self.forecast_for(plan) {
             return Estimate {
                 value,
-                small: format!("from {}", counted(forecast.runs, "past run")),
+                small: format!("from {}", counted(forecast.runs, "past run", "past runs")),
             };
         }
-        let own = plan.steps.iter().filter(|step| step.ask_first.is_some());
-        let after = self.of.ahead.and_then(|ahead| ahead.asks.as_ref());
-        // A plan that stops for a person says how many times, and counts the stop after it: the
-        // steps show that one too.
-        let asks = match own.count() {
-            0 => 0,
-            own => own + usize::from(after.is_some_and(|asks| asks.who == "You")),
-        };
-        let asks = match asks {
+        let asks = match self.asks_of_the_run(plan) {
             0 => String::new(),
             1 => ", and it asks you once".to_owned(),
             2 => ", and it asks you twice".to_owned(),
@@ -164,6 +159,21 @@ impl Teller<'_> {
         Estimate {
             value,
             small: format!("estimated{asks}"),
+        }
+    }
+
+    /// How many times the run comes back to a person while it builds `plan`, with the stop after it,
+    /// which the steps show too. Zero when only that one is left, and when the run does not build it.
+    fn asks_of_the_run(&self, plan: &PlanDocument) -> usize {
+        let Some(ahead) = self.of.ahead else {
+            return 0;
+        };
+        // Before a step, and if one that somebody else does is done.
+        let of_a_step =
+            |step: &PlanStep| usize::from(step.ask_first.is_some()) + usize::from(!step.is_built());
+        match plan.steps.iter().map(of_a_step).sum() {
+            0 => 0,
+            own => own + usize::from(ahead.asks.as_ref().is_some_and(|asks| asks.who == "You")),
         }
     }
 
@@ -196,7 +206,7 @@ impl Teller<'_> {
 
     /// What earlier runs say of `plan`. Nothing of one with dates: a day somebody agreed to is no
     /// guess about the work of the agents.
-    fn forecast_for(&self, plan: &PlanDocument) -> Option<&Forecast> {
+    pub(super) fn forecast_for(&self, plan: &PlanDocument) -> Option<&Forecast> {
         self.of.forecast.filter(|_| plan.starts.is_none())
     }
 
@@ -226,46 +236,69 @@ impl Teller<'_> {
             },
             None => fact(value, small),
         };
-        let progress = self.progress();
+        let spent = self.progress();
+        let spent = spent.and_then(|progress| progress.spent.as_ref());
         match (cost, planned) {
             (Cost::Nothing, _) => nothing_behind("Nothing it names", None),
             (Cost::Hidden, _) => nothing_behind("Not shown", Some("on this machine")),
-            (Cost::Paid { .. }, value) => known(value.unwrap_or_default(), self.budget_says()),
-            (Cost::Work(_) | Cost::Unknown(_), planned)
-                if self.is_over() || progress.is_some_and(|it| it.spent.is_some()) =>
-            {
-                let spent = progress.and_then(|progress| progress.spent);
+            (Cost::Paid { .. }, value) => {
+                let says: Vec<String> = [self.budget_says(), self.agents_say()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let says = (!says.is_empty()).then(|| says.join(", "));
+                known(value.unwrap_or_default(), says)
+            }
+            (Cost::Work(_) | Cost::Unknown(_), planned) if self.is_over() || spent.is_some() => {
+                let without_price = spent.and_then(|spent| spent.aside.clone());
                 let small = match (planned, spent) {
+                    // The guess is in dollars, and this has all or a part of it in tokens.
+                    _ if without_price.is_some() => without_price,
                     (Some(planned), _) if self.is_over() => Some(format!("planned {planned}")),
                     (Some(planned), _) => Some(format!("of {planned}")),
                     (None, None) => Some("its price was not reported".to_owned()),
                     (None, Some(_)) => None,
                 };
-                let spent = spent.map(|spent| money(DOLLAR, spent));
+                let spent = spent.map(|spent| spent.amount.clone());
                 fact(spent.unwrap_or_else(|| "not known".to_owned()), small)
             }
             (Cost::Work(_), value) => known(value.unwrap_or_default(), Some(self.work_says())),
-            (Cost::Unknown(why), _) => nothing_behind("not known yet", Some(why)),
+            (Cost::Unknown(why), _) => {
+                let limit = self.limit_says().map(|limit| format!("{why}, {limit}"));
+                nothing_behind("not known yet", Some(limit.as_deref().unwrap_or(why)))
+            }
         }
     }
 
-    /// What a plan costs before anybody works on it.
+    /// What a plan costs before anybody works on it. One that buys nothing says nothing yet of what
+    /// its agents cost.
     pub(super) fn cost_of<'p>(&self, plan: &'p PlanDocument) -> Cost<'p> {
-        if let Some(budget) = &plan.money {
-            return Cost::Paid {
+        let work = self.work_of(plan);
+        let budget = plan.money.as_ref();
+        let is_it =
+            |budget: &&Budget| budget.total.hundredths() != 0 || matches!(work, Cost::Nothing);
+        match budget.filter(is_it) {
+            Some(budget) => Cost::Paid {
                 sign: &budget.currency,
                 amount: everybody(budget.total, budget.people),
-            };
+            },
+            None => work,
         }
-        if plan.work_cost.is_none() && !plan.steps.iter().any(PlanStep::is_built) {
+    }
+
+    /// What the agents cost who build a plan, whatever it buys.
+    fn work_of(&self, plan: &PlanDocument) -> Cost<'static> {
+        // Zero is what an author writes who has nothing to guess.
+        let said = plan.work_cost.filter(|cost| cost.hundredths() > 0);
+        if said.is_none() && !plan.steps.iter().any(PlanStep::is_built) {
             return Cost::Nothing;
         }
-        if !self.of.prices {
+        if self.of.prices == Prices::Hidden {
             return Cost::Hidden;
         }
         let known = self.forecast_for(plan);
         let cost = known.and_then(|forecast| forecast.cost(self.of.said(plan)));
-        match cost.map(|cost| cost.whole()).or(plan.work_cost) {
+        match cost.map(|cost| cost.whole()).or(said.map(in_dollars)) {
             Some(amount) => Cost::Work(amount),
             None if plan.starts.is_some() => Cost::Unknown("its author did not say"),
             None if known.is_some() => Cost::Unknown("past runs have no price"),
@@ -286,10 +319,33 @@ impl Teller<'_> {
         (!says.is_empty()).then(|| says.join(", "))
     }
 
-    /// Where the cost of the agents' work comes from, and the most the workflow lets it be.
+    /// `about $12 for the agents`, for a plan that buys something: that is paid apart. `None` when
+    /// nobody can say it.
+    pub(super) fn agents_say(&self) -> Option<String> {
+        let spent = self.progress();
+        let spent = spent.and_then(|progress| progress.spent.as_ref());
+        let spent = spent.map(|spent| spent.amount.clone());
+        let amount = spent.or_else(|| self.work_of(self.of.plan).says())?;
+        Some(format!("{amount} for the agents"))
+    }
+
+    /// `the limit is $5`, `the limit is 40M tokens`, `the limit is $5 or 40M tokens`: whichever the
+    /// run reaches first. `None` when nothing limits it.
+    fn limit_says(&self) -> Option<String> {
+        let most = Measure::ALL.into_iter().filter_map(|measure| {
+            let most = measure.write(self.of.limit.of(measure)?);
+            Some(match measure {
+                Measure::Cost => most,
+                Measure::Tokens => format!("{most} tokens"),
+            })
+        });
+        let most = most.collect::<Vec<_>>().join(" or ");
+        (!most.is_empty()).then(|| format!("the limit is {most}"))
+    }
+
+    /// Where the cost of the agents' work comes from, and the most the run may use.
     fn work_says(&self) -> String {
-        let limit = self.of.limit;
-        let limit = limit.map(|limit| format!("the limit is {}", money(DOLLAR, limit)));
+        let limit = self.limit_says();
         let plan = self.of.plan;
         let forecast = self.forecast_for(plan);
         let known = forecast
@@ -351,19 +407,21 @@ impl Teller<'_> {
             }
         }
         groups.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        let groups = groups.iter().map(|(unit, count)| counted(*count, unit));
+        let groups = groups
+            .iter()
+            .map(|(unit, count)| counted(*count, unit, &plural(unit)));
         let groups: Vec<String> = groups.collect();
         let (value, small) = match (groups.split_first(), self.files_touched()) {
             (None, Some(files)) => (files.count, files.note),
             // Nothing of it is counted, so the first one says its own name.
             (None, None) => match touched.clone().next() {
-                Some(only) => (only.what.clone(), Some(only.note.clone())),
+                Some(only) => (only.what.clone(), Some(self.clause(&only.note))),
                 None if self.is_over() => ("Nothing".to_owned(), None),
                 None => ("Nothing it names".to_owned(), None),
             },
             (Some((first, [])), None) => {
                 let largest = touched.max_by_key(|it| it.count);
-                (first.clone(), largest.map(|it| it.note.clone()))
+                (first.clone(), largest.map(|it| self.clause(&it.note)))
             }
             (Some((first, rest)), files) => {
                 let files = files.map(|files| files.among);
@@ -390,9 +448,10 @@ impl Teller<'_> {
     fn files_touched(&self) -> Option<Files> {
         let changed = self.progress().and_then(|progress| progress.files);
         if let Some(changed) = changed.filter(|_| self.is_over()) {
-            let count = counted(changed, "file");
+            let count = counted(changed, "file", "files");
             let more = self.files_not_in_the_plan();
-            let more = (more > 0).then(|| format!("{more} not in the plan"));
+            let more = u64::try_from(more).unwrap_or(u64::MAX);
+            let more = (more > 0).then(|| format!("{} not in the plan", grouped(more)));
             return (changed > 0).then(|| Files {
                 among: match &more {
                     Some(more) => format!("{count}, {more}"),
@@ -404,11 +463,14 @@ impl Teller<'_> {
         }
         let steps = self.of.plan.steps.iter();
         let steps = steps.filter(|step| !self.left_out.contains(&step.id));
-        let files: BTreeSet<String> = steps.clone().flat_map(|step| self.files_of(step)).collect();
+        let files: BTreeSet<String> = steps
+            .clone()
+            .flat_map(|step| self.of.files_of(step))
+            .collect();
         if files.is_empty() {
             let places: BTreeSet<&String> = steps.flat_map(|step| &step.scope).collect();
             let note = "where its steps may write";
-            let count = counted(places.len(), "place");
+            let count = counted(places.len(), "place", "places");
             return (!places.is_empty()).then(|| Files {
                 among: format!("{count} {note}"),
                 note: Some(note.to_owned()),
@@ -417,11 +479,14 @@ impl Teller<'_> {
         }
         let tested = steps
             .into_iter()
-            .any(|step| !self.proof_files(step).is_empty());
-        let count = counted(files.len(), "file");
+            .any(|step| !self.of.proof_files(step).is_empty());
+        let count = counted(files.len(), "file", "files");
         Some(Files {
             among: count.clone(),
-            note: tested.then(|| "and their tests".to_owned()),
+            note: tested.then(|| {
+                let whose = if files.len() == 1 { "its" } else { "their" };
+                format!("and {whose} tests")
+            }),
             count,
         })
     }
@@ -436,6 +501,7 @@ impl Teller<'_> {
             evidence: None,
         };
         let plan = self.of.plan;
+        let way_back = plan.way_back.as_ref().map(|way| self.clause(way));
         let steps = plan.steps.iter().filter(|step| !step.undo.is_free());
         let mut steps: Vec<&PlanStep> = steps
             .filter(|step| !self.left_out.contains(&step.id))
@@ -449,10 +515,12 @@ impl Teller<'_> {
         let worst = begun.max_by_key(|undo| matches!(undo, Undo::Never(_)));
         match worst {
             Some(Undo::Never(why)) => {
-                return fact(UndoLook::Never, "No way back".to_owned(), Some(why.clone()));
+                let why = self.clause(why);
+                return fact(UndoLook::Never, "No way back".to_owned(), Some(why));
             }
             Some(Undo::Costs(costs)) => {
-                return fact(UndoLook::Until, "At a cost".to_owned(), Some(costs.clone()));
+                let costs = self.clause(costs);
+                return fact(UndoLook::Until, "At a cost".to_owned(), Some(costs));
             }
             Some(Undo::Free) | None => {}
         }
@@ -470,16 +538,16 @@ impl Teller<'_> {
             let ships = self.of.ahead.and_then(|ahead| ahead.asks.as_ref());
             let ships = ships.filter(|asks| asks.ships);
             let small = match (over, ships) {
-                (true, _) if plan.steps.iter().any(beyond) => plan.way_back.clone(),
+                (true, _) if plan.steps.iter().any(beyond) => way_back,
                 (true, _) => Some("nothing has left the branch".to_owned()),
                 (false, Some(asks)) => {
                     let ships = match asks.who.as_str() {
                         "You" => "until you ship",
                         _ => "until it ships",
                     };
-                    plan.way_back.clone().or_else(|| Some(ships.to_owned()))
+                    way_back.or_else(|| Some(ships.to_owned()))
                 }
-                (false, None) => plan.way_back.clone(),
+                (false, None) => way_back,
             };
             return fact(UndoLook::Free, "All of it".to_owned(), small);
         };
@@ -487,13 +555,13 @@ impl Teller<'_> {
         let until = until.unwrap_or_else(|| format!("step {}", self.number(&step.id)));
         match &step.undo {
             Undo::Costs(costs) => {
-                let then = format!("then {costs}");
+                let then = format!("then {}", self.clause(costs));
                 fact(UndoLook::Until, format!("Free until {until}"), Some(then))
             }
             Undo::Never(why) => {
                 let dated = self.dated_question(step).is_some();
-                let small = plan.way_back.clone().filter(|_| !dated);
-                let small = small.unwrap_or_else(|| why.clone());
+                let small = way_back.filter(|_| !dated);
+                let small = small.unwrap_or_else(|| self.clause(why));
                 fact(UndoLook::Until, format!("Until {until}"), Some(small))
             }
             Undo::Free => fact(UndoLook::Free, "All of it".to_owned(), None),
@@ -544,6 +612,12 @@ pub(super) fn everybody(amount: Amount, people: Option<u32>) -> Amount {
 }
 
 /// What the agents' work costs, as finely as a person would guess it.
-pub(super) fn dollars(amount: Amount) -> String {
-    money(DOLLAR, rough(amount))
+pub(super) fn dollars(cost: Usd) -> String {
+    money(DOLLAR, rough(cost))
+}
+
+/// What an author guesses that the agents' work costs, which a plan writes in dollars.
+fn in_dollars(guess: Amount) -> Usd {
+    let cents = u64::try_from(guess.hundredths()).unwrap_or(0);
+    Usd::from_micros(cents.saturating_mul(Usd::CENT.micros()))
 }

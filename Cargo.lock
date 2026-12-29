@@ -4539,6 +4539,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5401,8 +5410,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "surco-catalog"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -5410,8 +5419,8 @@ dependencies = [
 
 [[package]]
 name = "surco-cli"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "clap",
  "surco-core",
@@ -5422,8 +5431,8 @@ dependencies = [
 
 [[package]]
 name = "surco-core"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-tokens",
  "unicode-width",
@@ -5431,8 +5440,8 @@ dependencies = [
 
 [[package]]
 name = "surco-html"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -5440,8 +5449,8 @@ dependencies = [
 
 [[package]]
 name = "surco-markdown"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -5449,8 +5458,8 @@ dependencies = [
 
 [[package]]
 name = "surco-term"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -5460,8 +5469,8 @@ dependencies = [
 
 [[package]]
 name = "surco-test"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "portable-pty",
  "surco-catalog",
@@ -5478,13 +5487,13 @@ dependencies = [
 
 [[package]]
 name = "surco-tokens"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 
 [[package]]
 name = "surco-tty"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "crossterm",
  "rustix 1.1.6",
@@ -6908,7 +6917,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -6982,7 +6991,7 @@ dependencies = [
 
 [[package]]
 name = "yunta"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -7034,14 +7043,14 @@ dependencies = [
 
 [[package]]
 name = "yunta-blocking"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "yunta-bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7070,7 +7079,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-github"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -7094,7 +7103,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-jira"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7125,7 +7134,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-slack"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7153,7 +7162,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7182,7 +7191,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-contract"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -7192,7 +7201,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "brush-parser",
@@ -7209,6 +7218,7 @@ dependencies = [
  "quick-xml",
  "regex",
  "regex-lite",
+ "roxmltree",
  "saphyr-parser",
  "schemars 1.2.3",
  "serde",
@@ -7227,7 +7237,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7237,7 +7247,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "const-hex",
@@ -7288,7 +7298,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-environments"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bollard",
  "bytesize",
@@ -7303,7 +7313,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-exec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7318,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-forge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backon",
  "gix-url",
@@ -7336,7 +7346,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -7352,7 +7362,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jsonrpsee-types",
  "proptest",
@@ -7365,7 +7375,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-provider-catalog"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -7373,12 +7383,13 @@ dependencies = [
 
 [[package]]
 name = "yunta-providers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol",
  "const-hex",
  "futures-util",
  "globset",
+ "jiff 1.1.1",
  "jsonrpsee-types",
  "semver",
  "serde",
@@ -7397,9 +7408,10 @@ dependencies = [
 
 [[package]]
 name = "yunta-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dot-writer",
+ "jiff 1.1.1",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -7415,7 +7427,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -7455,7 +7467,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -7519,7 +7531,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -7553,7 +7565,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7571,10 +7583,11 @@ dependencies = [
 
 [[package]]
 name = "yunta-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
+ "jiff 1.1.1",
  "nix 0.32.0",
  "nucleo-matcher",
  "ratatui",
@@ -7582,6 +7595,7 @@ dependencies = [
  "serde_json",
  "shlex",
  "surco-cli",
+ "surco-core",
  "surco-term",
  "surco-test",
  "surco-tokens",
@@ -7599,7 +7613,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backon",
  "clap",
@@ -7623,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-workspace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gix-quote",
  "gix-ref",

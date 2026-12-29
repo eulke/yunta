@@ -106,7 +106,9 @@
           "grant": {
             "cap": "wall_time",
             "amount": "7m 30s",
-            "node": "sort"
+            "node": "sort",
+            "used": 1800400,
+            "allowed": 1800000
           }
         },
         {

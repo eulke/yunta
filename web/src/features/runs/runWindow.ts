@@ -15,12 +15,16 @@
 // The page alone lets go of its memory when it reloads, so this twin also gives what the person
 // wrote and did not send (`written`) and takes it back (`restore`).
 
-import { formatRunnerChange, partKey, shortRunId } from "../../lib/format";
+import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
+import { formatRunnerChange, isLive, partKey, resumes, shortRunId } from "../../lib/format";
+import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
+import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import {
   type Addressee,
   type AddresseeKind,
   CAP_KINDS,
+  CAP_NOUNS,
   type CapKind,
   type ChangedFile,
   type CheckFailure,
@@ -39,24 +43,39 @@ import {
   type DecisionView,
   type ExactModel,
   type FindingView,
+  type GrantProposalView,
+  type HowFar,
+  type LeewayOption,
+  type LimitReachedView,
+  type Measure,
+  type Meter,
+  type MeterBar,
+  type MeterLevel,
   type MethodMap,
   type ModelPick,
-  type ModelRefresh,
   type NoteDestination,
   type NoteView,
+  type NotInThePlan,
+  type OutsidePlanChoice,
   type Part,
   type PartNote,
   type Passage,
+  type PlanApproval,
+  type PlanFitView,
   type ProtocolError,
   type ProviderModelsView,
+  type ProviderQuotasParams,
+  type ProviderQuotasView,
   type ProviderStatusView,
   type QuestionItem,
   type ReferenceTarget,
+  type Refresh,
   type Role,
   RUN_ONLY_CAP_KINDS,
   type RunDeleteParams,
   type RunFollows,
   type RunGrantParams,
+  type RunGrantPreviewParams,
   type RunGrantResult,
   type RunIdParams,
   type RunReference,
@@ -97,7 +116,21 @@ import {
   type Relay,
   type Writer,
 } from "../models/relay";
-import { counted, grouped } from "../models/words";
+import { capital } from "../models/words";
+import { startsAgain } from "./limitWords";
+import { closestLimit, limitToRaise } from "./runView";
+import { about, due, span } from "./timeWords";
+import {
+  byModel,
+  drawnAgainst,
+  type ModelRow,
+  type NamedAmount,
+  type PlanWindow,
+  partsOf,
+  planWindows,
+  usedSays,
+  whoPays,
+} from "./usageWords";
 
 /** The button of the row of an open decision that is not in the box. */
 export const ANSWER = "Answer";
@@ -125,11 +158,15 @@ export const ARMED_AFTER_MS = 400;
  */
 export const SILENT_AFTER_MS = 5_000;
 
-const RETRY_WAITS = "Retry recorded. No new attempt starts until you resume.";
+const RETRY_WAITS = "Retry recorded. The step runs again when you resume.";
 /** The option of a failure that runs its step again, the one that takes a model. */
 const RETRY = "retry";
 /** What a grant is called while its amount is the one a person wrote and the daemon has not read. */
 const GRANT_AS_WRITTEN = "Grant this amount";
+/** The button of the usage card that adds to the limit. */
+export const RAISE_THE_LIMIT = "Raise the limit";
+/** The button of the usage card that opens the record at its usage. */
+export const OPEN_USAGE = "Open Usage";
 const DROPPED = "The connection dropped before Yunta answered.";
 const MOVED = "The run moved while this was open. Read it again before you sign.";
 const NOBODY_KNOWS = "Nobody knows whether it counted. Read it again before you sign.";
@@ -142,8 +179,6 @@ const SEE_THE_PLACE = "See the quoted line.";
 const SHOWN_WHOLE = 2;
 /** More than three suggestions are a menu to read instead of a question to ask. */
 const SUGGESTIONS_SHOWN = 3;
-/** The least a cost says: a cent reads as cheap, and `$0.00` as a mistake. */
-const LEAST_COST_USD = 0.01;
 /** How many characters of a checkpoint tell it from another on a line. */
 const SHORT_DIGEST_CHARS = 12;
 
@@ -232,6 +267,8 @@ export type Action =
       readonly answer: string | null;
     }
   | { readonly kind: "set_amount"; readonly amount: string }
+  /** How far the run goes by itself once the plan in the box is approved. */
+  | { readonly kind: "leeway"; readonly act: LeewayAct }
   | { readonly kind: "press"; readonly press: Press }
   | { readonly kind: "pick"; readonly item: MenuAct }
   /** The model a stopped session goes on with. */
@@ -257,7 +294,23 @@ export type Action =
   | { readonly kind: "listen_to"; readonly session: string }
   | { readonly kind: "stop_listening"; readonly session: string }
   | { readonly kind: "read_further_back"; readonly session: string }
-  | { readonly kind: "chat"; readonly act: ChatAct };
+  | { readonly kind: "chat"; readonly act: ChatAct }
+  /** The card of the header's meter. */
+  | { readonly kind: "usage"; readonly act: UsageAct };
+
+export type UsageAct =
+  | "open"
+  | "close"
+  /** `RAISE_THE_LIMIT`. */
+  | "raise_the_limit"
+  /** `OPEN_USAGE`. */
+  | "open_record";
+
+export type LeewayAct =
+  /** Opens the options, or closes them. */
+  | { readonly kind: "show"; readonly open: boolean }
+  /** Picks one. They stay open: a screen closes them after a pick with the mouse. */
+  | { readonly kind: "pick"; readonly choice: OutsidePlanChoice };
 
 export type ModelAct =
   | { readonly kind: "open" }
@@ -342,9 +395,21 @@ export type Call =
   /** `side_chat.stop`, answered by `chatRead`. */
   | { readonly kind: "stop_chat"; readonly params: RunIdParams }
   /** `provider.models`, answered by `modelsRead`. Its error goes to `modelsUnread`. */
-  | { readonly kind: "read_models"; readonly refresh: ModelRefresh }
+  | { readonly kind: "read_models"; readonly refresh: Refresh }
   /** `provider.status`, answered by `providersRead`. Nothing waits for its answer. */
-  | { readonly kind: "read_providers" };
+  | { readonly kind: "read_providers" }
+  /** `provider.quotas`, answered by `quotasRead`. Its error goes to `quotasUnread`. */
+  | {
+      readonly kind: "read_quotas";
+      readonly refresh: Refresh;
+      readonly params: ProviderQuotasParams;
+    }
+  /** `run.grant_preview`, answered by `grantPreviewed`. Its error goes to `grantUnpreviewed`. */
+  | {
+      readonly kind: "preview_grant";
+      readonly ticket: Ticket;
+      readonly params: RunGrantPreviewParams;
+    };
 
 /** Where the keyboard goes: the end of the box's text, the confirmation, the side chat's text. */
 export type Focus = "text" | "confirmation" | "chat_text";
@@ -356,7 +421,9 @@ export type Opens =
   /** New run, holding this run's follow-up: the daemon needs more than a text. */
   | { readonly kind: "new_run"; readonly follows: string; readonly request: string }
   /** The run is gone, and its window with it. */
-  | { readonly kind: "runs" };
+  | { readonly kind: "runs" }
+  /** The record of this run, at its usage. */
+  | { readonly kind: "usage" };
 
 /** What an act or an answer asks of the screen. */
 export interface Reaction {
@@ -375,29 +442,58 @@ export type LineTone = "plain" | "good" | "caution" | "bad";
 export interface TonedLine {
   readonly tone: LineTone;
   readonly text: string;
+  /** The file whose change its words open. */
+  readonly opens?: string;
 }
 
 /** The run's status as its reader meets it. */
-export type Standing =
-  | "Running"
-  | "Needs you"
-  | "Waiting for an approver"
-  | "Stopped"
-  | "Delivered"
-  | "Finished without changes"
-  | "Closed";
+export type Standing = keyof (typeof SCREEN_MARKS)["Standing"];
+
+/** `Needs you`, `Finished without changes`. */
+function standingSays(standing: Standing): string {
+  return capital(wordOf("Standing", standing));
+}
 
 export interface Header {
   readonly title: string;
   readonly standing: Standing;
+  /** The standing in words. One that waits for a day says which: `Resumes Friday at 9:30`. */
+  readonly says: string;
   /** Whether the run needs the reader and when. Empty until the thread arrives. */
   readonly calm: string;
+  /**
+   * What the run used, always in sight. Its card opens with `usage`. `null` when it used nothing
+   * and nothing limits it.
+   */
+  readonly meter: Meter | null;
   readonly menu: readonly MenuItem[];
   /** What is wrong between the reader and the run, one line each. */
   readonly lines: readonly TonedLine[];
   /** The last line says a worker was lost, and the reader may resume from its checkpoint. */
   readonly offersCheckpoint: boolean;
 }
+
+/** What the card of the header's meter shows, from top to bottom. */
+export interface UsageCard {
+  /** With what is left of the limit. */
+  readonly meter: Meter;
+  /**
+   * What the line of the meter does not say: the parts of its bar, when it has more than one, and
+   * the limit, when it is in both measures.
+   */
+  readonly parts: readonly NamedAmount[];
+  readonly models: readonly ModelRow[];
+  readonly plans: readonly PlanWindow[];
+  readonly whoPays: string | null;
+  /** It offers `RAISE_THE_LIMIT`. */
+  readonly raisesTheLimit: boolean;
+}
+
+/** The amount of a step, beside its time. */
+export type StepAmount =
+  | { readonly kind: "cost"; readonly says: string }
+  /** What its agent used of a limit of its own. */
+  | { readonly kind: "of_its_limit"; readonly meter: Meter };
 
 /** An open decision that is not in the box. */
 export interface WaitingDecision {
@@ -406,6 +502,7 @@ export interface WaitingDecision {
   /** What to know before an answer, a line each. */
   readonly detail: string;
   readonly caution: string | null;
+  readonly notInThePlan: NotInThePlan | null;
   /** The reader is who answers it, or one of them. */
   readonly answerable: boolean;
 }
@@ -446,12 +543,71 @@ export interface Recipient {
   readonly chosen: boolean;
 }
 
-/** The amount of a decision about a limit, filled with what the engine proposes. */
+/** The amount that raises a limit, filled with what the engine proposes. */
 export interface AmountField {
   readonly label: string;
   readonly text: string;
   /** What the engine proposes, which an empty field sends. */
   readonly proposed: string;
+  /**
+   * The amounts to tap, each with `set_amount`, which signs nothing. Empty for a limit that counts
+   * neither dollars nor tokens.
+   */
+  readonly choices: readonly { readonly amount: string; readonly chosen: boolean }[];
+  /**
+   * Where the amount of the field leaves the limit. `null` while nobody said it: the daemon words
+   * it for the amounts to tap, and for another one when it reads it.
+   */
+  readonly granted: Granted | null;
+}
+
+/** Where a grant leaves the limit it raises. */
+export interface Granted {
+  /** `New limit $32, $5.55 left`. */
+  readonly line: string;
+  /** The meter as it would be. `null` for a limit of every session, which no meter shows. */
+  readonly meter: Meter | null;
+  /**
+   * Where the limit stands before it, in the unit of the meter's bar, for the mark that shows how
+   * far it moves.
+   */
+  readonly was: number | null;
+}
+
+/** The plan a person is about to approve, or the one the run is at, may not fit in its limit. */
+export interface PlanFit {
+  readonly title: string;
+  /** `$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.` */
+  readonly line: string;
+  /** What the run used of that limit. */
+  readonly meter: Meter;
+  /**
+   * What the rest of the plan may use, after what the run used and in the unit of the meter's bar:
+   * the one length that is an estimate.
+   */
+  readonly expected: number;
+}
+
+/** How far the run goes by itself once the plan is approved, under the heading of the box. */
+export interface LeewayField {
+  /** Its `opens` is the control: it opens the options and closes them. */
+  readonly line: HowFar;
+  /** The options, while they are open. */
+  readonly options: {
+    /** `Only for this plan`. */
+    readonly title: string;
+    readonly rows: readonly LeewayRow[];
+  } | null;
+}
+
+/** One way for the run to go on. Exactly one of them is picked. */
+export interface LeewayRow {
+  readonly choice: OutsidePlanChoice;
+  readonly name: string;
+  readonly says: string;
+  readonly picked: boolean;
+  /** Why nobody can pick it here. */
+  readonly blocked: string | null;
 }
 
 export type NoteStanding =
@@ -487,13 +643,16 @@ export interface Writing {
   readonly asks: Asks;
   /** What the last act did, and why a start was refused. */
   readonly done: readonly TonedLine[];
-  /** In bold: the question of a decision, `This run is stopped.` */
+  /** In bold: the question of a decision, what the yes to a plan starts, `This run is stopped.` */
   readonly heading: string | null;
+  /** Right under the heading, before the details. */
+  readonly leeway: LeewayField | null;
   readonly details: readonly TonedLine[];
   /** What a published operation was given, under `UNCHECKED_INPUTS`. */
   readonly uncheckedInputs: Readonly<Record<string, string>>;
   /** `1 of 2 decisions`, and the one that switching brings. */
   readonly which: { readonly words: string; readonly next: string } | null;
+  readonly mayNotFit: PlanFit | null;
   readonly amount: AmountField | null;
   readonly notes: readonly KeptNote[];
   /** The chip above the text. */
@@ -553,7 +712,7 @@ export interface LimitForm {
    */
   readonly nodes: readonly string[];
   readonly node: string | null;
-  readonly amount: string;
+  readonly amount: AmountField;
   readonly placeholder: string;
 }
 
@@ -566,6 +725,11 @@ export interface Confirmation {
   readonly uncheckedInputs: Readonly<Record<string, string>>;
   readonly answers: readonly TonedLine[];
   readonly notes: readonly NoteGoing[];
+  /**
+   * Where the grant that is about to be signed leaves the limit. The form of a limit a person
+   * raises by themselves has its own, in its amount.
+   */
+  readonly granted: Granted | null;
   /** The places nobody opened, with the check that goes on without them. */
   readonly acknowledge: Acknowledge | null;
   readonly limit: LimitForm | null;
@@ -632,8 +796,8 @@ export interface QuestionRow {
 /** The card with the questions of a decision, which stands in the thread. */
 export interface QuestionsCard {
   readonly decision: string;
-  /** `2 of 3 answered`. */
-  readonly answered: string;
+  /** Its questions, of which the answered ones are done: `✓ 2/3`. */
+  readonly answered: Breakdown;
   readonly rows: readonly QuestionRow[];
 }
 
@@ -651,6 +815,9 @@ export type RunAct =
   | { readonly kind: "start_over" };
 
 export interface ToolRow {
+  /** The first frame of it, which names it while it runs. */
+  readonly seq: number;
+  /** The last one, which says how it stands. */
   readonly frame: VoiceMessage;
   readonly call: ToolCallView;
   readonly status: "running" | "finished" | "failed" | "incomplete";
@@ -740,8 +907,23 @@ export interface ChatBox {
   readonly off: string | null;
   /** There is something to ask and it can go. What the daemon refused can go again. */
   readonly canAsk: boolean;
-  /** What answers and what it cost. Empty when nothing can answer. */
-  readonly cost: string;
+  /** What answers and what it cost. `null` when nothing can answer. */
+  readonly cost: ChatCost | null;
+}
+
+/** What answers the side chat, and what it cost. */
+export interface ChatCost {
+  readonly answeredBy: string;
+  /**
+   * `$0.02 of $1 today`, or what this chat used where nothing limits a day. `null` when that is
+   * nothing.
+   */
+  readonly amount: string | null;
+  /** How close the day is to its limit. */
+  readonly level: MeterLevel;
+  readonly bar: MeterBar | null;
+  /** For who hears it: `Haiku 5.5, $0.02 of $1, $0.98 left today`. */
+  readonly reader: string;
 }
 
 /** What a person wrote to one addressee and did not send. */
@@ -771,6 +953,8 @@ interface WrittenAnswer {
   readonly unsent: Unsent | null;
   /** `null` when they left the amount the engine proposes. */
   readonly amount: string | null;
+  /** How far they let the run go by itself for this plan. `null` for what is in force. */
+  readonly picked: OutsidePlanChoice | null;
   readonly keeping: readonly Omit<Keeping, "ticket">[];
   /** The last answer that went, while nobody knows what became of it. */
   readonly went: DecisionResolveParams | null;
@@ -846,6 +1030,11 @@ function caution(text: string): TonedLine {
   return { tone: "caution", text };
 }
 
+/** What the change holds that no plan names. */
+function beside({ says, opens }: NotInThePlan): TonedLine {
+  return { ...caution(says), opens };
+}
+
 /** The model that the run took from what a person gave it: `Goes on with Haiku 5.5`. */
 function goesOnWith(model: ExactModel | null | undefined): string[] {
   return model ? [`Goes on with ${modelWords(model)}`] : [];
@@ -900,36 +1089,9 @@ class Reading {
 
 // ---- Words.
 
-/** How long something took, in its two largest units: `14 s`, `1 m 12 s`, `1 h 5 m`. */
-export function span(ms: number): string {
-  const secs = Math.floor(ms / 1_000);
-  const two = (large: number, small: number, unit: string, smaller: string) =>
-    small === 0 ? `${large} ${unit}` : `${large} ${unit} ${small} ${smaller}`;
-  if (secs < 60) return `${secs} s`;
-  const minutes = Math.floor(secs / 60);
-  if (minutes < 60) return two(minutes, secs % 60, "m", "s");
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return two(hours, minutes % 60, "h", "m");
-  return two(Math.floor(hours / 24), hours % 24, "d", "h");
-}
-
-/** `span` in its largest unit alone: `40 s`, `12 m`, `3 h`. */
-function about(ms: number): string {
-  const secs = Math.floor(ms / 1_000);
-  if (secs < 60) return `${secs} s`;
-  if (secs < 3_600) return `${Math.floor(secs / 60)} m`;
-  if (secs < 86_400) return `${Math.floor(secs / 3_600)} h`;
-  return `${Math.floor(secs / 86_400)} d`;
-}
-
 /** In place of something that could not be read, with what to do about it. */
 function unreadSays(what: string, { fix }: Pick<ProtocolError, "fix">): string {
   return `Could not read ${what}. ${fix}`;
-}
-
-/** When something that is to come comes: `in 3 h`, or `any moment` once its time is past. */
-export function due(at: number, now: number): string {
-  return at > now ? `in ${about(at - now)}` : "any moment";
 }
 
 /** How long ago an agent was last heard: `active now`, `active 12 s ago`. */
@@ -938,26 +1100,33 @@ function beat(heard: number, now: number): string {
   return silent < 2_000 ? "active now" : `active ${about(silent)} ago`;
 }
 
-/** What a limit counts, after `its limit`. */
-const LIMIT_OF: Readonly<Record<CapKind, string>> = {
-  tokens: "of weighted tokens",
-  session_tokens: "of weighted tokens in one session",
-  wall_time: "of wall time",
-  visits: "of step visits",
-  memory: "of memory",
-  processes: "of processes",
-  disk: "of disk space",
-};
+interface LimitWords {
+  /** Its name in the form that raises it. */
+  readonly label: string;
+  /** How a person writes an amount of it. */
+  readonly example: string;
+  /** Dollars or tokens. `null` for a limit the daemon previews no grant of. */
+  readonly measure: Measure | null;
+}
 
-/** The name of a limit in the form that raises it, and how a person writes an amount of it. */
-const LIMITS: Readonly<Record<CapKind, { readonly label: string; readonly example: string }>> = {
-  tokens: { label: "Weighted tokens of the run", example: "1000" },
-  session_tokens: { label: "Weighted tokens of a session", example: "1000" },
-  wall_time: { label: "Wall time", example: "10m or 1h 30m" },
-  visits: { label: "Step visits", example: "1000" },
-  memory: { label: "Memory", example: "512MiB" },
-  processes: { label: "Processes", example: "1000" },
-  disk: { label: "Disk space", example: "512MiB" },
+const LIMITS: Readonly<Record<CapKind, LimitWords>> = {
+  cost: { label: "Cost of the run", example: "$5", measure: "cost" },
+  tokens: { label: "Tokens of the run", example: "10M", measure: "tokens" },
+  session_cost: {
+    label: "Cost of one session",
+    example: "$5",
+    measure: "cost",
+  },
+  session_tokens: {
+    label: "Tokens in one session",
+    example: "10M",
+    measure: "tokens",
+  },
+  wall_time: { label: "Wall time", example: "10m or 1h 30m", measure: null },
+  visits: { label: "Visits of the run", example: "10", measure: null },
+  memory: { label: "Memory", example: "512MiB", measure: null },
+  processes: { label: "Processes", example: "10", measure: null },
+  disk: { label: "Disk space", example: "512MiB", measure: null },
 };
 
 /**
@@ -976,32 +1145,53 @@ export function changesSay(files: readonly ChangedFile[]): string {
   return `${counted(files.length, "file", "files")} · +${added} −${removed}`;
 }
 
-/** The line of a run of the checks, or the title of its card when some failed. */
-export function checksSay(label: string, state: ChecksState, passed: number): string {
+/** What repeated before a row of the thread and has no row of its own, oldest first. None of these
+ *  holds others. */
+export function insideOf({ body }: ThreadEntry): readonly ThreadEntry[] {
+  return (body.kind === "step" || body.kind === "checks" ? body.inside : undefined) ?? [];
+}
+
+/** The line of a run of the checks: `tests · 1 check passed`, `Checks · 1 of 3 failed`. */
+export function checksSay(
+  label: string,
+  state: ChecksState,
+  passed: number,
+  failed: number,
+): string {
+  const word = wordOf("ChecksState", state);
+  const all = passed + failed;
   switch (state) {
-    case "working":
-      return `${label} · running`;
-    case "failed":
-      return `${label} failed`;
+    case "running":
+      return `${label} · ${word}`;
     case "passed":
-      return `${label} · ${counted(passed, "check", "checks")} passed`;
+      return `${label} · ${counted(passed, "check", "checks")} ${word}`;
+    case "asking":
+    case "failed":
+      // Its label is the name of the only one.
+      return all < 2 ? `${label} ${word}` : `${label} · ${failed} of ${all} ${word}`;
   }
 }
 
-/** How one check failed, beside its name: `exit 101 · attempt 1`. */
-export function failureSays(failure: CheckFailure, attempt: number): string {
-  const ended = failure.exit_code == null ? "did not finish" : `exit ${failure.exit_code}`;
-  return `${ended} · attempt ${attempt}`;
+/** The checks of a delivery by how they came out. */
+export function checksOf({
+  state,
+  passed,
+  failed,
+}: Pick<Extract<ThreadEntryBody, { kind: "checks" }>, "state" | "passed" | "failed">): Breakdown {
+  return breakdownOf([
+    ...Array.from({ length: failed }, () => marked("ChecksState", state)),
+    ...Array.from({ length: passed }, () => marked("ChecksState", "passed")),
+  ]);
+}
+
+/** How one check failed, beside its name: `exit 101`. */
+export function failureSays({ exit_code: code }: CheckFailure): string {
+  return code == null ? "did not finish" : `exit ${code}`;
 }
 
 /** What a check, a call or a command printed. */
 export function printedSays(output: string | null | undefined): string {
   return output?.trim() ? output : "It printed nothing.";
-}
-
-/** An attempt of a step that failed before the one its row tells: `Attempt 1 failed · exit 101`. */
-export function attemptSays(attempt: number, exitCode: number | null | undefined): string {
-  return `Attempt ${attempt} failed${exitCode == null ? "" : ` · exit ${exitCode}`}`;
 }
 
 /** Under a person's words to an agent, once they are with it. */
@@ -1014,6 +1204,7 @@ export function messageSays(to: string, interrupts: boolean): string {
  * words when they wrote some. `null` while it is open.
  */
 export function decisionSays(state: DecisionState): string | null {
+  // by hand: what was answered and by whom
   switch (state.kind) {
     case "open":
       return null;
@@ -1045,26 +1236,44 @@ export function outcomeRows(entry: ThreadEntryBody): readonly (readonly [string,
   const decided = entry.decisions_by_reader;
   const by = decided ? `, ${counted(decided, "decision", "decisions")} by you` : "";
   rows.push(["Took", `${span(entry.took_ms)}${by}`]);
+  if (entry.cost) rows.push(["Cost", entry.cost]);
   return rows;
 }
 
 /**
- * Why a run stopped, as the box says it under `This run is stopped.` The thread says who stopped it
- * when a person did.
+ * Why a run stopped, as the box says it under `This run is stopped.`, one line each. The thread says
+ * who stopped it when a person did.
  */
-function stopWords(reason: StopReason, now: number): string | null {
-  switch (reason.kind) {
+function stopWords({ stop_reason: reason, limit_reached: limit }: RunView, now: number): string[] {
+  switch (reason?.kind) {
+    case undefined:
     case "person":
-      return null;
+      return [];
     case "cap":
-      return `It reached its limit ${LIMIT_OF[reason.cap]}.`;
+    case "project_limit": {
+      if (!limit) return ["It reached a limit."];
+      const again = startsAgain(limit, now);
+      return [`${limit.title}: ${limit.says}.`, ...(again ? [again] : [])];
+    }
     case "provider_limit":
-      return reason.come_back_at > now
-        ? `Its provider has quota again ${due(reason.come_back_at, now)}.`
-        : "Its provider had no quota left.";
+      return [
+        reason.come_back_at > now
+          ? `Its provider has quota again ${due(reason.come_back_at, now)}.`
+          : "Its provider had no quota left.",
+      ];
     case "engine_fault":
-      return `Something failed inside Yunta (${reason.fault_id}).`;
+      return [`Something failed inside Yunta (${reason.fault_id}).`];
   }
+}
+
+/** What to know before resuming a run whose limit still has no room. */
+function stopsAgain({ title, room }: LimitReachedView, now: number): string | null {
+  if (room.kind === "grant") {
+    return room.given ? null : `${title}. Raise it first, or it stops there again.`;
+  }
+  return room.starts_at > now
+    ? `${title}. It starts again ${due(room.starts_at, now)}, and until then the run stops there again.`
+    : null;
 }
 
 /** The part itself, for one shown beside others. */
@@ -1081,6 +1290,7 @@ export function placeLabel(place: At): string {
     const { start, end } = passage;
     return `${between}${start === end ? start : `${start}-${end}`}`;
   };
+  // by hand: the places of a plan, one of which is called as a state
   switch (part.kind) {
     case "changed_file":
     case "change":
@@ -1336,9 +1546,15 @@ function doing(call: ToolCallView, status: ToolRow["status"]): string {
   const about = preview(call);
   const isCommand = call.command != null && about !== "";
   const what = isCommand ? about : [call.name, about].filter(Boolean).join(" ");
-  if (status === "failed") return `Failed: ${what}`;
-  if (!isCommand) return what;
-  return status === "running" ? `Running ${what}` : `Ran ${what}`;
+  // by hand: what the agent does with it, as a verb
+  switch (status) {
+    case "failed":
+      return `Failed: ${what}`;
+    case "running":
+      return isCommand ? `Running ${what}` : what;
+    default:
+      return isCommand ? `Ran ${what}` : what;
+  }
 }
 
 function duration(ms: number): string {
@@ -1347,20 +1563,21 @@ function duration(ms: number): string {
   return `${Math.floor(tenths / 10)}.${tenths % 10} s`;
 }
 
-/** `7 tools · 1 failed · 6 finished`, or `null` for a call alone. */
-export function toolsSummary(calls: readonly ToolRow[]): string | null {
-  if (calls.length < 2) return null;
-  const counts = (["failed", "running", "incomplete", "finished"] as const)
-    .map((status) => ({ status, count: calls.filter((call) => call.status === status).length }))
-    .filter(({ count }) => count > 0)
-    .map(({ status, count }) => `${count} ${status}`);
-  return [`${calls.length} tools`, ...counts].join(" · ");
+/** The calls of a group by how they stand, for the line over them: `7 tools · 1 failed`. `null` for a
+ *  call alone, which says it itself. */
+export function callsOf(calls: readonly ToolRow[]): Breakdown | null {
+  return calls.length < 2
+    ? null
+    : breakdownOf(calls.map(({ status }) => marked("CallStatus", status)));
 }
+
+/** What is counted in a group of them. */
+export const TOOLS: Noun = ["tool", "tools"];
 
 /** What the row of a call says at its end: how it stands, unless it finished, and its time. */
 export function callSays({ status, took }: ToolRow): string {
-  const stands = { running: status, finished: null, failed: status, incomplete: "no final status" };
-  return [stands[status], took].filter(Boolean).join(" · ");
+  const stands = status === "finished" ? null : wordOf("CallStatus", status);
+  return [stands, took].filter(Boolean).join(" · ");
 }
 
 /** Everything a call holds, name and value. One with no result says why. */
@@ -1375,6 +1592,7 @@ export function callFacts({ call, status }: ToolRow): readonly (readonly [string
     ["Command", call.command],
     ["Arguments", call.arguments],
     ["Exit code", call.exit_code == null ? null : String(call.exit_code)],
+    // by hand: the name of what it gave back
     [status === "failed" ? "Error" : "Result", result],
   ];
   return facts.flatMap(([name, value]) => (value ? [[name, value] as const] : []));
@@ -1389,6 +1607,8 @@ export function restsFolded(calls: readonly ToolRow[]): boolean {
 class Listening {
   /** Its row is open. */
   open = false;
+  /** What it said is read, since its row opened. */
+  isRead = false;
   readonly reading = new Reading();
   /** As `run.voice` gives them, oldest first. */
   private kept: VoiceMessage[] = [];
@@ -1410,6 +1630,11 @@ class Listening {
    */
   private get lastKept(): number {
     return this.kept.reduce((last, row) => Math.max(last, row.seq), 0);
+  }
+
+  /** The last thing it said, by its `seq`, or 0. */
+  get last(): number {
+    return Math.max(this.lastKept, this.live.at(-1)?.seq ?? 0);
   }
 
   hear(frame: VoiceMessage) {
@@ -1475,7 +1700,9 @@ class Listening {
           (group) => group.kind === "tools" && group.calls.some((call) => sameCall(call, row)),
         );
         if (held?.kind === "tools") {
-          held.calls = held.calls.map((call) => (sameCall(call, row) ? row : call));
+          held.calls = held.calls.map((call) =>
+            sameCall(call, row) ? { ...row, seq: call.seq } : call,
+          );
         } else if (block?.kind === "tools" && goesWith(block.calls.at(-1), row)) {
           block.calls.push(row);
         } else {
@@ -1547,6 +1774,7 @@ function beforeItsRun(said: Said): TalkLine {
 
 function rowOf(frame: VoiceMessage, call: ToolCallView): ToolRow {
   return {
+    seq: frame.first_seq,
     frame,
     call,
     status: statusOf(frame.kind),
@@ -1631,6 +1859,9 @@ class Desk {
   unsent: Unsent | null = null;
   /** The amount as the person left it. `null` holds what the engine proposes. */
   amount: string | null = null;
+  /** How far the run goes by itself, for the plan it approves. `null` leaves what is in force. */
+  picked: OutsidePlanChoice | null = null;
+  leewayIsOpen = false;
   readonly opened = new Set<string>();
   keeping: Keeping[] = [];
   /** The notes sent to be kept or removed that the daemon did not answer. Each one moves the run. */
@@ -1647,6 +1878,29 @@ class Desk {
     if (said !== undefined) return { words: said, assumed: false };
     const assumed = question.assumes?.trim();
     return assumed ? { words: assumed, assumed: true } : null;
+  }
+
+  /** The option of `approval` they picked, when it is another than the one in force. */
+  pickedOf({ options }: PlanApproval): LeewayOption | null {
+    const picked = options.find(({ choice }) => choice === this.picked);
+    return picked && !picked.in_force && !picked.blocked ? picked : null;
+  }
+
+  leeway(approval: PlanApproval): LeewayField {
+    const picked = this.pickedOf(approval);
+    const { only_here: onlyHere, ...line } = (picked ?? approval).how_far;
+    if (!this.leewayIsOpen) {
+      return { line: onlyHere ? { ...line, only_here: onlyHere } : line, options: null };
+    }
+    const rows = approval.options.map((option) => ({
+      choice: option.choice,
+      name: option.name,
+      says: option.says,
+      picked: picked ? option === picked : !!option.in_force,
+      blocked: option.blocked ?? null,
+    }));
+    // The title over the options says already that it is for this plan alone.
+    return { line, options: { title: approval.title, rows } };
   }
 
   /** The questions that must be answered and are not. */
@@ -1670,9 +1924,11 @@ class Desk {
     return answered;
   }
 
-  answered(): string {
-    const answered = this.questions.filter((asked) => this.answer(asked)).length;
-    return `${answered} of ${this.questions.length} answered`;
+  /** Its questions by whether they have an answer. */
+  answered(): Breakdown {
+    return breakdownOf(
+      this.questions.map((asked) => markedAs(this.answer(asked) ? "done" : "not_started")),
+    );
   }
 
   /**
@@ -1682,7 +1938,8 @@ class Desk {
   answeredLines(): TonedLine[] {
     if (this.questions.length < 2) return [];
     const required = this.missing().map((asked) => caution(`Required: ${asked.text}`));
-    return [plain(this.answered()), ...required];
+    const answered = this.answered();
+    return [plain(`${doneOf(answered)} of ${totalOf(answered)} answered`), ...required];
   }
 
   /** Each answer that goes, the assumed ones marked. */
@@ -1750,6 +2007,7 @@ class Desk {
 /** The name of the place `part` is in. */
 function placeOf(part: Part): string {
   const at = inner(part);
+  // by hand: the places of a plan, one of which is called as a state
   switch (at.kind) {
     case "step":
     case "change":
@@ -1799,33 +2057,8 @@ function driftLines(drift: ConfigDriftView | null | undefined): TonedLine[] {
   return [drift.heading, ...(drift.runners ?? []).map(formatRunnerChange), ...kept].map(plain);
 }
 
-/**
- * Whether the steps that did not start may not fit in what the run has left, by what each one that
- * did start spent so far.
- */
-function budgetRisk(view: DecisionView, run: RunView): TonedLine[] {
-  if (!view.plan || run.usage.cap <= 0) return [];
-  const accounts = run.sessions.flatMap(({ node, accounting }) =>
-    accounting ? [{ node, accounting }] : [],
-  );
-  const pending = accounts.reduce(
-    (sum, { accounting }) =>
-      sum + accounting.in_flight_weighted + (accounting.reserved_weighted ?? 0),
-    0,
-  );
-  const left = Math.max(0, run.usage.cap - run.usage.weighted_tokens - pending);
-  const work = accounts.filter(({ node, accounting }) => node === view.node && accounting.task);
-  const started = new Set(work.map(({ accounting }) => accounting.task)).size;
-  const spent = work.reduce((sum, { accounting }) => sum + accounting.tokens.weighted_tokens, 0);
-  const waiting = Math.max(0, view.plan.steps.length - started);
-  if (started === 0 || waiting === 0) return [];
-  const estimate = Math.ceil((spent * waiting) / started);
-  if (estimate <= left) return [];
-  return [
-    caution(
-      `${grouped(left)} weighted tokens left. At the current average, the steps that did not start may use ${grouped(estimate)}.`,
-    ),
-  ];
+function planFitOf({ line, meter, expected }: PlanFitView): PlanFit {
+  return { title: "The rest of the plan may not fit in the limit", line, meter, expected };
 }
 
 function deadlineSays(deadline: DecisionDeadline, now: number): TonedLine {
@@ -1840,6 +2073,7 @@ function writtenBy(name: string): string {
 }
 
 function noteSays(standing: NoteStanding): string {
+  // by hand: what to know of a note, in a sentence
   switch (standing.kind) {
     case "kept":
       return standing.by === null ? "" : writtenBy(standing.by);
@@ -1863,6 +2097,135 @@ function noteRow(place: At, words: string, standing: NoteStanding): KeptNote {
     standing,
     says: noteSays(standing),
     editable: !(standing.kind === "keeping" || (standing.kind === "kept" && standing.by !== null)),
+  };
+}
+
+// ---- What the run uses.
+
+function unsaidParts(meter: Meter): readonly NamedAmount[] {
+  const named = partsOf(meter);
+  const ofTheBar = named.filter(({ name }) => name !== "Left" && name !== "Limit");
+  const { cost, tokens } = meter.limit;
+  const inBoth = !!meter.bar && cost != null && tokens != null;
+  return [
+    ...(ofTheBar.length > 1 ? ofTheBar : []),
+    ...(inBoth ? named.filter(({ name }) => name === "Limit") : []),
+  ];
+}
+
+// ---- The amount of a grant.
+
+/** How an amount is written, for who may not see the one the engine proposes: only dollars hide. */
+export const AN_AMOUNT = LIMITS.cost.example;
+
+/** The amount that goes with what is in the field: one left empty sends what is `proposed`. */
+function amountSent(text: string, proposed: string): string {
+  return text.trim() || proposed;
+}
+
+/** The field of `grant`, with `text` as the person left it. */
+function amountFieldOf(grant: GrantProposalView, text: string | null): AmountField {
+  const { amount: proposed, choices = [] } = grant;
+  const sent = amountSent(text ?? proposed, proposed);
+  const tapped = choices.find(({ amount }) => amount === sent);
+  return {
+    label: "Amount to add",
+    text: text ?? proposed,
+    proposed,
+    choices: choices.map(({ amount }) => ({ amount, chosen: amount === sent })),
+    granted: tapped ? grantedOf(grant, tapped) : null,
+  };
+}
+
+/** Where one amount of `grant` leaves the limit, in the daemon's words. */
+function grantedOf(
+  { cap, allowed }: GrantProposalView,
+  { line, then: meter = null }: { readonly line: string; readonly then?: Meter | null | undefined },
+): Granted {
+  // For who may not see prices the bar is a share, and says nothing of where it was.
+  const bar = meter?.measure === LIMITS[cap].measure ? meter?.bar : null;
+  return { line, meter, was: bar && allowed >= 1 && allowed < bar.limit ? allowed : null };
+}
+
+/** The limit a person raises by themselves, while `raise_limit` asks. */
+interface Limit {
+  readonly cap: CapKind;
+  readonly node: string | null;
+  /** As the person left it. `null` holds what the engine proposes. */
+  readonly amount: string | null;
+  /** What a grant of it would do. Only a limit in dollars or in tokens has one. */
+  readonly preview: GrantProposalView | null;
+  /** Why nobody could say it. */
+  readonly unread: string | null;
+}
+
+function limitOf(cap: CapKind, node: string | null = null, amount: string | null = null): Limit {
+  return { cap, node, amount, preview: null, unread: null };
+}
+
+/** What the field of the form shows. */
+function fieldOf({ preview, amount }: Limit): AmountField {
+  if (!preview) {
+    const text = amount ?? "";
+    return { label: "Amount to add", text, proposed: "", choices: [], granted: null };
+  }
+  const field = amountFieldOf(preview, amount);
+  const { written } = preview;
+  if (field.granted || written?.kind !== "grants") return field;
+  return { ...field, granted: grantedOf(preview, written) };
+}
+
+/** The amount that would be granted. Empty when there is none. */
+function sentBy({ preview, amount }: Limit): string {
+  return amountSent(amount ?? "", preview?.amount ?? "");
+}
+
+/** The daemon worded this amount before anybody wrote it. */
+function isWorded(limit: Limit): boolean {
+  const { preview } = limit;
+  if (!preview) return false;
+  const sent = sentBy(limit);
+  return sent === preview.amount || !!preview.choices?.some(({ amount }) => amount === sent);
+}
+
+/** What the button that grants it says. */
+function grantLabel(limit: Limit): string {
+  const { choices = [], written } = limit.preview ?? {};
+  const sent = sentBy(limit);
+  const tapped = choices.find(({ amount }) => amount === sent);
+  if (tapped) return tapped.label;
+  return written?.kind === "grants" && !isWorded(limit) ? written.label : "Raise limit";
+}
+
+/** Whether something of the run has a limit of `cap`: a grant raises one and sets none. */
+function canRaise({ usage, sessions }: RunView, cap: CapKind): boolean {
+  const { measure } = LIMITS[cap];
+  if (measure === null) return true;
+  const meters = belongsToRun(cap)
+    ? [usage.meter]
+    : sessions.map(({ accounting }) => accounting?.meter);
+  return meters.some(
+    (meter) => meter && (meter.limit[measure] != null || drawnAgainst(meter) === measure),
+  );
+}
+
+/** The run alone has this limit: no step does. */
+function belongsToRun(cap: CapKind): boolean {
+  return (RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(cap);
+}
+
+function limitForm(run: RunView, limit: Limit): LimitForm {
+  const { cap, node } = limit;
+  return {
+    caps: CAP_KINDS.filter((kind) => canRaise(run, kind)).map((kind) => ({
+      cap: kind,
+      label: LIMITS[kind].label,
+    })),
+    cap,
+    nodes: belongsToRun(cap) ? [] : run.route.nodes.map(({ path }) => path),
+    node,
+    amount: fieldOf(limit),
+    placeholder: LIMITS[cap].example,
   };
 }
 
@@ -1902,7 +2265,7 @@ function stopOf(decision: string | null, reason: StopReason | null | undefined):
   return decision ?? JSON.stringify(reason ?? null);
 }
 
-function readModels(refresh: ModelRefresh | null): Reaction {
+function readModels(refresh: Refresh | null): Reaction {
   return refresh === null ? NOTHING : send({ kind: "read_models", refresh });
 }
 
@@ -1930,7 +2293,10 @@ interface Confirming {
   since: number;
   /** The revision of the run an act was opened on, when it stands for one. */
   readonly openedOn: number | null;
-  /** The read of the decision with the words that go, while it is on its way. */
+  /**
+   * The read of what it would do, while it is on its way: the decision with the words that go, or
+   * the preview of a grant.
+   */
   waitsFor: Ticket | null;
   /** What that read brought. An answer stands for the revision of the run it was read at. */
   shown: DecisionView | null;
@@ -1941,7 +2307,7 @@ interface Confirming {
   accepted: boolean;
   signed: Signed | null;
   refused: string | null;
-  limit: { cap: CapKind; node: string | null; amount: string };
+  limit: Limit;
   /** The model a resume or a retry goes on with. `null` keeps the one the session had. */
   readonly with: NextPick | null;
 }
@@ -1982,7 +2348,7 @@ function confirmingOf(
     accepted: false,
     signed: null,
     refused: null,
-    limit: { cap: "tokens", node: null, amount: "" },
+    limit: limitOf("wall_time"),
     with: goesOnWith,
   };
 }
@@ -1995,9 +2361,19 @@ function revisionOf({ shown, openedOn }: Confirming): number | null {
   return shown?.revision ?? openedOn;
 }
 
-/** An answer whose decision was not read with the words that go. */
-function isUnread({ asks, shown }: Confirming): boolean {
-  return asks.kind === "answer" && shown === null;
+function raisesALimit({ asks }: Confirming): boolean {
+  return asks.kind === "act" && asks.act.kind === "raise_limit";
+}
+
+/**
+ * What it would do is not known: an answer whose decision was not read with the words that go, or a
+ * grant whose amount nobody worded yet.
+ */
+function isUnread(open: Confirming): boolean {
+  const { asks, shown, waitsFor, limit } = open;
+  if (asks.kind === "answer") return shown === null;
+  if (!raisesALimit(open) || LIMITS[limit.cap].measure === null) return false;
+  return waitsFor !== null || limit.preview === null;
 }
 
 /** It was read at a later revision than the run `held` here. */
@@ -2020,7 +2396,21 @@ function offerOf(view: DecisionView | null | undefined, option: string): string 
   const entry = view?.menu.find((held) => held.option === option);
   if (!view || !entry) return null;
   const grant = entry.grant && { ...entry.grant, written: null };
-  return JSON.stringify([{ ...entry, note_routing: null, grant }, view.config_drift ?? null]);
+  return JSON.stringify([
+    { ...entry, note_routing: null, grant },
+    view.config_drift ?? null,
+    approvedBy(view, option),
+  ]);
+}
+
+/** What `view` says of a yes, when `option` is one. */
+function approvedBy({ approval }: DecisionView, option: string): PlanApproval | null {
+  return approval?.yes.includes(option) ? approval : null;
+}
+
+/** The whole line. */
+export function howFarSays({ before, opens, after, only_here }: HowFar): string {
+  return `${before}${opens}${after}${only_here ?? ""}`;
 }
 
 /** What `retry` does: the step again, or the checks that failed before it started. */
@@ -2077,13 +2467,13 @@ function whatFollows(
   } else if (failure && entry.option === "rebind") {
     lines.push(plain(`Repeats ${view.node} with what the configuration says when you sign.`));
     lines.push(...driftLines(view.config_drift));
-  } else if (view.kind === "scope" || view.kind === "contest") {
+  } else if (view.kind === "outside_plan" || view.kind === "contest") {
     lines.push(plain(view.question));
     lines.push(plain("The agent receives your answer when the step resumes."));
   }
   if (entry.grant && adds !== null) {
     const { cap, node } = entry.grant;
-    lines.push(plain(`Adds ${adds} to the limit ${LIMIT_OF[cap]} of ${node ?? "the run"}.`));
+    lines.push(plain(`Adds ${adds} to the limit of ${CAP_NOUNS[cap]} of ${node ?? "the run"}.`));
   }
   if (entry.to_node != null) {
     lines.push(plain(`Goes back to ${entry.to_node}.${whatIsLeft(entry)}`));
@@ -2092,6 +2482,7 @@ function whatFollows(
     const steps = count == null ? "" : ` (${counted(count, "step", "steps")})`;
     lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${steps}.`));
   }
+  if (entry.leaves_undone != null) lines.push(plain(entry.leaves_undone));
   const settled = Object.entries(entry.settles_findings ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
   if (settled.length > 0) {
     lines.push(
@@ -2173,23 +2564,17 @@ function writtenIn(chat: SideChat, exchange: SideChatExchange): string | null {
   return asked === chat.answered_by ? null : asked;
 }
 
-/** `haiku · about $0.01, outside the run's budget`. */
-function costSays({ answered_by, spent }: SideChat): string {
-  if (!answered_by) return "";
-  const outside = "outside the run's budget";
-  if (spent.weighted_tokens === 0) return `${answered_by} · ${outside}`;
-  if (spent.cost_usd != null) {
-    const cost = Math.max(spent.cost_usd, LEAST_COST_USD).toFixed(2);
-    return `${answered_by} · about $${cost}, ${outside}`;
-  }
-  return `${answered_by} · ${few(spent.weighted_tokens)} tokens, ${outside}`;
-}
-
-/** A count of tokens in the least that tells it: `940`, `12k`, `1.2M`. */
-function few(tokens: number): string {
-  if (tokens < 1_000) return `${tokens}`;
-  if (tokens < 1_000_000) return `${Math.floor(tokens / 1_000)}k`;
-  return `${(Math.floor(tokens / 100_000) / 10).toFixed(1)}M`;
+function chatCostOf({ answered_by: answeredBy, day, spent }: SideChat): ChatCost | null {
+  if (!answeredBy) return null;
+  const amount = day ? `${day.amount} today` : spent.tokens > 0 ? usedSays(spent) : null;
+  const heard = day ? `${day.reader} today` : amount;
+  return {
+    answeredBy,
+    amount,
+    level: day?.level ?? "clear",
+    bar: day?.bar ?? null,
+    reader: [answeredBy, ...(heard ? [heard] : [])].join(", "),
+  };
 }
 
 function canAskAgain({ state }: SideChatExchange): boolean {
@@ -2271,6 +2656,13 @@ export class RunWindow {
   private nextModels: readonly { askedAt: string; readonly next: NextModel }[] = [];
   private tickets = 0;
 
+  /** The card of the header's meter is open. */
+  private usageOpen = false;
+  /** What is left of the plans. `null` until the daemon says it. */
+  private quotas: ProviderQuotasView | null = null;
+  /** A `provider.quotas` is on its way. */
+  private quotasWait = false;
+
   private chatOpen = false;
   private chat: SideChat | null = null;
   /** A `side_chat.get` is on its way. */
@@ -2311,6 +2703,7 @@ export class RunWindow {
         this.backToTheBox();
         // The pane stays as the person left it, and nothing waits meanwhile.
         this.chatWaits = false;
+        this.usageOpen = false;
         return NOTHING;
       case "go_to":
         // Its address can open the window before the thread says who answers what.
@@ -2343,6 +2736,8 @@ export class RunWindow {
         return this.answerQuestion(action.decision, action.question, action.answer);
       case "set_amount":
         return this.setAmount(action.amount);
+      case "leeway":
+        return this.leewayAct(action.act);
       case "press":
         return this.press(action.press, now);
       case "pick":
@@ -2351,15 +2746,8 @@ export class RunWindow {
         return this.modelAct(action.act);
       case "resume_from_checkpoint":
         return this.askTo({ kind: "resume_from_checkpoint" }, now);
-      case "set_limit": {
-        const limit = this.confirming?.limit;
-        if (limit) {
-          if (limit.cap !== action.cap) limit.amount = "";
-          limit.cap = action.cap;
-          limit.node = belongsToRun(action.cap) ? null : action.node;
-        }
-        return NOTHING;
-      }
+      case "set_limit":
+        return this.setLimit(action.cap, action.node);
       case "accept":
         if (this.confirming) this.confirming.accepted = action.on;
         return NOTHING;
@@ -2387,7 +2775,10 @@ export class RunWindow {
       }
       case "stop_listening": {
         const listening = this.listening.get(action.session);
-        if (listening) listening.open = false;
+        if (listening) {
+          listening.open = false;
+          listening.isRead = false;
+        }
         return NOTHING;
       }
       case "read_further_back": {
@@ -2399,6 +2790,8 @@ export class RunWindow {
       }
       case "chat":
         return this.chatAct(action.act);
+      case "usage":
+        return this.usageAct(action.act, now);
     }
   }
 
@@ -2505,6 +2898,7 @@ export class RunWindow {
       listening.readsEarlier = false;
     }
     this.chatWaits = false;
+    this.quotasWait = false;
     if (this.asked) this.asked.lost = true;
     return this.show();
   }
@@ -2527,7 +2921,9 @@ export class RunWindow {
     return {
       title: (run.request ?? "").trim().split("\n")[0] || run.workflow,
       standing,
+      says: this.says(standing, now),
       calm: this.calm(standing, now),
+      meter: run.usage.meter ?? null,
       menu: this.menu(),
       lines,
       offersCheckpoint: this.allows({ kind: "resume_from_checkpoint" }),
@@ -2546,19 +2942,24 @@ export class RunWindow {
   }
 
   private standing(run: RunView): Standing {
-    switch (run.status) {
+    const { status } = run;
+    // by hand: the standing of a run is its status, and who must answer while it waits
+    switch (status) {
       case "stopped":
-        return "Stopped";
       case "closed":
-        return "Closed";
+        return status;
       case "finished":
-        return run.outcome === "no_changes" ? "Finished without changes" : "Delivered";
+        // by hand: a standing of the window, whose word is in its table
+        return run.outcome === "no_changes" ? "finished_without_changes" : "delivered";
       case "running":
       case "waiting":
-        if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "Needs you";
-        return run.status === "waiting" && !this.isAheadOfItsThread(run)
-          ? "Waiting for an approver"
-          : "Running";
+      case "held":
+        if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "needs_you";
+        // by hand: a standing of the window, whose word is in its table
+        if (status === "held") return "resumes_later";
+        return status === "waiting" && !this.isAheadOfItsThread(run)
+          ? "waiting_for_approver"
+          : "running";
     }
   }
 
@@ -2570,11 +2971,18 @@ export class RunWindow {
     return this.thread_ !== null && this.thread_.revision < run.revision;
   }
 
+  private says(standing: Standing, now: number): string {
+    const at = this.thread_?.outlook.at;
+    return standing === "resumes_later" && at != null ? resumes(at, now) : standingSays(standing);
+  }
+
   private calm(standing: Standing, now: number): string {
     const outlook = this.thread_?.outlook;
     if (!outlook) return "";
+    // The standing says when.
+    if (standing === "resumes_later" && outlook.at != null) return "";
     if (outlook.at != null) return `${outlook.text} ${due(outlook.at, now)}`;
-    return outlook.text === standing ? "" : outlook.text;
+    return outlook.text === standingSays(standing) ? "" : outlook.text;
   }
 
   /** Every act on the run the reader may take, in the order the menu shows them. */
@@ -2595,13 +3003,103 @@ export class RunWindow {
     return acts.flatMap(([does, label, offered]) => (offered ? [{ does, label }] : []));
   }
 
+  // What the run uses.
+
+  private usageAct(act: UsageAct, now: number): Reaction {
+    switch (act) {
+      case "open":
+        if (!this.held?.usage.meter) return NOTHING;
+        this.usageOpen = true;
+        return this.readThePlans();
+      case "close":
+        this.usageOpen = false;
+        return NOTHING;
+      case "raise_the_limit":
+        return this.raisesTheLimit() ? this.raiseTheLimitOfTheRun(now) : NOTHING;
+      case "open_record":
+        this.usageOpen = false;
+        return { ...NOTHING, open: { kind: "usage" } };
+    }
+  }
+
+  /**
+   * Asks for what is left of the plans while the card is open: first what the daemon holds, then
+   * what it reads again where that is old.
+   */
+  private readThePlans(): Reaction {
+    const shows = this.open && this.usageOpen && this.link.kind === "online";
+    if (!shows || this.quotasWait) return NOTHING;
+    this.quotasWait = true;
+    const refresh = this.quotas === null ? "never" : "when_old";
+    const project = this.held?.project;
+    return send({
+      kind: "read_quotas",
+      refresh,
+      params: { ...(project ? { project } : {}), refresh },
+    });
+  }
+
+  /** What is left of the plans, as `refresh` asked for it. */
+  quotasRead(refresh: Refresh, quotas: ProviderQuotasView): Reaction {
+    this.quotas = quotas;
+    this.quotasWait = false;
+    return refresh === "never" ? this.readThePlans() : NOTHING;
+  }
+
+  /**
+   * Nobody said what is left of the plans. The card stays with what it had: the run goes on whether
+   * they are known or not.
+   */
+  quotasUnread(): Reaction {
+    this.quotasWait = false;
+    return NOTHING;
+  }
+
+  /** Whether the run has a limit in dollars or in tokens, and the reader may add to it. */
+  private raisesTheLimit(): boolean {
+    const limited = this.held !== null && closestLimit(this.held) !== null;
+    return limited && this.link.kind === "online" && this.allows({ kind: "raise_limit" });
+  }
+
+  /** The card of the header's meter. `null` while it is closed. */
+  usageCard(now: number): UsageCard | null {
+    const run = this.usageOpen ? this.held : null;
+    const meter = run?.usage.meter;
+    if (!run || !meter) return null;
+    return {
+      meter,
+      parts: unsaidParts(meter),
+      models: byModel(run.usage.models),
+      // A window that has not come takes no room, nor one that starts again while the card is open.
+      plans: this.quotas ? planWindows(run, this.quotas, now) : [],
+      whoPays: whoPays(run.usage),
+      raisesTheLimit: this.raisesTheLimit(),
+    };
+  }
+
+  /**
+   * What the row of a step says it cost. An agent that works against a limit of its own says how
+   * close it is, so of several at once the one that runs away is seen.
+   */
+  stepAmount(entry: ThreadEntryBody): StepAmount | null {
+    if (entry.kind !== "step") return null;
+    const last = entry.state.kind === "running" ? entry.sessions.at(-1) : undefined;
+    const session = this.held?.sessions.find(({ id }) => id === last);
+    const meter = session?.accounting?.meter;
+    if (meter?.bar) return { kind: "of_its_limit", meter };
+    return entry.cost ? { kind: "cost", says: entry.cost } : null;
+  }
+
   // The thread.
 
   get run(): RunView | null {
     return this.held;
   }
 
-  /** The thread as the daemon words it. `waiting` and `outgoing` add what only this window knows. */
+  /**
+   * The thread as the daemon words it, with the rows its screen kept, see `rowsKept.ts`. `waiting`
+   * and `outgoing` add what only this window knows.
+   */
   get thread(): RunThread | null {
     return this.thread_;
   }
@@ -2617,7 +3115,9 @@ export class RunWindow {
       if (body.kind !== "decision" || body.state.kind !== "open") return [];
       const { decision, question, detail, caution = null } = body;
       if (decision === inTheBox) return [];
-      return { decision, question, detail, caution, answerable: answerable.includes(decision) };
+      const notInThePlan = body.not_in_the_plan ?? null;
+      const mayAnswer = answerable.includes(decision);
+      return { decision, question, detail, caution, notInThePlan, answerable: mayAnswer };
     });
   }
 
@@ -2649,14 +3149,29 @@ export class RunWindow {
     return ((failure ? failed : undefined) ?? card ?? question)?.id ?? null;
   }
 
-  /** The entry a stop of the rail goes to: the last one of its step. */
+  /** The entry a stop of the rail goes to: the last one of its step, which another may hold. */
   entryOf(step: string): string | null {
-    const last = this.entries.findLast(
-      ({ body }) =>
-        (body.kind === "step" || body.kind === "plan" || body.kind === "decision") &&
-        body.node === step,
-    );
+    const rows = this.entries.flatMap((entry) => [...insideOf(entry), entry]);
+    const last = rows.findLast(({ body }) => {
+      switch (body.kind) {
+        case "step":
+        case "plan":
+        case "decision":
+          return body.node === step;
+        case "checks":
+          return body.nodes?.includes(step);
+        default:
+          return false;
+      }
+    });
     return last?.id ?? null;
+  }
+
+  /** The row of the thread that shows `entry`: its own, or the one that holds it. */
+  rowOf(entry: string): ThreadEntry | null {
+    const holds = (row: ThreadEntry) =>
+      row.id === entry || insideOf(row).some(({ id }) => id === entry);
+    return this.entries.find(holds) ?? null;
   }
 
   // What the parts share.
@@ -2671,6 +3186,7 @@ export class RunWindow {
       ...this.sessionsListenedTo().map((session) => this.readVoice(session)),
       this.askForModelsAgain(),
       this.chatWakes(),
+      this.readThePlans(),
     );
   }
 
@@ -2790,7 +3306,7 @@ export class RunWindow {
     if (!isAhead && run.decisions.some((decision) => decision.open)) {
       return "You can read this run. An approver answers it.";
     }
-    const goesOn = isAhead || run.status === "running" || run.status === "waiting";
+    const goesOn = isAhead || isLive(run.status);
     return goesOn && this.may("session.steer") ? NOBODY_WORKS : "You can read this run.";
   }
 
@@ -2799,6 +3315,8 @@ export class RunWindow {
     const off = this.linkLine();
     const buttons = this.buttons(run, to);
     const decision = to.to.kind === "decision" ? to.to.decision : null;
+    const desk = decision ? this.desks.get(decision) : null;
+    const approval = desk?.view?.approval;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
     const recipients = this.addressees.map((listed) => ({
       to: listed.to,
@@ -2810,14 +3328,21 @@ export class RunWindow {
       to: to.to,
       asks: decision ? this.asksOf(decision) : "nothing",
       done: this.done,
-      heading: decision ? this.questionOf(decision) : stopped ? "This run is stopped." : null,
+      heading: decision
+        ? (approval?.starts ?? this.questionOf(decision))
+        : stopped
+          ? "This run is stopped."
+          : null,
+      leeway: (approval && desk?.leeway(approval)) ?? null,
       details: [
-        ...(decision ? this.decisionDetails(run, decision, now) : []),
+        ...(approval?.added ? [plain(approval.added)] : []),
+        ...(decision ? this.decisionDetails(decision, now) : []),
         ...(stopped ? this.stoppedDetails(run, now) : []),
         ...(this.waitsForModels() ? [plain(READING_OPTIONS)] : []),
       ],
-      uncheckedInputs: (decision && this.desks.get(decision)?.view?.operation_inputs) || {},
+      uncheckedInputs: desk?.view?.operation_inputs ?? {},
       which: decision ? this.whichDecision(decision) : null,
+      mayNotFit: this.planFit(decision),
       amount: decision ? this.amountField(decision) : null,
       notes: decision ? this.keptNotes(decision) : [],
       quote: draft?.quote ? placeLabel(draft.quote) : null,
@@ -2848,7 +3373,8 @@ export class RunWindow {
     const { entries } = this;
     const its = entries.findIndex(({ body }) => body.kind === "decision" && body.decision === id);
     const later = its < 0 ? [] : entries.slice(its + 1);
-    return later.some(({ body }) => {
+    const rows = later.flatMap((entry) => [...insideOf(entry), entry]);
+    return rows.some(({ body }) => {
       if (body.kind !== "step" && body.kind !== "plan") return checks && body.kind === "checks";
       return !checks && (body.node === node || body.node.startsWith(`${node}/`));
     });
@@ -2861,10 +3387,9 @@ export class RunWindow {
 
   /** Why the run stopped, and what the step it stopped at was using. */
   private stoppedDetails(run: RunView, now: number): readonly TonedLine[] {
-    const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
     const { step, model } = run.stopped_on ?? {};
     return [
-      ...(why ? [plain(why)] : []),
+      ...stopWords(run, now).map(plain),
       ...(this.retryWaits(run) ? [plain(RETRY_WAITS)] : []),
       ...(model ? [plain(`The ${step} step was using ${model.name}.`)] : []),
     ];
@@ -2901,7 +3426,7 @@ export class RunWindow {
     const index = open.indexOf(at);
     const next = open[(index + 1) % open.length];
     if (index < 0 || open.length < 2 || next === undefined) return null;
-    return { words: `${index + 1} of ${open.length} decisions`, next };
+    return { words: `${index + 1} of ${counted(open.length, "decision", "decisions")}`, next };
   }
 
   private aDecisionTakesAnEmptyBox(before: RunThread | null) {
@@ -3000,7 +3525,7 @@ export class RunWindow {
   /** The round of the plan `place` is of, when another one replaced it. */
   private roundReplaced({ document }: Quoted): number | null {
     const its = this.plans.findLast((plan) => plan.document === document);
-    return its?.card.replaced_by != null ? its.round : null;
+    return its?.card.standing === "replaced" ? its.round : null;
   }
 
   /**
@@ -3010,7 +3535,7 @@ export class RunWindow {
   noteOn(place: OfAPlan, text: string): "offered" | "held" | null {
     const decision = this.decisionOn(place.document);
     if (!decision) return null;
-    const holds = this.isWrittenOn(decision, place, text) || this.rowOf(decision, place, text);
+    const holds = this.isWrittenOn(decision, place, text) || this.rowWith(decision, place, text);
     return holds ? "held" : "offered";
   }
 
@@ -3021,7 +3546,7 @@ export class RunWindow {
     const draft = this.draftInTheBox();
     if (!draft) return NOTHING;
     const shows = this.theBoxShows();
-    const row = this.rowOf(decision, place, text);
+    const row = this.rowWith(decision, place, text);
     if (this.isWrittenOn(decision, place, text)) {
       draft.text = draft.text
         .split("\n")
@@ -3050,7 +3575,7 @@ export class RunWindow {
   }
 
   /** The row above the text with the reader's own note `text` on `place`. */
-  private rowOf(decision: string, place: At, text: string): KeptNote | undefined {
+  private rowWith(decision: string, place: At, text: string): KeptNote | undefined {
     return this.keptNotes(decision).find(
       (note) => note.editable && samePlace(note, place) && note.words === text,
     );
@@ -3289,8 +3814,8 @@ export class RunWindow {
   outgoing(): readonly OutgoingMessage[] {
     const listed = new Set(this.addressees.map(({ to }) => keyOf(to)));
     const cameOfIt = (state: MessageState) => {
-      if (state.kind === "not_sent") return `Not sent. ${state.reason}`;
-      return state.kind === "sending" ? "Sending" : "Accepted by Yunta";
+      const word = capital(wordOf("MessageState", state));
+      return state.kind === "not_sent" ? `${word}. ${state.reason}` : word;
     };
     return this.outgoing_.map(({ ticket, text, state, addressed, sent, to }) => ({
       ticket,
@@ -3572,11 +4097,12 @@ export class RunWindow {
    * The lines between the question and the options: the daemon's, which every client reads in the
    * thread, then what only somebody about to answer needs.
    */
-  private decisionDetails(run: RunView, decision: string, now: number): TonedLine[] {
+  private decisionDetails(decision: string, now: number): TonedLine[] {
     const entry = this.decisionEntry(decision);
     const lines = [
       ...(entry?.detail ? [plain(entry.detail)] : []),
       ...(entry?.caution ? [caution(entry.caution)] : []),
+      ...(entry?.not_in_the_plan ? [beside(entry.not_in_the_plan)] : []),
     ];
     const desk = this.desks.get(decision);
     if (!desk) return lines;
@@ -3584,7 +4110,6 @@ export class RunWindow {
     if (view) {
       lines.push(...desk.answeredLines());
       if (view.kind === "failure") lines.push(...driftLines(view.config_drift));
-      if (view.kind === "scope" || view.kind === "contest") lines.push(...budgetRisk(view, run));
     } else if (desk.unread) {
       lines.push(bad(unreadSays("what it offers", desk.unread)));
     } else {
@@ -3619,23 +4144,28 @@ export class RunWindow {
   }
 
   /**
-   * What `entry` is called. A grant names the amount that the daemon proposes, so it names none
-   * while the field holds another one.
+   * What `entry` is called. The daemon names a grant of each amount to tap, so one of another amount
+   * has no name until it is read.
    */
   private nameOf(decision: string, entry: DecisionMenuEntry): string {
-    const amount = entry.grant && this.amountField(decision)?.text.trim();
-    return amount && amount !== entry.grant?.amount ? GRANT_AS_WRITTEN : entry.label;
+    const { grant } = entry;
+    const field = grant && this.amountField(decision);
+    if (!grant || !field) return entry.label;
+    const sent = amountSent(field.text, field.proposed);
+    if (sent === grant.amount) return entry.label;
+    const tapped = grant.choices?.find(({ amount }) => amount === sent);
+    return tapped?.label ?? GRANT_AS_WRITTEN;
   }
 
   private amountField(decision: string): AmountField | null {
     const desk = this.desks.get(decision);
     const grant = desk?.view?.menu.find((entry) => entry.grant)?.grant;
-    if (!desk || !grant) return null;
-    return {
-      label: "Amount to add",
-      text: desk.amount ?? grant.amount,
-      proposed: grant.amount,
-    };
+    return desk && grant ? amountFieldOf(grant, desk.amount) : null;
+  }
+
+  private planFit(decision: string | null): PlanFit | null {
+    const fit = decision === null ? null : this.desks.get(decision)?.view?.may_not_fit;
+    return fit ? planFitOf(fit) : null;
   }
 
   // Questions.
@@ -4042,12 +4572,12 @@ export class RunWindow {
       : this.pressOption(RETRY, now, goesOnWith);
   }
 
-  modelsRead(refresh: ModelRefresh, lists: readonly ProviderModelsView[]): Reaction {
+  modelsRead(refresh: Refresh, lists: readonly ProviderModelsView[]): Reaction {
     return all(...this.nextModels.map(({ next }) => readModels(next.modelsListed(refresh, lists))));
   }
 
   /** `provider.models` could not say. The person goes on with what is known. */
-  modelsUnread(refresh: ModelRefresh): Reaction {
+  modelsUnread(refresh: Refresh): Reaction {
     for (const { next } of this.nextModels) next.modelsUnlisted(refresh);
     return NOTHING;
   }
@@ -4089,13 +4619,73 @@ export class RunWindow {
   }
 
   private askTo(act: RunAct, now: number, goesOnWith: NextPick | null = null): Reaction {
-    if (!this.allows(act) || this.link.kind !== "online" || this.isSigning()) {
+    const { held: run } = this;
+    if (!run || !this.allows(act) || this.link.kind !== "online" || this.isSigning()) {
       return NOTHING;
     }
     this.done = [];
-    const revision = this.held?.revision ?? null;
-    this.confirming = confirmingOf({ kind: "act", act }, revision, now, goesOnWith);
-    return focus("confirmation");
+    const open = confirmingOf({ kind: "act", act }, run.revision, now, goesOnWith);
+    const limit = limitToRaise(run);
+    this.confirming = {
+      ...open,
+      limit: limit ? limitOf(limit.cap, limit.node || null) : open.limit,
+    };
+    return all(this.previewTheGrant(), focus("confirmation"));
+  }
+
+  /** Opens the form of a limit on what the whole run may use, whatever limit was reached. */
+  private raiseTheLimitOfTheRun(now: number): Reaction {
+    const closest = this.held && closestLimit(this.held);
+    if (!closest || !this.backToTheBox()) return NOTHING;
+    this.usageOpen = false;
+    this.done = [];
+    const act = { kind: "raise_limit" } as const;
+    const open = confirmingOf({ kind: "act", act }, null, now);
+    this.confirming = { ...open, limit: limitOf(closest) };
+    return all(this.previewTheGrant(), focus("confirmation"));
+  }
+
+  /** Asks what a grant of the limit in the form would do, unless it is known. */
+  private previewTheGrant(): Reaction {
+    const open = this.confirming;
+    if (!open || !raisesALimit(open)) return NOTHING;
+    // What was asked about another limit says nothing of this one.
+    open.waitsFor = null;
+    open.limit = { ...open.limit, unread: null };
+    const { cap, node, amount } = open.limit;
+    if (LIMITS[cap].measure === null || isWorded(open.limit)) return NOTHING;
+    const text = amount?.trim();
+    const params = {
+      run_id: this.id,
+      cap,
+      ...(node === null ? {} : { node }),
+      ...(text ? { text } : {}),
+    };
+    const ticket = this.ticket();
+    open.waitsFor = ticket;
+    return send({ kind: "preview_grant", ticket, params });
+  }
+
+  /**
+   * What a grant would do. One about a limit or an amount that is no longer in the form is dropped.
+   */
+  grantPreviewed(ticket: Ticket, preview: GrantProposalView, now: number): Reaction {
+    const open = this.confirming;
+    if (open?.waitsFor === ticket) {
+      open.waitsFor = null;
+      open.since = now;
+      open.limit = { ...open.limit, preview };
+    }
+    return NOTHING;
+  }
+
+  grantUnpreviewed(ticket: Ticket, error: ProtocolError): Reaction {
+    const open = this.confirming;
+    if (open?.waitsFor === ticket) {
+      open.waitsFor = null;
+      open.limit = { ...open.limit, unread: unreadSays("the limit", error) };
+    }
+    return NOTHING;
   }
 
   /**
@@ -4187,7 +4777,11 @@ export class RunWindow {
    * says it, because the one the desk holds can be about another amount.
    */
   private writtenAmount(): WrittenAmount | null {
-    if (!this.confirming?.shown) return null;
+    const open = this.confirming;
+    if (open && raisesALimit(open)) {
+      return isWorded(open.limit) ? null : (open.limit.preview?.written ?? null);
+    }
+    if (!open?.shown) return null;
     return this.chosenEntry()?.entry.grant?.written ?? null;
   }
 
@@ -4275,11 +4869,13 @@ export class RunWindow {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
-      const { signed } = confirming;
-      confirming.waitsFor = null;
-      if (isUnread(confirming)) {
+      const { signed, asks, waitsFor, limit } = confirming;
+      if (asks.kind === "act" && waitsFor !== null) {
+        confirming.limit = { ...limit, unread: unreadSays("the limit", { fix: DROPPED }) };
+      } else if (asks.kind === "answer" && isUnread(confirming)) {
         confirming.outdated ??= unreadSays("the decision", { fix: DROPPED });
       }
+      confirming.waitsFor = null;
       if (signed) {
         confirming.signed = null;
         confirming.outdated = NOBODY_KNOWS;
@@ -4330,28 +4926,60 @@ export class RunWindow {
     if (this.whyReadAgain(confirming) === null) return NOTHING;
     this.confirming = {
       ...confirmingOf(confirming.asks, this.held?.revision ?? null, now, confirming.with),
-      limit: confirming.limit,
+      // The grant nobody knows about may have moved the limit.
+      limit: { ...confirming.limit, preview: null, unread: null },
     };
-    return this.readWithTheWords();
+    return all(this.readWithTheWords(), this.previewTheGrant());
   }
 
   /** Why nobody signs `open` before reading it again. */
   private whyReadAgain(open: Confirming): string | null {
     if (isOutrun(open, this.held)) return MOVED;
-    if (open.outdated !== null) return open.outdated;
+    const outdated = open.outdated ?? open.limit.unread;
+    if (outdated !== null) return outdated;
     const gaveUp = waitsForItsRun(open, this.held) && this.runReading.idle;
     return gaveUp && this.unread.run ? unreadSays("the run", this.unread.run) : null;
   }
 
+  private setLimit(cap: CapKind, step: string | null): Reaction {
+    const open = this.confirming;
+    if (!open) return NOTHING;
+    const { limit } = open;
+    const node = belongsToRun(cap) ? null : step;
+    if (limit.cap === cap && limit.node === node) return NOTHING;
+    // An amount in one unit says nothing in another. Of another step it still does.
+    open.limit = limitOf(cap, node, limit.cap === cap ? limit.amount : null);
+    return this.previewTheGrant();
+  }
+
   private setAmount(amount: string): Reaction {
-    const { asks, limit } = this.confirming ?? {};
-    if (limit && asks?.kind === "act" && asks.act.kind === "raise_limit") {
-      limit.amount = amount;
-    } else if (!asks) {
-      const decision = this.decisionInTheBox();
-      if (decision) this.desk(decision).amount = amount;
+    const open = this.confirming;
+    if (open && raisesALimit(open)) {
+      open.limit = { ...open.limit, amount };
+      return this.previewTheGrant();
+    }
+    const decision = open ? null : this.decisionInTheBox();
+    if (decision) this.desk(decision).amount = amount;
+    return NOTHING;
+  }
+
+  private leewayAct(act: LeewayAct): Reaction {
+    const decision = this.confirming ? null : this.decisionInTheBox();
+    const desk = decision ? this.desks.get(decision) : null;
+    const approval = desk?.view?.approval;
+    if (!desk || !approval) return NOTHING;
+    if (act.kind === "show") {
+      desk.leewayIsOpen = act.open;
+    } else if (approval.options.some(({ choice, blocked }) => choice === act.choice && !blocked)) {
+      desk.picked = act.choice;
     }
     return NOTHING;
+  }
+
+  /** What they picked for the plan that `option` of `view` approves. */
+  private pickedWith(view: DecisionView, option: string): LeewayOption | null {
+    const approval = approvedBy(view, option);
+    return (approval && this.desks.get(view.id)?.pickedOf(approval)) ?? null;
   }
 
   private confirm(now: number): Reaction {
@@ -4386,6 +5014,7 @@ export class RunWindow {
       if (!chosen || !desk) return null;
       const { text, notes } = this.whatGoes(asks.decision, chosen.entry);
       const answers = desk.answersToSend();
+      const picked = this.pickedWith(chosen.view, asks.option);
       return this.sendAnswer({
         run_id,
         decision_id: asks.decision,
@@ -4393,6 +5022,7 @@ export class RunWindow {
         ...(text !== null ? { text } : {}),
         ...(Object.keys(answers).length > 0 ? { answers } : {}),
         ...(notes.length > 0 ? { notes } : {}),
+        ...(picked ? { outside_plan: picked.value } : {}),
         ...model,
         expected_revision: revisionOf(confirming),
         supports_criterion_scopes: true,
@@ -4415,9 +5045,11 @@ export class RunWindow {
       case "delete":
         return { kind: "delete", params: { run_id, force: this.held?.status === "stopped" } };
       case "raise_limit": {
-        const amount = limit.amount.trim();
         const node = limit.node === null ? {} : { node: limit.node };
-        return { kind: "grant", params: { run_id, cap: limit.cap, amount, ...node } };
+        return {
+          kind: "grant",
+          params: { run_id, cap: limit.cap, amount: sentBy(limit), ...node },
+        };
       }
       case "start_over": {
         const params = this.nextRun();
@@ -4523,16 +5155,14 @@ export class RunWindow {
     return told || this.threadReading.idle ? this.leaveWhatIsDone() : NOTHING;
   }
 
+  /** The confirmation had the keyboard and is gone, so the box takes it. */
   private leaveWhatIsDone(): Reaction {
     const { asks } = this.confirming ?? {};
     this.confirming = null;
-    if (asks?.kind === "answer") {
-      this.theAnswerIsIn(asks.decision);
-      return focus("text");
-    }
+    if (asks?.kind === "answer") this.theAnswerIsIn(asks.decision);
     // Whatever the box held, it says now that the run is stopped.
-    if (asks?.act.kind === "stop") this.chosen = null;
-    return NOTHING;
+    else if (asks?.act.kind === "stop") this.chosen = null;
+    return focus("text");
   }
 
   /**
@@ -4588,7 +5218,7 @@ export class RunWindow {
     const { asks } = confirming;
     const says =
       asks.kind === "act"
-        ? this.actSays(asks.act, run, confirming)
+        ? this.actSays(asks.act, run, confirming, now)
         : this.answerSays(run, confirming);
     if (!says) return null;
     const armedAt = confirming.since + ARMED_AFTER_MS;
@@ -4599,6 +5229,7 @@ export class RunWindow {
       uncheckedInputs: {},
       answers: [],
       notes: [],
+      granted: null,
       acknowledge: null,
       limit: null,
       confirm: "",
@@ -4619,6 +5250,7 @@ export class RunWindow {
     if (isUnread(open) || waitsForItsRun(open, this.held)) {
       return "Reading what follows from it…";
     }
+    const written = this.writtenAmount();
     if (open.asks.kind === "answer") {
       const desk = this.desks.get(open.asks.decision);
       const missing = desk?.missing() ?? [];
@@ -4627,12 +5259,13 @@ export class RunWindow {
         const texts = missing.map((asked) => asked.text).join(" ");
         return `Answer ${questions} first: ${texts}`;
       }
-      const amount = this.writtenAmount();
-      if (amount?.kind === "refused") return amount.reason;
+      if (written?.kind === "refused") return written.reason;
       if (!open.accepted && desk && desk.unopened().length > 0) {
         return "Open the places left, or say that you go on without them.";
       }
-    } else if (open.asks.act.kind === "raise_limit" && !open.limit.amount.trim()) {
+    } else if (written?.kind === "refused") {
+      return written.reason;
+    } else if (raisesALimit(open) && !sentBy(open.limit)) {
       return "Say how much to add.";
     }
     return now < armedAt ? "Arming confirmation…" : null;
@@ -4646,8 +5279,12 @@ export class RunWindow {
     const { text, notes } = this.whatGoes(decision, entry);
     const amount = this.writtenAmount();
     const label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
-    const adds = amount?.kind === "refused" ? null : (text ?? entry.grant?.amount ?? null);
-    const lines = whatFollows(view, entry, run, adds);
+    const granted = this.grantedBy(entry, text);
+    // Who may not see prices is not told the amount. The name of the answer says its share.
+    const adds = amount?.kind === "refused" || granted ? null : (text ?? entry.grant?.amount);
+    const lines = whatFollows(view, entry, run, adds || null);
+    const picked = this.pickedWith(view, entry.option);
+    if (picked) lines.push(plain(howFarSays(picked.how_far)));
     if (open.with) lines.push(reaches(open.with));
     const others = this.openDecisions().length - 1;
     if (others > 0) {
@@ -4665,9 +5302,8 @@ export class RunWindow {
     if (stay === 1) {
       lines.push(caution("One private note stays here. Go back to send it with your answer."));
     } else if (stay > 1) {
-      lines.push(
-        caution(`${stay} private notes stay here. Go back to send them with your answer.`),
-      );
+      const notes = counted(stay, "private note", "private notes");
+      lines.push(caution(`${notes} stay here. Go back to send them with your answer.`));
     }
     const unopened = desk.unopened();
     const places = counted(unopened.length, "place", "places");
@@ -4678,6 +5314,7 @@ export class RunWindow {
       uncheckedInputs: view.operation_inputs ?? {},
       answers: desk.answersSaid(),
       notes: open.shown ? notesGoing(entry, view, text, notes) : [],
+      granted,
       acknowledge:
         unopened.length > 0
           ? {
@@ -4688,6 +5325,20 @@ export class RunWindow {
             }
           : null,
     };
+  }
+
+  /** Where the answer `entry` leaves the limit, with `amount` as the person wrote it. */
+  private grantedBy({ grant }: DecisionMenuEntry, amount: string | null): Granted | null {
+    if (!grant || LIMITS[grant.cap].measure === null) return null;
+    const written = this.writtenAmount();
+    switch (written?.kind) {
+      case "refused":
+        return null;
+      case "grants":
+        return grantedOf(grant, written);
+      default:
+        return amountFieldOf(grant, amount).granted;
+    }
   }
 
   /** What becomes of a text that is no note, or that nothing goes with the answer. */
@@ -4717,7 +5368,7 @@ export class RunWindow {
       : [plain("What you wrote goes with your answer.")];
   }
 
-  private actSays(act: RunAct, run: RunView, open: Confirming): Partial<Confirmation> {
+  private actSays(act: RunAct, run: RunView, open: Confirming, now: number): Partial<Confirmation> {
     const short = shortRunId(run.id);
     const wrote = (at: string) => !!this.drafts.get(at)?.text.trim();
     switch (act.kind) {
@@ -4747,12 +5398,8 @@ export class RunWindow {
           ),
           ...(open.with ? [reaches(open.with)] : []),
         ];
-        if (run.stop_reason?.kind === "cap") {
-          const limit = LIMIT_OF[run.stop_reason.cap];
-          lines.push(
-            caution(`It stopped at its limit ${limit}. Raise it first, or it stops there again.`),
-          );
-        }
+        const again = run.limit_reached ? stopsAgain(run.limit_reached, now) : null;
+        if (again) lines.push(caution(again));
         if (wrote(NEXT)) {
           lines.push(caution("What you wrote does not go with it. Start over to send it."));
         }
@@ -4812,26 +5459,19 @@ export class RunWindow {
       }
       case "raise_limit": {
         const lines: TonedLine[] = [];
-        const { cap, node, amount } = open.limit;
-        if (cap === "tokens" && run.usage.cap > 0) {
-          const used = `${grouped(run.usage.weighted_tokens)} of ${grouped(run.usage.cap)}`;
-          lines.push(plain(`This run has used ${used} weighted tokens.`));
+        const { cap, node, preview } = open.limit;
+        if (preview?.now) {
+          const whose = node === null ? "This run" : `A session of ${node}`;
+          lines.push(plain(`${whose} has used ${preview.now.amount}.`));
         }
         if (run.status === "stopped") {
           lines.push(plain("After a grant the run stays stopped. Resume it separately."));
         }
         return {
-          title: "Raise a limit",
-          confirm: "Raise limit",
+          title: belongsToRun(cap) ? "Raise the limit of this run" : "Raise a limit",
+          confirm: grantLabel(open.limit),
           lines,
-          limit: {
-            caps: CAP_KINDS.map((kind) => ({ cap: kind, label: LIMITS[kind].label })),
-            cap,
-            nodes: belongsToRun(cap) ? [] : run.route.nodes.map(({ path }) => path),
-            node,
-            amount,
-            placeholder: LIMITS[cap].example,
-          },
+          limit: limitForm(run, open.limit),
         };
       }
       case "start_over": {
@@ -4877,6 +5517,7 @@ export class RunWindow {
       return NOTHING;
     }
     listening.heardAt = now;
+    listening.isRead = true;
     listening.read(page.items, cursor);
     return listening.reading.done() ? this.readVoice(asked.session_id) : NOTHING;
   }
@@ -4953,6 +5594,15 @@ export class RunWindow {
 
   private said(session: string): readonly Said[] {
     return this.listening.get(session)?.said() ?? [];
+  }
+
+  /**
+   * The last thing that `session` said, by its `seq`, or 0. `null` until it is read, each time that
+   * its row opens.
+   */
+  lastSaid(session: string): number | null {
+    const listening = this.listening.get(session);
+    return listening?.isRead ? listening.last : null;
   }
 
   /** Whether there is more before the first row, for `read_further_back`. */
@@ -5249,7 +5899,7 @@ export class RunWindow {
       suggestions: off === null ? suggestions.slice(0, SUGGESTIONS_SHOWN) : [],
       off: off ?? this.chatProblem?.fix ?? null,
       canAsk: off === null && (this.chatText.trim() !== "" || this.chatAbout !== null),
-      cost: this.chat ? costSays(this.chat) : "",
+      cost: this.chat && chatCostOf(this.chat),
     };
   }
 
@@ -5265,14 +5915,15 @@ export class RunWindow {
       ([at, draft]) => at !== words?.to && (!isEmpty(draft) || draft.aside.length > 0),
     );
     const answers = [...this.desks].flatMap(([decision, desk]) => {
-      const { answers, unsent, amount, went } = desk;
+      const { answers, unsent, amount, picked, went } = desk;
       const keeping = desk.keeping.map(({ ticket: _, ...note }) => ({
         ...note,
         refused: note.refused ?? DROPPED,
       }));
-      const holds = answers.size > 0 || amount !== null || keeping.length > 0 || went;
+      const wrote = answers.size > 0 || amount !== null || picked !== null;
+      const holds = wrote || keeping.length > 0 || went;
       const said = Object.fromEntries(answers);
-      const kept = { answers: said, unsent, amount, keeping, went: went?.params ?? null };
+      const kept = { answers: said, unsent, amount, picked, keeping, went: went?.params ?? null };
       return holds ? [[decision, kept] as const] : [];
     });
     const outgoing = [...this.outgoing_, ...(words ? [words] : [])];
@@ -5308,6 +5959,7 @@ export class RunWindow {
       for (const [asked, words] of Object.entries(written.answers)) desk.answers.set(asked, words);
       desk.unsent = written.unsent;
       desk.amount = written.amount;
+      desk.picked = written.picked ?? null;
       desk.keeping = written.keeping.map((note) => ({ ...note, ticket: this.ticket() }));
       desk.went = written.went && { params: written.went, ticket: null };
     }
@@ -5317,9 +5969,4 @@ export class RunWindow {
     this.chatAbout = question.about;
     this.asked = question.asked && { ...question.asked, lost: true };
   }
-}
-
-/** The run alone has this limit: no step does. */
-function belongsToRun(cap: CapKind): boolean {
-  return (RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(cap);
 }

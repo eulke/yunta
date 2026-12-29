@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { RunView } from "../protocol/generated";
 import { codeReaderFromDisk } from "./codeReaderFromDisk";
 import {
   type Code,
@@ -13,7 +12,7 @@ import {
   rowsOfText,
   sideBySide,
 } from "./diff";
-import { formatRelativeExpiry, groupRuns, shortRunId } from "./format";
+import { formatRelativeExpiry, shortRunId } from "./format";
 
 const words = (entries: readonly CodeEntry[]) =>
   entries.map((entry) => (isFold(entry) ? entry.says : entry.text));
@@ -190,7 +189,7 @@ describe("what rests folded", () => {
   });
 });
 
-describe("format & grouping utilities", () => {
+describe("the words of a time and of a run", () => {
   it("formats future expiry timestamps accurately", () => {
     const now = 1_700_000_000_000;
     expect(formatRelativeExpiry(now + 2 * 60 * 60 * 1000, now)).toBe("Expires in 2h");
@@ -199,47 +198,5 @@ describe("format & grouping utilities", () => {
   it("extracts trailing 6-char short run IDs", () => {
     expect(shortRunId("01J9ABCDEFGHJKLMNPQRSTVWXY")).toBe("STVWXY");
     expect(shortRunId("R-001")).toBe("R-001");
-  });
-
-  it("groups runs into 4 canonical groups without conflating stopped into closed", () => {
-    const mk = (id: string, status: RunView["status"]): RunView => ({
-      id,
-      revision: 1,
-      workflow: "fragua",
-      status,
-      base_sha: "abc",
-      head_commit: "def",
-      route: { nodes: [] },
-      tasks: [],
-      decisions: [],
-      findings: [],
-      sessions: [],
-      usage: {
-        cache_hit_rate: 0,
-        cap: 100_000,
-        tokens: {
-          uncached_input: 0,
-          output: 0,
-          cache_read: 0,
-          cache_write: 0,
-          weighted_tokens: 0,
-        },
-        weighted_tokens: 0,
-      },
-      trees: [],
-      delivery: [],
-    });
-
-    const grouped = groupRuns([
-      mk("r1", "waiting"),
-      mk("r2", "running"),
-      mk("r3", "stopped"),
-      mk("r4", "finished"),
-      mk("r5", "closed"),
-    ]);
-    expect(grouped.needs_you.map((r) => r.id)).toEqual(["r1"]);
-    expect(grouped.running.map((r) => r.id)).toEqual(["r2"]);
-    expect(grouped.stopped.map((r) => r.id)).toEqual(["r3"]);
-    expect(grouped.finished_closed.map((r) => r.id)).toEqual(["r4", "r5"]);
   });
 });

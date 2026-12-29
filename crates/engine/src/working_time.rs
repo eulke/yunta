@@ -1,7 +1,7 @@
 //! How long a run has been at work, and what the times of a plan count from.
 //!
-//! A run that waits for a person stands still, and one that stopped rests: nobody works for it in
-//! that time, however long the answer takes. [`WorkingTime`] keeps the three apart while somebody
+//! A run that waits for a person stands still, and one that stopped or waits for a day rests:
+//! nobody works for it in that time, however long it takes. [`WorkingTime`] keeps the three apart while somebody
 //! reads the log, one event after the other, so whoever folds a run counts it in the same pass.
 //! The thread does, and the side chat takes the count from it.
 //!
@@ -12,7 +12,7 @@
 
 use jiff::tz::TimeZone;
 use yunta_domain::event::RunStatus;
-use yunta_domain::fold::RunState;
+use yunta_domain::fold::{RunState, Work};
 use yunta_domain::id::{NodePath, Timestamp};
 use yunta_domain::plan::PlanDocument;
 
@@ -33,8 +33,9 @@ enum Goes {
     Works,
     /// Nothing goes on until a person answers.
     Waits,
-    /// It stopped, and goes on when somebody resumes it.
-    Stopped,
+    /// Nobody works and nobody is asked: it stopped until somebody resumes it, or every step left
+    /// waits for a day.
+    Rests,
     /// Its log is closed.
     Ended,
 }
@@ -56,13 +57,13 @@ impl WorkingTime {
         match self.goes {
             Goes::Works => self.worked += gone,
             Goes::Waits => self.waited += gone,
-            Goes::Stopped | Goes::Ended => {}
+            Goes::Rests | Goes::Ended => {}
         }
         // A clock that was set back takes no work away.
         self.last = self.last.max(Some(at));
         self.goes = match state.status {
             RunStatus::Finished | RunStatus::Closed => Goes::Ended,
-            RunStatus::Stopped => Goes::Stopped,
+            RunStatus::Stopped | RunStatus::Held => Goes::Rests,
             RunStatus::Running | RunStatus::Waiting if stands_still(state) => Goes::Waits,
             RunStatus::Running | RunStatus::Waiting => Goes::Works,
         };
@@ -152,18 +153,26 @@ fn seconds(ms: i64) -> u64 {
 fn stands_still(state: &RunState) -> bool {
     let mut agents = state.active_sessions.keys();
     let mut steps = state.nodes.iter();
-    let asks = |path: &NodePath| state.open_decisions.values().any(|open| open.node == *path);
+    // A step that is asked about does not hold the others of its node.
+    let asks = |path: &NodePath| {
+        let mut open = state.open_decisions.values();
+        open.any(|open| open.node == *path && open.about.is_none())
+    };
     state.status == RunStatus::Waiting
         && agents.all(|session| state.parked_sessions.contains_key(session))
         && steps.all(|(path, step)| {
-            !step.in_flight || state.active_calls.contains_key(path) || asks(path)
+            matches!(step.work, Work::None | Work::Asleep)
+                || state.active_calls.contains_key(path)
+                || asks(path)
         })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use yunta_domain::id::{DecisionId, SessionId};
+    use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, TaskRef};
+    use yunta_domain::fold::{fold, OpenDecision};
+    use yunta_domain::id::{DecisionId, RunId, Seq, SessionId, TaskId};
 
     use super::*;
 
@@ -190,8 +199,62 @@ mod tests {
         assert!(!stands_still(&run), "another agent of the step works");
         run.active_sessions.remove(&works);
 
-        run.nodes.entry(build).or_default().in_flight = true;
+        run.nodes.entry(build).or_default().work = Work::InFlight;
         assert!(!stands_still(&run), "a step of another branch runs");
+    }
+
+    /// A question about a step of the plan holds that step, and the node that builds the plan goes
+    /// on with the others until all of them wait.
+    #[test]
+    fn a_node_that_asks_about_a_step_works_until_it_rests() {
+        let build = NodePath::parse("build").unwrap();
+        let decision = DecisionId::parse("01J00000000000000000ANSWER").unwrap();
+        let mut run = waiting();
+        run.nodes.entry(build.clone()).or_default().work = Work::InFlight;
+        let asked = |about: Option<TaskRef>| OpenDecision {
+            about,
+            ..open_at(&decision, &build)
+        };
+        run.open_decisions.insert(decision.clone(), asked(None));
+        assert!(stands_still(&run), "the node itself asks");
+
+        let step = TaskRef {
+            node: build.clone(),
+            task: TaskId::parse("one").unwrap(),
+            plan: Seq::FIRST,
+        };
+        run.open_decisions
+            .insert(decision.clone(), asked(Some(step)));
+        for (work, still) in [
+            (Work::InFlight, false),
+            (Work::Asleep, true),
+            (Work::Woken, false),
+        ] {
+            run.nodes.entry(build.clone()).or_default().work = work;
+            assert_eq!(stands_still(&run), still, "{work:?}");
+        }
+    }
+
+    fn open_at(decision: &DecisionId, node: &NodePath) -> OpenDecision {
+        let opened = Event {
+            run: RunId::example(),
+            seq: Seq::FIRST,
+            at: second(0),
+            actor: Actor::engine(),
+            body: EventBody::DecisionOpened {
+                decision: decision.clone(),
+                decision_kind: DecisionKind::StartStep,
+                node: node.clone(),
+                menu: vec![],
+                commit: None,
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+                allowed_approvers: None,
+                about: None,
+            },
+        };
+        fold(RunState::default(), &opened).open_decisions[decision].clone()
     }
 
     fn waiting() -> RunState {
@@ -237,6 +300,10 @@ mod tests {
         assert_eq!(stopped.waited(second(9_999)), 3_600 * MS_PER_SECOND);
 
         hears(&with(RunStatus::Running), 9_999);
+        let held = hears(&with(RunStatus::Held), 9_999);
+        assert_eq!(worked(&held, 90_000), 80, "a day to come is no work");
+        assert!(!held.waits(), "nobody is asked anything");
+
         let back = hears(&with(RunStatus::Running), 9_000);
         assert_eq!(worked(&back, 9_999), 80, "a clock set back takes nothing");
 

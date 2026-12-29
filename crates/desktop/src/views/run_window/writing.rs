@@ -7,23 +7,29 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, relative, AnyElement, App, Context, Div, Entity, Focusable,
-    FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Window,
+    canvas, div, prelude::*, AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Hsla,
+    MouseButton, Role, SharedString, Stateful, Window,
 };
+use surco_tokens::Tone;
+use yunta_domain::mark::Marked;
+use yunta_render::mark::tone_of;
 use yunta_render::run_window::{
-    Action, Asks, Button, KeptNote, LineTone, NoteStanding, Press, TonedLine, Writing, WritingBox,
+    Action, Asks, Button, KeptNote, LineTone, Press, TonedLine, Writing, WritingBox,
     UNCHECKED_INPUTS,
 };
 
+use super::amounts::{band, may_not_fit};
 use super::choose::Value;
 use super::fields::Field;
+use super::leeway::open_ways;
 use super::paint::ink_of;
-use super::piece::Does;
+use super::piece::{tone_of_telling, Does};
 use super::text::with_code;
 use super::{RunWindowView, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
+use crate::views::signs::sign;
 use crate::views::text_input::TextInput;
 use crate::views::writing_box::{inner_corner, writing_box, COLUMN_WIDTH, SEND_KEYS};
 use crate::workspaces_model::format_operation_inputs_for_display;
@@ -32,18 +38,15 @@ use crate::workspaces_model::format_operation_inputs_for_display;
 /// the buttons stay in sight.
 const ABOVE_SHARE: f32 = 0.34;
 
+/// The same while the ways a run can go are open in it: a person opened them to read them all, and
+/// the thread gives way.
+const OPEN_SHARE: f32 = 0.6;
+
 /// How strong the color behind what is asked is: it says how it stands and leaves the words read.
 const ASKED_SHADE: f32 = 0.55;
 
 /// The most rows of the inputs of an operation in sight, in pixels.
 const INPUTS_HEIGHT: f32 = 176.;
-
-fn toned(tone: LineTone, text: impl Into<String>) -> TonedLine {
-    TonedLine {
-        tone,
-        text: text.into(),
-    }
-}
 
 pub(super) fn keeps_the_focus(control: Stateful<Div>) -> Stateful<Div> {
     control.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -272,12 +275,15 @@ impl RunWindowView {
         cx: &mut Context<Self>,
     ) -> Div {
         let height = f32::from(window.viewport_size().height) / t.zoom;
+        if open_ways(writing).is_none() {
+            self.leeway.are_closed();
+        }
         let content = match writing {
             WritingBox::ReadOnly(says) => {
                 return self.around_the_box(read_only(says, t), t);
             }
-            WritingBox::Reading => self.parts(None, height, t, cx),
-            WritingBox::Writing(writing) => self.parts(Some(writing), height, t, cx),
+            WritingBox::Reading => self.parts(None, height, t, window, cx),
+            WritingBox::Writing(writing) => self.parts(Some(writing), height, t, window, cx),
             WritingBox::Confirming(confirms) => self.confirming(confirms, height, t, cx),
         };
         let writes = self.is_in_the_box(window, cx);
@@ -323,9 +329,10 @@ impl RunWindowView {
         writing: Option<&Writing>,
         height: f32,
         t: &DesktopTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let above = writing.map(|writing| self.above(writing, height, t, cx));
+        let above = writing.map(|writing| self.above(writing, height, t, window, cx));
         let text = self.input(&Field::Text).map(|input| {
             div()
                 .debug_selector(|| "run-text".to_string())
@@ -362,6 +369,7 @@ impl RunWindowView {
         writing: &Writing,
         height: f32,
         t: &DesktopTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let line = t.border_subtle();
@@ -376,32 +384,18 @@ impl RunWindowView {
                 .children(lines("run-done", &writing.done, 13., t))
         });
         let asked = self.asked(writing, t, cx);
-        let amount = writing.amount.as_ref().and_then(|amount| {
-            let input = self.input(&Field::Amount)?;
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(t.scaled(10.))
-                    .px(t.scaled(14.))
-                    .pt(t.scaled(10.))
-                    .text_size(t.scaled(13.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(relative(0.5))
-                            .text_color(t.ink_muted())
-                            .child(amount.label),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "run-amount".to_string())
-                            .flex_1()
-                            .min_w_0()
-                            .child(input),
-                    ),
-            )
-        });
+        let ways = writing.leeway.as_ref();
+        let ways = ways.and_then(|leeway| leeway.options.as_ref());
+        let share = if ways.is_some() {
+            OPEN_SHARE
+        } else {
+            ABOVE_SHARE
+        };
+        let ways = ways.map(|ways| self.ways(ways, t, window, cx));
+        let fits = writing.may_not_fit.as_ref();
+        let fits = fits.map(|fit| band(t).child(may_not_fit(fit, t)));
+        let amount = writing.amount.as_ref();
+        let amount = amount.map(|amount| band(t).child(self.amount_to_add(amount, t, cx)));
         let notes: Vec<Div> = (writing.notes.iter().enumerate())
             .map(|(at, note)| self.note(at, note, t, cx))
             .collect();
@@ -427,44 +421,53 @@ impl RunWindowView {
         });
         div()
             .id("run-above")
+            .debug_selector(|| "run-above".to_string())
             .min_h_0()
-            .max_h(t.scaled(height * ABOVE_SHARE))
+            .max_h(t.scaled(height * share))
             .overflow_y_scroll()
+            .track_scroll(&self.leeway.above)
             .children(done)
             .children(asked)
+            .children(ways)
+            .children(fits)
             .children(amount)
             .children(notes)
             .children(quote)
             .into_any_element()
     }
 
+    /// What is said under a question. The words that warn of files open the change of the first.
+    fn asked_lines(
+        &mut self,
+        details: &[TonedLine],
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut said = lines("run-asks-more", details, 13., t);
+        for (at, (line, painted)) in details.iter().zip(&mut said).enumerate() {
+            if let Some(path) = &line.opens {
+                let id = format!("run-asks-more-{at}").into();
+                let link = self.warning(&id, &line.text, path, t, cx);
+                *painted = keeps_the_focus(link).into_any_element();
+            }
+        }
+        said
+    }
+
     fn asked(&mut self, writing: &Writing, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
         let (heading, painted) = with_code(writing.heading.as_deref()?, t);
-        let (sign, icon, ink, shade) = match writing.asks {
-            Asks::Nothing => (
-                "run-asks-nothing",
-                Icon::Alert,
-                t.ink_muted(),
-                t.surface_subtle(),
-            ),
-            Asks::Decision => (
-                "run-asks-decision",
-                Icon::Waiting,
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Asks::Questions => (
-                "run-asks-questions",
-                Icon::Help,
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Asks::Failure => (
-                "run-asks-failure",
-                Icon::Alert,
-                t.tone_danger_fg(),
-                t.tone_danger_bg(),
-            ),
+        let mark = writing.asks.mark();
+        let shade = match tone_of(mark) {
+            Tone::Danger => t.tone_danger_bg(),
+            Tone::Warning => t.tone_warning_bg(),
+            _ => t.surface_subtle(),
+        };
+        // by hand: the names a test finds the sign by
+        let selector = match writing.asks {
+            Asks::Nothing => "run-asks-nothing",
+            Asks::Decision => "run-asks-decision",
+            Asks::Questions => "run-asks-questions",
+            Asks::Failure => "run-asks-failure",
         };
         let which = writing.which.as_ref().map(|(words, next)| {
             let goes = Does::Act(Action::GoTo(next.clone()));
@@ -472,6 +475,8 @@ impl RunWindowView {
             let words = SharedString::from(words.clone());
             keeps_the_focus(self.link(&id, &words, &goes, 13., t, cx)).flex_shrink_0()
         });
+        let leeway = writing.leeway.as_ref();
+        let leeway = leeway.map(|leeway| self.leeway_line(leeway, t, cx));
         let said = div()
             .flex_1()
             .min_w_0()
@@ -488,7 +493,8 @@ impl RunWindowView {
                     .text_color(t.ink_primary())
                     .child(painted),
             )
-            .children(lines("run-asks-more", &writing.details, 13., t))
+            .children(leeway)
+            .children(self.asked_lines(&writing.details, t, cx))
             .children(unchecked("run-asks-inputs", &writing.unchecked_inputs, t));
         Some(
             div()
@@ -506,9 +512,9 @@ impl RunWindowView {
                 })
                 .child(
                     div()
-                        .debug_selector(move || sign.to_string())
+                        .debug_selector(|| selector.to_string())
                         .mt(t.scaled(3.))
-                        .child(icon.draw(t, 16., ink)),
+                        .child(sign(mark, 16., t)),
                 )
                 .child(said)
                 .children(which),
@@ -516,12 +522,12 @@ impl RunWindowView {
     }
 
     fn note(&mut self, at: usize, note: &KeptNote, t: &DesktopTheme, cx: &Context<Self>) -> Div {
-        let says = note.says();
-        let says = match (&note.standing, says.is_empty()) {
-            (_, true) => Vec::new(),
-            (NoteStanding::NotKept { .. }, _) => vec![toned(LineTone::Bad, says)],
-            _ => vec![toned(LineTone::Plain, says)],
-        };
+        let says = Some(note.says()).filter(|says| !says.is_empty());
+        let tone = tone_of_telling(note.standing.mark());
+        let says: Vec<TonedLine> = says
+            .map(|says| TonedLine::toned(tone, says))
+            .into_iter()
+            .collect();
         let acts = [
             ("Open", Action::OpenNote(note.clone())),
             ("Remove", Action::RemoveNote(note.clone())),
@@ -568,7 +574,7 @@ impl RunWindowView {
         let (aside, others): (Vec<&Button>, Vec<&Button>) =
             (writing.buttons.iter()).partition(|button| button.press == Press::AskInSideChat);
         let off = writing.why_off.iter();
-        let off = off.map(|why| toned(LineTone::Plain, why.clone()));
+        let off = off.map(|why| TonedLine::toned(LineTone::Plain, why.clone()));
         let mut why: Vec<TonedLine> = off.collect();
         // The title says only how the connection stands, and here it says what becomes of the words.
         why.extend(writing.off.clone());

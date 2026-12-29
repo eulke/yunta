@@ -11,6 +11,9 @@
 //   that opens a row closes it first, and only the sessions a step opened count as reads.
 // - A decision and the next run are alone in the box, whose own words say whom they are for. The
 //   page repeats it for an agent only, or where there are several to choose from.
+// - What is tapped to raise a limit stays out of the text beside it, so the amount is read from
+//   where it is. That text asks for another amount, where the model has an example of one.
+// - A length is read from a bar, which draws hundredths of one per cent.
 // - An answer the daemon gives late reaches a page as the run it pushes: no thread comes unasked.
 //
 // Reached by: `crates/testkit/data/run_window_script.json`, `crates/protocol/src/thread.rs`,
@@ -20,15 +23,18 @@ import { onlineManager } from "@tanstack/react-query";
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetsAt } from "../../components/QuotaWindows";
 import { partKey } from "../../lib/format";
-import type { ErrorCode, Part, ProtocolError } from "../../protocol/generated";
+import { markOf } from "../../lib/marks";
+import type { ErrorCode, MeterLevel, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
 import type { Along } from "../models/relay";
 import { liveRunsOf } from "./liveRuns";
 import {
   ANSWER,
-  type Asks,
+  OPEN_USAGE,
+  RAISE_THE_LIMIT,
   READ_AGAIN,
   READING_OPTIONS,
   RESUME_FROM_CHECKPOINT,
@@ -57,11 +63,17 @@ import {
   type ScriptPlace,
   type ShownBox,
   type ShownCall,
+  type ShownChatCost,
   type ShownChatRow,
   type ShownConfirmation,
+  type ShownLimit,
+  type ShownMeter,
+  type ShownNewLimit,
   type ShownNote,
+  type ShownPlanFit,
   type ShownQuestion,
   type ShownSaid,
+  type ShownUsageCard,
   type ShownWaiting,
   type Step,
 } from "./runWindowScript";
@@ -70,6 +82,9 @@ const WAYS = [
   { name: "a wide screen, by pointer", byHand: false },
   { name: "a phone, by hand", byHand: true },
 ];
+
+/** The longest a step waits second by second: every other one is a few seconds. */
+const AWAKE_MS = 60_000;
 
 type StepOf<K extends Step["step"]> = Extract<Step, { step: K }>;
 
@@ -119,6 +134,7 @@ function labelOf(button: HTMLElement): string {
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, model: null, off: null };
 const NOTE = { says: "", editable: true };
+const WAY = { picked: false, blocked: null };
 const PILL = ".run-goes-on > .pill";
 
 function shownButton(button: HTMLElement) {
@@ -136,12 +152,140 @@ function shownButton(button: HTMLElement) {
   };
 }
 
-/** What the sign beside the heading of the box tells a person. */
-function signOf(box: HTMLElement): Asks {
-  const sign = box.querySelector(".run-asked > svg");
-  if (sign?.matches(".lucide-diamond")) return "decision";
-  if (sign?.matches(".lucide-circle-question-mark")) return "questions";
-  return box.querySelector(".run-asked[data-tone=bad]") ? "failure" : "nothing";
+/** The sign beside the heading of the box. With no heading nothing is asked. */
+function signOf(box: HTMLElement): string {
+  const sign = box.querySelector<SVGElement>(".run-asked > svg");
+  return sign?.dataset.mark ?? markOf("Asks", "nothing");
+}
+
+function shownWay(way: HTMLElement) {
+  const input = one<HTMLInputElement>("input", way);
+  const why = way.querySelector(".way-why");
+  expect(input.getAttribute("aria-disabled")).toBe(String(why !== null));
+  return {
+    name: words(one("b", way)),
+    says: words(one("small:not(.way-why)", way)),
+    picked: input.checked,
+    blocked: why && words(why),
+  };
+}
+
+/** What there is of each when a step leaves it out, and when the page has none of it. */
+const NEW_LIMIT = { line: "", amount: "", was: null };
+const PLAN_FIT = { title: "", line: "", amount: "", expected: 0 };
+const CHAT_COST = { answered_by: "", amount: "", level: "clear" };
+
+function levelOf(shown: ParentNode | null): MeterLevel {
+  const sign = shown?.querySelector<SVGElement>(".usage-mark[data-level]");
+  return (sign?.dataset.level as MeterLevel | undefined) ?? "clear";
+}
+
+function shownMeter(meter: HTMLElement, reader: string): Required<ShownMeter> {
+  const [amount, aside] = all(".usage-amount", meter).map(words);
+  return {
+    amount: amount ?? "",
+    level: levelOf(meter),
+    aside: aside ?? "",
+    left: words(meter.querySelector(".usage-left")),
+    reader,
+  };
+}
+
+/**
+ * How long a part of `bar` is, or where a mark on it stands, in the unit its limit counts: `stated`
+ * when it is within what a screen draws of that.
+ */
+function lengthOn(bar: HTMLElement, part: string, stated: number): number | null {
+  const at = (name: string) => {
+    const style = bar.querySelector<HTMLElement>(`[data-part=${name}]`)?.style;
+    return style && Number.parseFloat(style.left || style.flexBasis) / 100;
+  };
+  const length = at(part);
+  if (length === undefined) return null;
+  const scale = Number(bar.getAttribute("aria-valuemax")) / (at("limit") ?? 1);
+  return Math.abs(length * scale - stated) <= scale / 1_000 ? stated : length * scale;
+}
+
+function shownNewLimit(where: HTMLElement, stated: ShownNewLimit | undefined) {
+  const granted = where.querySelector<HTMLElement>(".run-granted");
+  const line = words(granted?.querySelector(".run-line"));
+  if (!line) return NEW_LIMIT;
+  const bar = granted?.querySelector<HTMLElement>("[role=meter]");
+  return {
+    line,
+    // The bar says to who hears it more than the amount.
+    amount: bar ? startOf(bar.getAttribute("aria-valuetext"), stated?.amount) : "",
+    was: bar ? lengthOn(bar, "was", stated?.was ?? 0) : null,
+  };
+}
+
+/** `says`, or what a step states of it when that is how it starts. */
+function startOf(says: string | null, stated: string | undefined): string {
+  return stated && says?.startsWith(stated) ? stated : (says ?? "");
+}
+
+function shownPlanFit(box: HTMLElement, stated: ShownPlanFit | undefined) {
+  const fit = box.querySelector<HTMLElement>(".run-fits");
+  if (!fit) return PLAN_FIT;
+  const bar = one("[role=meter]", fit);
+  return {
+    title: words(one("h3", fit)),
+    line: words(one(".run-line", fit)),
+    amount: startOf(bar.getAttribute("aria-valuetext"), stated?.amount),
+    expected: lengthOn(bar, "expected", stated?.expected ?? 0),
+  };
+}
+
+function shownAmount(where: HTMLElement) {
+  const field = where.querySelector<HTMLInputElement>(".run-amount input[type=text]");
+  const taps = all<HTMLInputElement>(".run-amount input[type=radio]", where);
+  const chosen = words(taps.find(({ checked }) => checked)?.parentElement);
+  return {
+    amount: field?.value || chosen,
+    amounts: taps.map((tap) => words(tap.parentElement)),
+    chosen,
+    placeholder: field?.placeholder ?? "",
+  };
+}
+
+function shownLimit(form: HTMLElement, stated: ShownLimit | undefined) {
+  const [cap, ...nodes] = all<HTMLSelectElement>(".run-limit select", form);
+  if (!cap) return null;
+  const { placeholder, ...amount } = shownAmount(form);
+  return {
+    cap: cap.value,
+    ...(stated?.caps && { caps: [...cap.options].map(words) }),
+    ...amount,
+    placeholder: placeholder === "Another amount" ? stated?.placeholder : placeholder,
+    new_limit: shownNewLimit(form, stated?.new_limit),
+    nodes: nodes.flatMap(({ options }) => [...options].map(({ value }) => value).filter(Boolean)),
+  };
+}
+
+function shownUsageCard(card: HTMLElement): Record<keyof Omit<ShownUsageCard, "meter">, unknown> {
+  return {
+    parts: all(".usage-card-parts > li", card).map(words),
+    models: all(".usage-card-rows > li", card).map((row) => {
+      const provider = words(one("b", row));
+      const about = words(one("span:has(> b)", row)).slice(provider.length).trim();
+      const [model, ...in_progress] = about.split(", ");
+      return {
+        provider,
+        model,
+        used: words(one("strong", row)),
+        in_progress: in_progress.join(", "),
+      };
+    }),
+    plans: all(".usage-card-plans > li", card).map((row) => ({
+      provider: row.title,
+      name: words(one(":scope > span:not(.usage-bar)", row)),
+      used: words(one("strong", row)),
+      level: levelOf(row),
+      resets_at: words(row.querySelector("small")),
+    })),
+    who_pays: words(card.querySelector(".usage-card-foot > p")),
+    raises_the_limit: all("button", card).some((button) => words(button) === RAISE_THE_LIMIT),
+  };
 }
 
 function shownNote(note: HTMLElement): Required<ShownNote> {
@@ -191,12 +335,12 @@ function signedBy(prose: HTMLElement): { said: string; by: string } {
   return { said: text(copy), by: words(name) };
 }
 
-const CALL_WORDS = ["running", "failed", "no final status"];
+const CALL_WORDS = ["running", "failed", "incomplete"];
 
 function shownCall(call: HTMLElement): ShownCall {
   const said = words(one(".run-time", call)).split(" · ");
   const took = said.filter((it) => it && !CALL_WORDS.includes(it)).join(" · ");
-  const status = call.dataset.status ?? "";
+  const status = words(one(".run-mark", call));
   return {
     about: words(call.querySelector(".run-call-about > code")),
     status,
@@ -234,6 +378,14 @@ function shownExchange(exchange: HTMLElement): ShownChatRow {
     ...Object.fromEntries(Object.entries(said).filter(([, it]) => it)),
     offers,
   } as ShownChatRow;
+}
+
+function shownChatCost(line: HTMLElement): Required<ShownChatCost> {
+  return {
+    answered_by: words(one(".run-cost-says > span", line)),
+    amount: words(line.querySelector(".usage-amounts")),
+    level: levelOf(line),
+  };
 }
 
 function withAnswer(row: ShownChatRow): ShownChatRow {
@@ -331,6 +483,19 @@ class Driver {
       buttons.find((button) => labelOf(button) === label),
       label,
     );
+  }
+
+  /** Presses the words that open the ways the run can go, unless they are as `open` already. */
+  private async showLeeway(open: boolean) {
+    const opens = one(".run-leeway > [role=button]", this.box());
+    if (opens.getAttribute("aria-expanded") !== String(open)) await this.click(opens);
+    expect(opens.getAttribute("aria-expanded")).toBe(String(open));
+  }
+
+  private card(): HTMLElement {
+    const card = openPicker();
+    expect(card?.querySelector("#run-usage-card"), "the card of the usage").toBeTruthy();
+    return found(card, "the card of the usage");
   }
 
   private confirmation(): HTMLElement {
@@ -512,9 +677,43 @@ class Driver {
       case "answer_question":
         return this.answers(step);
       case "set_amount": {
-        const amount = all(".run-limit input[type=text], .run-amount input").at(0);
-        return this.write(found(amount, "an amount"), step.amount);
+        // At once, as a step says it: each key would be an amount of its own.
+        const field = one<HTMLInputElement>(".run-amount input[type=text]", this.box());
+        await this.user.tripleClick(field);
+        field.select();
+        if (step.amount) await this.user.paste(step.amount);
+        else await this.user.keyboard("{Backspace}");
+        return settle();
       }
+      case "show_leeway":
+        return this.showLeeway(step.open);
+      case "pick_leeway": {
+        await this.showLeeway(true);
+        const way = all(".run-ways .way", this.box()).find(
+          (row) => shownWay(row).name === step.option,
+        );
+        await this.click(one("label", found(way, step.option)));
+        // A pick closes them, and the script looks at them still.
+        return this.showLeeway(true);
+      }
+      case "tap_amount": {
+        const amounts = all(".run-amount .run-values > label", this.box());
+        const tapped = amounts.find((amount) => words(amount) === step.amount);
+        return this.click(one("input", found(tapped, step.amount)));
+      }
+      case "open_usage":
+        await this.click(one(".run-meter"));
+        expect(document.activeElement?.id, "the focus goes into the card").toBe("run-usage-card");
+        return;
+      case "close_usage":
+        await this.user.keyboard("{Escape}");
+        await settle();
+        expect(document.activeElement, "the focus goes back to the meter").toBe(one(".run-meter"));
+        return;
+      case "raise_the_limit":
+        return this.click(this.button(RAISE_THE_LIMIT, this.card()));
+      case "open_usage_in_the_record":
+        return this.click(this.button(OPEN_USAGE, this.card()));
       case "press": {
         // A sheet covers the box, and its own button closes it.
         const done = this.byHand && screen.queryByRole("button", { name: "Done" });
@@ -544,11 +743,15 @@ class Driver {
         return this.click(this.button(RESUME_FROM_CHECKPOINT, one(".run-head")));
       case "set_limit": {
         const cap = screen.getByRole("combobox", { name: "Limit" });
+        const asked = this.daemon.sent.length;
         await this.user.selectOptions(cap, step.cap);
         await settle();
         // A limit of the whole run offers no step to choose.
         const node = screen.queryByRole("combobox", { name: "For" });
-        if (node) await this.user.selectOptions(node, step.node ?? "");
+        if (!node) return;
+        // The limit is picked before its step, and what is asked in between is of neither.
+        if (step.node) this.daemon.forget(asked);
+        await this.user.selectOptions(node, step.node ?? "");
         return settle();
       }
       case "accept": {
@@ -620,8 +823,12 @@ class Driver {
         const use = draftOf(found(exchange, step.question));
         return this.click(found(use, "the draft"));
       }
-      case "wait":
-        return passes(step.ms);
+      case "wait": {
+        // Hours go by at once, as on a machine that sleeps: the clock of the page paints each second.
+        const asleep = Math.max(0, step.ms - AWAKE_MS);
+        vi.setSystemTime(Date.now() + asleep);
+        return passes(step.ms - asleep);
+      }
       default:
         return this.itsDaemon(step);
     }
@@ -678,6 +885,10 @@ class Driver {
         const asked = next("decision.get");
         const view = readWithWords(daemon.at, asked.params.decision_id, step);
         return says(() => asked.answer(view));
+      }
+      case "grant_would_do": {
+        const preview = found(SCRIPT.previews[step.preview], step.preview);
+        return says(() => next("run.grant_preview").answer(preview));
       }
       case "accept_message":
         return says(() => next("session.steer").answer({ status: "accepted" }));
@@ -744,8 +955,16 @@ class Driver {
             topic: `run:${daemon.at.run.id}/voice`,
           } as never),
         );
-      case "chat_is":
+      case "chat_is": {
+        // One with every answer in it is read with the answer of the next question.
+        if (document.querySelector(".run-chat") && !daemon.chatIsAsked) {
+          const asked = daemon.sent.length;
+          await this.write(one("#run-question"), "And now?");
+          await this.click(within(this.chat()).getByRole("button", { name: "Ask" }));
+          daemon.sent.splice(asked);
+        }
         return says(() => daemon.chatIs(step.chat));
+      }
       case "chat_refuses":
         return says(() => next("side_chat.ask").refuse(refusal(step.code, step.fix)));
       default:
@@ -789,6 +1008,15 @@ class Driver {
         expect(params.notes ?? []).toEqual(step.notes ?? []);
         return;
       }
+      case "grant_read": {
+        const { cap, node, text: written } = this.taken("run.grant_preview");
+        expect({ cap, node: node ?? undefined, text: written ?? undefined }).toEqual({
+          cap: step.cap,
+          node: step.node,
+          text: step.text,
+        });
+        return;
+      }
       case "message_sent": {
         const { session_id, message, idempotency_key: key } = this.taken("session.steer");
         expect([session_id, message]).toEqual([step.session, step.text]);
@@ -815,8 +1043,16 @@ class Driver {
           notes: params.notes ?? [],
           answers: params.answers ?? {},
           model: params.model ?? undefined,
+          outside_plan: params.outside_plan ?? undefined,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        }).toEqual({
+          text: undefined,
+          notes: [],
+          answers: {},
+          model: undefined,
+          outside_plan: undefined,
+          ...answer,
+        });
         return;
       }
       case "interrupt_sent": {
@@ -896,6 +1132,13 @@ class Driver {
   private async opens({ opens }: StepOf<"screen_opens">) {
     if (opens === "runs") {
       expect(this.place).toBe("/work");
+    } else if (opens === "usage") {
+      const { pathname, search } = this.app.router.state.location;
+      expect([pathname, search]).toEqual([RUN_ADDRESS, { record: "usage" }]);
+      expect(words(one(".run-side [aria-current=true]"))).toBe("Usage");
+      // What the card opened gives the focus back to its meter.
+      await this.click(this.button("Close", one(".run-side > header")));
+      expect(document.activeElement).toBe(one(".run-meter"));
     } else if ("run" in opens) {
       const { id, warnings = [] } = opens.run;
       expect(this.place).toBe(`/runs/${id}`);
@@ -931,6 +1174,49 @@ class Driver {
       case "models_open":
         expect(openPicker() !== null).toBe(step.open);
         return;
+      case "meter_shows": {
+        const { step: _, left, ...stated } = step;
+        const meter = one(".run-meter");
+        const reader = meter.getAttribute("aria-label")?.replace(/^Used /, "") ?? "";
+        expect(shownMeter(meter, reader)).toMatchObject(stated);
+        // The header has no room for what is left, and who hears it hears it.
+        if (left) expect(reader).toContain(left);
+        return;
+      }
+      case "no_meter":
+        expect(document.querySelector(".run-meter")).toBeNull();
+        return;
+      case "usage_card_shows": {
+        const { step: _, meter, ...shown } = step;
+        const card = this.card();
+        if (meter) {
+          const bar = card.querySelector("[role=meter]");
+          const seen = shownMeter(card, bar?.getAttribute("aria-valuetext") ?? "");
+          expect(seen).toMatchObject(meter);
+        }
+        const models = shown.models?.map((row) => ({ in_progress: "", ...row }));
+        const plans = shown.plans?.map(({ resets_at, ...plan }) => ({
+          ...plan,
+          resets_at: resetsAt({ resets_at } as never, Date.now()) ?? "",
+        }));
+        return states(
+          { step: step.step, ...shown, ...(models && { models }), ...(plans && { plans }) },
+          shownUsageCard(card),
+        );
+      }
+      case "no_usage_card":
+        expect(openPicker()).toBeNull();
+        return;
+      case "step_amount": {
+        const entry = found(document.getElementById(`entry-${step.entry}`), step.entry);
+        const used = one(".run-step-used", entry);
+        const meter = used.querySelector<HTMLElement>(".usage-meter");
+        const seen = meter
+          ? [shownMeter(meter, "").amount, levelOf(meter)]
+          : [words(used), undefined];
+        expect(seen).toEqual([step.says, step.level]);
+        return;
+      }
       case "box_shows":
         return this.boxShows(step);
       case "no_box": {
@@ -951,7 +1237,7 @@ class Driver {
         return;
       case "questions_show": {
         const card = one(".run-questions");
-        expect(words(one("header > span", card))).toBe(step.answered);
+        expect(words(one(".count-filled", card))).toContain(step.answered);
         expect(all(".run-question", card).map(shownQuestion)).toEqual(step.rows);
         return;
       }
@@ -1014,16 +1300,23 @@ class Driver {
     const why = all(".run-why .run-line:not([data-tone])", box).map(words);
     const to = select ? words(select.selectedOptions[0]) : recipients[0];
     const off = all(".run-why .run-line[data-tone]", box).map(words).join(" ");
+    const amount = shownAmount(box);
     const seen: Record<keyof ShownBox, unknown> = {
       asks: signOf(box),
       to,
       recipients,
       done: all(".run-done .run-line", box).map(words),
       heading: words(box.querySelector(".run-asked h2")),
+      leeway: words(box.querySelector(".run-leeway")),
+      leeway_options: all(".run-ways .way", box).map(shownWay),
       details: [...all(".run-asked .run-line", box).map(words), ...passing.filter(reads)],
       unchecked_inputs: shownInputs(box),
       which: words(box.querySelector(".run-asked > .run-link")),
-      amount: box.querySelector<HTMLInputElement>(".run-amount input")?.value ?? "",
+      amount: amount.amount,
+      amounts: amount.amounts,
+      chosen: amount.chosen,
+      new_limit: shownNewLimit(box, stated.new_limit),
+      may_not_fit: shownPlanFit(box, stated.may_not_fit),
       notes: all(".run-note", box).map(shownNote),
       quote: text(box.querySelector(".run-quoted .run-chip")),
       text: this.text.value,
@@ -1033,7 +1326,7 @@ class Driver {
       why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
-    const { buttons, notes, ...rest } = stated;
+    const { asks, buttons, notes, leeway_options: ways, new_limit, may_not_fit, ...rest } = stated;
     // What the box asks says whom the answer is for, so nothing repeats it.
     const isSaid = to === undefined && /^(Answer|Start) /.test(stated.to ?? "");
     if (isSaid) expect(seen.heading).not.toBe("");
@@ -1041,9 +1334,13 @@ class Driver {
       {
         step: "box_shows",
         ...rest,
+        ...(asks ? { asks: markOf("Asks", asks) } : {}),
         ...(isSaid ? { to: undefined } : {}),
         ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
         ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
+        ...(ways ? { leeway_options: ways.map((way) => ({ ...WAY, ...way })) } : {}),
+        ...(new_limit ? { new_limit: { ...NEW_LIMIT, ...new_limit } } : {}),
+        ...(may_not_fit ? { may_not_fit: { ...PLAN_FIT, ...may_not_fit } } : {}),
       } as { step: "box_shows" },
       seen,
     );
@@ -1055,7 +1352,6 @@ class Driver {
     const said = all(".run-to-sign > .run-line", at).map(text);
     // The answers stand under the lines, and nothing but their order parts them.
     const answersStart = said.length - (step.answers?.length ?? 0);
-    const limit = at.querySelector(".run-limit");
     const signs = one(".run-signs", at);
     const readsAgain = words(main) === READ_AGAIN;
     const seen: Record<keyof ShownConfirmation, unknown> = {
@@ -1074,21 +1370,28 @@ class Driver {
       }),
       unopened: all(".run-unopened li", at).map(words),
       accepted: at.querySelector<HTMLInputElement>(".run-unopened input")?.checked ?? false,
-      limit: limit && {
-        cap: one<HTMLSelectElement>("select", limit).value,
-        amount: one<HTMLInputElement>("input", limit).value,
-        placeholder: one<HTMLInputElement>("input", limit).placeholder,
-        nodes: all<HTMLSelectElement>("select", limit)
-          .slice(1)
-          .flatMap((nodes) => [...nodes.options].map(({ value }) => value).filter(Boolean)),
-      },
+      new_limit: shownNewLimit(at, step.new_limit),
+      limit: shownLimit(at, step.limit),
       signs: words(one("p", signs)),
       confirm: words(main),
       blocked: words(signs.querySelector("p:last-child")),
       reads_again: readsAgain,
       refused: words(signs.querySelector("[role=alert]")),
     };
-    states(step, seen);
+    const { limit, new_limit } = step;
+    const stated = {
+      ...step,
+      ...(new_limit && { new_limit: { ...NEW_LIMIT, ...new_limit } }),
+      ...(limit && {
+        limit: {
+          amounts: [],
+          chosen: "",
+          ...limit,
+          new_limit: { ...NEW_LIMIT, ...limit.new_limit },
+        },
+      }),
+    };
+    states(stated, seen);
     const off = main.getAttribute("aria-disabled") === "true";
     if (step.blocked !== undefined && !readsAgain) expect(off).toBe(step.blocked !== "");
   }
@@ -1096,7 +1399,12 @@ class Driver {
   private entrySays({ entry: id, lines }: StepOf<"entry_says">) {
     const entry = found(document.getElementById(`entry-${id}`), id);
     const facts = all("dl > div", entry).map((row) => all("dt, dd", row).map(words).join(" "));
-    const said = [...facts, words(entry)];
+    // The count of the visits stands between the name and its words, which the script has together.
+    const read = entry.cloneNode(true) as HTMLElement;
+    for (const pill of all(".visits-pill", read)) pill.remove();
+    // A card shows its total as a fraction with its exceptions, and has the sentence as its name.
+    const named = all(".run-card", entry).map((card) => card.getAttribute("aria-label") ?? "");
+    const said = [...facts, ...named, words(read)];
     for (const line of lines) {
       expect(
         said.some((it) => it.includes(line)),
@@ -1191,9 +1499,9 @@ class Driver {
       suggestions: all(".run-suggestions > button", chat).map(words),
       off: isOff ? words(cost) : "",
       can_ask: within(chat).getByRole("button", { name: "Ask" }).ariaDisabled !== "true",
-      cost: isOff ? "" : words(cost),
+      cost: isOff || !words(cost) ? CHAT_COST : shownChatCost(cost),
     };
-    states(step, seen);
+    states({ ...step, ...(step.cost && { cost: { ...CHAT_COST, ...step.cost } }) }, seen);
   }
 }
 

@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 
 use crate::geometry::{pad_to_width, truncate_to_width};
 use crate::state::run::keys::Key;
@@ -62,7 +63,10 @@ pub(crate) fn render_command_palette(
     )));
     lines.push(Line::from(Span::styled(
         truncate_to_width(
-            &format!("{} matches  Enter run  Esc close", items.len()),
+            &format!(
+                "{}  Enter run  Esc close",
+                counted(items.len(), "match", "matches")
+            ),
             w,
             theme.ellipsis(),
         ),

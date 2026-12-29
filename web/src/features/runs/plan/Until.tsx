@@ -1,6 +1,6 @@
 import type { Timestamp } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
-import { due } from "../runWindow";
+import { due } from "../timeWords";
 import { useClock } from "../useLiveRun";
 
 /** How long is left until `at`, while time passes. */

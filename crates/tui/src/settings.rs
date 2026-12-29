@@ -9,6 +9,7 @@ use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ByteSize, DurationSpec, ProviderId};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity, ConfigRunnerChoice};
+use yunta_domain::spend::{parse_tokens, write_tokens, Usd};
 use yunta_protocol::views::{ProviderModelsView, RunnerModelView};
 use yunta_render::views::runner_model_words;
 
@@ -313,6 +314,16 @@ pub fn readable(field: &ConfigField, value: &str) -> String {
                     return format!("{bytes} bytes");
                 }
             }
+            ConfigQuantity::Money => {
+                if let Ok(cost) = Usd::parse(value) {
+                    return cost.write();
+                }
+            }
+            ConfigQuantity::Tokens => {
+                if let Ok(tokens) = parse_tokens(value) {
+                    return write_tokens(tokens);
+                }
+            }
         }
     }
     if field.path == ["adoption", "level"] {
@@ -341,12 +352,25 @@ pub fn readable(field: &ConfigField, value: &str) -> String {
     .into()
 }
 
+/// The name of `field` where nothing around it says what it is part of: `Each run · Cost`.
+pub fn full_label(field: &ConfigField) -> String {
+    match &field.row {
+        Some(row) => format!("{row} · {}", field.label),
+        None => field.label.clone(),
+    }
+}
+
 pub fn rule_hints(field: &ConfigField) -> Vec<String> {
     let mut hints = Vec::new();
     let Some(rules) = &field.rules else {
         return hints;
     };
-    if let Some(min) = rules.min {
+    // An amount says it is more than nothing by itself.
+    let is_amount = matches!(
+        rules.quantity,
+        Some(ConfigQuantity::Money | ConfigQuantity::Tokens)
+    );
+    if let Some(min) = rules.min.filter(|_| !is_amount) {
         hints.push(format!("Minimum {min}"));
     }
     if let Some(max) = rules.max {

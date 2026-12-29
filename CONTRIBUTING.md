@@ -71,7 +71,9 @@ cargo build --locked --bin yunta
 YUNTA_E2E_SCREENSHOT_DIR="$PWD/target/manual-shots" ./scripts/run-web-e2e.sh live-workspace plan.spec
 ```
 
-Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `docs/assets/`. The `plan` capture supplies `decision.png`. Use the existing asset names so the README and offline pages stay in sync.
+Use the Chromium desktop captures for `studio` and `knowledge` under `docs/assets/`. The `plan` capture supplies `decision.png`. One picture does not come from these tests: `health.png` needs a month of runs, and the tests make three at most. Take it from a sample project, in **Health → System snapshot** with the 30-day period, at 1440 × 900 pixels and twice the density.
+
+Use the existing asset names so the README and offline pages stay in sync.
 
 ## Code quality and documentation rules
 
@@ -88,4 +90,5 @@ Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `
 - **A job with no runner:** A job GitHub gives no runner waits fifteen minutes in the queue and is cancelled with no step run, which is no result. `.github/workflows/retry.yml` runs the failed jobs of such a CI or Release run again, up to eight attempts. A job that ran and failed is never run again.
 - **Nightly:** `.github/workflows/nightly.yml` checks the security advisories, runs the replay corpus and the workspace's tests on Linux, runs the canary, and fails when the version `main` carries is not the latest published release, naming both versions and the fix: run the Release workflow.
 - **Canary:** `.github/workflows/canary.yml` installs the newest Claude Code and Codex from their authors' own installers on Linux and macOS and launches each through the built `yunta`, with one turn (`yunta provider probe <id> --turn`) and the key the repository secret `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` gives. A provider without its secret is skipped, and the summary says so. It is no pull-request check: a pull request from a fork has no secrets, and a provider outage must not block a merge. Start it by hand with `gh workflow run canary.yml`. On your own machine, `cargo xtask canary --provider <id>` drives a live multi-turn session against the installed CLI, and `--bench <N>` measures session startup.
+- **Built-in prices:** `crates/engine/data/prices.json` is the copy of the public price list of models that Yunta is built with. `cargo xtask prices` downloads the list and writes it; run it before a release, read the diff and commit it. CI checks its form and never its prices, so a price that changes fails no build.
 - **Release** runs on every push to `main`, including a pull request merge. It reads `[workspace.package].version` from `Cargo.toml` and skips publication if a GitHub release for `v<version>` already exists. Publication requires the audit, builds and canary to pass. To retry manually, choose **Actions → Release → Run workflow** on `main`.

@@ -42,7 +42,11 @@ HOME_DIR="$TMP_ROOT/home"
 REPO_DIR="$TMP_ROOT/repo"
 DATA_DIR="$TMP_ROOT/data"
 SOCK_PATH="$TMP_ROOT/yunta.sock"
-mkdir -p "$HOME_DIR" "$REPO_DIR/.yunta/workflows" "$DATA_DIR"
+mkdir -p "$HOME_DIR/.yunta" "$REPO_DIR/.yunta/workflows" "$DATA_DIR"
+# Unless this says no, the daemon asks the network for the public price list. One that listens is a
+# server, and a server reads no personal configuration.
+ORG_CONFIG="$TMP_ROOT/org-config.yaml"
+echo 'prices: { source: off }' > "$ORG_CONFIG"
 
 # Seed a tiny clean git repository with a changed file and commented workflow.
 git -C "$REPO_DIR" init -q -b main
@@ -148,6 +152,7 @@ BASE_URL="http://127.0.0.1:$PORT"
     HOME="$HOME_DIR" \
     YUNTA_SOCKET="$SOCK_PATH" \
     YUNTA_WEB_DIST="$WEB_DIST" \
+    YUNTA_ORG_CONFIG="$ORG_CONFIG" \
     "$YUNTA_BIN" daemon start \
       --socket "$SOCK_PATH" \
       --listen "127.0.0.1:$PORT" \

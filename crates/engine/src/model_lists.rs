@@ -1,46 +1,39 @@
 //! What the providers of a project offer, as their CLIs last listed it.
 //!
-//! A CLI takes seconds to list its models, so nothing that checks a run waits for one here:
-//! [`Engine::offered_models`] reads the lists the engine has. A screen where a person picks a
-//! model asks again for the old ones ([`Engine::provider_models`]), and a start asks only for a
-//! list it needs and lacks ([`Engine::ask_for_missing_models`]). A provider with no list has its
-//! models launched as the configuration writes them.
+//! [`Engine::offered_models`] reads the lists the engine has, and no check of a run waits for one.
+//! A screen where a person picks a model asks again for the old ones
+//! ([`Engine::provider_models`]), and a start asks only for a list it needs and lacks
+//! ([`Engine::ask_for_missing_models`]). A provider with no list has its models launched as the
+//! configuration writes them.
 //!
-//! `kept` has the lists, their file and which question is due. `ask` starts a CLI the way a
-//! session of the same provider would and turns what goes wrong into a sentence. A list belongs
-//! to a launch, not to a provider's name: two projects that configure a provider alike share it,
-//! and a profile behind another gateway or under another `loads:` has its own.
-//!
-//! The configuration can name the program to start, and a project's file is part of the
-//! configuration. So a provider whose launch it changes that way is asked only when a person
-//! looks for new models on this machine: opening a project starts nothing the project chose.
+//! `kept` has the lists and says which question is due, and `why` turns what goes wrong into a
+//! sentence. How a CLI is asked, and by whom, is in [`crate::cli_answers`]. What a session loads
+//! can change what its CLI offers, so a list also belongs to a `loads:`.
 //!
 //! What is kept is what a CLI listed. What is offered is that list under the organization's
 //! policy, where a version the organization refuses is the newest for nobody. So the policy a
 //! daemon takes later applies to the lists it already has.
 
-mod ask;
 mod kept;
+mod why;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use yunta_domain::config::{
-    provider_name, Config, ConfigScope, HostConfig, KnownCli, LoadsPolicy, RunConfig,
-};
-use yunta_domain::id::{Digest, ProviderId};
+use futures_util::{FutureExt as _, TryFutureExt as _};
+use yunta_domain::config::{provider_name, Config, HostConfig, KnownCli};
+use yunta_domain::id::ProviderId;
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ModelListSource, ProviderModelsView};
-use yunta_providers::binary::installed_version;
-use yunta_providers::declaration::ProviderDeclaration;
-use yunta_providers::launch::BuiltinGateway;
+use yunta_providers::model_list::{list_models, LIST_TIMEOUT};
 
-use crate::engine::{provider_bindings, Engine, HostProjectLayer, ProviderBinding};
-use ask::NoNewList;
+use crate::cli_answers::{launch_key, runs_a_command, LaunchKey, Reader};
+use crate::engine::{provider_bindings, Engine, ProviderBinding};
 pub(crate) use kept::ModelLists;
-use kept::{Due, LaunchKey, ModelList};
+use kept::{Due, ModelList};
+use why::NoNewList;
 
 /// The lists of every provider in one reading, so the checks, the plan and the start of one
 /// request agree on what each runner stands for.
@@ -72,84 +65,27 @@ impl OfferedModels {
     }
 }
 
-/// On whose behalf a list is read, and what of this daemon decides which one it is.
-struct Reader {
-    /// What the sessions the list is for load by default: `run` on a server, which never gives
-    /// one the person's own configuration.
-    loads: LoadsPolicy,
-    /// Whether a server would launch them.
-    of_server: bool,
-    /// Whether who reads it is on another machine. Not [`Self::of_server`]: the person at the
-    /// machine of a server looks for models as at any other.
-    is_remote: bool,
-    gateway: Option<BuiltinGateway>,
-}
-
-impl Reader {
-    /// What tells apart two launches of a provider that may list different models. A remote
-    /// caller's differs in its `loads:` alone, so it reads what this machine listed under the
-    /// same one. It reads no file: every check of a run makes one for each provider.
-    fn key(&self, host: &HostConfig, binding: &ProviderBinding<'_>) -> LaunchKey {
-        let profile = binding.profile;
-        let sources = profile.map(|profile| {
-            let names = profile.secrets.values();
-            names.map(|name| host.secrets.get(name)).collect::<Vec<_>>()
-        });
-        let launch = serde_json::json!({
-            "provider": binding.id.as_str(),
-            "profile": profile,
-            "secrets": sources,
-            "loads": profile.and_then(|profile| profile.loads).unwrap_or(self.loads),
-            "gateway": self.gateway.as_ref().map(|it| (&it.url, it.api.endpoint())),
-            "proxy": host.upstream_proxy,
-            "ca_bundle": host.network_ca_bundle,
-        });
-        LaunchKey::from(Digest::of_bytes(launch.to_string().as_bytes()))
-    }
-}
-
-/// Whether the configuration, which a project's file is part of, says what starts or where the
-/// person's credential goes.
-fn asked_only_by_a_person(binding: &ProviderBinding<'_>) -> bool {
-    let redirected = binding.profile.is_some_and(|profile| {
-        let of_project = profile.source_scope == Some(ConfigScope::Project);
-        of_project && !(profile.env.is_empty() && profile.hosts.is_empty())
-    });
-    redirected || runs_a_command(binding)
-}
-
-fn runs_a_command(binding: &ProviderBinding<'_>) -> bool {
-    (binding.profile).is_some_and(|profile| !profile.launch_command().is_empty())
+/// The launch whose list `reader` reads. A remote caller's differs in its `loads:` alone, so it
+/// reads what this machine listed under the same one.
+fn key_of(reader: &Reader, host: &HostConfig, binding: &ProviderBinding<'_>) -> LaunchKey {
+    let own = binding.profile.and_then(|profile| profile.loads);
+    let loads = Some(own.unwrap_or(reader.loads));
+    launch_key(host, binding, reader.gateway.as_ref(), loads)
 }
 
 impl Engine {
-    /// Whoever reads the lists of sessions that load what `run` says by default.
-    fn models_reader(&self, run: &RunConfig, is_remote: bool) -> Reader {
-        let of_server = is_remote || self.is_remote_mode();
-        Reader {
-            loads: if of_server {
-                LoadsPolicy::Run
-            } else {
-                run.default_loads
-            },
-            of_server,
-            is_remote,
-            gateway: self.builtin_gateway(),
-        }
-    }
-
     /// Keeps `offered` as what the CLI of `provider` lists now, for a test that starts no CLI.
     pub fn record_models(&self, host: &HostConfig, provider: &ProviderId, offered: ProviderModels) {
         let provider = host.launches_as(provider);
         if let Some(binding) = provider_bindings(host).find(|binding| binding.id == provider) {
             let live = self.load_config_report().effective;
-            let key = self.models_reader(&live.run, false).key(host, &binding);
+            let key = key_of(&self.answers_reader(&live.run, false), host, &binding);
             self.keep_models(&key, offered, self.version_of(&binding));
         }
     }
 
     fn keep_models(&self, key: &LaunchKey, offered: ProviderModels, version: Option<String>) {
-        self.model_lists.keep(
+        self.model_lists.lists.keep(
             key,
             ModelList {
                 offered,
@@ -159,24 +95,19 @@ impl Engine {
         );
     }
 
-    /// Which version of its program `binding` starts now. `None` when it is not installed.
-    fn version_of(&self, binding: &ProviderBinding<'_>) -> Option<String> {
-        let declaration =
-            ProviderDeclaration::resolve_checked(binding.id.as_str(), binding.profile);
-        let program = declaration.ok()?.binary;
-        installed_version(program.as_ref(), &self.host_paths().path_var)
-    }
-
     /// What each provider of `config` offers under the organization's policy, without asking any
     /// CLI: its list, or the models its sessions ran when it never gave one. The list is the one
     /// its CLI gives under the `loads:` that `config` has by default.
     #[must_use]
     pub fn offered_models(&self, config: &Config) -> OfferedModels {
         let host = &config.host;
-        let reader = self.models_reader(&config.run, false);
+        let reader = self.answers_reader(&config.run, false);
         let policy = self.active_policy();
         let offered = provider_bindings(host).map(|binding| {
-            let list = self.model_lists.list(&reader.key(host, &binding));
+            let list = self
+                .model_lists
+                .lists
+                .answer(&key_of(&reader, host, &binding));
             let offered = list.map_or_else(
                 || observed_models(binding.cli, self.model_lists.observed(binding.id.as_str())),
                 |list| list.offered,
@@ -197,7 +128,7 @@ impl Engine {
         providers: &BTreeSet<ProviderId>,
         is_remote: bool,
     ) {
-        let reader = self.models_reader(&config.run, is_remote);
+        let reader = self.answers_reader(&config.run, is_remote);
         let needed: BTreeSet<ProviderId> = providers
             .iter()
             .map(|provider| config.host.launches_as(provider))
@@ -214,24 +145,20 @@ impl Engine {
     /// The models each provider of this project offers, for a person to pick among: the built-in
     /// CLIs, then the profiles of the configuration. `refresh` says which CLIs are asked first;
     /// they are asked at once, and the answer waits for the slowest. The caller decides who may
-    /// ask: a reader who may not gets [`ModelRefresh::Never`].
+    /// ask: a reader who may not gets [`Refresh::Never`].
     pub async fn provider_models(
         &self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         is_remote: bool,
     ) -> Vec<ProviderModelsView> {
-        let live = self.load_config_report_scoped(!is_remote).effective;
-        let reader = self.models_reader(&live.run, is_remote);
-        let host = match self.resolve_host_config(HostProjectLayer::Live, !reader.of_server) {
-            Ok(host) => host,
-            Err(err) => return unresolved(&err.into(), is_remote),
+        let (config, reader) = match self.config_to_ask_with(is_remote) {
+            Ok(config) => config,
+            Err(err) => return unresolved(&err, is_remote),
         };
-        let run = live.run.clone();
-        let config = Config { run, host };
         let due = match refresh {
-            ModelRefresh::Never => Due::Never,
-            ModelRefresh::WhenOld => Due::WhenOld,
-            ModelRefresh::Now => Due::Now,
+            Refresh::Never => Due::Never,
+            Refresh::WhenOld => Due::WhenOld,
+            Refresh::Now => Due::Now,
         };
         let policy = self.active_policy();
         let views = provider_bindings(&config.host).map(|binding| async {
@@ -251,36 +178,33 @@ impl Engine {
         binding: &ProviderBinding<'_>,
         due: Due,
     ) {
-        let Some(cli) = binding.cli else {
-            return;
-        };
         let by_a_person = due == Due::Now && !reader.is_remote;
-        if due == Due::Never
-            || self.has_custom_provider_factory()
-            || (asked_only_by_a_person(binding) && !by_a_person)
-        {
+        let Some(cli) = self.cli_to_ask(binding, by_a_person) else {
             return;
-        }
-        let key = reader.key(&config.host, binding);
-        let turn = self.model_lists.turn(&key);
-        let answers = turn.answers();
-        let version = self.version_of(binding);
-        if !(self.model_lists).is_due(&key, due, self.now(), version.as_deref()) {
-            return;
-        }
-        let asking = turn.take().await;
-        if turn.answers() != answers {
-            return;
-        }
-        let answer = match version {
-            None => Err(NoNewList::NotInstalled),
-            Some(_) => self.ask_for_models(cli, binding, config, reader).await,
         };
-        match answer {
-            Ok(offered) => self.keep_models(&key, offered, version),
-            Err(why) => (self.model_lists).keep_failure(&key, self.now(), version, why),
+        if due == Due::Never {
+            return;
         }
-        asking.answered();
+        let key = key_of(reader, &config.host, binding);
+        let version = self.version_of(binding);
+        let is_due = || (self.model_lists).is_due(&key, due, self.now(), version.as_deref());
+        let question = async {
+            if version.is_none() {
+                return Err(NoNewList::NotInstalled);
+            }
+            let offered = self.ask_a_cli(cli, binding, config, reader, "model-list", |it| {
+                list_models(cli, it.launch, it.process_mark, it.redactor, LIST_TIMEOUT)
+                    .map_err(NoNewList::from)
+                    .boxed()
+            });
+            Ok(ModelList {
+                offered: offered.await?,
+                checked_at: self.now(),
+                version: version.clone(),
+            })
+        };
+        let lists = &self.model_lists.lists;
+        (lists.bring_up_to_date(&key, version.clone(), || self.now(), is_due, question)).await;
     }
 
     fn models_view(
@@ -291,9 +215,9 @@ impl Engine {
         policy: Option<&OrgPolicy>,
     ) -> ProviderModelsView {
         let provider_name = provider_name(&binding.id, binding.cli);
-        let key = reader.key(host, binding);
-        let mut why = self.model_lists.failure(&key);
-        let (source, checked_at, offered) = match self.model_lists.list(&key) {
+        let key = key_of(reader, host, binding);
+        let mut why = self.model_lists.lists.failure(&key);
+        let (source, checked_at, offered) = match self.model_lists.lists.answer(&key) {
             Some(list) => (ModelListSource::Live, Some(list.checked_at), list.offered),
             None => {
                 let observed =
@@ -423,7 +347,7 @@ fn unresolved(err: &ProtocolError, remote: bool) -> Vec<ProviderModelsView> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use yunta_domain::config::parse_config;
+    use yunta_domain::config::{parse_config, ConfigScope};
 
     use super::*;
 

@@ -275,7 +275,7 @@ assert!(open(link_from(8.days_ago())).is_gone());
 | changes | `src/exports/build.rs` | Puts the request in a queue and joins the invoices into one PDF. The page never waits for it. · step 2 |
 | new | `tests/exports.rs` | The test of this step · steps 2, 3 and 4 |
 | changes | `src/mail/export_ready.rs` | After 30 seconds the panel says so, and the link goes by email. · step 3 |
-| changes | `jobs/clean_exports.rs` | A daily job deletes the files older than 7 days, and their links with them. · step 4 |
+| new | `jobs/clean_exports.rs` | A daily job deletes the files older than 7 days, and their links with them. · step 4 |
 
 |  | Outside |  |
 | :--- | :--- | :--- |

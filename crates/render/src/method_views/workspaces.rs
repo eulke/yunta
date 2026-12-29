@@ -9,23 +9,25 @@ use std::collections::BTreeMap;
 use surco_core::{Block, Document, IconKind, KeyValueRow, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::event::RunTarget;
+use yunta_domain::mark::{Answerer, Marked};
 use yunta_domain::routing::{AutomationRule, WorkDiagnoseResult, WorkspaceWorkflowsResult};
+use yunta_domain::visits::visited_again;
 use yunta_domain::workspaces::{
     Operation, OperationContract, WorkExplanation, WorkHistoryEntry, WorkItem, WorkRunSummary,
     WorkStatus, Workspace, WorkspaceListResult,
 };
 
 use super::core::format_utc_timestamp_ms;
-use super::labels::{access_label, diagnosis_mode_label, work_status_label, work_status_tone};
+use super::labels::{access_label, diagnosis_mode_label};
 use super::truncate_preview;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, col_left, col_right, headline_doc, kv, kv_block, kv_code,
     note, prose, section, subsection, table_block, titled_doc,
 };
+use crate::mark::tone_of;
 use crate::plan::{build_operation_inputs_block, format_operation_input_key};
 use crate::views::{
-    run_delivery_conditions_label, run_outcome_label, run_protected_label, run_read_context_label,
-    run_scope_label, run_status_label, run_status_tone,
+    run_delivery_conditions_label, run_protected_label, run_read_context_label, run_scope_label,
 };
 
 /// Maximum characters displayed for a work item's request summary inside list tables.
@@ -604,9 +606,9 @@ fn format_run_stage_label(run: &WorkRunSummary) -> String {
         (None, Some(rel)) => rel.clone(),
         (None, None) => "-".to_string(),
     };
-    match run.attempt {
-        Some(attempt) if attempt > 1 => format!("{base} #{attempt}"),
-        _ => base,
+    match run.visit.and_then(visited_again) {
+        Some(again) => format!("{base}, {again}"),
+        None => base,
     }
 }
 
@@ -617,13 +619,10 @@ fn build_runs_section(runs: &[WorkRunSummary]) -> Block {
     let rows = runs
         .iter()
         .map(|r| {
+            let state = Answerer::Unknown.word_of(&r.status);
             let state = match r.outcome {
-                Some(outcome) => format!(
-                    "{} ({})",
-                    run_status_label(r.status),
-                    run_outcome_label(outcome)
-                ),
-                None => run_status_label(r.status).to_string(),
+                Some(outcome) => format!("{state} ({})", outcome.word()),
+                None => state.to_string(),
             };
             let mut cells = vec![
                 cell_strong(r.run_id.as_str()),
@@ -633,7 +632,7 @@ fn build_runs_section(runs: &[WorkRunSummary]) -> Block {
             if has_stage {
                 cells.push(cell_plain(format_run_stage_label(r)));
             }
-            cells.push(cell_toned(run_status_tone(r.status), state));
+            cells.push(cell_toned(tone_of(r.status.mark()), state));
             TableRow::new(cells)
         })
         .collect();
@@ -739,7 +738,7 @@ fn build_history_section(history: &[WorkHistoryEntry]) -> Block {
     let rows = history
         .iter()
         .map(|ev| {
-            let mut parts = vec![format!("[{}]", work_status_label(ev.status))];
+            let mut parts = vec![format!("[{}]", Answerer::Unknown.word_of(&ev.status))];
             if let Some(ts) = ev.at_ms {
                 parts.push(format_utc_timestamp_ms(ts));
             }
@@ -753,6 +752,11 @@ fn build_history_section(history: &[WorkHistoryEntry]) -> Block {
     section("History", vec![kv_block(rows)])
 }
 
+/// How a work item stands, for a reader who can respond to it or cannot.
+fn work_word(item: &WorkItem) -> &'static str {
+    Answerer::of(Some(item.can_respond)).word_of(&item.status)
+}
+
 fn work_item_body_blocks(item: &WorkItem) -> Vec<Block> {
     let mut blocks = Vec::new();
     if !item.request.trim().is_empty() {
@@ -762,7 +766,7 @@ fn work_item_body_blocks(item: &WorkItem) -> Vec<Block> {
     let mut facts = vec![
         kv_code("id", &item.id),
         kv_code("workspace", &item.workspace),
-        kv("status", work_status_label(item.status)),
+        kv("status", work_word(item)),
         kv("actor", &item.actor),
     ];
     if let Some(source) = &item.source {
@@ -847,10 +851,10 @@ fn work_item_body_blocks(item: &WorkItem) -> Vec<Block> {
 #[must_use]
 pub fn render_work_item(item: &WorkItem) -> Document {
     let mut doc = headline_doc(
-        work_status_tone(item.status),
+        tone_of(item.status.mark()),
         None,
         format!("Work item {}", short_work_id(&item.id)),
-        work_status_label(item.status),
+        work_word(item),
     );
     for block in work_item_body_blocks(item) {
         doc = doc.with(block);
@@ -872,14 +876,10 @@ pub fn render_work_list(items: &[WorkItem]) -> Document {
     }
     let mut doc = titled_doc("Work items");
     for item in items {
-        let heading = format!(
-            "{} [{}]",
-            short_work_id(&item.id),
-            work_status_label(item.status)
-        );
+        let heading = format!("{} [{}]", short_work_id(&item.id), work_word(item));
         if has_work_detail(item) {
             doc = doc.with(subsection(
-                work_status_tone(item.status),
+                tone_of(item.status.mark()),
                 heading,
                 work_item_body_blocks(item),
             ));
@@ -891,6 +891,7 @@ pub fn render_work_list(items: &[WorkItem]) -> Document {
             kv("destination", format_work_destination(item)),
         ];
         if item.can_respond {
+            // by hand: what a person can do next
             let action = match item.status {
                 WorkStatus::NeedsSelection if !item.choices.is_empty() => "select project",
                 WorkStatus::Ready => "confirm start",
@@ -918,7 +919,7 @@ pub fn render_work_list(items: &[WorkItem]) -> Document {
             ));
         }
         doc = doc.with(subsection(
-            work_status_tone(item.status),
+            tone_of(item.status.mark()),
             heading,
             vec![kv_block(rows)],
         ));
@@ -1383,7 +1384,7 @@ mod tests {
             "choices: api, shop",
             "suggested: shop",
             "yunta/fix",
-            "needs_selection",
+            "[needs you]",
             "select project",
             "work-op-2",
             "operation:reconcile",
@@ -1516,7 +1517,7 @@ mod tests {
                 outcome: Some(RunOutcome::Delivered),
                 relation: Some("initiative_stage".into()),
                 stage_id: Some("ship".into()),
-                attempt: Some(2),
+                visit: Some(2),
                 pr_url: Some("https://github.com/acme/shop/pull/42".into()),
                 pr_number: Some(42),
                 merge_sha: Some("deadbeef1234".into()),
@@ -1584,7 +1585,7 @@ mod tests {
             "granted projects",
             "Runs",
             run_id.as_str(),
-            "ship #2",
+            "ship, 2nd visit",
             "finished (delivered)",
             "#42 https://github.com/acme/shop/pull/42",
             "deadbeef1234",
@@ -1639,7 +1640,7 @@ mod tests {
                     workflow: String::new(),
                     operation: Some("reconcile".into()),
                     status: InitiativeStageStatus::Running,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: Some("handoff-work-1".into()),
                     operation_status: Some(WorkStatus::Requested),
@@ -1655,7 +1656,7 @@ mod tests {
                     workflow: "yunta/review".into(),
                     operation: None,
                     status: InitiativeStageStatus::Pending,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: None,
                     operation_status: None,
@@ -1671,7 +1672,7 @@ mod tests {
                     workflow: String::new(),
                     operation: None,
                     status: InitiativeStageStatus::Failed,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: None,
                     operation_status: None,
@@ -1692,7 +1693,7 @@ mod tests {
             "Initiative op-rollout",
             "pay",
             "operation: reconcile",
-            "running (operation: requested)",
+            "running (operation: waiting for an answer)",
             "ship",
             "yunta/review",
             "broken",

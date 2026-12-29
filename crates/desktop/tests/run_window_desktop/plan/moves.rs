@@ -4,7 +4,7 @@
 
 use gpui::{point, px, ScrollDelta, ScrollEvent};
 use yunta_domain::id::{SessionId, Timestamp};
-use yunta_domain::plan::card::{PlanCard, PlanStepState, StepRow};
+use yunta_domain::plan::card::{PlanCard, PlanStanding, PlanStepState, StepRow};
 use yunta_protocol::thread::ThreadEntryBody;
 
 use super::presses::index_of;
@@ -187,7 +187,7 @@ fn is_replaced(daemon: &ScriptDaemon) {
     let replaced = PlanCard {
         title: "Plan, round 1".to_string(),
         says: Some("replaced by round 2".to_string()),
-        replaced_by: Some(2),
+        standing: PlanStanding::Replaced,
         ..card("fix/proposed").card.clone()
     };
     says(daemon, replaced);
@@ -207,7 +207,7 @@ fn is_replaced(daemon: &ScriptDaemon) {
 }
 
 /// A round is replaced under somebody who reads it: it stays as it is until they go back to the
-/// end and on to their answer, and then it is a line.
+/// end and on to their answer, and then it is a line once something else comes.
 #[test]
 fn a_round_stays_open_while_it_is_read() -> Outcome {
     let mut seen = shows("fix/proposed", SHORT)?;
@@ -218,6 +218,7 @@ fn a_round_stays_open_while_it_is_read() -> Outcome {
 
     seen.desk.press("end")?;
     seen.desk.click("run-text")?;
+    seen.goes_on(|_| {})?;
     seen.desk.turns_the_wheel("run-thread", TO_THE_TOP)?;
     assert!(!seen.desk.at(&format!("{PLAN}#fold"))?.open);
     Ok(())

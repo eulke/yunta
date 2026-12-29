@@ -54,6 +54,19 @@ const OF_A_SCREEN: f32 = 12.;
 /// The air before an amount, which tells it from what is beside it.
 const BESIDE_AN_AMOUNT: f32 = 12.;
 
+/// The most that two columns of amounts take of a narrow card. The names of what they are of keep
+/// the rest, which has to hold a long word.
+const MOST_FOR_AMOUNTS: f32 = 220.;
+
+/// Where the two amounts of a row go.
+#[derive(Clone, Copy)]
+enum AmountsGo<'h> {
+    /// Each in its column, this wide.
+    Beside(f32),
+    /// Under what they are of, each with one of these names over it.
+    Under(&'h [String]),
+}
+
 /// How thick the line of a drawing is that ties two things.
 const TIE: f32 = 1.5;
 
@@ -404,31 +417,38 @@ impl RunWindowView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = sheet.t;
-        let inks = [t.data_faint(), t.data(1.)];
         let amounts = rows.iter().chain([total]);
         let amounts = amounts.flat_map(|row| [&row.today, &row.after].map(String::as_str));
         let wide = widest(amounts, 13.5, cx).max(AMOUNT) + BESIDE_AN_AMOUNT;
-        let names = heads.iter().zip(inks).enumerate().map(|(at, (name, ink))| {
-            let sample = div()
-                .w(t.scaled(14.))
-                .h(t.scaled(8.))
-                .rounded(t.scaled(3.))
-                .bg(ink);
-            let name = name.clone().into();
-            let name = lanes::in_the_key(sheet.id(&format!("head:{at}")), sample, name, t);
-            value_cell(wide, t).child(name.gap(t.scaled(5.)).whitespace_nowrap())
+        let go = if sheet.fold.is_narrow() && 2. * wide > MOST_FOR_AMOUNTS {
+            AmountsGo::Under(heads)
+        } else {
+            AmountsGo::Beside(wide)
+        };
+        let names = heads.iter().zip(amount_inks(t)).enumerate();
+        let names = names.map(|(at, (name, ink))| {
+            let id = sheet.id(&format!("head:{at}"));
+            let name = lanes::in_the_key(id, amount_sample(ink, t), name.clone().into(), t);
+            let name = name.gap(t.scaled(5.)).whitespace_nowrap();
+            match go {
+                AmountsGo::Beside(wide) => value_cell(wide, t).child(name),
+                // Each amount has its name over it. These are there to be heard.
+                AmountsGo::Under(_) => {
+                    div().child(name.w(px(1.)).h(px(1.)).overflow_hidden().opacity(0.))
+                }
+            }
         });
+        let is_a_row = matches!(go, AmountsGo::Beside(_));
         let mut all = div().child(
             letters(12.5, 19., t.ink_muted(), t)
                 .flex()
-                .pb(t.scaled(5.))
-                .child(div().flex_1())
+                .when(is_a_row, |row| row.pb(t.scaled(5.)).child(div().flex_1()))
                 .children(names),
         );
         let last = rows.len();
         for (nth, row) in rows.iter().chain([total]).enumerate() {
             let is_total = nth == last;
-            let shown = self.amount_change(sheet, nth, row, (wide, is_total), cx);
+            let shown = self.amount_change(sheet, nth, row, (go, is_total), cx);
             let shown = shown.when(is_total, |row| row.pb_0());
             all = all.child(self.about(sheet, &format!("row:{nth}/"), &row.steps, shown, cx));
         }
@@ -440,7 +460,7 @@ impl RunWindowView {
         sheet: &Sheet<'_>,
         nth: usize,
         row: &AmountChange,
-        (wide, is_total): (f32, bool),
+        (go, is_total): (AmountsGo<'_>, bool),
         cx: &Context<Self>,
     ) -> Div {
         let t = sheet.t;
@@ -456,13 +476,14 @@ impl RunWindowView {
             })
             .child(what);
         let (was, is) = (row.today_bar.fraction(), row.after_bar.fraction());
+        let [was_ink, is_ink] = amount_inks(t);
         let pair = (was > 0. || is > 0.).then(|| {
             div()
                 .flex()
                 .flex_col()
                 .gap(t.scaled(2.))
-                .children(bar(was, 8., t.data_faint(), t))
-                .children(bar(is, 8., t.data(1.), t))
+                .children(bar(was, 8., was_ink, t))
+                .children(bar(is, 8., is_ink, t))
         });
         let name = if narrow {
             div()
@@ -485,24 +506,45 @@ impl RunWindowView {
         };
         let amount = |name: &str, says: &str| {
             let says = Flow::default().text(says);
-            let says = self.says(sheet, &format!("{scope}{name}"), Heard::Text, says, cx);
-            value_cell(wide, t).child(says)
+            self.says(sheet, &format!("{scope}{name}"), Heard::Text, says, cx)
         };
-        let today = amount("today", &row.today);
-        let after = amount("after", &row.after);
-        letters(13.5, 20., t.ink_body(), t)
+        let today = div()
+            .text_color(t.ink_muted())
+            .child(amount("today", &row.today));
+        let after = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.ink_primary())
+            .child(amount("after", &row.after));
+        let line = letters(13.5, 20., t.ink_body(), t)
             .flex()
-            .items_center()
             .py(t.scaled(9.))
             .border_t_1()
-            .border_color(t.border_subtle())
-            .child(name)
-            .child(today.text_color(t.ink_muted()))
-            .child(
-                after
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.ink_primary()),
-            )
+            .border_color(t.border_subtle());
+        match go {
+            AmountsGo::Beside(wide) => line
+                .items_center()
+                .child(name)
+                .child(value_cell(wide, t).child(today))
+                .child(value_cell(wide, t).child(after)),
+            AmountsGo::Under(heads) => {
+                let amounts = [today, after]
+                    .into_iter()
+                    .zip(heads.iter().zip([was_ink, is_ink]));
+                let amounts = amounts.map(|(says, (head, ink))| {
+                    let head = letters(12.5, 19., t.ink_muted(), t)
+                        .flex()
+                        .items_center()
+                        .gap(t.scaled(5.))
+                        .child(amount_sample(ink, t))
+                        .child(head.clone());
+                    cell(1.).child(head).child(says)
+                });
+                line.flex_col()
+                    .gap(t.scaled(3.))
+                    .child(div().flex().child(name))
+                    .child(div().flex().gap(t.scaled(14.)).children(amounts))
+            }
+        }
     }
 
     /// A goal, what has to be true for it, and who does what to make it true.
@@ -900,6 +942,21 @@ impl RunWindowView {
             .child(shown.min_w_0().children(chip));
         self.about(sheet, &scope, &item.step, shown, cx)
     }
+}
+
+/// The inks of an amount as it is and as the plan leaves it.
+fn amount_inks(t: &DesktopTheme) -> [Hsla; 2] {
+    [t.data_faint(), t.data(1.)]
+}
+
+/// What tells by its ink which bar is of which amount.
+fn amount_sample(ink: Hsla, t: &DesktopTheme) -> Div {
+    div()
+        .flex_none()
+        .w(t.scaled(14.))
+        .h(t.scaled(8.))
+        .rounded(t.scaled(3.))
+        .bg(ink)
 }
 
 /// An amount, at the end of its column, which is `wide`.

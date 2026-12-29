@@ -5,12 +5,14 @@
 //! tab, switcher preview, and confirmation flow without a live daemon. The palette has a run in
 //! each state its window can be in: see [`run_window`].
 
+pub(crate) mod leeway;
 pub(crate) mod models;
 pub(crate) mod new_run;
 mod plans;
 mod relays;
 pub(crate) mod run_window;
 mod stopped;
+pub(crate) mod usage;
 
 use std::collections::BTreeMap;
 
@@ -19,7 +21,7 @@ use yunta_domain::bridges::{AccountLink, KnownBridge};
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionItem, QuestionType, QuestionsDocument,
-    TaskCriterion, TokenTotals,
+    TaskCriterion,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
@@ -28,27 +30,32 @@ use yunta_domain::initiative::{
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::learning::{LearningProposal, LearningProposalStatus};
+use yunta_domain::mark::Mark;
 use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
-use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, SessionStanding, StepStanding};
+use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::plan::{
     How, LeftOut, Limits, PlanChoice, PlanDocument, PlanOption, PlanStep, PlannedChange, Risk,
 };
 use yunta_domain::routing::{AutomationRule, WorkspaceWorkflowEntry};
 use yunta_domain::session_model::RelayCause;
+use yunta_domain::spend::Usd;
+use yunta_domain::visits::{visited, RepeatVisits, VisitPart, VisitsSign};
 use yunta_domain::workspaces::{
     Access, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry, WorkItem,
     WorkRunSummary, WorkStatus, Workspace,
 };
 use yunta_protocol::methods::MergeQueueStatusView;
+use yunta_protocol::usage::{PlanFitView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DocumentDelivererView, FindingView, MigrationPlanView, NodeRouteView, NoteDestination,
     NoteState, NoteView, PackSummary, PartDiffState, ProviderStatusView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, UsageView,
-    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{ConfigScope, ProjectEntry, WorktreeFileEntry, WorktreeFileStatus};
@@ -166,15 +173,37 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let task_retry = TaskId::parse("retry-backoff").unwrap_or_else(|_| TaskId::example());
     let task_webhook = TaskId::parse("webhook-dedupe").unwrap_or_else(|_| TaskId::example());
 
-    let waiting_run = RunView {
+    let planned_twice = VisitsSign {
+        total: 2,
+        title: visited(2, false),
+        parts: vec![
+            VisitPart {
+                mark: Mark::SentBack,
+                count: 1,
+                said: "sent back once".to_string(),
+            },
+            VisitPart {
+                mark: Mark::Done,
+                count: 1,
+                said: "then done".to_string(),
+            },
+        ],
+    };
+    let mut waiting_run = RunView {
+        repeat_visits: RepeatVisits {
+            after_failure: 0,
+            sent_back: 1,
+        },
         target: None,
         id: run_pay.clone(),
         revision: 4,
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Waiting,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("PAY-142: Idempotent payment retry and webhook deduplication".to_string()),
         base_sha: "4a91c8e".to_string(),
@@ -182,10 +211,19 @@ pub fn build_preview_dataset() -> PreviewDataset {
         branch: Some("feature/pay-142-idempotent-retry".to_string()),
         route: RouteView {
             stops: vec![
-                stop(RouteStopKind::Agent, "plan", RouteStopMark::Done),
-                stop(RouteStopKind::Gate, "plan-gate", RouteStopMark::Waiting),
-                stop(RouteStopKind::Agent, "implement", RouteStopMark::Ahead),
-                stop(RouteStopKind::Command, "verify", RouteStopMark::Ahead),
+                RouteStop {
+                    sign: Some(planned_twice.clone()),
+                    ..stop(RouteStopKind::Agent, "plan", StepStanding::Done)
+                },
+                stop(
+                    RouteStopKind::Gate,
+                    "plan-gate",
+                    StepStanding::Waiting {
+                        on: DecisionKind::Gate,
+                    },
+                ),
+                stop(RouteStopKind::Agent, "implement", StepStanding::Ahead),
+                stop(RouteStopKind::Command, "verify", StepStanding::Ahead),
             ],
             nodes: vec![
                 NodeRouteView {
@@ -195,8 +233,9 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "agent".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".to_string(),
+                    standing: StepStanding::Done,
                     visits: 2,
+                    sign: Some(planned_twice.clone()),
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -206,8 +245,11 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "gate".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "waiting".to_string(),
+                    standing: StepStanding::Waiting {
+                        on: DecisionKind::Gate,
+                    },
                     visits: 2,
+                    sign: None,
                     parked_by: Some(dec_plan.clone()),
                 },
                 NodeRouteView {
@@ -217,8 +259,9 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "tasks".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "pending".to_string(),
+                    standing: StepStanding::Ahead,
                     visits: 0,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -228,8 +271,9 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "check".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "pending".to_string(),
+                    standing: StepStanding::Ahead,
                     visits: 0,
+                    sign: None,
                     parked_by: None,
                 },
             ],
@@ -238,13 +282,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
             TaskView {
                 id: task_retry.as_str().to_string(),
                 title: "Clamp exponential retry backoff with saturating_pow".to_string(),
-                status: "planned".to_string(),
+                state: PlanStepState::Proposed,
                 commit: None,
             },
             TaskView {
                 id: task_webhook.as_str().to_string(),
                 title: "Deduplicate Stripe webhooks by stripe_event_id".to_string(),
-                status: "planned".to_string(),
+                state: PlanStepState::Proposed,
                 commit: None,
             },
         ],
@@ -255,6 +299,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             node: node_gate.clone(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 1,
             resolved_option: None,
             expires_at: None,
@@ -286,21 +331,10 @@ pub fn build_preview_dataset() -> PreviewDataset {
             stand_in: None,
             earlier_stand_ins: Vec::new(),
             active: false,
-            parked: true,
+            standing: SessionStanding::Waiting,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
-        usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 9_300,
-                output: 4_120,
-                cache_read: 29_100,
-                cache_write: 3_200,
-                weighted_tokens: 41_200,
-            },
-            weighted_tokens: 41_200,
-            cap: 200_000,
-            cache_hit_rate: 0.76,
-        },
+        usage: UsageView::default(),
         trees: vec![TreeView {
             path: "/tmp/yunta-preview/payments-api".to_string(),
             holder: "plan".to_string(),
@@ -314,6 +348,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         worker_recovery: None,
         external_refs: Vec::new(),
     };
+
+    usage::of_sessions(&mut waiting_run, &[1_560], usage::dollars(25));
 
     // The account of the builder ran out, its list names the reviewer, and the CLI of that one went
     // on with a smaller model.
@@ -335,15 +371,18 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let sol = relays::stand_in(&sess_impl, "GPT 6.2 Sol", RelayCause::Flagged);
     sess_impl.stand_in = Some(sol.clone());
 
-    let running_run = RunView {
+    let mut running_run = RunView {
+        repeat_visits: RepeatVisits::default(),
         target: None,
         id: run_api.clone(),
         revision: 2,
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Running,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("API-311: Rate-limit middleware metrics export".to_string()),
         base_sha: "91d0c1a".to_string(),
@@ -351,8 +390,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         branch: Some("feature/api-311-rate-limit".to_string()),
         route: RouteView {
             stops: vec![
-                stop(RouteStopKind::Agent, "plan", RouteStopMark::Done),
-                stop(RouteStopKind::Agent, "implement", RouteStopMark::Running),
+                stop(RouteStopKind::Agent, "plan", StepStanding::Done),
+                stop(RouteStopKind::Agent, "implement", StepStanding::Running),
             ],
             nodes: vec![
                 NodeRouteView {
@@ -362,8 +401,9 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "agent".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".to_string(),
+                    standing: StepStanding::Done,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -373,8 +413,9 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     kind: "tasks".to_string(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "running".to_string(),
+                    standing: StepStanding::Running,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
             ],
@@ -382,24 +423,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
         tasks: vec![TaskView {
             id: "rate-limit-metrics".to_string(),
             title: "Emit histogram buckets per tenant quota".to_string(),
-            status: "running".to_string(),
+            state: PlanStepState::Running,
             commit: None,
         }],
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: vec![first_impl.clone(), sess_impl.clone()],
-        usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 4_400,
-                output: 2_310,
-                cache_read: 11_800,
-                cache_write: 1_900,
-                weighted_tokens: 18_500,
-            },
-            weighted_tokens: 18_500,
-            cap: 200_000,
-            cache_hit_rate: 0.72,
-        },
+        usage: UsageView::default(),
         trees: vec![TreeView {
             path: "/tmp/yunta-preview/auth-svc".to_string(),
             holder: "implement".to_string(),
@@ -413,6 +443,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         worker_recovery: None,
         external_refs: Vec::new(),
     };
+
+    usage::of_sessions(&mut running_run, &[1_675, 556], usage::dollars(25));
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());
     let plan_doc = PlanDocument {
@@ -605,6 +637,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         node: node_gate,
         open: true,
         question: "Build idempotent payment retries without duplicate charges?".to_string(),
+        detail: None,
         menu: vec![
             DecisionMenuEntry {
                 option: opt_approve.clone(),
@@ -612,6 +645,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 not_offered_reason: None,
                 label: "Approve plan".to_string(),
                 grant: None,
+                leaves_undone: None,
                 to_node: Some(node_impl.clone()),
                 next_round: None,
                 max_rounds: None,
@@ -633,6 +667,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 not_offered_reason: None,
                 label: "Adjust plan".to_string(),
                 grant: None,
+                leaves_undone: None,
                 to_node: Some(node_plan),
                 next_round: Some(3),
                 max_rounds: Some(3),
@@ -652,6 +687,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }),
         plan: Some(plan_doc),
         card: None,
+        approval: None,
         questions: Some(questions_doc),
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
@@ -708,12 +744,30 @@ pub fn build_preview_dataset() -> PreviewDataset {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
+        may_not_fit: waiting_run.usage.meter.clone().map(|meter| PlanFitView {
+            line: "$9.40 left. At the average so far, the 2 steps that did not start may use \
+                   about $11.20."
+                .to_string(),
+            meter,
+            expected: 11_200_000,
+            steps: 2,
+        }),
     };
 
     let mut decisions = BTreeMap::new();
     decisions.insert(dec_plan, decision_view);
     let question = stopped::question();
     decisions.insert(question.id.clone(), question);
+    let at_a_limit = || {
+        let recorded = run_window::runs().iter();
+        recorded.filter(|held| usage::AT_A_LIMIT.contains(&held.state.as_str()))
+    };
+    let of_a_limit = at_a_limit().filter_map(|held| held.decision.clone());
+    decisions.extend(of_a_limit.map(|decision| (decision.id.clone(), decision)));
+    let repaired = run_window::repaired();
+    if let Some(held) = repaired.and_then(|recorded| recorded.decision.clone()) {
+        decisions.insert(held.id.clone(), held);
+    }
 
     let mut files = BTreeMap::new();
     files.insert(
@@ -821,7 +875,7 @@ nodes:
         ConfigScope::Organization,
         ConfigSourceView {
             scope: "org".to_string(),
-            source: r#"{"org_policy":{"require_sandbox":true,"max_adoption_level":2}}"#.to_string(),
+            source: usage::policy_status(),
             revision: Some("rev-org-preview".to_string()),
         },
     );
@@ -837,7 +891,10 @@ nodes:
             median_duration_ms: 485_000,
         }),
         quality_rework: Some(QualityReworkMetrics {
-            total_reroutes: 6,
+            repeat_visits: yunta_domain::visits::RepeatVisits {
+                after_failure: 5,
+                sent_back: 1,
+            },
             open_findings: 2,
             quarantined_flaky_tests: 1,
             clean_delivery_rate_bps: 8_570,
@@ -849,11 +906,12 @@ nodes:
             engine_faults: 0,
         }),
         economics: Some(EconomicsMetrics {
-            cost_basis: None,
-            total_weighted_tokens: 4_820_000,
-            total_cache_read_tokens: 3_615_000,
-            avg_weighted_tokens_per_run: 114_760,
-            estimated_cost_cents: 1_940,
+            cost: Usd::from_micros(318_400_000),
+            tokens: 214_600_000,
+            unpriced_tokens: 4_100_000,
+            input_tokens: 206_100_000,
+            cache_read_tokens: 171_100_000,
+            avg_cost_per_run: Usd::from_micros(7_580_000),
         }),
     };
 
@@ -939,7 +997,7 @@ nodes:
                     workflow: "fragua".to_string(),
                     operation: None,
                     status: InitiativeStageStatus::Running,
-                    attempt: 1,
+                    visit: 1,
                     run_id: Some(run_pay.as_str().to_string()),
                     work_item_id: None,
                     operation_status: None,
@@ -955,7 +1013,7 @@ nodes:
                     workflow: "fragua".to_string(),
                     operation: None,
                     status: InitiativeStageStatus::Pending,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: None,
                     operation_status: None,
@@ -980,7 +1038,7 @@ nodes:
                     workflow: String::new(),
                     operation: Some("security-audit".to_string()),
                     status: InitiativeStageStatus::Pending,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: None,
                     operation_status: None,
@@ -996,7 +1054,7 @@ nodes:
                     workflow: "fragua".to_string(),
                     operation: None,
                     status: InitiativeStageStatus::Pending,
-                    attempt: 1,
+                    visit: 1,
                     run_id: None,
                     work_item_id: None,
                     operation_status: None,
@@ -1351,7 +1409,7 @@ nodes:
                 outcome: None,
                 relation: Some("primary".to_string()),
                 stage_id: None,
-                attempt: Some(1),
+                visit: Some(1),
                 pr_url: None,
                 pr_number: None,
                 merge_sha: None,
@@ -1383,6 +1441,8 @@ nodes:
         runs: [waiting_run, running_run]
             .into_iter()
             .chain(stopped::runs())
+            .chain(at_a_limit().map(|held| held.run.clone()))
+            .chain(repaired.map(|recorded| recorded.run.clone()))
             .collect(),
         workflows: new_run::workflows(),
         workflow_sources: vec![WorkflowSourceView {
@@ -1419,12 +1479,13 @@ fn option(name: &str, says: &str) -> PlanOption {
     }
 }
 
-fn stop(kind: RouteStopKind, label: &str, mark: RouteStopMark) -> RouteStop {
+fn stop(kind: RouteStopKind, label: &str, standing: StepStanding) -> RouteStop {
     RouteStop {
         kind,
         label: label.to_string(),
         node: NodePath::parse(label).ok(),
-        mark,
+        standing,
+        sign: None,
         runners: Vec::new(),
     }
 }

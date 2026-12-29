@@ -22,6 +22,7 @@ use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_domain::model::ModelPick;
+use yunta_domain::spend::MeterLevel;
 use yunta_protocol::methods::{DecisionGetParams, DecisionNoteParams, Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
@@ -31,12 +32,15 @@ use yunta_render::run_window::{
 use yunta_testkit::run_window::{
     RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAlong, ShownAsks,
     ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
-    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
-    ShownSaid, Step,
+    ShownGoing, ShownHeader, ShownLeeway, ShownLimit, ShownMessage, ShownMeter, ShownNewLimit,
+    ShownNote, ShownOpens, ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, Step,
 };
 
 use crate::daemon::{refusal, ScriptDaemon, Sent};
 use crate::desk::{primary, Desk, Outcome, Painted, SHORT, TALL, WIDE};
+
+/// The options of how far the run goes by itself, before the name of each.
+const A_WAY: &str = "run-way-";
 
 /// Every case of the script holds on the window. Four tests share the cases out: one after another
 /// they take minutes, and tests run at once.
@@ -149,15 +153,57 @@ fn model_of(params: &Value) -> Outcome<Option<ModelPick>> {
 }
 
 /// The words of the select for each limit, and back.
-const CAPS: [(CapKind, &str); 7] = [
-    (CapKind::Tokens, "Weighted tokens of the run"),
-    (CapKind::SessionTokens, "Weighted tokens of a session"),
+const CAPS: [(CapKind, &str); 9] = [
+    (CapKind::Cost, "Cost of the run"),
+    (CapKind::Tokens, "Tokens of the run"),
+    (CapKind::SessionCost, "Cost of one session"),
+    (CapKind::SessionTokens, "Tokens in one session"),
     (CapKind::WallTime, "Wall time"),
-    (CapKind::Visits, "Step visits"),
+    (CapKind::Visits, "Visits of the run"),
     (CapKind::Memory, "Memory"),
     (CapKind::Processes, "Processes"),
     (CapKind::Disk, "Disk space"),
 ];
+
+/// What the text beside the amounts to tap reads while it is empty, in place of an example.
+const ANOTHER_AMOUNT: &str = "Another amount";
+
+/// What a whole dollar counts in the unit of a bar.
+const DOLLAR: f32 = 1_000_000.;
+
+/// What a meter reads aloud, after what it measures.
+fn read_aloud(meter: &Painted) -> &str {
+    let says = if meter.role == "Meter" {
+        &meter.value
+    } else {
+        &meter.label
+    };
+    says.strip_prefix("Used ").unwrap_or(says)
+}
+
+/// The limit in dollars `says` measures against, in the unit of its bar: `$22.31 of $25`.
+fn limit_in(says: &str) -> Outcome<f32> {
+    let limit = says.split_once(" of $").map(|(_, limit)| limit);
+    let limit = limit.ok_or_else(|| format!("`{says}` is of no limit"))?;
+    let ends = limit.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let dollars = limit[..ends.unwrap_or(limit.len())].parse::<f32>();
+    let dollars = dollars.map_err(|_| format!("`{says}` has no limit in dollars"))?;
+    Ok(dollars * DOLLAR)
+}
+
+/// `says`, or what a step states of it when that is how it starts.
+fn the_start(says: String, stated: Option<&str>) -> String {
+    match stated {
+        Some(stated) if !stated.is_empty() && starts_with(&says, stated) => stated.to_string(),
+        _ => says,
+    }
+}
+
+/// Whether `says` is `start`, alone or before what else it says.
+fn starts_with(says: &str, start: &str) -> bool {
+    let rest = says.strip_prefix(start);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(", "))
+}
 
 /// The buttons in the bar of the box, among everything a person can press in it.
 fn is_of_the_bar(at: &Painted) -> bool {
@@ -540,6 +586,31 @@ impl<'a> Driver<'a> {
                 self.answers(decision, question, answer.as_deref())
             }
             Step::SetAmount { amount } => self.desk.write("run-amount", amount),
+            Step::ShowLeeway { open } => self.shows_the_ways(*open),
+            Step::PickLeeway { option } => {
+                self.shows_the_ways(true)?;
+                let is = |way: &Painted| way.id.starts_with(A_WAY) && way.label == *option;
+                let way = self.desk.find(is).ok_or("the box offers no such way")?;
+                self.desk.click(&way.id)?;
+                // The mouse closes them with the pick, and the step looks at them still.
+                self.shows_the_ways(true)
+            }
+            Step::TapAmount { amount } => {
+                let amounts = self.numbered("run-amount-");
+                let tapped = amounts.iter().find(|tap| tap.label == *amount);
+                let tapped = tapped.ok_or_else(|| format!("the box has {amounts:?}"))?;
+                self.desk.click(&tapped.id.clone())
+            }
+            Step::OpenUsage {} => {
+                self.desk.click("run-usage-button")?;
+                same(&self.desk.focused()?.id.as_str(), &"run-usage-body")
+            }
+            Step::CloseUsage {} => {
+                self.desk.press("escape")?;
+                same(&self.desk.focused()?.id.as_str(), &"run-usage-button")
+            }
+            Step::RaiseTheLimit {} => self.desk.click("run-raise-the-limit"),
+            Step::OpenUsageInTheRecord {} => self.desk.click("run-open-usage"),
             Step::Press { button } => {
                 let is = |at: &Painted| is_of_the_bar(at) && shown_button(at).label == *button;
                 let found = self.desk.find(is).ok_or("the box has no such button")?;
@@ -681,6 +752,10 @@ impl<'a> Driver<'a> {
                     Ok(json!(view))
                 })?;
             }
+            Step::GrantWouldDo { preview } => {
+                let preview = daemon.script().preview(preview)?;
+                daemon.answer(&[Method::RunGrantPreview], |_| Ok(json!(preview)))?;
+            }
             Step::AcceptMessage {} => {
                 daemon.answer(&[Method::SessionSteer], |_| Ok(json!({ "ok": true })))?;
             }
@@ -761,7 +836,17 @@ impl<'a> Driver<'a> {
                 }
             }
             Step::Lags {} => daemon.push_lag()?,
-            Step::ChatIs { chat } => daemon.chat_is(chat)?,
+            Step::ChatIs { chat } => {
+                if !daemon.chat_is(chat)? && self.desk.shows("run-close-chat") {
+                    // Nobody here asked for it, and a window reads its chat again at each moment of
+                    // the run. This one passes, and leaves the run where the case has it.
+                    let moment = daemon.moves_to("A moment that passes")?;
+                    self.desk.settle()?;
+                    daemon.chat_is_read();
+                    self.desk.settle()?;
+                    daemon.moves_to(&moment)?;
+                }
+            }
             Step::ChatRefuses { code, fix } => {
                 daemon.refuse_the_question(refusal(*code, fix))?;
             }
@@ -897,6 +982,8 @@ impl<'a> Driver<'a> {
                     notes: notes(&params["notes"])?,
                     answers,
                     model: model_of(&params)?,
+                    outside_plan: serde_json::from_value(params["outside_plan"].clone())
+                        .map_err(read)?,
                     revision: params["expected_revision"].as_u64().unwrap_or_default(),
                 };
                 same(&sent, answer)
@@ -920,6 +1007,20 @@ impl<'a> Driver<'a> {
                 same(&sent.method.name(), &method.as_str())?;
                 same(&model_of(&sent.params)?, model)?;
                 same(&(sent.params["force"] == true), force)
+            }
+            Step::GrantRead { cap, node, text } => {
+                // A person writes an amount letter by letter, and picks a limit before its step.
+                self.desk.daemon.lets_go(Method::RunGrantPreview, |params| {
+                    let (written, whole) = (said(&params["text"]), text.as_deref());
+                    let written = written.as_deref().unwrap_or_default();
+                    let is_begun =
+                        whole.is_some_and(|whole| written != whole && whole.starts_with(written));
+                    is_begun || (node.is_some() && params["node"].is_null())
+                });
+                let params = self.taken(Method::RunGrantPreview)?;
+                same(&params["cap"], &json!(cap))?;
+                same(&params["node"], &json!(node))?;
+                same(&said(&params["text"]), text)
             }
             Step::GrantSent { cap, amount, node } => {
                 let params = self.taken(Method::RunGrant)?;
@@ -1013,6 +1114,7 @@ impl<'a> Driver<'a> {
                 });
                 same(&runs, &true)
             }
+            ShownOpens::Usage => same(&self.desk.at("run-record-usage")?.on, &true),
         }
     }
 
@@ -1021,6 +1123,11 @@ impl<'a> Driver<'a> {
     fn shows(&mut self, step: &Step) -> Outcome {
         match step {
             Step::HeaderShows(header) => self.header_shows(header),
+            Step::MeterShows(stated) => self.meter_shows("run-usage-button", stated),
+            Step::NoMeter {} => same(&self.desk.shows("run-usage-button"), &false),
+            Step::UsageCardShows(stated) => self.usage_card_shows(stated),
+            Step::NoUsageCard {} => same(&self.desk.shows("run-usage-card"), &false),
+            Step::StepAmount { entry, says, level } => self.step_amount(entry, says, *level),
             Step::QuoteOffers(offer) => {
                 let act = self.act_on_the_place(&offer.place(), "Quote")?;
                 let label = act.map(|act| act.label);
@@ -1132,6 +1239,160 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    // What the run uses.
+
+    fn meter_shows(&mut self, whose: &str, stated: &ShownMeter) -> Outcome {
+        same(&self.desk.level_of(whose), &stated.level)?;
+        let meter = self.desk.at(whose)?;
+        let says = read_aloud(&meter);
+        let beside = stated.aside.iter().filter(|aside| !aside.is_empty());
+        let seen = beside.fold(stated.amount.clone(), |seen, aside| {
+            format!("{seen} {aside}")
+        });
+        let holds = |left: &String| {
+            if left.is_empty() {
+                !says.ends_with(" left") && !says.ends_with(" over")
+            } else {
+                says.ends_with(left)
+            }
+        };
+        let reads = stated.reader.as_ref().is_none_or(|reader| reader == says);
+        if starts_with(says, &seen) && stated.left.as_ref().is_none_or(holds) && reads {
+            Ok(())
+        } else {
+            Err(format!("the meter says `{says}`"))
+        }
+    }
+
+    fn usage_card_shows(&mut self, it: &ShownUsageCard) -> Outcome {
+        const PARTS: [&str; 5] = ["Spent", "In progress", "Reserved", "Left", "Limit"];
+        self.desk.at("run-usage-card")?;
+        if let Some(meter) = &it.meter {
+            self.meter_shows("run-usage-meter", meter)?;
+        }
+        let parts = self.desk.painted().into_iter();
+        let parts = parts.filter(|at| at.is_under("run-usage-body"));
+        let parts = parts.filter(|at| PARTS.contains(&at.id.as_str()));
+        stated("parts", labels(parts.collect()), it.parts.as_ref())?;
+        let models = it.models.as_ref().map(|models| {
+            let heard = models.iter().map(|used| {
+                let open = Some(&used.in_progress).filter(|open| !open.is_empty());
+                let open = open.map(|open| format!(", {open}")).unwrap_or_default();
+                format!("{} {}{open}, {}", used.provider, used.model, used.used)
+            });
+            heard.collect::<Vec<_>>()
+        });
+        let shown = labels(self.numbered("run-usage-model-"));
+        stated("models", shown, models.as_ref())?;
+        if let Some(plans) = &it.plans {
+            let shown = self.numbered("run-usage-plan-");
+            same(&shown.len(), &plans.len())?;
+            for (at, plan) in shown.iter().zip(plans) {
+                same(&at.label, &format!("{}, {}", plan.provider, plan.name))?;
+                let (used, resets) = match at.value.split_once(". Resets ") {
+                    Some((used, when)) => (used, !when.is_empty()),
+                    None => (at.value.as_str(), false),
+                };
+                same(&used, &plan.used.as_str())?;
+                same(&resets, &plan.resets_at.is_some())?;
+                same(&self.desk.level_of(&at.id), &plan.level)?;
+            }
+        }
+        let who_pays = self.desk.label("run-who-pays");
+        stated("who pays", who_pays, it.who_pays.as_ref())?;
+        let raises = self.desk.shows("run-raise-the-limit");
+        stated("raises the limit", raises, it.raises_the_limit.as_ref())
+    }
+
+    fn step_amount(&mut self, entry: &str, says: &str, level: Option<MeterLevel>) -> Outcome {
+        self.uncovers()?;
+        let row = self.desk.at(entry)?;
+        let used = format!("{entry}/used");
+        same(&self.desk.bounds(&used).is_some(), &!says.is_empty())?;
+        let mut told = row.description.split(", ");
+        if !says.is_empty() && !told.any(|told| told == says) {
+            return Err(format!("the row says `{}`", row.description));
+        }
+        let clear = self.desk.bounds(&format!("{used}/clear")).is_some();
+        let shown =
+            Some(self.desk.level_of(&used)).filter(|level| clear || *level != MeterLevel::Clear);
+        same(&shown, &level)
+    }
+
+    /// How much of the bar of `meter` goes from `from` to `to`, in the unit of its limit: `stated`
+    /// when it is within a pixel of that.
+    fn on_the_bar(&mut self, meter: &str, from: Pixels, to: Pixels, stated: u64) -> Outcome<u64> {
+        let bar = self.desk.bounds(meter);
+        let bar = bar.ok_or_else(|| format!("`{meter}` has no bar"))?;
+        let limit = limit_in(read_aloud(&self.desk.at(meter)?))?;
+        // Past the limit the whole bar is what was used, and a mark says where the limit is.
+        let mark = self.desk.bounds("meter-limit").map(|mark| mark.center());
+        let mark = mark.filter(|mark| bar.contains(mark));
+        let ends = mark.map_or(bar.right(), |mark| mark.x);
+        let pixel = limit / f32::from(ends - bar.left());
+        let shown = f32::from(to - from) * pixel;
+        Ok(if (shown - stated as f32).abs() <= pixel {
+            stated
+        } else {
+            shown as u64
+        })
+    }
+
+    /// Where the amount leaves the limit. What `stated` leaves out is read whole.
+    fn new_limit(&mut self, stated: Option<&ShownNewLimit>) -> Outcome<ShownNewLimit> {
+        const METER: &str = "run-granted-meter";
+        let line = self.desk.label("run-granted-line");
+        if line.is_empty() {
+            return Ok(ShownNewLimit::default());
+        }
+        let meter = self.desk.find_id(METER);
+        let amount = meter.map(|meter| read_aloud(&meter).to_string());
+        let mut was = None;
+        if let Some(mark) = self.desk.bounds("meter-was") {
+            let bar = self.desk.bounds(METER).ok_or("the mark is on no bar")?;
+            let stated = stated.and_then(|stated| stated.was).unwrap_or_default();
+            was = Some(self.on_the_bar(METER, bar.left(), mark.center().x, stated)?);
+        }
+        let stated = stated.map(|stated| stated.amount.as_str());
+        Ok(ShownNewLimit {
+            line,
+            amount: the_start(amount.unwrap_or_default(), stated),
+            was,
+        })
+    }
+
+    fn plan_fit(&mut self, stated: &ShownPlanFit) -> Outcome<ShownPlanFit> {
+        const METER: &str = "run-fit-meter";
+        let title = self.desk.label("run-may-not-fit");
+        if title.is_empty() {
+            return Ok(ShownPlanFit::default());
+        }
+        let meter = self.desk.at(METER)?;
+        let part = self.desk.bounds("meter-part-expected");
+        let part = part.ok_or("the bar has no part that is an estimate")?;
+        let expected = self.on_the_bar(METER, part.left(), part.right(), stated.expected)?;
+        Ok(ShownPlanFit {
+            title,
+            line: self.desk.label("run-fit-line"),
+            amount: the_start(read_aloud(&meter).to_string(), Some(&stated.amount)),
+            expected,
+        })
+    }
+
+    /// The amount the box or the form has, with the ones to tap and the one that is on.
+    fn amounts(&mut self) -> (String, Vec<String>, String) {
+        let taps = self.numbered("run-amount-");
+        let chosen = taps.iter().find(|tap| tap.on);
+        let chosen = chosen.map(|tap| tap.label.clone()).unwrap_or_default();
+        let written = self.text(false).map(|text| text.value);
+        let written = written.filter(|written| !written.is_empty());
+        (
+            written.unwrap_or_else(|| chosen.clone()),
+            labels(taps),
+            chosen,
+        )
+    }
+
     fn box_shows(&mut self, it: &ShownBox) -> Outcome {
         if self.desk.shows("run-confirmation") {
             return Err("the box confirms".to_string());
@@ -1162,6 +1423,9 @@ impl<'a> Driver<'a> {
         let done = labels(self.numbered("run-done-"));
         stated("done", done, it.done.as_deref().map(heard).as_ref())?;
         stated("heading", heading, it.heading.as_ref())?;
+        let leeway = self.desk.label("run-leeway");
+        stated("leeway", leeway, it.leeway.as_ref())?;
+        stated("leeway_options", self.ways(), it.leeway_options.as_ref())?;
         stated("asks", self.asks(), it.asks.as_ref())?;
         let details = labels(self.numbered("run-asks-more-"));
         stated(
@@ -1174,9 +1438,15 @@ impl<'a> Driver<'a> {
         stated("unchecked inputs", unchecked, given.as_ref())?;
         let which = self.desk.label("run-which-decision");
         stated("which", which, it.which.as_ref())?;
-        let amount = self.text(false).map(|amount| amount.value);
-        let amount = amount.unwrap_or_default();
+        let (amount, amounts, chosen) = self.amounts();
         stated("amount", amount, it.amount.as_ref())?;
+        stated("amounts", amounts, it.amounts.as_ref())?;
+        stated("chosen", chosen, it.chosen.as_ref())?;
+        let new_limit = self.new_limit(it.new_limit.as_ref())?;
+        stated("new limit", new_limit, it.new_limit.as_ref())?;
+        if let Some(fit) = &it.may_not_fit {
+            same(&self.plan_fit(fit)?, fit)?;
+        }
         let notes = self.notes()?;
         stated("notes", notes, it.notes.as_ref())?;
         let quote = self.desk.label("run-quote");
@@ -1194,6 +1464,32 @@ impl<'a> Driver<'a> {
         // The reason that holds the whole box stands in the same place.
         why.retain(|why| Some(why) != it.off.as_ref());
         stated("why off", why, it.why_off.as_deref().map(heard).as_ref())
+    }
+
+    /// Presses the words of the box that open the ways the run can go, unless they are so already.
+    fn shows_the_ways(&mut self, open: bool) -> Outcome {
+        const WORDS: &str = "run-leeway-opens";
+        if self.desk.at(WORDS)?.open != open {
+            self.desk.click(WORDS)?;
+        }
+        same(&self.desk.at(WORDS)?.open, &open)
+    }
+
+    /// The ways the run can go, while they are open. What an option says and why it is blocked are
+    /// heard one after the other.
+    fn ways(&mut self) -> Vec<ShownLeeway> {
+        let ways = self.desk.painted().into_iter();
+        let ways = ways.filter(|at| at.id.starts_with(A_WAY));
+        let shown = |way: Painted| {
+            let mut heard = way.description.lines().map(str::to_string);
+            ShownLeeway {
+                name: way.label,
+                says: heard.next().unwrap_or_default(),
+                picked: way.on,
+                blocked: heard.next(),
+            }
+        };
+        ways.map(shown).collect()
     }
 
     /// The sign beside what the box asks, or nothing while it asks nothing.
@@ -1272,8 +1568,10 @@ impl<'a> Driver<'a> {
         let accepted = self.desk.find_id("run-accept");
         let accepted = accepted.is_some_and(|accept| accept.on);
         stated("accepted", accepted, it.accepted.as_ref())?;
+        let new_limit = self.new_limit(it.new_limit.as_ref())?;
+        stated("new limit", new_limit, it.new_limit.as_ref())?;
         if let Some(limit) = &it.limit {
-            same(&self.limit()?, limit)?;
+            same(&self.limit(limit)?, limit)?;
         }
         let signs = self.desk.label("run-signs");
         stated("signs", signs, it.signs.as_ref())?;
@@ -1291,11 +1589,21 @@ impl<'a> Driver<'a> {
         stated("blocked", confirm.description, it.blocked.as_ref())
     }
 
-    fn limit(&mut self) -> Outcome<ShownLimit> {
+    fn limit(&mut self, it: &ShownLimit) -> Outcome<ShownLimit> {
         let cap = self.desk.at("run-limit-cap")?.value;
         let named = CAPS.iter().find(|(_, label)| *label == cap);
         let (cap, _) = named.ok_or_else(|| format!("no limit is called `{cap}`"))?;
-        let amount = self.text(false).ok_or("no amount is asked for")?;
+        let caps = match &it.caps {
+            Some(_) => Some(self.desk.reads_offers("run-limit-cap")?),
+            None => None,
+        };
+        let field = self.text(false).ok_or("no amount is asked for")?;
+        let (amount, amounts, chosen) = self.amounts();
+        let example = if field.placeholder == ANOTHER_AMOUNT {
+            it.placeholder.clone()
+        } else {
+            field.placeholder
+        };
         let nodes = if self.desk.shows("run-limit-node") {
             let whole = 1;
             let nodes = self.desk.reads_offers("run-limit-node")?;
@@ -1305,8 +1613,12 @@ impl<'a> Driver<'a> {
         };
         Ok(ShownLimit {
             cap: *cap,
-            amount: amount.value,
-            placeholder: amount.placeholder,
+            caps,
+            amount,
+            amounts,
+            chosen,
+            new_limit: self.new_limit(Some(&it.new_limit))?,
+            placeholder: example,
             nodes: nodes.map_err(|_| "a step has no such name")?,
         })
     }
@@ -1319,8 +1631,9 @@ impl<'a> Driver<'a> {
     ) -> Outcome {
         self.uncovers()?;
         let entry = self.entry_of_decision(decision)?;
-        let title = self.desk.at(&format!("{entry}/title"))?;
-        same(&title.description.as_str(), &answered)?;
+        let count = self.desk.at(&format!("{entry}/title/filled"))?;
+        let painted = count.label.split(' ').next().unwrap_or_default();
+        same(&painted, &answered)?;
         let of_card = format!("{entry}/question:");
         let painted = self.desk.painted();
         let mut shown = Vec::new();
@@ -1682,7 +1995,8 @@ impl<'a> Driver<'a> {
         stated("text", text, it.text.as_ref())?;
         let suggestions = labels(self.numbered("run-suggestion-"));
         stated("suggestions", suggestions, it.suggestions.as_ref())?;
-        let says = self.desk.at("run-chat-cost")?;
+        // One line says why nothing can be asked, or else who answers and what it cost.
+        let says = self.desk.find_id("run-chat-cost").unwrap_or_default();
         let (off, cost) = if says.role == "Alert" {
             (says.label, String::new())
         } else {
@@ -1691,7 +2005,22 @@ impl<'a> Driver<'a> {
         stated("off", off, it.off.as_ref())?;
         let can_ask = self.desk.at("run-chat-ask")?.description.is_empty();
         stated("can_ask", can_ask, it.can_ask.as_ref())?;
-        stated("cost", cost, it.cost.as_ref())
+        let Some(stated) = &it.cost else {
+            return Ok(());
+        };
+        same(&self.desk.level_of("run-chat-cost"), &stated.level)?;
+        let (used, of_a_day) = match stated.amount.strip_suffix(" today") {
+            Some(used) => (used, true),
+            None => (stated.amount.as_str(), false),
+        };
+        let parts = [stated.answered_by.as_str(), used];
+        let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+        let starts = starts_with(&cost, &parts.join(", "));
+        if starts && cost.ends_with(" today") == of_a_day {
+            Ok(())
+        } else {
+            Err(format!("the side chat says it cost `{cost}`"))
+        }
     }
 }
 
@@ -1710,7 +2039,7 @@ fn is_a_draft(label: &str) -> bool {
 
 /// `crates/a, failed, 3 s` in its parts.
 fn shown_call(call: &Painted) -> Outcome<ShownCall> {
-    const STATUSES: [&str; 4] = ["running", "failed", "finished", "incomplete"];
+    const STATUSES: [&str; 4] = ["running", "failed", "done", "incomplete"];
     let parts: Vec<&str> = call.description.split(", ").collect();
     let at = parts.iter().rposition(|part| STATUSES.contains(part));
     let at = at.ok_or_else(|| format!("`{}` has no status", call.description))?;

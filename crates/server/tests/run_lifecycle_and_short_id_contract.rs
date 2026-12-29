@@ -35,7 +35,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::thread::RunChanges;
-use yunta_protocol::views::{Page, RunView, VoiceMessage, WorkflowGraphView};
+use yunta_protocol::views::{Page, RunView, SessionStanding, VoiceMessage, WorkflowGraphView};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
@@ -304,6 +304,7 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         };
         rpc_raw(&disp_bg, &admin_bg, "run.start", json!(req)).await
     });
@@ -443,6 +444,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -466,6 +468,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -791,6 +794,7 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         models: Vec::new(),
         idempotency_key: None,
         project: None,
+        limit: Default::default(),
     };
 
     let waiting: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("gated"))).await;
@@ -1082,6 +1086,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
+                    limit: Default::default(),
                 }),
             )
             .await
@@ -1137,8 +1142,9 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
             rpc_ok(&disp, &admin, "run.close", json!({ "run_id": run_id })).await;
         assert_eq!(closed_view.status, RunStatus::Closed);
         assert!(
-            closed_view.sessions.iter().all(|s| !s.active && !s.parked),
-            "closed run must project zero active or parked sessions: {:?}",
+            (closed_view.sessions.iter())
+                .all(|s| !s.active && s.standing == SessionStanding::Closed),
+            "every session of a closed run is closed: {:?}",
             closed_view.sessions
         );
         assert!(interrupted.load(Ordering::SeqCst));
@@ -1199,6 +1205,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
+                    limit: Default::default(),
                 }),
             )
             .await
@@ -1368,6 +1375,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         models: Vec::new(),
         idempotency_key: None,
         project: None,
+        limit: Default::default(),
     };
     let gated_req = RunRequest {
         workspace: None,
@@ -1383,6 +1391,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         models: Vec::new(),
         idempotency_key: None,
         project: None,
+        limit: Default::default(),
     };
 
     // 1. Secondary repo finished run with its real engine-created worktree & local branch -> MUST be pruned.

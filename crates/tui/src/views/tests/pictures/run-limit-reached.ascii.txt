@@ -1,0 +1,155 @@
+== 80 columns, the amount the daemon proposes
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mThe run waits for your answer^[[0m                       ^[[0;1m! $26.45^[[0;2m of $25^[[0m
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                    ^[[0;2m$3.85^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
+|   $26.45, over the run's limit of $25.                                       |
+| ^[[0;2mAmount to add^[[0m  $7                                                            |
+| ^[[0;2m$5^[[0m  ^[[0;1m[$7]^[[0m  ^[[0;2m$10^[[0m  ^[[0;2m$25^[[0m                                                           |
+| New limit $32, $5.55 left  [#############################^[[0;1m|^[[0m#.......]          |
+| ^[[0;2mAdd a note to your answer...^[[0m                                                 |
+|                                      2 [Stop run]  1 ^[[0;1m[Grant the run $7 more]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, another amount
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mThe run waits for your answer^[[0m                       ^[[0;1m! $26.45^[[0;2m of $25^[[0m
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                    ^[[0;2m$3.85^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
+|   $26.45, over the run's limit of $25.                                       |
+|^[[0;1m>^[[0;2mAmount to add^[[0m  ^[[0;1;7m$10^[[0m                                                           |
+| ^[[0;2m$5^[[0m  ^[[0;2m$7^[[0m  ^[[0;1m[$10]^[[0m  ^[[0;2m$25^[[0m                                                           |
+| New limit $35, $8.55 left  [###########################^[[0;1m|^[[0m#.........]          |
+| ^[[0;2mAdd a note to your answer...^[[0m                                                 |
+|                                     2 [Stop run]  1 ^[[0;1m[Grant the run $10 more]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  Enter^[[0m Change the amount^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, what signs it
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mThe run waits for your answer^[[0m                       ^[[0;1m! $26.45^[[0;2m of $25^[[0m
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                    ^[[0;2m$3.85^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
+
+
+
++ ^[[0;1mConfirm: Grant the run $10 more^[[0m ---------------------------------------------+
+| New limit $35, $8.55 left  [###########################^[[0;1m|^[[0m#.........]          |
+| ^[[0;2mfragua - RETRY1 - revision 48^[[0m                                                |
+| [Back]                                             ^[[0;1m>^[[0;1;7m[Grant the run $10 more]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  Enter^[[0m Grant the run $10 more^[[0;1m  Tab^[[0m Next^[[0;1m  Esc^[[0m Back^[[0;1m  a^[[0m Side chat^[[0;1m  ?^[[0m Keys
+
+== 80 columns, prices hidden
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mThe run waits for your answer^[[0m                   ^[[0;1m! 105%^[[0;2m of its limit^[[0m
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                             ^[[0;2m1.41M tokens^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
+
+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
+|   105% of the run's limit.                                                   |
+| ^[[0;2mAmount to add^[[0m  ^[[0;2mfor example $5^[[0m                                                |
+| ^[[0;2mAdd a note to your answer...^[[0m                                                 |
+|                                     2 [Stop run]  1 ^[[0;1m[Grant the run 28% more]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, what signs it, prices hidden
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mThe run waits for your answer^[[0m                   ^[[0;1m! 105%^[[0;2m of its limit^[[0m
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                             ^[[0;2m1.41M tokens^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
+
+
+
+
++ ^[[0;1mConfirm: Grant the run 28% more^[[0m ---------------------------------------------+
+| ^[[0;2mfragua - RETRY1 - revision 48^[[0m                                                |
+| [Back]                                             ^[[0;1m>^[[0;1;7m[Grant the run 28% more]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  Enter^[[0m Grant the run 28% more^[[0;1m  Tab^[[0m Next^[[0;1m  Esc^[[0m Back^[[0;1m  a^[[0m Side chat^[[0;1m  ?^[[0m Keys
+
+== 80 columns, the limit of the project
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;2mStopped^[[0m  ^[[0;2mIt goes on when you resume it^[[0m                   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                            ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+
+
+
+
+
+
++ ^[[0;2m#^[[0m ^[[0;1mThis run is stopped.^[[0m ------------------------------------------------------+
+|   The project reached its daily limit: $50.20, over the project's limit of   |
+|   $50 a day.                                                                 |
+|   It starts again in 3 h.                                                    |
+| ^[[0;2mWhat should change?^[[0m                                                          |
+| ^[[0;2mFrom a fresh base^[[0m                                     ^[[0;2m[Start over]^[[0m  ^[[0;1m[Resume]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  u^[[0m Resume^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys

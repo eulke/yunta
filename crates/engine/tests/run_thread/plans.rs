@@ -3,14 +3,16 @@
 //! tests hold them; these hold that a run gives them what is true of it.
 
 use serde_json::{json, Value};
+use yunta_contract::planning::PLANNING;
 use yunta_domain::event::{Actor, DecisionKind, Surface};
 use yunta_domain::id::{Digest, RunId};
 use yunta_domain::plan::card::{
     LaneBar, LaneMark, PlanBlockBody, PlanCard, PlanPanes, PlanTarget, StepRow, TouchRow,
 };
 use yunta_domain::plan::PlanDocument;
-use yunta_domain::policy::OrgPolicy;
+use yunta_domain::spend::Prices;
 use yunta_engine::notes::AnswerDraft;
+use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::{PartNote, RunResumeParams};
 use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_providers::port::SessionFailureCause;
@@ -19,6 +21,7 @@ use yunta_testkit::plans;
 use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
 use crate::models::sonnet;
 use crate::project::{ana, reader, steps, within, Project};
+use crate::stories::ASKED_BEFORE;
 
 const HOUR: i64 = 60 * 60;
 
@@ -63,6 +66,29 @@ const WORKFLOWS: &[(&str, bool, &str)] = &[
   pr: { kind: pull_request, after: [ship], title: Name the longest wait }
 ",
     ),
+    (
+        "proves-ahead",
+        false,
+        "  spec: { kind: agent, permissions: read, context: [nodes.plan.tasks], prompt: Write one proof for each step., outputs: { spec: spec } }
+  go:
+    kind: gate
+    after: [spec]
+    ask: always
+    message: Build it like this?
+    shows: [nodes.plan.tasks, nodes.spec.spec]
+    options: [{ id: go, label: Build it }, { id: adjust, label: Ask for changes, to: plan }]
+  work: { kind: tasks, after: [go], plan: nodes.plan.tasks, spec: nodes.spec.spec, prompt: Build one step. }
+",
+    ),
+];
+
+/// What two tests of the project say before any run, in a project whose steps are proven ahead.
+const TESTS_THERE: [(&str, &str); 2] = [
+    (
+        "tests/adds.sh",
+        "# tok-live-4242-abcdef\ngrep -q 'wait' src/retry.rs\n",
+    ),
+    ("tests/changes.sh", "grep -q 'sixty' src/limit.rs\n"),
 ];
 
 fn project() -> Project {
@@ -103,8 +129,32 @@ fn two_steps() -> Value {
     }))
 }
 
+/// One proof for each of [`two_steps`]. The first writes over both of [`TESTS_THERE`]: it adds to
+/// one of them and changes what the other expects.
+fn proofs_ahead() -> Value {
+    let [(adds, had), (changes, _)] = TESTS_THERE;
+    let file = |path: &str, content: &str| json!({ "path": path, "content": content });
+    let more = format!("{had}grep -q 'thirty' src/limit.rs\n");
+    json!({ "tasks": {
+        "code": {
+            "files": [file(adds, &more), file(changes, "grep -q 'thirty' src/limit.rs\n")],
+            "tests": [{ "cmd": format!("sh {changes}"), "proves": "The code says thirty" }],
+        },
+        "text": {
+            "files": [file("tests/guide.sh", "grep -q 'seconds' docs/webhooks.md\n")],
+            "tests": [{ "cmd": "sh tests/guide.sh", "proves": "The guide says seconds" }],
+        },
+    } })
+}
+
 /// What the agents do. The request of a run says what is odd about it.
 fn plays(scene: &Scene<'_>) -> Vec<Act> {
+    if scene.is_told("Write one proof for each step") {
+        return vec![submits("spec", proofs_ahead()), says("Two proofs.")];
+    }
+    if scene.is_told("As your contract says") {
+        return plans_as_told(scene);
+    }
     if scene.is_told("Plan the limit") {
         let mut plan = two_steps();
         if scene.is_told("Give it days") {
@@ -112,6 +162,11 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
         }
         if scene.is_told("Quote the machine") {
             plan = quotes_the_machine();
+        }
+        if scene.is_told("Prove it ahead") {
+            let [(adds, _), (changes, _)] = TESTS_THERE;
+            plan["steps"][0]["scope"] = json!(["src/limit.rs", adds, changes]);
+            plan["steps"][1]["scope"] = json!(["docs/webhooks.md", "tests/guide.sh"]);
         }
         if scene.is_told("Test it all") {
             let command = &mut plan["steps"][0]["criteria"][0]["cmd"];
@@ -135,9 +190,8 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
             acts.push(Act::Fails(SessionFailureCause::QuotaExhausted { message }));
             return acts;
         }
-        if scene.is_told("Reach further") && !scene.is_told("resolved as `") {
-            let further = json!({ "paths": ["src/retry.rs"], "reason": "The wait is in there." });
-            acts.push(Act::Calls("request_scope", further));
+        if scene.is_told("Reach further") && !scene.is_told(ASKED_BEFORE) {
+            acts.push(Act::NeedsFile("src/retry.rs", "The wait is in there."));
             return acts;
         }
         acts.extend([
@@ -155,6 +209,31 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
         ];
     }
     vec![says("Nothing to say about it.")]
+}
+
+/// An agent that knows of a plan what its session tells it and nothing else. It takes the example
+/// it is shown, gets two things wrong, and mends each where the refusal says it is.
+fn plans_as_told(scene: &Scene<'_>) -> Vec<Act> {
+    assert!(scene.is_told(PLANNING), "nobody says how to write a plan");
+    let example = scene.prompt.split("```json\n").nth(1);
+    let example = example.and_then(|rest| rest.split("\n```").next());
+    let mut plan: Value = serde_json::from_str(example.expect("an example")).unwrap();
+    plan["why"]["from"] = json!(["src/retry.rs:1"]);
+    plan["steps"][0]["criteria"][0]["cmd"] = json!("false");
+    plan["steps"][0]["takes"] = json!("short");
+    plan["summary"] = json!("Cap the wait");
+    let patch = |path, value| json!({ "path": path, "value": value });
+    let handed_in = json!({ "output": "tasks", "value": plan });
+    vec![
+        Act::IsRefused("submit", handed_in, "/summary: there is no such field"),
+        Act::IsRefused(
+            "patch_submission",
+            patch("/summary", Value::Null),
+            "/steps/0/takes: invalid",
+        ),
+        Act::Calls("patch_submission", patch("/steps/0/takes", json!("9m"))),
+        says("One step."),
+    ]
 }
 
 fn prefers(option: &str) -> String {
@@ -197,7 +276,7 @@ fn quotes_the_machine() -> Value {
 }
 
 /// The last plan of the thread, with its document.
-fn last_plan(thread: &RunThread) -> (&PlanCard, &Digest) {
+pub fn last_plan(thread: &RunThread) -> (&PlanCard, &Digest) {
     let mut entries = thread.entries.iter().rev();
     let plan = entries.find_map(|entry| match &entry.body {
         ThreadEntryBody::Plan { card, document, .. } => Some((card, document)),
@@ -300,7 +379,7 @@ fn notes(card: &PlanCard) -> Vec<String> {
 async fn resumes(at: &Project, run: &RunId) {
     let resume = RunResumeParams {
         run_id: run.clone(),
-        grant_tokens: None,
+        grant: None,
         runner_override: None,
         model: None,
     };
@@ -367,6 +446,36 @@ async fn a_card_names_whose_note_it_answers_for_whoever_reads_it() {
     );
 }
 
+/// A proof written ahead can add to a file of tests or change what one of them expects, and only
+/// the text the project had says which. The machine keeps a word of that text to itself, and that
+/// is no change.
+///
+/// Reached by: `crates/domain/src/plan/existing_tests.rs`, `crates/engine/src/changes.rs`,
+/// `crates/engine/src/thread/service.rs`
+#[tokio::test]
+async fn a_test_that_a_proof_written_ahead_changes_is_told_before_the_yes() {
+    let mut at = project();
+    at.keeps_a_secret(SECRET);
+    for (path, text) in TESTS_THERE {
+        at.has_file(path, text);
+    }
+    let run = at.runs("proves-ahead", Some("Prove it ahead")).await;
+    let asked = asked_beside(&at, &run);
+    let mut blocks = asked.blocks.iter();
+    let first = blocks.find_map(|block| match &block.body {
+        PlanBlockBody::First { rows } => Some(rows),
+        _ => None,
+    });
+    let first = first.expect("something to look at first").iter();
+    let first: Vec<_> = first
+        .map(|row| format!("{} {}", row.what, row.why))
+        .collect();
+    assert_eq!(
+        first,
+        ["Step 1 changes an existing test. `tests/changes.sh`: its proof shows what it expects now."]
+    );
+}
+
 /// Reached by: `crates/engine/src/working_time.rs`
 #[tokio::test]
 async fn an_hour_of_waiting_is_in_no_time_of_the_card_and_opens_no_try() {
@@ -377,7 +486,7 @@ async fn an_hour_of_waiting_is_in_no_time_of_the_card_and_opens_no_try() {
     assert_eq!(
         rows(&asks),
         [
-            "1. Say it in the code, waits for you",
+            "1. Say it in the code, needs you",
             "2. Say it in the guide, after 1",
         ]
     );
@@ -385,7 +494,7 @@ async fn an_hour_of_waiting_is_in_no_time_of_the_card_and_opens_no_try() {
     assert_eq!(card(&at.thread(&run)), asks, "nobody worked in that hour");
 
     at.cast.hold("code");
-    at.answers(&run, "approve").await;
+    at.answers(&run, "allow").await;
     at.is_there("code").await;
     let works = card(&at.thread(&run));
     assert_eq!(rows(&works)[0], "1. Say it in the code, working now");
@@ -426,16 +535,20 @@ async fn a_plan_with_days_counts_every_hour_and_tells_a_step_by_its_day() {
         other => panic!("{other:?}"),
     };
     let asks = card(&at.thread(&run));
-    assert_eq!(when(&asks).as_deref(), Some("Fri"));
+    assert_eq!(
+        when(&asks).as_deref(),
+        Some("5 min"),
+        "it is all on a Friday"
+    );
     at.hands.pass(HOUR);
     let later = card(&at.thread(&run));
     assert_ne!(steps(&later).now, steps(&asks).now, "the hour is in it");
-    assert_eq!(when(&later).as_deref(), Some("Fri"));
+    assert_eq!(when(&later).as_deref(), Some("60 min"));
 
     at.hands.pass(24 * HOUR);
     let next_day = card(&at.thread(&run));
     assert_eq!(when(&next_day).as_deref(), Some("Fri to Sat"));
-    assert_eq!(rows(&next_day)[0], "1. Say it in the code, waits for you");
+    assert_eq!(rows(&next_day)[0], "1. Say it in the code, needs you");
 }
 
 /// Reached by: `crates/engine/src/engine.rs`
@@ -446,7 +559,7 @@ async fn a_step_that_failed_and_was_built_again_shows_both_tries() {
     let failed = card(&at.thread(&run));
     assert_eq!(rows(&failed)[0], "1. Say it in the code, failed");
     assert_eq!(marks(&failed, 0), [LaneMark::Failed]);
-    assert_eq!(failed.says.as_deref(), Some("0 of 2 steps done · 1 failed"));
+    assert_eq!(failed.says.as_deref(), Some("0 of 2 steps done, 1 failed"));
     assert_eq!(at.open(&run).kind, DecisionKind::Failure);
     assert_eq!(
         asked_beside(&at, &run),
@@ -511,7 +624,7 @@ async fn a_run_closed_halfway_says_what_nobody_finished_and_what_nobody_began() 
     assert_eq!(
         rows(&closed),
         [
-            "1. Say it in the code, not finished",
+            "1. Say it in the code, stopped",
             "2. Say it in the guide, after 1, not started",
         ]
     );
@@ -552,30 +665,47 @@ async fn three_runs_of_the_same_workflow_say_how_long_a_plan_takes() {
     assert_eq!(learnt[4], (by_three.0.to_owned(), by_three.1.to_owned()));
 }
 
-/// Reached by: `crates/domain/src/metrics.rs`
+/// The plan and what opens beside it are sentences, so the engine writes them again for somebody
+/// who may not see prices.
+///
+/// Reached by: `crates/domain/src/plan/telling/facts.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_policy_that_hides_what_things_cost_hides_it_in_the_card() {
+async fn who_may_not_see_prices_reads_none_in_a_plan() {
     let mut at = project();
     let run = at.runs("asks", Some("Name the limit")).await;
     at.answers(&run, "go").await;
     at.settles().await;
-    assert!(
-        fact(&card(&at.thread(&run)), "Cost").starts_with("$0.05"),
-        "{}",
-        fact(&card(&at.thread(&run)), "Cost")
-    );
-    at.engine.set_active_policy(Some(OrgPolicy {
-        metrics_groups_deny: vec!["economics".to_owned()],
-        ..OrgPolicy::default()
-    }));
-    let hidden = card(&at.thread(&run));
-    assert_eq!(fact(&hidden, "Cost"), "Not shown, on this machine");
+    let read_with = |prices| {
+        let who = RunReader {
+            prices,
+            ..reader("ana", true)
+        };
+        let thread = at.engine.run_thread(&run, &who).unwrap();
+        let (card, document) = last_plan(&thread);
+        let read = at.engine.run_plan(&run, document, &who).unwrap();
+        assert_eq!(read.card, *card, "one plan, one card");
+        read
+    };
+    let shown = fact(&read_with(Prices::Shown).card, "Cost");
+    assert!(shown.starts_with('$'), "{shown}");
+
+    let hidden = read_with(Prices::Hidden);
+    assert_eq!(fact(&hidden.card, "Cost"), "Not shown, on this machine");
     assert_eq!(
-        panes(&at, &run).cost.notes,
+        hidden.panes.cost.notes,
         ["Prices are not shown on this machine."]
     );
     let all = serde_json::to_string(&hidden).unwrap();
     assert!(!all.contains('$'), "{all}");
+}
+
+/// Reached by: `crates/contract/src/session.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn an_agent_writes_a_plan_from_what_its_session_tells_it() {
+    let mut at = project();
+    let run = at.runs("asks", Some("As your contract says")).await;
+    let shown = serde_json::to_string(&card(&at.thread(&run))).unwrap();
+    assert!(shown.contains(&PlanDocument::example().claim), "{shown}");
 }
 
 /// Reached by: `crates/domain/src/outline.rs`
@@ -682,8 +812,10 @@ async fn the_panes_of_a_plan_say_which_file_is_new_and_who_planned_it() {
         panes.touches.rows.iter().map(row).collect()
     };
     let proposed = panes(&at, &run);
-    let files = ["new src/limit.rs", "changes docs/webhooks.md"];
-    assert_eq!(touched(&proposed), files);
+    assert_eq!(
+        touched(&proposed),
+        ["new src/limit.rs", "changes docs/webhooks.md"]
+    );
     assert_eq!(
         proposed.sources.planned_by.as_deref(),
         Some("builder · Opus 5.6 · High, 1 min")
@@ -692,7 +824,7 @@ async fn the_panes_of_a_plan_say_which_file_is_new_and_who_planned_it() {
     at.settles().await;
     assert_eq!(
         touched(&panes(&at, &run)),
-        files,
+        ["added src/limit.rs", "changed docs/webhooks.md"],
         "a file is new for the project the run started from"
     );
 }

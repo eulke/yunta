@@ -27,7 +27,9 @@ done < "$examples/routes.txt"
 tmp="$(mktemp -d /tmp/yunta-manual.XXXXXX)"
 export HOME="$tmp/home" YUNTA_SOCKET="$tmp/yunta.sock" YUNTA_DATA_DIR="$tmp/data"
 unset YUNTA_SERVER YUNTA_TOKEN
-mkdir -p "$HOME" "$tmp/repo"
+mkdir -p "$HOME/.yunta" "$tmp/repo"
+# Unless this says no, the daemon asks the network for the public price list.
+echo 'prices: { source: off }' > "$HOME/.yunta/config.yaml"
 cd "$tmp/repo"
 cleanup() {
   "$bin" daemon stop >/dev/null 2>&1 || true

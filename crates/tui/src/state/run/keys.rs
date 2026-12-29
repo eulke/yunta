@@ -22,8 +22,8 @@ use yunta_domain::plan::card::PlanTarget;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
 use yunta_render::run_window::{
-    Action, Button, ChatAct, MenuAct, NoteOn, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
-    RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
+    Action, Button, ChatAct, MenuAct, NoteOn, Press, UsageAct, UsageCard, Writing, WritingBox,
+    ANSWER, OPEN_USAGE, RAISE_THE_LIMIT, READ_AGAIN, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
 use super::evidence::{About, Evidence, ItemAct, Section};
@@ -70,6 +70,12 @@ const TOO_SOON: &str = "Enter came too soon after the last one. Press it again."
 
 /// What the key that starts a question about what the cursor is on says.
 const ASK_ABOUT_THIS: &str = "Ask about this";
+
+/// Opens and closes the card of the header's meter: the sign its amounts start with.
+const USAGE: char = '$';
+
+/// What the key that opens the ways a run can go says. What is picked there holds for no other.
+const CHANGE_FOR_THIS_PLAN: &str = "Change it for this plan";
 
 /// The option of a failure that opens the session that stopped again.
 const RETRY: &str = "retry";
@@ -127,6 +133,11 @@ pub(crate) enum Does {
     TakeListItem,
     CloseList,
     CloseModels,
+    /// The next of the amounts to choose from, up for more.
+    Amount(isize),
+    /// The way the run can go that is so many places down.
+    Way(isize),
+    Usage(UsageAct),
     Leave,
     Inbox,
     Palette,
@@ -263,8 +274,8 @@ impl Table {
         self.add(Shown::List, keys, chords, word, does);
     }
 
-    /// The keys that go over something from one end to the other: one step and a page each way by
-    /// `goes`, and to each end.
+    /// The keys that go over something from one end to the other: one step each way by `goes`, and
+    /// the [`Self::pages`].
     fn moves(&mut self, way: Way, page: isize, goes: fn(isize) -> Does) {
         if way.back {
             self.list("↑ k", &[key(KeyCode::Up), letter('k')], "Up", goes(-ONE));
@@ -272,6 +283,11 @@ impl Table {
         if way.on {
             self.list("↓ j", &[key(KeyCode::Down), letter('j')], "Down", goes(ONE));
         }
+        self.pages(way, page, goes);
+    }
+
+    /// A page each way, and to each end.
+    fn pages(&mut self, way: Way, page: isize, goes: fn(isize) -> Does) {
         if way.back {
             self.list("PgUp", &[key(KeyCode::PageUp)], "A page up", goes(-page));
         }
@@ -330,6 +346,10 @@ impl RunScreen {
             table.terminal(Some(Does::CloseModels));
             return table.0;
         }
+        if let Some(card) = self.usage_card() {
+            Self::card_keys(&mut table, &card);
+            return table.0;
+        }
         match (self.keyboard, self.field()) {
             (Keyboard::Chat, _) => self.chat_keys(&mut table),
             (Keyboard::Evidence, _) => self.evidence_keys(&mut table),
@@ -373,6 +393,77 @@ impl RunScreen {
         table.terminal(Some(Does::CloseList));
     }
 
+    /// The keys of the card of the header's meter. What raises the limit has the letter it has
+    /// with the card closed.
+    fn card_keys(table: &mut Table, card: &UsageCard) {
+        let closes = Does::Usage(UsageAct::Close);
+        table.row(
+            "Enter",
+            &[key(KeyCode::Enter)],
+            OPEN_USAGE,
+            Does::Usage(UsageAct::OpenRecord),
+        );
+        if card.raises_the_limit {
+            let raises = Does::Usage(UsageAct::RaiseTheLimit);
+            table.row("g", &[letter('g')], RAISE_THE_LIMIT, raises);
+        }
+        let back = [key(KeyCode::Esc), letter(USAGE)];
+        table.row("Esc", &back, "Close", closes.clone());
+        table.terminal(Some(closes));
+        table.row("?", &[letter('?')], "Keys", Does::Keys);
+    }
+
+    /// The way to the card of the header's meter, once the run used something or has a limit.
+    fn usage_key(&self, table: &mut Table) {
+        if self.header().is_some_and(|header| header.meter.is_some()) {
+            let opens = Does::Usage(UsageAct::Open);
+            table.list(USAGE.to_string(), &[letter(USAGE)], "Usage", opens);
+        }
+    }
+
+    /// The arrows of a field with amounts to choose from. Whether they are taken.
+    fn amount_keys(&self, table: &mut Table) -> bool {
+        if self.amounts().is_empty() {
+            return false;
+        }
+        let ways = [
+            (ONE, "↑", KeyCode::Up, "More"),
+            (-ONE, "↓", KeyCode::Down, "Less"),
+        ];
+        for (by, name, code, word) in ways {
+            if self.amount_beside(by).is_some() {
+                table.list(name, &[key(code)], word, Does::Amount(by));
+            }
+        }
+        table.add(Shown::RowAlone, "↑↓", &[], "Amount", Does::Amount(ONE));
+        true
+    }
+
+    /// The arrows of whoever stands on one of the ways the run can go. Whether they are taken.
+    fn way_keys(&self, table: &mut Table) -> bool {
+        if !matches!(self.on, Some(Stop::Way(_))) {
+            return false;
+        }
+        let ways = [
+            (-ONE, "↑ k", KeyCode::Up, 'k', "Up"),
+            (ONE, "↓ j", KeyCode::Down, 'j', "Down"),
+        ];
+        for (by, name, code, shortcut, word) in ways {
+            if self.way_beside(by).is_some() {
+                table.list(name, &[key(code), letter(shortcut)], word, Does::Way(by));
+            }
+        }
+        true
+    }
+
+    /// `o`, where the box says how far the run goes by itself. `shown` is where the table has it.
+    fn leeway_key(&self, table: &mut Table, shown: Shown) {
+        if let Some(word) = self.word_of(&Stop::Leeway) {
+            let turns = Does::Press(Stop::Leeway);
+            table.add(shown, "o", &[letter('o')], word, turns);
+        }
+    }
+
     fn reading_keys(&self, table: &mut Table) {
         if let Some((stop, word)) = self
             .on
@@ -386,12 +477,21 @@ impl RunScreen {
                 Does::Press(stop.clone()),
             );
         }
+        if matches!(self.on, Some(Stop::Way(_))) {
+            // The keys of each are in the list, which has a line for each.
+            table.add(Shown::RowAlone, "↑↓", &[], "Choose", Does::Way(ONE));
+        }
         self.place_keys(table);
         if let Some(choice) = self.choice_in_sight() {
             let choose = Does::Press(choice.clone());
             table.row("f", &[letter('f')], CHOOSE_WHO_TAKES_OVER, choose);
         }
         self.option_keys(table, true);
+        // The row says once how to open the ways and how to close them: beside `Enter` and `Esc`
+        // where those do it.
+        let in_the_ways = matches!(self.on, Some(Stop::Way(_) | Stop::Leeway));
+        let shown = if in_the_ways { Shown::List } else { Shown::Row };
+        self.leeway_key(table, shown);
         self.way_on_keys(table);
         if let Some(writing) = self.writing() {
             let messages = matches!(
@@ -415,11 +515,16 @@ impl RunScreen {
             table.row("a", &[letter('a')], "Side chat", Does::SideChat);
         }
         table.row("r", &[letter('r')], "Record", Does::Record);
-        // One thing at a time, the last one opened first.
-        let closes = if self.evidence.is_some() {
+        // One thing at a time: what the cursor is in, and then the last one opened first.
+        let ways = (!self.ways().is_empty()).then_some(Does::Press(Stop::Leeway));
+        let closes = if in_the_ways && ways.is_some() {
+            ways
+        } else if self.evidence.is_some() {
             Some(Does::CloseEvidence)
         } else {
-            (self.window.side_chat_is_open()).then_some(Does::CloseChat)
+            (self.window.side_chat_is_open())
+                .then_some(Does::CloseChat)
+                .or(ways)
         };
         let (word, back) = match &closes {
             Some(closes) => ("Close", closes.clone()),
@@ -431,7 +536,11 @@ impl RunScreen {
         } else {
             &self.laid.thread
         };
-        table.moves(Way::of(scrolled), self.page(), Does::Scroll);
+        if self.amount_keys(table) || self.way_keys(table) {
+            table.pages(Way::of(scrolled), self.page(), Does::Scroll);
+        } else {
+            table.moves(Way::of(scrolled), self.page(), Does::Scroll);
+        }
         self.decision_key(table);
         let tools = self.tools_of_the_step();
         if !tools.is_empty() {
@@ -442,6 +551,7 @@ impl RunScreen {
                 Does::TurnToolsOver,
             );
         }
+        self.usage_key(table);
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
@@ -600,7 +710,7 @@ impl RunScreen {
                 Does::Button(Press::Interrupt),
             );
         }
-        let checkpoint = self.window.header(self.now);
+        let checkpoint = self.header();
         if self.way_on().is_none() && checkpoint.is_some_and(|header| header.offers_checkpoint) {
             table.list(
                 "u",
@@ -655,6 +765,7 @@ impl RunScreen {
             }
             _ => {
                 table.row("Enter", &[key(KeyCode::Enter)], "Done", Does::Done);
+                self.amount_keys(table);
                 table.row("Tab", &[key(KeyCode::Tab)], "Next", Does::Next);
             }
         }
@@ -765,6 +876,7 @@ impl RunScreen {
         self.beside_keys(table, &open.about, marked);
         // The box stands beside what is read, with its digits.
         self.option_keys(table, false);
+        self.leeway_key(table, Shown::List);
         if self.file_of_the_evidence().is_some() {
             table.list("e", &[letter('e')], "Open in $EDITOR", Does::OpenFile);
         }
@@ -796,6 +908,7 @@ impl RunScreen {
             table.list("m", &[letter('m')], "Write", Does::Write);
         }
         self.decision_key(table);
+        self.usage_key(table);
         table.everywhere();
         table.terminal(Some(Does::CloseEvidence));
     }
@@ -912,11 +1025,8 @@ impl RunScreen {
                 let whole = self.is_open(&Fold::Files(entry.clone()), false);
                 words(if whole { "Show fewer" } else { "Show them all" })
             }
-            Stop::Step(id) => {
-                let mut entries = self.entries().iter();
-                let entry = entries.find(|entry| entry.id == *id)?;
-                Some(open(self.is_step_open(entry)))
-            }
+            Stop::Row(id) => self.is_row_open(id).map(open),
+            Stop::Visits(id) => Some(open(self.is_open(&Fold::Visits(id.clone()), false))),
             Stop::FurtherBack(_) => words("Read further back"),
             Stop::Relay(at) => {
                 let says_why = self.is_open(&Fold::Relay(at.clone()), false);
@@ -964,6 +1074,7 @@ impl RunScreen {
             },
             Stop::Finding { .. }
             | Stop::File { .. }
+            | Stop::Warning(_)
             | Stop::Receipt
             | Stop::OpenNote(_)
             | Stop::Place(_) => words("Open"),
@@ -977,6 +1088,19 @@ impl RunScreen {
                 words(if ends { "Back to its start" } else { "Read on" })
             }
             Stop::OtherDecision(_) => words("The next decision"),
+            Stop::Leeway => {
+                self.writing()?.leeway.as_ref()?;
+                words(if self.ways().is_empty() {
+                    CHANGE_FOR_THIS_PLAN
+                } else {
+                    "Close"
+                })
+            }
+            Stop::Way(choice) => {
+                let way = self.ways().iter().find(|way| way.choice == *choice)?;
+                let works = !way.picked && way.blocked.is_none();
+                works.then_some(Cow::from("Set"))
+            }
             Stop::RemoveNote(_) | Stop::DropQuote | Stop::DropAbout => words("Remove"),
             Stop::KeepNote => words("Keep note"),
             Stop::Amount | Stop::LimitAmount => words("Change the amount"),
@@ -1173,6 +1297,9 @@ impl RunScreen {
             Does::TakeListItem => return self.take_the_pick(),
             Does::CloseList => self.picking = None,
             Does::CloseModels => return self.close_the_models(),
+            Does::Amount(by) => return self.choose_the_amount_beside(by),
+            Does::Way(by) => self.go_to_the_way_beside(by),
+            Does::Usage(act) => return self.act(Action::Usage(act)),
             Does::Leave => return Turn::wants(Wants::Out),
             Does::Inbox => return Turn::wants(Wants::Inbox),
             Does::Palette => return Turn::wants(Wants::Palette),

@@ -129,7 +129,7 @@ mod one_run {
     use yunta_domain::id::SessionId;
     use yunta_domain::plan::telling::Telling;
     use yunta_protocol::methods::Role;
-    use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+    use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
     use yunta_protocol::views::{Page, VoiceMessage};
     use yunta_render::run_window::Call;
     use yunta_testkit::plans;
@@ -227,7 +227,7 @@ mod one_run {
         fn new() -> Result<Self, String> {
             let mut run = RecordedRun::in_state("building")?;
             let ship = RecordedRun::in_state("ship")?;
-            let is_working = |entry: &&ThreadEntry| matches!(&entry.body, ThreadEntryBody::Step { state, .. } if *state == StepState::Working);
+            let is_working = |entry: &&ThreadEntry| matches!(&entry.body, ThreadEntryBody::Step { state, .. } if *state == VisitState::Running);
             let entries = &run.thread.entries;
             let working = entries
                 .iter()
@@ -244,6 +244,13 @@ mod one_run {
                 .map(|(at, entry)| {
                     let mut entry = entry.clone();
                     entry.id = format!("{}:{at}", entry.id);
+                    if let ThreadEntryBody::Step { inside, .. }
+                    | ThreadEntryBody::Checks { inside, .. } = &mut entry.body
+                    {
+                        for row in inside {
+                            row.id = format!("{}:{at}", row.id);
+                        }
+                    }
                     if let ThreadEntryBody::Changes { files, .. } = &mut entry.body {
                         let first = files.first().cloned();
                         files.extend(first.into_iter().cycle().take(FILES).enumerate().map(

@@ -12,19 +12,25 @@ use std::sync::Arc;
 use ratatui::style::Modifier;
 use ratatui::text::Span;
 use surco_tokens::Tone;
+use yunta_domain::mark::{Mark, Marked};
+use yunta_render::mark::tone_of;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
-    Acknowledge, Asks, Button, Confirmation, KeptNote, LimitForm, LineTone, NoteGoing,
-    NoteStanding, Press, TonedLine, Writing, WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
+    Acknowledge, AmountField, Button, Confirmation, Granted, KeptNote, LeewayField, LeewayOptions,
+    LeewayRow, LimitForm, LineTone, NoteGoing, NoteStanding, PlanFit, Press, TonedLine, Writing,
+    WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
 };
 
 use super::super::text_box::written_text;
-use super::pen::{after, indented, rows, Pen, RowInk};
+use super::super::usage;
+use super::super::ways::{Way, Ways, NAMES_AT};
+use super::pen::{after, indented, rows, warning, Pen, RowInk, SIGN_CELLS};
+use super::plan::words::{self, Words};
 use super::thread::shifted_by;
 use crate::geometry::display_width;
 use crate::intent::TextEditBuffer;
-use crate::state::run::laid::{Piece, PieceId, Roll, Row, Stop};
-use crate::state::run::{step_words, RunScreen};
+use crate::state::run::laid::{Piece, PieceId, Roll, Row, Spot, Stop, WAYS};
+use crate::state::run::{step_words, Keyboard, RunScreen};
 
 /// The rows a question takes over what scrolls. A longer one scrolls with the rest.
 const QUESTION_ROWS: usize = 3;
@@ -34,6 +40,10 @@ pub(super) const FRAME_CELLS: usize = 4;
 
 /// The cells between two buttons.
 const BUTTON_GAP: usize = 2;
+
+/// An amount to write in a decision that proposes none. That is one about dollars, for a person who
+/// may not see the prices.
+const AN_AMOUNT: &str = "$5";
 
 #[derive(Default)]
 pub(super) struct Desk {
@@ -108,31 +118,33 @@ impl Paints<'_> {
         toned(self.pen, lines)
     }
 
-    /// Puts what the box is about on the frame, or in its first rows when it is too long.
-    fn about(&self, desk: &mut Desk, sign: &str, tone: Tone, words: &str) {
+    /// Puts what the box is about on the frame, or in its first rows when it is too long, after the
+    /// sign of `mark`.
+    fn about(&self, desk: &mut Desk, mark: Option<Mark>, words: &str) {
         let theme = self.pen.theme;
         let corner = desk.corner.as_ref().map_or(0, |row| row.line.width() + 3);
         let words = words.trim();
-        let style = match tone {
-            Tone::Default | Tone::Muted => theme.primary(),
-            tone => theme.tone(tone).add_modifier(Modifier::BOLD),
+        let style = match mark.map(tone_of) {
+            None | Some(Tone::Muted) => theme.primary(),
+            Some(tone) => theme.tone(tone).add_modifier(Modifier::BOLD),
         };
-        let sign = if sign.is_empty() {
-            String::new()
-        } else {
-            format!("{sign} ")
+        let row = self.pen.row();
+        let row = match mark {
+            Some(mark) => row.say(theme.glyph(mark), theme.sign(mark)).gap(1),
+            None => row,
         };
-        let title = (self.pen.row())
-            .say(sign.clone(), theme.tone(tone))
-            .all(self.pen.line(words, style));
+        let title = row.all(self.pen.line(words, style));
         if title.used + corner <= self.pen.cells && !words.contains('\n') {
             desk.title = Some(self.pen.end(title));
             return;
         }
-        let pen = self.pen.narrower(display_width(&sign));
-        let lines = pen.prose(words, style);
+        let sign = if mark.is_some() { SIGN_CELLS } else { 0 };
+        let lines = self.pen.narrower(sign).prose(words, style);
         let is_short = lines.len() <= QUESTION_ROWS;
-        let lines = after(Span::styled(sign, theme.tone(tone)), lines);
+        let lines = match mark {
+            Some(mark) => self.pen.with_sign(mark, lines),
+            None => rows(lines),
+        };
         if is_short {
             desk.top = lines;
         } else {
@@ -140,14 +152,55 @@ impl Paints<'_> {
         }
     }
 
-    /// What the box says about its heading, in line with the words after the sign.
-    fn under_the_heading(&self, writing: &Writing) -> Vec<Row> {
-        let (sign, _) = self.sign_of(writing.asks);
-        let by = match &writing.heading {
-            Some(_) if !sign.is_empty() => display_width(sign) + 1,
-            _ => 0,
+    /// How far the run goes by itself after the yes, in words of which some open the other ways.
+    fn how_far(pen: Pen<'_>, leeway: &LeewayField) -> Vec<Row> {
+        let theme = pen.theme;
+        let line = &leeway.line;
+        let sign = match leeway.options {
+            Some(_) => theme.closes_glyph(),
+            None => theme.opens_glyph(),
         };
-        shifted_by(by, toned(self.pen.narrower(by), &writing.details))
+        let only_here = line.only_here.as_deref().unwrap_or_default();
+        let words = (Words::new(theme).plain(&line.before))
+            .on(Stop::Leeway)
+            // The sign goes with the last word, or a row could start with it.
+            .tone(Tone::Accent, &format!("{}\u{a0}{sign}", line.opens))
+            .off()
+            .plain(&format!("{}{only_here}", line.after));
+        words::rows(words.wrapped(pen.cells))
+    }
+
+    /// The ways the run can go, each a piece of its own: whoever stands on one sees all of it.
+    fn ways<'a>(&self, desk: &mut Desk, by: usize, options: &'a LeewayOptions) {
+        let pen = self.pen.narrower(by);
+        let mut title = vec![Row::default()];
+        title.extend(shifted_by(by, rows(pen.muted(&options.title))));
+        desk.scroll(WAYS, title);
+        let has_the_keys = self.screen.keyboard == Keyboard::Run;
+        let on = self.screen.on.as_ref().filter(|_| has_the_keys);
+        let way = |row: &'a LeewayRow| Way {
+            name: &row.name,
+            tag: None,
+            says: &row.says,
+            picked: row.picked,
+            blocked: row.blocked.as_deref(),
+            is_on: on == Some(&Stop::Way(row.choice)),
+        };
+        let ways: Vec<Way<'_>> = options.rows.iter().map(way).collect();
+        let list = Ways::of(&ways, pen.cells, pen.theme);
+        for (row, way) in options.rows.iter().zip(&ways) {
+            let mut painted = rows(list.rows(way));
+            if let Some(first) = painted.first_mut() {
+                first.spots.push(Spot {
+                    stop: Stop::Way(row.choice),
+                    column: NAMES_AT,
+                    cells: display_width(&pen.clean(way.name)),
+                    goes_on: false,
+                });
+            }
+            let id = PieceId::part(WAYS, row.choice.key());
+            desk.scroll_piece(Piece::new(id, shifted_by(by, painted)));
+        }
     }
 
     fn writing(&self, writing: &Writing) -> Desk {
@@ -163,11 +216,23 @@ impl Paints<'_> {
             desk.corner = Some(self.pen.end(row));
         }
         if let Some(heading) = &writing.heading {
-            let (sign, tone) = self.sign_of(writing.asks);
-            self.about(&mut desk, sign, tone, heading);
+            self.about(&mut desk, Some(writing.asks.mark()), heading);
         }
         desk.scroll("done", self.toned(&writing.done));
-        desk.scroll("details", self.under_the_heading(writing));
+        // In line with the words of the heading, after its sign.
+        let by = writing.heading.as_ref().map_or(0, |_| SIGN_CELLS);
+        let under = self.pen.narrower(by);
+        if let Some(leeway) = &writing.leeway {
+            desk.scroll("leeway", shifted_by(by, Self::how_far(under, leeway)));
+        }
+        desk.scroll("details", shifted_by(by, toned(under, &writing.details)));
+        let options = writing.leeway.as_ref().and_then(|it| it.options.as_ref());
+        if let Some(options) = options {
+            self.ways(&mut desk, by, options);
+        }
+        if let Some(fit) = &writing.may_not_fit {
+            desk.scroll("may not fit", self.may_not_fit(fit));
+        }
         desk.scroll("inputs", self.unchecked(&writing.unchecked_inputs));
         for (at, note) in writing.notes.iter().enumerate() {
             let id = PieceId::part("notes", format!("{at:04}"));
@@ -175,13 +240,11 @@ impl Paints<'_> {
         }
 
         if let Some(amount) = &writing.amount {
-            let field = self.field(
-                amount.label,
-                Stop::Amount,
-                &self.screen.texts.amount,
-                &amount.proposed,
-            );
+            let text = &self.screen.texts.amount;
+            let empty = left_empty(amount, AN_AMOUNT);
+            let field = self.field(amount.label, Stop::Amount, text, &empty);
             self.stay_with(&mut desk, vec![field]);
+            desk.stays.extend(self.amounts(amount));
         }
         if let Some(quote) = &writing.quote {
             let row = (self.pen.row())
@@ -228,22 +291,59 @@ impl Paints<'_> {
         desk
     }
 
+    /// The amounts to choose from, with the one in the field in bold, and where that one leaves the
+    /// limit. A row each, because they stay under the field whatever the height of the terminal.
+    fn amounts(&self, field: &AmountField) -> Vec<Row> {
+        let theme = self.pen.theme;
+        let choices = field.choices.iter().map(|choice| {
+            let amount = self.pen.clean(&choice.amount);
+            match (choice.chosen, theme.is_plain()) {
+                (true, true) => self.pen.row().say(format!("[{amount}]"), theme.primary()),
+                (true, false) => self.pen.row().say(amount, theme.primary()),
+                (false, _) => self.pen.row().say(amount, theme.muted()),
+            }
+        });
+        let choices = self.lines_of(choices.collect()).into_iter();
+        let choices = choices.map(|row| self.pen.end(row));
+        let granted = field.granted.as_ref().map(|granted| self.granted(granted));
+        choices.chain(granted).collect()
+    }
+
+    /// `New limit $32, $5.55 left`, and the bar it leaves with a mark where the limit was.
+    fn granted(&self, granted: &Granted) -> Row {
+        let theme = self.pen.theme;
+        let row = self
+            .pen
+            .row()
+            .say(self.pen.clean(&granted.line), theme.body());
+        let room = self.pen.cells.saturating_sub(row.used + usage::GAP);
+        let bar = usage::raised(granted, room.min(usage::WIDEST_BAR), theme);
+        if bar.is_empty() {
+            return self.pen.end(row);
+        }
+        self.pen.end(row.gap(usage::GAP).all(bar))
+    }
+
+    fn may_not_fit(&self, fit: &PlanFit) -> Vec<Row> {
+        let theme = self.pen.theme;
+        let caution = theme.tone(Tone::Warning);
+        let sign = Span::styled("! ", caution);
+        let pen = self.pen.narrower(sign.width());
+        let mut said = after(sign.clone(), pen.prose(fit.title, caution));
+        said.extend(indented(sign.width(), pen.body(&fit.line)));
+        let bar = usage::may_not_fit(fit, pen.cells.min(usage::WIDEST_BAR), theme);
+        if !bar.is_empty() {
+            said.extend(indented(sign.width(), vec![bar.into()]));
+        }
+        said
+    }
+
     fn stay_with(&self, desk: &mut Desk, fields: Vec<(Row, Option<usize>)>) {
         for (row, cursor) in fields {
             if let Some(cell) = cursor {
                 desk.cursor = Some((desk.stays.len(), cell));
             }
             desk.stays.push(row);
-        }
-    }
-
-    fn sign_of(&self, asks: Asks) -> (&'static str, Tone) {
-        let theme = self.pen.theme;
-        match asks {
-            Asks::Nothing => (theme.node_glyph("stopped"), Tone::Muted),
-            Asks::Decision => (theme.node_glyph("waiting"), Tone::Warning),
-            Asks::Questions => ("?", Tone::Warning),
-            Asks::Failure => ("!", Tone::Danger),
         }
     }
 
@@ -280,6 +380,7 @@ impl Paints<'_> {
         let mut painted = vec![self.pen.between(left, right)];
         let pen = self.pen.narrower(2);
         painted.extend(indented(2, pen.body(&note.words)));
+        // by hand: whose the note is, which no word of a mark says
         let tone = match note.standing {
             NoteStanding::NotKept { .. } => Tone::Danger,
             _ => Tone::Muted,
@@ -442,8 +543,11 @@ impl Paints<'_> {
             framed: true,
             ..Desk::default()
         };
-        self.about(&mut desk, "", Tone::Default, &open.title);
+        self.about(&mut desk, None, &open.title);
         desk.scroll("lines", self.toned(&open.lines));
+        if let Some(granted) = &open.granted {
+            desk.scroll("granted", vec![self.granted(granted)]);
+        }
         desk.scroll("inputs", self.unchecked(&open.unchecked_inputs));
         desk.scroll("answers", self.toned(&open.answers));
         for (at, note) in open.notes.iter().enumerate() {
@@ -518,11 +622,11 @@ impl Paints<'_> {
             painted.push(picks("For  ", Stop::Node, &step_words(limit.node.as_ref())));
         }
         let text = &self.screen.texts.limit;
-        // Without color an amount alone reads like one that is written.
-        let example = format!("for example {}", limit.placeholder);
-        let (row, cursor) = self.field("Add  ", Stop::LimitAmount, text, &example);
+        let empty = left_empty(&limit.amount, limit.placeholder);
+        let (row, cursor) = self.field("Add  ", Stop::LimitAmount, text, &empty);
         let at = painted.len();
         painted.push(row);
+        painted.extend(self.amounts(&limit.amount));
         Piece {
             cursor: cursor.map(|cell| (at, cell)),
             ..Piece::new(PieceId::Loose("limit"), painted)
@@ -562,6 +666,15 @@ pub(super) const fn line_tone(tone: LineTone) -> Tone {
     }
 }
 
+/// What a field of an amount says while it is empty. Without color an amount alone reads like one
+/// that is written.
+fn left_empty(field: &AmountField, example: &str) -> String {
+    match field.proposed.as_str() {
+        "" => format!("for example {example}"),
+        proposed => format!("{proposed} if you leave it empty"),
+    }
+}
+
 fn toned_lines(pen: Pen<'_>, lines: &[TonedLine]) -> Vec<ratatui::text::Line<'static>> {
     let lines = lines.iter();
     lines
@@ -570,14 +683,21 @@ fn toned_lines(pen: Pen<'_>, lines: &[TonedLine]) -> Vec<ratatui::text::Line<'st
 }
 
 pub(super) fn toned(pen: Pen<'_>, lines: &[TonedLine]) -> Vec<Row> {
-    rows(toned_lines(pen, lines))
+    let said = lines.iter().map(|line| {
+        let said = rows(toned_lines(pen, std::slice::from_ref(line)));
+        match &line.opens {
+            Some(path) => warning(said, path),
+            None => said,
+        }
+    });
+    said.flatten().collect()
 }
 
 /// A row that is one thing from its first cell, with words in it or not.
 pub(super) fn whole_row(stop: Stop, row: Row) -> Row {
     let cells = row.line.width().max(1);
     Row {
-        spots: vec![crate::state::run::laid::Spot {
+        spots: vec![Spot {
             stop,
             column: 0,
             cells,

@@ -14,9 +14,12 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 
 use jiff::civil::Date;
+use serde_json::Value;
 
+use super::figures::day_after;
 use super::picture::{Drawing, Image, Lanes, Picture, Route, ScreenItemKind, Screens, Stages};
 use super::schedule::{moment, Schedule};
+use super::svg::drawn_by_itself;
 use super::{Amount, Checked, PlanDocument, PlanPlace, PlanStep, Undo};
 use crate::document::Part;
 use crate::id::{TaskId, SECS_PER_DAY};
@@ -52,7 +55,7 @@ pub struct Fault {
 /// Why a plan goes back to its author.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlanRule {
-    /// It leaves out something a person needs to say yes.
+    /// It leaves out something a person needs to say yes, or hides it.
     Says,
     /// It names a step, a place or a part it does not have.
     Names,
@@ -87,6 +90,7 @@ pub fn faults(plan: &PlanDocument) -> Vec<Fault> {
     if let Some(picture) = &plan.picture {
         found.picture(picture);
     }
+    found.hidden_letters();
     found.faults
 }
 
@@ -164,7 +168,7 @@ impl Found<'_> {
             self.add(
                 PlanRule::Says,
                 "/why/from",
-                "name where the reason comes from: a file with its line, a ticket, the person's message",
+                "name where the reason comes from: a file with its line, a work item, the person's message",
             );
         }
     }
@@ -390,6 +394,15 @@ impl Found<'_> {
             return;
         }
         let before_the_start = |day: Date| plan.starts.is_some_and(|starts| day < starts);
+        for (at, step) in plan.steps.iter().enumerate() {
+            if step.not_before.is_some_and(before_the_start) {
+                self.add(
+                    PlanRule::Order,
+                    format!("/steps/{at}/not_before"),
+                    "it is before the plan starts",
+                );
+            }
+        }
         if let Some(date) = &plan.date {
             if date.until.is_some_and(|until| until < date.on) {
                 self.add(PlanRule::Order, "/date/until", "it ends before it begins");
@@ -398,9 +411,28 @@ impl Found<'_> {
                 self.add(PlanRule::Order, "/date/on", "it is before the plan starts");
             }
         }
-        let Some(schedule) = Schedule::of(plan) else {
+        let (Some(starts), Some(schedule)) = (plan.starts, Schedule::of(plan)) else {
             return;
         };
+        let days_there_are = moment(plan, Date::MAX) / SECS_PER_DAY;
+        let day_of = |at: u64| at / SECS_PER_DAY;
+        let endless = schedule
+            .steps
+            .iter()
+            .find(|slot| day_of(slot.to) > days_there_are);
+        if let Some(slot) = endless {
+            let at = plan.steps.iter().position(|step| step.id == slot.step);
+            self.add(
+                PlanRule::Order,
+                format!("/steps/{}/takes", at.unwrap_or_default()),
+                format!(
+                    "step `{}` would end after {}, the last day a date can say",
+                    slot.step,
+                    Date::MAX
+                ),
+            );
+            return;
+        }
         for (at, step) in plan.steps.iter().enumerate() {
             let day = step.ask_first.as_ref().and_then(|ask| ask.on);
             let asked = schedule.slot(&step.id).and_then(|slot| slot.asked);
@@ -417,20 +449,30 @@ impl Found<'_> {
             }
             let day_ends = moment(plan, day).saturating_add(SECS_PER_DAY);
             if asked.since >= day_ends {
-                let late = (asked.since - moment(plan, day)).div_ceil(SECS_PER_DAY);
+                let done = day_after(starts, day_of(asked.since));
                 self.add(
                     PlanRule::Order,
                     format!("/steps/{at}/ask_first/on"),
-                    format!("step `{}` is asked on {day}, and what it waits for is done {late} days after that", step.id),
+                    format!(
+                        "step `{}` is asked on {day}, and what it waits for is done on {done}",
+                        step.id
+                    ),
                 );
             }
         }
     }
 
     fn money(&mut self) {
+        let no_less_than_nothing = "an amount to pay is zero or more";
+        if self.plan.work_cost.is_some_and(is_less_than_nothing) {
+            self.add(PlanRule::Sums, "/work_cost", no_less_than_nothing);
+        }
         let Some(money) = &self.plan.money else {
             return;
         };
+        if is_less_than_nothing(money.total) {
+            self.add(PlanRule::Sums, "/money/total", no_less_than_nothing);
+        }
         for (at, row) in money.rows.iter().enumerate() {
             self.written(
                 &row.what,
@@ -597,7 +639,7 @@ impl Found<'_> {
             }
             Drawing::Stages(stages) => self.stages(stages),
             Drawing::Lanes(lanes) => self.lanes(lanes),
-            Drawing::Calendar => {
+            Drawing::Calendar(_) => {
                 if self.plan.starts.is_none() {
                     self.add(
                         PlanRule::Picture,
@@ -693,6 +735,17 @@ impl Found<'_> {
         }
     }
 
+    /// What a drawing says of a place it says by its name, so each name is of one.
+    fn one_place_each<'n>(&mut self, names: impl Iterator<Item = (String, &'n str)>) {
+        let mut seen = BTreeSet::new();
+        for (at, name) in names {
+            if !seen.insert(name) {
+                let says = format!("two places of the drawing are called `{name}`");
+                self.add(PlanRule::Names, at, says);
+            }
+        }
+    }
+
     fn stages(&mut self, stages: &Stages) {
         self.count(
             stages.places.len(),
@@ -708,6 +761,10 @@ impl Found<'_> {
             "/picture/draw/stages",
             "moments",
         );
+        let user = ("/picture/draw/user".to_owned(), stages.user.as_str());
+        let places = stages.places.iter().enumerate();
+        let places = places.map(|(at, name)| (format!("/picture/draw/places/{at}"), name.as_str()));
+        self.one_place_each(std::iter::once(user).chain(places));
         for (at, stage) in stages.stages.iter().enumerate() {
             let at = format!("/picture/draw/stages/{at}");
             self.there(&stage.steps, format!("{at}/steps"));
@@ -794,6 +851,11 @@ impl Found<'_> {
                 );
             }
         }
+        let places = route.places.iter().enumerate();
+        self.one_place_each(places.map(|(at, place)| {
+            let at = format!("/picture/draw/places/{at}/name");
+            (at, place.name.as_str())
+        }));
         // A screen without a map says the days, and nothing would say a place no day goes to.
         let goes_to = |name: &String| {
             let mut days = route.days.iter();
@@ -852,6 +914,23 @@ impl Found<'_> {
             self.add(PlanRule::Picture, "/picture/draw/svg", why);
         }
     }
+
+    fn hidden_letters(&mut self) {
+        let written = serde_json::to_value(self.plan).unwrap_or_default();
+        let mut found = Vec::new();
+        texts(&written, "", &mut found);
+        for (at, text) in found {
+            if let Some(letter) = hidden_letter(text) {
+                let code = u32::from(letter);
+                let says = format!("it has U+{code:04X}, which nobody sees: write it without that");
+                self.add(PlanRule::Says, at, says);
+            }
+        }
+    }
+}
+
+const fn is_less_than_nothing(amount: Amount) -> bool {
+    amount.hundredths() < 0
 }
 
 /// Whether a person decides before `step`, or before a step it waits for that has no way back
@@ -900,71 +979,33 @@ fn has(plan: &PlanDocument, place: &PlanPlace) -> bool {
     usize::try_from(last).is_ok_and(|last| last <= items)
 }
 
-/// Whether an image is only lines, shapes and texts of its own: a page shows it as a picture, and
-/// nothing in it runs, or asks for anything outside.
-fn drawn_by_itself(svg: &str) -> Result<(), String> {
-    use quick_xml::events::Event;
-
-    /// What an SVG made of shapes and texts uses.
-    const ALLOWED: &[&str] = &[
-        "svg",
-        "g",
-        "defs",
-        "title",
-        "desc",
-        "path",
-        "rect",
-        "circle",
-        "ellipse",
-        "line",
-        "polyline",
-        "polygon",
-        "text",
-        "tspan",
-        "marker",
-        "use",
-        "symbol",
-        "clipPath",
-        "mask",
-        "pattern",
-        "linearGradient",
-        "radialGradient",
-        "stop",
-    ];
-    let mut reader = quick_xml::Reader::from_str(svg);
-    let mut first = true;
-    loop {
-        let element = match reader.read_event() {
-            Ok(Event::Start(element) | Event::Empty(element)) => element,
-            Ok(Event::Eof) if first => return Err("it is not an SVG".to_owned()),
-            Ok(Event::Eof) => return Ok(()),
-            Ok(Event::DocType(_) | Event::PI(_)) => {
-                return Err("it has no document type and no instructions".to_owned());
-            }
-            Ok(_) => continue,
-            Err(why) => return Err(format!("it does not read as SVG: {why}")),
-        };
-        let name = element.name().as_ref().to_owned();
-        if first && name != "svg" {
-            return Err("it begins with `svg`".to_owned());
-        }
-        first = false;
-        if !ALLOWED.contains(&name.as_str()) {
-            return Err(format!(
-                "`{name}` is not one of the shapes and texts an image can have"
-            ));
-        }
-        for attribute in element.attributes() {
-            let attribute = attribute.map_err(|why| format!("it does not read as SVG: {why}"))?;
-            let name = attribute.key.as_ref().to_ascii_lowercase();
-            let value = attribute.value.to_ascii_lowercase();
-            let points_out = name.ends_with("href") && !value.trim_start().starts_with('#');
-            let asks_out = value.contains("url(") && !value.contains("url(#");
-            if name.starts_with("on") || points_out || asks_out {
-                return Err(format!(
-                    "`{name}` runs something or asks for something outside"
-                ));
+/// What each text of `written` says, at its pointer.
+fn texts<'t>(written: &'t Value, at: &str, found: &mut Vec<(String, &'t str)>) {
+    match written {
+        Value::String(text) => found.push((at.to_owned(), text)),
+        Value::Array(items) => {
+            for (place, item) in items.iter().enumerate() {
+                texts(item, &format!("{at}/{place}"), found);
             }
         }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                texts(field, &format!("{at}/{name}"), found);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// The first letter of `text` that nobody sees and that changes what they read: one that turns
+/// around what follows it, or one that moves the cursor of a terminal. What a language written from
+/// right to left needs between its words is none of them, nor what joins an emoji.
+fn hidden_letter(text: &str) -> Option<char> {
+    let hides = |letter: &char| match letter {
+        '\n' | '\t' => false,
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => true,
+        letter => letter.is_control(),
+    };
+    // Lines may end as Windows ends them.
+    text.replace("\r\n", "\n").chars().find(hides)
 }

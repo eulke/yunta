@@ -13,7 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PlanBlock } from "../../../protocol/generated";
 import { Layout, offScreen, onScreen, RUN_ADDRESS, renderRunApp, settle } from "../runWindowApp";
 import { blockOnScreen, CARDS, CardDaemon } from "./cardOnScreen";
-import { readOf, textsIn } from "./wordsOnScreen";
+import { readOf, saidByTheTitle, textsIn } from "./wordsOnScreen";
 
 /** The same of a block with what it shows one at a time: every moment of a screen, one by one. */
 async function readWhole(block: Element): Promise<string> {
@@ -85,8 +85,9 @@ it.each([...CARDS])("says what the card says, and only that: %s", async (name, c
   const header = document.querySelector(".plan-card > header") as Element;
   const names = card.blocks.flatMap(({ index }) => index ?? []);
   expect([...header.querySelectorAll("nav button")].map((name) => name.textContent)).toEqual(names);
-  expect(besides(readOf(header), [card.title, card.says ?? "", ...names])).toBe("");
-  expect(readOf(header)).toContain(card.says ?? card.title);
+  const says = saidByTheTitle(card);
+  expect(besides(readOf(header), [card.title, says, ...names])).toBe("");
+  expect(readOf(header)).toContain(says);
 });
 
 it("strikes what a result would have been, and nothing that is still true", async () => {

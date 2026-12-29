@@ -5,13 +5,16 @@
 //! box: the card with the questions stands in the thread, and an answer must be ready to sign
 //! when a person turns to it.
 
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::{parse_bool_answer, Passage, QuestionItem, QuestionType};
+use yunta_domain::mark::Mark;
 use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams};
 use yunta_protocol::thread::DecisionState;
 use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState, NoteView,
 };
 
+use super::approving::Picking;
 use super::confirming::Went;
 use super::writing::{
     addressed, inner, key, place_label, AmountField, Button, Press, Quoted, Unsent, READING_OPTIONS,
@@ -46,6 +49,7 @@ pub(super) struct Desk {
     unsent: Option<Unsent>,
     /// The amount as the person left it. `None` holds what the engine proposes.
     pub(super) amount: Option<String>,
+    pub(super) picking: Picking,
     opened: OpenedPlaces,
     keeping: Vec<Keeping>,
     /// The notes sent to be kept or removed that the daemon did not answer. Each one moves the run.
@@ -102,12 +106,16 @@ impl Desk {
         answered.collect()
     }
 
-    /// `2 of 3 answered`, when it asks anything.
-    fn answered(&self) -> Option<String> {
-        let questions = self.questions();
-        let has_answer = |asked: &&QuestionItem| self.answer(asked) != Answer::Missing;
-        let answered = questions.iter().filter(has_answer).count();
-        (!questions.is_empty()).then(|| format!("{answered} of {} answered", questions.len()))
+    /// Its questions by whether they have an answer.
+    fn answered(&self) -> Breakdown {
+        Breakdown::of(self.questions().iter().map(|asked| {
+            let missing = self.answer(asked) == Answer::Missing;
+            if missing {
+                Mark::NotStarted
+            } else {
+                Mark::Done
+            }
+        }))
     }
 
     /// How many of its questions are answered, and the texts of the required ones that are not.
@@ -118,9 +126,9 @@ impl Desk {
         }
         let required = self.missing().into_iter();
         let required = required.map(|asked| format!("Required: {}", asked.text));
-        let answered = self.answered().map(TonedLine::plain);
-        answered
-            .into_iter()
+        let answered = self.answered();
+        let answered = format!("{} of {} answered", answered.done(), answered.total());
+        std::iter::once(TonedLine::plain(answered))
             .chain(required.map(TonedLine::caution))
             .collect()
     }
@@ -371,8 +379,8 @@ pub enum NoteStanding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionsCard {
     pub decision: DecisionId,
-    /// `2 of 3 answered`.
-    pub answered: String,
+    /// Its questions, of which the answered ones are done: `✓ 2/3`.
+    pub answered: Breakdown,
     pub rows: Vec<QuestionRow>,
 }
 
@@ -584,28 +592,27 @@ impl RunWindow {
 
     /// The lines between the question and the options: the daemon's, which every client reads in
     /// the thread, then what only somebody about to answer needs.
-    pub(super) fn decision_details(
-        &self,
-        run: &RunView,
-        decision: &DecisionId,
-        now: Timestamp,
-    ) -> Vec<TonedLine> {
-        let mut lines = Vec::new();
+    pub(super) fn decision_details(&self, decision: &DecisionId, now: Timestamp) -> Vec<TonedLine> {
+        let approval = self.approval_of(decision);
+        let added = approval.and_then(|approval| approval.added.as_ref());
+        let mut lines: Vec<TonedLine> = added.map(TonedLine::plain).into_iter().collect();
         let entry = self.entries().iter().find_map(|entry| match &entry.body {
             ThreadEntryBody::Decision {
                 decision: at,
                 detail,
                 caution,
+                not_in_the_plan,
                 state,
                 ..
-            } if at == decision => Some((detail, caution, state)),
+            } if at == decision => Some((detail, (caution, not_in_the_plan), state)),
             _ => None,
         });
-        if let Some((detail, caution, _)) = entry {
+        if let Some((detail, (caution, beside), _)) = entry {
             if !detail.is_empty() {
                 lines.push(TonedLine::plain(detail));
             }
             lines.extend(caution.as_ref().map(TonedLine::caution));
+            lines.extend(beside.as_ref().map(TonedLine::beside));
         }
         let Some(desk) = self.desks.get(decision) else {
             return lines;
@@ -614,7 +621,6 @@ impl RunWindow {
             lines.extend(desk.answered_lines());
             lines.extend(match view.kind {
                 DecisionKind::Failure => view.config_drift.iter().flat_map(drift_lines).collect(),
-                DecisionKind::Scope | DecisionKind::Contest => budget_risk(view, run),
                 _ => Vec::new(),
             });
         } else if let Some(error) = &desk.unread {
@@ -626,6 +632,7 @@ impl RunWindow {
             ..,
             DecisionState::Open {
                 deadline: Some(due),
+                ..
             },
         )) = entry
         {
@@ -674,17 +681,19 @@ impl RunWindow {
         options.collect()
     }
 
-    /// What `entry` is called. A grant names the amount that the daemon proposes, so it names none
-    /// while the field holds another one.
+    /// What `entry` is called. The daemon names a grant of each amount to tap, so one of another
+    /// amount has no name until it is read.
     pub(super) fn name_of(&self, decision: &DecisionId, entry: &DecisionMenuEntry) -> String {
-        let field = self
-            .amount_field(decision)
-            .filter(|_| entry.grant.is_some());
-        let written = field.map(|field| field.text.trim().to_string());
-        match written.filter(|text| !text.is_empty() && !proposes(entry, text)) {
-            Some(_) => GRANT_AS_WRITTEN.to_string(),
-            None => entry.label.clone(),
+        let field = self.amount_field(decision);
+        let Some((grant, field)) = entry.grant.as_ref().zip(field) else {
+            return entry.label.clone();
+        };
+        let amount = AmountField::sends(&field.text, &field.proposed);
+        if amount == grant.amount {
+            return entry.label.clone();
         }
+        let tapped = grant.choices.iter().find(|choice| choice.amount == amount);
+        tapped.map_or_else(|| GRANT_AS_WRITTEN.to_string(), |it| it.label.clone())
     }
 
     pub(super) fn amount_field(&self, decision: &DecisionId) -> Option<AmountField> {
@@ -695,11 +704,7 @@ impl RunWindow {
             .menu
             .iter()
             .find_map(|entry| entry.grant.as_ref())?;
-        Some(AmountField {
-            label: "Amount to add",
-            text: desk.amount.clone().unwrap_or_else(|| grant.amount.clone()),
-            proposed: grant.amount.clone(),
-        })
+        Some(AmountField::of(grant, desk.amount.as_deref()))
     }
 
     // Questions.
@@ -707,7 +712,7 @@ impl RunWindow {
     #[must_use]
     pub fn questions(&self, decision: &DecisionId) -> Option<QuestionsCard> {
         let desk = self.desks.get(decision)?;
-        let answered = desk.answered()?;
+        let answered = Some(desk.answered()).filter(|questions| questions.total() > 0)?;
         let rows = desk.questions().iter().map(|asked| {
             let answer = desk.answer(asked);
             QuestionRow {
@@ -1126,34 +1131,4 @@ pub(super) fn drift_lines(drift: &ConfigDriftView) -> Vec<TonedLine> {
         .chain(drift.kept.clone())
         .map(TonedLine::plain)
         .collect()
-}
-
-/// Whether the tasks that did not start may not fit in what the run has left, by what each one
-/// that did start spent so far.
-fn budget_risk(view: &DecisionView, run: &RunView) -> Vec<TonedLine> {
-    let (Some(plan), Some(left)) = (&view.plan, run.available_tokens()) else {
-        return Vec::new();
-    };
-    let work = run.sessions.iter().filter(|held| held.node == view.node);
-    let work = work.filter_map(|held| held.accounting.as_ref());
-    let work = work.filter_map(|spent| Some((spent.task.as_ref()?, spent.tokens.weighted_tokens)));
-    let (mut started, mut spent) = (BTreeSet::new(), 0_u64);
-    for (task, tokens) in work {
-        started.insert(task);
-        spent = spent.saturating_add(tokens);
-    }
-    let waiting = plan.steps.len().saturating_sub(started.len()) as u64;
-    if started.is_empty() || waiting == 0 {
-        return Vec::new();
-    }
-    let estimate = spent.saturating_mul(waiting).div_ceil(started.len() as u64);
-    if estimate <= left {
-        return Vec::new();
-    }
-    let grouped = yunta_domain::grant::grouped;
-    vec![TonedLine::caution(format!(
-        "{} weighted tokens left. At the current average, the steps that did not start may use {}.",
-        grouped(left),
-        grouped(estimate)
-    ))]
 }

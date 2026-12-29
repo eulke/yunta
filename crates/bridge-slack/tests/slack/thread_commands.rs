@@ -335,9 +335,9 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         ),
         (
             "Ev-step",
-            "/yunta grant 5 --cap visits --node nowhere",
+            "/yunta grant 10m --cap wall_time --node nowhere",
             &format!(
-                "invalid [unknown_node]: /yunta grant 5 --cap visits --node nowhere\nfix: {no_node}"
+                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere\nfix: {no_node}"
             ),
         ),
         (
@@ -388,7 +388,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         ),
         (
             "trig-step",
-            "grant 5 --cap visits --node nowhere",
+            "grant 10m --cap wall_time --node nowhere",
             "invalid [unknown_node]",
             &no_node,
         ),
@@ -476,6 +476,76 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     slack.stop().await;
 }
 
+/// Whoever asks how a run goes reads it alone: in the reply of the command, and in a private message
+/// in the thread of the run, once. Asking changes nothing.
+///
+/// Reached by: `crates/bridge-slack/src/workspaces.rs`, `crates/render/src/views.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn the_status_of_a_run_is_told_to_whoever_asks_for_it() {
+    let (slack, mut told) = RunInSlack::start().await;
+    let log = || slack.engine.events_for_run(&slack.run).unwrap().len();
+    let before = log();
+    let says = "review\n\n\
+                Codex ran out of quota\n\n\
+                The plan step was using GPT 5.3 Codex, and builder has no fallback. \
+                Wait and retry, or go on with another model.";
+    let reply = slack.slash("trig-status", "status").await;
+    let section = json!({
+        "type": "section", "text": { "type": "mrkdwn", "text": says },
+    });
+    assert_eq!(
+        reply,
+        json!({
+            "response_type": "ephemeral", "text": says, "blocks": [section], "run_id": slack.run,
+        })
+    );
+    let asked = "/yunta status";
+    assert_eq!(slack.writes("Ev-status", asked).await, 200);
+    let mut in_thread = told_in_thread(says);
+    in_thread["blocks"] = reply["blocks"].clone();
+    assert_eq!(
+        within("Slack getting how the run goes", told.recv()).await,
+        Some(in_thread)
+    );
+    slack.writes_again("Ev-status", asked).await;
+    assert!(told.try_recv().is_err(), "nothing else is said");
+    assert_eq!(log(), before);
+    slack.stop().await;
+}
+
+/// A server without workspaces has no request to tell of, so a status names a run where a request goes.
+/// One that finds the server away says that, and asks about no run.
+///
+/// Reached by: `crates/bridge-slack/src/workspaces.rs`, `crates/bridge/src/command.rs`
+#[tokio::test]
+async fn a_status_names_its_run_and_says_when_the_server_is_away() {
+    let (slack, _told) = RunInSlack::start().await;
+    let RunInSlack {
+        _folder,
+        run,
+        server,
+        bridge,
+        slack,
+        ..
+    } = slack;
+    let asks = async |trigger: &str, text: &str| {
+        let (status, answer) = slack.command(&bridge, ALICE, trigger, text).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["text"].as_str().unwrap().to_owned()
+    };
+    let says = asks("trig-status", &format!("status --run {run}")).await;
+    assert!(says.contains("ran out of quota"), "{says}");
+    let named = asks("trig-named", &format!("status {run}")).await;
+    assert_eq!(named, says);
+    server.stop().await;
+    let away = asks("trig-away", "status").await;
+    assert!(
+        away.starts_with("This request is unavailable here."),
+        "{away}"
+    );
+    bridge.stop().await;
+}
+
 /// An app that hears the messages of a channel and the mentions of the bridge gets a mention in a
 /// thread as two events of one message. Its command counts once.
 #[tokio::test]
@@ -540,8 +610,8 @@ async fn a_message_slack_refuses_changes_nothing_of_its_command() {
     assert_eq!(slack.writes("Ev-refused", refused).await, 200);
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let text = "invalid [invalid_cap]: /yunta grant 5 --cap bananas\n\
-                fix: unknown cap `bananas`; expected one of tokens, session_tokens, wall_time, \
-                visits, memory, processes, disk";
+                fix: unknown cap `bananas`; expected one of cost, tokens, session_cost, \
+                session_tokens, wall_time, visits, memory, processes, disk";
     assert_eq!(said, Some(text.into()));
     slack.writes_again("Ev-refused", refused).await;
     refuses.notify_waiters();

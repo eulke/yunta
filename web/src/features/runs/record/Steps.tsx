@@ -1,20 +1,33 @@
 import { Link } from "@tanstack/react-router";
 import { memo, useState } from "react";
+import { Filled } from "../../../components/count/Total";
+import { Visits } from "../../../components/count/Visits";
 import { ErrorBanner } from "../../../components/StateNotice";
-import type { Event, NodeRouteView, RunThread, RunView } from "../../../protocol/generated";
+import { STEPS } from "../../../lib/breakdown";
+import { ordinal } from "../../../lib/visits";
+import type {
+  Event,
+  NodeRouteView,
+  RunThread,
+  RunView,
+  VisitLine,
+} from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
 import { ExplainedFigure } from "../../models/ModelFigure";
 import { stepAgents } from "../../models/relay";
 import {
   decidedAt,
   decisionCame,
-  failedAttempt,
+  PLAN_STEPS,
   stepSays,
+  stepsFacts,
   stepsInOrder,
   taskSays,
-  visitsSay,
+  visitsOf,
 } from "../recordWords";
 import { useRunScreen } from "../runScreen";
+import { tasksOf } from "../runView";
+import { Facts } from "./Facts";
 import { StepsMap } from "./StepsMap";
 
 /** Every step of the workflow, the ones the run left out too, and what became of each. */
@@ -29,8 +42,10 @@ export const Steps = memo(function Steps({
   const events = useRunEvents(run.id).data?.items ?? [];
   const graph = useWorkflowGraph(null, run.id);
   const [map, setMap] = useState(false);
+  const facts = stepsFacts(run);
   return (
     <>
+      {facts.length > 0 ? <Facts facts={facts} /> : null}
       {graph.isError ? (
         <ErrorBanner error={graph.error} onRetry={() => void graph.refetch()} />
       ) : null}
@@ -53,35 +68,15 @@ export const Steps = memo(function Steps({
       {run.tasks.length > 0 ? (
         <section>
           <h3>
-            Steps of the plan <span>{run.tasks.length}</span>
+            {PLAN_STEPS} <Filled counts={tasksOf(run)} noun={STEPS} />
           </h3>
           <ul className="run-items">
             {run.tasks.map((task) => (
               <li key={task.id}>
                 {task.title}
-                <small>{taskSays(task)}</small>
+                <small>{taskSays(run, task)}</small>
               </li>
             ))}
-          </ul>
-        </section>
-      ) : null}
-      {run.failures?.length ? (
-        <section>
-          <h3>
-            Failed attempts <span>{run.failures.length}</span>
-          </h3>
-          <ul className="run-items">
-            {run.failures.map((failure) => {
-              const { title, says } = failedAttempt(failure);
-              return (
-                <li key={`${title}:${failure.at}`}>
-                  {title}
-                  <small>
-                    {new Date(failure.at).toLocaleString()} · {says}
-                  </small>
-                </li>
-              );
-            })}
           </ul>
         </section>
       ) : null}
@@ -103,7 +98,7 @@ function OneStep({
   const { path } = step;
   const { live, goTo } = useRunScreen();
   const entry = live.model.entryOf(path);
-  const visits = visitsSay(path, events);
+  const visits = thread ? visitsOf(thread, path) : [];
   const decisions = run.decisions.filter(({ node }) => node === path);
   return (
     <li>
@@ -115,6 +110,7 @@ function OneStep({
         ) : (
           <b>{path}</b>
         )}
+        <Visits sign={step.sign} />
       </p>
       <small>{stepSays(run, step)}</small>
       {stepAgents(run.sessions, step).map(({ role, figure }) => (
@@ -123,7 +119,13 @@ function OneStep({
           <ExplainedFigure of={figure} />
         </small>
       ))}
-      {visits ? <small>{visits}</small> : null}
+      {visits.length > 0 ? (
+        <ol className="run-record-times">
+          {visits.map((visit) => (
+            <OneVisit key={visit.number} visit={visit} />
+          ))}
+        </ol>
+      ) : null}
       {decisions.map((decision) => (
         <small key={decision.id}>
           <Link
@@ -136,6 +138,26 @@ function OneStep({
           {decidedAt(decision.id, events)}
         </small>
       ))}
+    </li>
+  );
+}
+
+/** `2nd  failed · exit 1 · after fix`, and when it began. */
+function OneVisit({ visit: { number, went, more, started } }: { visit: VisitLine }) {
+  const at = new Date(started.at);
+  return (
+    <li>
+      <span>{ordinal(number)}</span>
+      <span>
+        <b>{went}</b>
+        {more.map((said) => ` · ${said}`)}
+      </span>
+      <span>
+        <time dateTime={at.toISOString()} title={at.toLocaleString()}>
+          {at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+        </time>
+        {` · event ${started.seq}`}
+      </span>
     </li>
   );
 }

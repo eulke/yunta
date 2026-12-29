@@ -30,6 +30,7 @@ use yunta_protocol::views::{Distinct, PreflightIssue, PreflightIssueKind, Workfl
 
 use crate::engine::{provider_bindings, Engine, ProviderBinding, POLICY_REFUSAL_FIX};
 use crate::model_views::is_one_model;
+use crate::prices::Pricing;
 use crate::reach::Place;
 
 /// The rule of a refusal that a new list can change: nothing says which version a rule stands
@@ -891,6 +892,36 @@ pub(crate) fn runners_picks_define(
         Some((runner.clone(), definition))
     };
     unknown.into_iter().filter_map(defined).collect()
+}
+
+/// The models of `line` that nobody has a price for, each said once: what they use counts nothing
+/// of a limit of cost. A candidate whose version only its session will know says nothing.
+pub(crate) fn unpriced_warnings<'c>(
+    line: impl IntoIterator<Item = &'c Candidate>,
+    providers: &Providers<'_>,
+    pricing: &Pricing,
+) -> Vec<String> {
+    let mut unpriced: Vec<String> = Vec::new();
+    for candidate in line {
+        let Some(provider) = providers.get(&candidate.provider) else {
+            continue;
+        };
+        let rule = ModelRule::read(candidate.model.as_deref(), &provider.offered);
+        let ModelRule::Fixed { id, name } = rule else {
+            continue;
+        };
+        if !unpriced.contains(&name) && !pricing.has_a_price(&id) {
+            unpriced.push(name);
+        }
+    }
+    unpriced
+        .into_iter()
+        .map(|model| {
+            format!(
+                "{model} has no price, so the cost limit does not count it. Set a price, or a limit in tokens."
+            )
+        })
+        .collect()
 }
 
 /// What a person should know of `line`, the candidates `config` puts there, and does not stop a

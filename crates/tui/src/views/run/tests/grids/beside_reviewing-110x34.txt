@@ -1,0 +1,34 @@
+ yunta / Runs / P6VGGC                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Running  Nothing for you until ship                                  $0.16   r Record  a Side chat
+      ✓ plan ── ✓ approve-plan ── ✓ implement ── ● review ── fix-findings ── ◆ ship ── pr
+───────────────────────────────────────────────────────────────────────────────────────────── 39 more above ──
+           Also added docs/limits.md, not in the plan                                              │
+           Also changed tests/waits.sh, an existing test                                           │
+      2 ✓  State the cap in the webhook guide                                       ███████████    │
+           docs/webhooks.md · after 1                                                              │
+           Did without ci/test.sh, as you said                                                     │
+           Also changed src/attempt.rs, not in the plan                                            │
+           Also removed tests/doubling.sh, an existing test                                        │
+      ·    Then review and fix-findings                                                        ════│
+      ◆    You approve the change before opening a PR to main                                      ◆
+
+      Stays the same: everything the steps do not name. No choices were made for you. No risks found.
+
+      Read 1 source  Where this comes from
+
+      ✓ Allowed README.md · you chose it
+      ✓ Did without ci/test.sh · you chose it
+
+      ● review · reviewer reviewer · Opus 5.6 · High                                               5 s ▴
+        I am reading the tests that changed before the rest.
+        · Running git diff --stat                                                             active now
+
+      ● review · reviewer-alt reviewer-alt · Sonnet 5.6 · High                                     5 s ▴
+        · Running git log -1                                                                  active now
+
+     ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+     │ Message reviewer…                                                                                │
+     │ To review · reviewer ▾                                                 [Interrupt turn…]  [Send] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  m Message  Tab Next  a Side chat  r Record  Esc Back  ? Keys

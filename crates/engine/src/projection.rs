@@ -1,8 +1,9 @@
 //! Pure projection builders folding run events and blobs into [`RunView`],
-//! [`DecisionView`], [`StatsView`], and [`VerifyReport`].
+//! [`DecisionView`] and [`VerifyReport`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{
     DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument,
 };
@@ -13,22 +14,32 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
-    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, SessionId, TaskId,
+    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, Seq, SessionId, TaskId,
 };
+use yunta_domain::meter::Meter;
+use yunta_domain::outline::{standing_by_log, SessionStanding};
 use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::telling::StepQuestion;
+use yunta_domain::plan::work::PlanWork;
 use yunta_domain::plan::{PlanDocument, PlanStep};
-use yunta_domain::workflow::{NodeKind, Workflow};
+use yunta_domain::spend::{Prices, SpendLimit};
+use yunta_domain::visits::VisitTarget;
+use yunta_domain::workflow::{Node, NodeKind, TaskPlanSource, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::RunPlan;
+use yunta_protocol::usage::{session_metered, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DeliveryView, DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView,
     NoteAnswerView, NoteView, PartDiffState, PullRequestView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView, TreeView, UsageView,
-    VerifyReport,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
+use crate::exec_loop::budget::LiveSpends;
+use crate::exec_loop::steps::LEAVE_OUT;
+use crate::left_out::steps_left_out;
+use crate::limit_stops::{LimitStops, Now};
 use crate::model_views::{
     models_run, nobody_left, reviews_done, seat_views, sessions_that_went_on,
 };
@@ -37,7 +48,9 @@ use crate::notes::{
     compare_passage_across_rounds, derive_note_state, parse_unified_diff_lines,
     route_note_for_option, AnswerDraft,
 };
+use crate::outside;
 use crate::reach::distinct;
+use crate::tasks_at_work::{self, is_built_in_one_go, TasksAtWork};
 use crate::thread::words::{checks_label, failure_asks, option_name};
 use crate::tools::validate::validate_spec_against_plan;
 use crate::workflows::sha256_hex;
@@ -108,16 +121,17 @@ impl Findings {
     }
 }
 
+/// The plans that the agents of a run handed in, and which of them each step builds.
 #[derive(Default)]
-struct TaskPlans {
-    by_step: BTreeMap<NodePath, Digest>,
-    /// Oldest first.
-    accepted: Vec<Digest>,
+struct TaskPlans<'a> {
+    /// Each one by the event that accepted it, with the step that wrote it.
+    accepted: BTreeMap<Seq, (&'a NodePath, &'a Digest)>,
+    by_step: BTreeMap<NodePath, Seq>,
 }
 
-impl TaskPlans {
-    fn hear(&mut self, body: &EventBody) {
-        match body {
+impl<'a> TaskPlans<'a> {
+    fn hear(&mut self, event: &'a Event) {
+        match &event.body {
             // The step that accepts it also builds it when it plans its own tasks.
             EventBody::DocumentAccepted {
                 node,
@@ -125,42 +139,95 @@ impl TaskPlans {
                 digest,
                 ..
             } => {
-                self.by_step.insert(node.clone(), digest.clone());
-                self.accepted.push(digest.clone());
+                self.accepted.insert(event.seq, (node, digest));
+                self.is_built_by(node, event.seq);
             }
             EventBody::TaskClosed {
                 node,
-                plan_digest: Some(digest),
+                plan_origin,
+                plan_digest,
                 ..
             } => {
-                self.by_step.insert(node.clone(), digest.clone());
+                let plan = plan_origin.and_then(|seq| Seq::new(seq).ok());
+                let named = plan_digest.as_ref();
+                if let Some(plan) = plan.or_else(|| self.last_with(named?)) {
+                    self.is_built_by(node, plan);
+                }
             }
+            EventBody::TaskHeld { task, .. }
+            | EventBody::TaskLeftOut { task, .. }
+            | EventBody::DecisionOpened {
+                about: Some(task), ..
+            } => self.is_built_by(&task.node, task.plan),
             _ => {}
         }
     }
 
-    /// Names each task with the title of the plan its step builds. A step inside a called
-    /// workflow says which plan that is only when its first task closes: until then the last
-    /// plan that knows the task names it.
-    fn name(&self, tasks: &mut BTreeMap<(String, NodePath), TaskView>, read: ReadBlob<'_>) {
-        let mut titles: BTreeMap<&Digest, BTreeMap<String, String>> = BTreeMap::new();
-        for ((id, step), task) in tasks {
-            let plans = self.by_step.get(step).into_iter();
-            for digest in plans.chain(self.accepted.iter().rev()) {
-                let known = titles.entry(digest).or_insert_with(|| {
-                    read(digest)
-                        .and_then(|bytes| serde_json::from_slice::<PlanDocument>(&bytes).ok())
-                        .into_iter()
-                        .flat_map(|plan| plan.steps)
-                        .map(|task| (task.id.to_string(), task.title))
-                        .collect()
-                });
-                if let Some(title) = known.get(id) {
-                    task.title.clone_from(title);
-                    break;
+    fn is_built_by(&mut self, step: &NodePath, plan: Seq) {
+        self.by_step.insert(step.clone(), plan);
+    }
+
+    fn last_with(&self, document: &Digest) -> Option<Seq> {
+        let mut plans = self.accepted.iter().rev();
+        plans.find_map(|(seq, (_, digest))| (*digest == document).then_some(*seq))
+    }
+
+    /// Every task of the steps that build a plan, with its title there. The log says which plan a
+    /// step inside a called workflow builds only once it closes a task or asks about one: until then
+    /// the last plan that knows the task names it.
+    fn views(
+        &self,
+        at_work: &BTreeMap<NodePath, TasksAtWork>,
+        events: &[Event],
+        run: &RunState,
+        read: ReadBlob<'_>,
+    ) -> BTreeMap<(String, NodePath), TaskView> {
+        let document = |digest: &Digest| -> Option<PlanDocument> {
+            serde_json::from_slice(&read(digest)?).ok()
+        };
+        let every_plan = std::cell::OnceCell::new();
+        let named_by_any = |task: &TaskId| {
+            let plans = every_plan.get_or_init(|| {
+                let plans = self.accepted.values().rev();
+                let plans = plans.filter_map(|(_, digest)| document(digest));
+                plans.collect::<Vec<PlanDocument>>()
+            });
+            let mut plans = plans.iter();
+            plans.find_map(|plan| Some(plan.step(task)?.title.clone()))
+        };
+        let mut views = BTreeMap::new();
+        for (step, of_step) in at_work {
+            let built = self.by_step.get(step).and_then(|seq| {
+                let (author, digest) = self.accepted.get(seq)?;
+                Some((*seq, *author, document(digest)?))
+            });
+            let mut tasks: BTreeSet<&TaskId> = of_step.iter().map(|(task, _)| task).collect();
+            let mut stands = BTreeMap::new();
+            if let (Some((accepted, author, plan)), Some(last)) = (&built, events.last()) {
+                // A step that only wrote the plan builds none of it.
+                let builds = *author != step || !tasks.is_empty();
+                if builds && !is_built_in_one_go(plan, author, step) {
+                    let work = PlanWork::logged(plan, step, *accepted, events);
+                    let steps = plan.steps.iter().map(|it| &it.id);
+                    tasks.extend(steps.clone());
+                    stands.extend(steps.filter_map(|it| Some((it, work.standing(it, last.at)?))));
                 }
             }
+            for task in tasks {
+                let title = built.as_ref().and_then(|(_, _, plan)| plan.step(task));
+                let title = title.map(|it| it.title.clone());
+                let view = TaskView {
+                    id: task.to_string(),
+                    title: title
+                        .or_else(|| named_by_any(task))
+                        .unwrap_or_else(|| task.to_string()),
+                    state: of_step.state(task, step, run, stands.get(task)),
+                    commit: of_step.get(task).and_then(|work| work.commit.clone()),
+                };
+                views.insert((task.to_string(), step.clone()), view);
+            }
         }
+        views
     }
 }
 
@@ -181,8 +248,13 @@ pub(crate) fn delivery_of(commit: &str, results: &[CriterionJudgment]) -> Delive
     }
 }
 
-pub(crate) fn scope_asks(who: &str, paths: &[String]) -> String {
-    format!("Allow {who} to edit {}?", paths.join(", "))
+/// The plan that came in the `DocumentAccepted` at `seq`.
+fn plan_accepted_at(events: &[Event], seq: Seq, blobs: &impl BlobStore) -> Option<PlanDocument> {
+    let at = events.iter().find(|event| event.seq == seq)?;
+    let EventBody::DocumentAccepted { digest, .. } = &at.body else {
+        return None;
+    };
+    serde_json::from_slice(&blobs.get(digest).ok()?).ok()
 }
 
 pub(crate) const CONTEST_WAIVES: &str =
@@ -192,7 +264,45 @@ pub(crate) fn contest_asks(criterion: &str, who: &str) -> String {
     format!("Accept {criterion} without proof for {who}?")
 }
 
-/// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
+fn plans_for_itself(workflow: Option<&Workflow>, step: &NodePath) -> bool {
+    let mut nodes = workflow.into_iter().flat_map(|workflow| &workflow.nodes);
+    nodes.any(|(id, node)| {
+        matches!(&node.kind, NodeKind::Tasks(tasks) if tasks.plan == TaskPlanSource::SelfPlan)
+            && NodePath::from_node(id) == *step
+    })
+}
+
+/// Whether `body` hands in a plan that nobody builds: its step plans for itself, and that visit of it
+/// ended and published nothing. What an earlier visit built stays.
+fn is_dropped_plan(events: &[Event], workflow: Option<&Workflow>, body: &EventBody) -> bool {
+    let EventBody::DocumentAccepted {
+        node: step,
+        visit: number,
+        doc_kind: DocumentKind::Tasks,
+        ..
+    } = body
+    else {
+        return false;
+    };
+    let ended_with_nothing = |event: &Event| {
+        matches!(&event.body, EventBody::NodeFinished { node, visit, outputs }
+            if node == step && visit == number && outputs.is_empty())
+    };
+    plans_for_itself(workflow, step) && events.iter().any(ended_with_nothing)
+}
+
+/// What the log of a run does not say of its spending.
+pub(crate) struct Spending<'a> {
+    /// What each turn under way used so far.
+    pub(crate) live: &'a LiveSpends,
+    /// What the organization lets any run use.
+    pub(crate) organization: SpendLimit,
+    /// What each session of a step may use, by the workflow alone.
+    pub(crate) session_limit: &'a dyn Fn(&NodePath) -> SpendLimit,
+}
+
+/// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata, with what the
+/// log says of its spending.
 pub fn project_run_view(
     run_id: &RunId,
     events: &[Event],
@@ -200,13 +310,35 @@ pub fn project_run_view(
     request_text: Option<String>,
     read: ReadBlob<'_>,
 ) -> RunView {
+    let session_limit = |node: &NodePath| {
+        let step = workflow.and_then(|workflow| workflow.nodes.get(&node.leaf()));
+        let step = step.filter(|_| node.parent().is_none());
+        step.map_or(SpendLimit::NONE, Node::session_limit)
+    };
+    let spending = Spending {
+        live: &LiveSpends::new(),
+        organization: SpendLimit::NONE,
+        session_limit: &session_limit,
+    };
+    project_run_view_spending(run_id, events, workflow, request_text, read, &spending)
+}
+
+/// [`project_run_view`] of a run whose turns under way, and whose organization, the engine knows.
+pub(crate) fn project_run_view_spending(
+    run_id: &RunId,
+    events: &[Event],
+    workflow: Option<&Workflow>,
+    request_text: Option<String>,
+    read: ReadBlob<'_>,
+    spending: &Spending<'_>,
+) -> RunView {
     let mut state = RunState::default();
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
+    let mut limits = LimitStops::default();
     let mut findings = Findings::default();
     let mut plans = TaskPlans::default();
-    let mut session_tasks = BTreeMap::new();
-    let mut tasks_map: BTreeMap<(String, NodePath), TaskView> = BTreeMap::new();
+    let mut tasks_at_work: BTreeMap<NodePath, TasksAtWork> = BTreeMap::new();
     // Only a referenced task document queues work. A self-planned node closes
     // its own assignments before NodeFinished and must not queue them again.
     let mut assignments = BTreeMap::new();
@@ -236,12 +368,20 @@ pub fn project_run_view(
     for ev in events {
         let duplicate = matches!(&ev.body, EventBody::TurnFinished { session,metrics,.. } if !state.owns_charge(session,metrics.as_ref()));
         state = fold(state, ev);
-        if duplicate {
+        if duplicate || is_dropped_plan(events, workflow, &ev.body) {
             continue;
         }
         findings.hear(&ev.body, read);
-        plans.hear(&ev.body);
+        plans.hear(ev);
+        limits.hear(&ev.body, &state);
+        if let Some(step) = tasks_at_work::step_of(&ev.body) {
+            let tasks = tasks_at_work.entry(step.clone()).or_default();
+            tasks.hear(&ev.body);
+        }
         match &ev.body {
+            EventBody::NodeStarted { node, .. } => {
+                tasks_at_work.entry(node.clone()).or_default().step_starts();
+            }
             EventBody::SessionOpened {
                 session,
                 node,
@@ -259,9 +399,6 @@ pub fn project_run_view(
                 };
                 let own = ran.own();
                 let before = went_on.get(session);
-                if let Some(id) = task {
-                    session_tasks.insert(session.clone(), id.to_string());
-                }
                 sessions_map.insert(
                     session.clone(),
                     SessionView {
@@ -288,22 +425,10 @@ pub fn project_run_view(
                         stand_in: ran.stand_in_view(),
                         earlier_stand_ins: ran.earlier_views(),
                         active: true,
-                        parked: false,
+                        standing: SessionStanding::Running,
                         backend: launch.sandbox,
                     },
                 );
-            }
-            EventBody::TurnStarted {
-                session,
-                allocation: Some(grant),
-                ..
-            } => {
-                if let Some(a) = sessions_map
-                    .get_mut(session)
-                    .and_then(|s| s.accounting.as_mut())
-                {
-                    a.reserved_weighted = grant.tokens;
-                }
             }
             EventBody::ReviewCompleted {
                 session, candidate, ..
@@ -317,7 +442,7 @@ pub fn project_run_view(
             }
             EventBody::TurnFinished {
                 session,
-                usage,
+                spent,
                 metrics,
                 ..
             } => {
@@ -326,18 +451,12 @@ pub fn project_run_view(
                     .and_then(|s| s.accounting.as_mut())
                 {
                     if metrics.as_ref().is_some_and(|m| m.unsettled) {
-                        let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
-                        a.in_flight_weighted = a.in_flight_weighted.max(usage.weighted_tokens);
-                        a.reserved_weighted = held.saturating_sub(a.in_flight_weighted);
                         continue;
                     }
-                    a.reserved_weighted = 0;
-                    a.in_flight_weighted = 0;
                     a.turns = a.turns.saturating_add(1);
-                    a.tokens.add_assign(*usage);
+                    a.tokens = a.tokens.plus(spent.tokens());
                     if let Some(m) = metrics {
                         a.uncertain |= m.uncertain;
-                        a.reconciled_turns += u64::from(m.provisional.is_some());
                         for (source, bytes) in &m.prompt_parts {
                             let count = a.prompt_parts.entry(source.clone()).or_default();
                             *count = count.saturating_add(*bytes);
@@ -370,6 +489,7 @@ pub fn project_run_view(
                         open: true,
                         about_the_checks: *decision_kind == DecisionKind::Failure
                             && red_checks(events, node, ev.seq.get()).is_some(),
+                        limit_reached: None,
                         note_count: 0,
                         resolved_option: None,
                         expires_at: *expires_at,
@@ -406,57 +526,43 @@ pub fn project_run_view(
                         .get("digest")
                         .and_then(|v| v.as_str())
                         .and_then(|digest| Digest::parse(digest).ok());
+                    let ids: Vec<TaskId> = ids
+                        .iter()
+                        .filter_map(|id| TaskId::parse(id.as_str()?).ok())
+                        .collect();
                     for owner in owners {
-                        tasks_map.retain(|(_, path), _| path != owner);
-                        if let Some(plan) = &plan {
-                            plans.by_step.insert(owner.clone(), plan.clone());
+                        if let Some(plan) = plan.as_ref().and_then(|it| plans.last_with(it)) {
+                            plans.is_built_by(owner, plan);
                         }
-                        for id in ids.iter().filter_map(|v| v.as_str()) {
-                            tasks_map.insert(
-                                (id.to_owned(), owner.clone()),
-                                TaskView {
-                                    id: id.into(),
-                                    title: id.into(),
-                                    status: "pending".into(),
-                                    commit: None,
-                                },
-                            );
-                        }
+                        let expected = TasksAtWork::expected(ids.iter().cloned());
+                        tasks_at_work.insert(owner.clone(), expected);
                     }
                 }
             }
-            EventBody::TaskStarted { node, task, .. } => {
-                tasks_map.insert(
-                    (task.to_string(), node.clone()),
-                    TaskView {
-                        id: task.to_string(),
-                        title: task.to_string(),
-                        status: "running".to_string(),
-                        commit: None,
-                    },
-                );
-            }
-            EventBody::TaskClosed {
+            // An agent that plans for itself goes on to build every task, and the log tells each of them
+            // only as it ends. A step of a called workflow still does, because it is not in `workflow`.
+            // With a stop in the plan, others build it.
+            EventBody::DocumentAccepted {
                 node,
-                task,
-                passed,
-                commit,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                session,
                 ..
-            } => {
-                let entry = tasks_map
-                    .entry((task.to_string(), node.clone()))
-                    .or_insert_with(|| TaskView {
-                        id: task.to_string(),
-                        title: task.to_string(),
-                        status: "closed".to_string(),
-                        commit: None,
-                    });
-                entry.status = if *passed {
-                    "passed".to_string()
-                } else {
-                    "failed".to_string()
-                };
-                entry.commit = commit.clone();
+            } if plans_for_itself(workflow, node) => {
+                let plan = read(digest);
+                let plan =
+                    plan.and_then(|bytes| serde_json::from_slice::<PlanDocument>(&bytes).ok());
+                let alone = plan
+                    .as_ref()
+                    .is_some_and(|plan| is_built_in_one_go(plan, node, node));
+                let steps = plan.into_iter().flat_map(|plan| plan.steps);
+                let steps: Vec<TaskId> = steps.map(|step| step.id).collect();
+                let mut at_work = TasksAtWork::expected(steps.iter().cloned());
+                at_work.step_starts();
+                if alone {
+                    at_work.author_builds(steps, session.as_slice());
+                }
+                tasks_at_work.insert(node.clone(), at_work);
             }
             EventBody::DeliveryJudged {
                 commit, results, ..
@@ -507,24 +613,21 @@ pub fn project_run_view(
                     pr.state = st.clone();
                 }
             }
-            EventBody::NodeFailed {
-                node,
-                visit,
-                failure,
-                retry_at,
-            } => {
+            EventBody::NodeFailed { node, failure, .. } => {
                 interrupted_non_repeatable |= matches!(failure, Failure::Interrupted { .. });
-                failures.push(yunta_protocol::views::NodeFailureView {
-                    node: node.clone(),
-                    visit: *visit,
-                    kind: failure.kind(),
-                    at: ev.at,
-                    exit_code: match failure {
-                        Failure::Command { exit_code, .. } => *exit_code,
-                        _ => None,
-                    },
-                    retry_at: *retry_at,
-                });
+                if let Some(visit) = state.visits.ended_by(node, ev) {
+                    failures.push(yunta_protocol::views::NodeFailureView {
+                        node: node.clone(),
+                        visit: visit.number,
+                        sign: state.visits.sign_of_node(node),
+                        kind: failure.kind(),
+                        at: ev.at,
+                        exit_code: match failure {
+                            Failure::Command { exit_code, .. } => *exit_code,
+                            _ => None,
+                        },
+                    });
+                }
             }
             EventBody::WorkerLost {
                 worker_id, cause, ..
@@ -550,40 +653,27 @@ pub fn project_run_view(
         summary.open = state.open_decisions.contains_key(&summary.id);
     }
 
-    // Process exit and pending human input are independent. Several questions can share a session.
     for session in sessions_map.values_mut() {
         session.active = state.active_sessions.contains_key(&session.id);
-        session.parked = state.parked_sessions.contains_key(&session.id);
+        session.standing = SessionStanding::of(&state, &session.id);
     }
-    plans.name(&mut tasks_map, read);
+    let mut tasks = plans.views(&tasks_at_work, events, &state, read);
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
-    for (id, _) in tasks_map.keys() {
+    for (id, _) in tasks.keys() {
         if !seen.insert(id) {
             shared.insert(id.clone());
         }
     }
-    for ((id, owner), task) in &mut tasks_map {
+    for ((id, owner), task) in &mut tasks {
         if shared.contains(id) || owner.parent().is_some() {
             task.id = format!("{owner}/{id}");
-        }
-        if task.status != "running" {
-            continue;
-        }
-        let linked = |s: &&SessionView| &s.node == owner && session_tasks.get(&s.id) == Some(id);
-        if sessions_map.values().filter(linked).any(|s| s.parked) {
-            task.status = "waiting".into();
-        } else if !state.open_decisions.is_empty()
-            && !sessions_map.values().filter(linked).any(|s| s.active)
-        {
-            task.status = "pending".into();
         }
     }
     let mut route_nodes = Vec::new();
     if let Some(wf) = workflow {
         for (nid, node) in &wf.nodes {
             let np = NodePath::parse(nid.as_str()).ok();
-            let visit_state = np.as_ref().and_then(|p| state.nodes.get(p));
             let kind = match &node.kind {
                 NodeKind::Agent(_) => "agent",
                 NodeKind::Tasks(_) => "tasks",
@@ -591,25 +681,6 @@ pub fn project_run_view(
                 NodeKind::Gate(_) => "gate",
                 NodeKind::PullRequest(_) => "pull_request",
                 NodeKind::Call(_) => "call",
-            };
-            let status = if state
-                .open_decisions
-                .values()
-                .any(|d| d.node.as_str() == nid.as_str() && d.parked_session.is_some())
-            {
-                "waiting"
-            } else if let Some(vs) = visit_state {
-                if vs.in_flight {
-                    "running"
-                } else if vs.last_failed.is_some() {
-                    "failed"
-                } else if vs.last_finished_visit.is_some() {
-                    "finished"
-                } else {
-                    "pending"
-                }
-            } else {
-                "pending"
             };
             let parked_by = np.as_ref().and_then(|p| {
                 state
@@ -635,16 +706,19 @@ pub fn project_run_view(
                         }
                     }
                 }
+                let (_, visits) = state.visits.of_node(&path);
+                let excluded = node.common.standby && visits.is_empty();
                 route_nodes.push(NodeRouteView {
                     review_roles,
                     seats: seat_views(&path, node, &wf.defaults, &state),
-                    path,
                     kind: kind.to_string(),
                     in_walk: !node.common.standby,
-                    excluded_reason: node.common.standby.then(|| "standby".to_string()),
-                    status: status.to_string(),
-                    visits: visit_state.map_or(0, |v| v.visits),
+                    excluded_reason: excluded.then(|| "standby".to_string()),
+                    standing: standing_by_log(&state, &path),
+                    visits: u32::try_from(visits.len()).unwrap_or(u32::MAX),
+                    sign: state.visits.sign_of_node(&path),
                     parked_by,
+                    path,
                 });
             }
         }
@@ -656,27 +730,26 @@ pub fn project_run_view(
         }
     }
 
-    let total_in = state
-        .tokens
-        .uncached_input
-        .saturating_add(state.tokens.cache_read)
-        .saturating_add(state.tokens.cache_write);
-    let cache_hit_rate = if total_in > 0 {
-        state.tokens.cache_read as f64 / total_in as f64
-    } else {
-        0.0
+    for (id, view) in &mut sessions_map {
+        if let Some(accounting) = &mut view.accounting {
+            let own = (spending.session_limit)(&view.node);
+            accounting.meter = Meter::read(session_metered(&state, id, spending.live.get(id), own));
+        }
+    }
+    let usage = UsageView::of(&state, spending.live, spending.organization);
+    let sessions: Vec<SessionView> = sessions_map.into_values().collect();
+    let now = Now {
+        state: &state,
+        usage: &usage,
+        sessions: &sessions,
     };
-
-    let usage = UsageView {
-        tokens: state.tokens,
-        weighted_tokens: state.tokens.weighted_tokens,
-        cap: state.effective_token_cap(),
-        cache_hit_rate,
-    };
-
-    let tasks = tasks_map.into_values().collect();
+    for summary in decision_summaries.values_mut().filter(|it| it.open) {
+        summary.limit_reached = limits.asked_by(&summary.id, &now);
+    }
+    let limit_reached = limits.stopped_the_run(&now);
 
     RunView {
+        resumes_at: state.resumes_at(),
         target: state.run_target(),
         id: run_id.clone(),
         revision: state.last_seq,
@@ -687,6 +760,7 @@ pub fn project_run_view(
             .unwrap_or_default(),
         status: state.status,
         stop_reason: state.stop_reason,
+        limit_reached,
         outcome: state.outcome,
         request: request_text,
         base_sha: state.base_sha,
@@ -696,12 +770,13 @@ pub fn project_run_view(
             stops: Vec::new(),
             nodes: route_nodes,
         },
-        tasks,
+        repeat_visits: state.visits.repeats(),
+        tasks: tasks.into_values().collect(),
         decisions: decision_summaries.into_values().collect(),
         failures,
         follows: state.follows,
         findings: findings.listed(),
-        sessions: sessions_map.into_values().collect(),
+        sessions,
         usage,
         trees: trees_map.into_values().collect(),
         delivery: deliveries,
@@ -841,19 +916,22 @@ pub(crate) fn promised(
 }
 
 /// The checks of the delivery judged last for `node` before `opened`, while one of them did not
-/// pass: what a failure asked there is about, instead of the step itself.
-fn red_checks<'a>(
+/// pass: what a failure asked there is about, instead of the step itself. `None` once something else
+/// failed there since, as when the checks could not run again.
+pub(crate) fn red_checks<'a>(
     events: &'a [Event],
     node: &NodePath,
     opened: u64,
 ) -> Option<&'a [CriterionJudgment]> {
+    let of_node = |point: &str| VisitTarget::checks_at(point).node() == node;
     let mut before = events.iter().rev().filter(|event| event.seq.get() < opened);
     let judged = before.find_map(|event| match &event.body {
         EventBody::DeliveryJudged {
             delivery_point,
             results,
             ..
-        } if delivery_point == node.as_str() => Some(results),
+        } if of_node(delivery_point) => Some(results.as_slice()),
+        EventBody::NodeFailed { node: failed, .. } if failed == node => Some(&[]),
         _ => None,
     })?;
     let red = judged.iter().any(|check| !check.verdict.passed());
@@ -867,21 +945,30 @@ fn red_checks<'a>(
 /// agent ends the work of its task: the log holds nothing about it before that.
 ///
 /// `as_read` words it for whoever asks.
+///
+/// # Errors
+///
+/// When no step of the run handed that plan in, or when another version of Yunta wrote it in a
+/// form this one does not read.
 pub(crate) fn project_run_plan(
     document: &Digest,
     events: &[Event],
     read: ReadBlob<'_>,
     as_read: impl FnOnce(&PlanDocument) -> (PlanCard, PlanPanes),
-) -> Option<RunPlan> {
-    let plan: PlanDocument = events
-        .iter()
-        .any(|ev| {
-            matches!(&ev.body, EventBody::DocumentAccepted { doc_kind: DocumentKind::Tasks, digest, .. }
-                if digest == document)
-        })
-        .then(|| read(document))
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+) -> Result<RunPlan, ProtocolError> {
+    let accepted = events.iter().any(|ev| {
+        matches!(&ev.body, EventBody::DocumentAccepted { doc_kind: DocumentKind::Tasks, digest, .. }
+            if digest == document)
+    });
+    let written = accepted.then(|| read(document)).flatten();
+    let written = written.ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))?;
+    let plan: PlanDocument = serde_json::from_slice(&written).map_err(|_| {
+        ProtocolError::refused(
+            "plan_does_not_read",
+            "another version of Yunta wrote this plan in a form this one does not read; stop its \
+             run if it is not over, and start it again",
+        )
+    })?;
     let spec =
         |digest: &Digest| -> Option<SpecDocument> { serde_json::from_slice(&read(digest)?).ok() };
 
@@ -952,7 +1039,7 @@ pub(crate) fn project_run_plan(
         }
     }
     let (card, panes) = as_read(&plan);
-    Some(RunPlan {
+    Ok(RunPlan {
         card,
         panes,
         plan,
@@ -1006,7 +1093,7 @@ pub(crate) fn resolve_part_docs<'a>(
 }
 
 /// Hydrates a complete [`DecisionView`] for `decision_id` by folding `events` and
-/// reading referenced documents and notes from `blobs`.
+/// reading referenced documents and notes from `blobs`, as who may see prices reads it.
 pub fn project_decision_view<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -1021,13 +1108,15 @@ pub fn project_decision_view<B: BlobStore>(
         workflow,
         blobs,
         &AnswerDraft::default(),
+        Prices::Shown,
     )
     .map(|(view, _)| view)
 }
 
 /// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
 /// `shows:` list so note validation, passage quoting, and note routing share one resolver. The
-/// menu says where the notes left so far go, and what `draft` holds with them.
+/// menu says where the notes left so far go, and what `draft` holds with them. The question and
+/// the names of the options are worded for who sees `prices`.
 pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -1035,13 +1124,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
     draft: &AnswerDraft,
+    prices: Prices,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut last_failures = BTreeMap::new();
     let mut launch_issues = Vec::new();
     let mut caps = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
-    let mut scope_requests = BTreeMap::new();
+    let mut outside_asked = BTreeMap::new();
     let mut contests = BTreeMap::new();
     #[allow(clippy::type_complexity)]
     let mut target_contest_bindings: Option<(
@@ -1153,8 +1243,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 failure,
                 ..
             } => {
-                if let Failure::Cap { cap, used, allowed } = failure {
-                    caps.insert(node, (*cap, *used, *allowed));
+                if let Failure::Cap(stop) = failure {
+                    caps.insert(node, stop);
                 }
                 last_failures.insert(node, failure);
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {
@@ -1208,13 +1298,16 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             EventBody::TaskStarted { node, task, .. } => {
                 started_tasks_history.push((ev.seq.get(), node.clone(), task.clone()));
             }
-            EventBody::ScopeRequested {
-                decision,
-                session,
-                paths,
-                reason,
+            EventBody::OutsideAsked {
+                decision: Some(decision),
+                task,
+                plan,
+                files,
+                why,
+                for_a_setting,
+                ..
             } => {
-                scope_requests.insert((session, decision.as_ref()), (paths, reason));
+                outside_asked.insert(decision, (task, plan, files, why, *for_a_setting));
             }
             EventBody::CriterionContested {
                 decision,
@@ -1257,51 +1350,12 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         .map_or_else(|| node.to_string(), ToString::to_string);
                     match decision_kind {
                         DecisionKind::Cap => {
-                            if let Some((cap, used, allowed)) = caps.get(node) {
-                                let needed = workflow
-                                    .and_then(|workflow| {
-                                        workflow.nodes.get(
-                                            &yunta_domain::id::NodeId::parse(node.as_str()).ok()?,
-                                        )
-                                    })
-                                    .and_then(|n| match &n.kind {
-                                        NodeKind::Agent(a)
-                                            if a.runners.len() > 1
-                                                && *cap == yunta_domain::event::CapKind::Tokens =>
-                                        {
-                                            let ceiling =
-                                                events.iter().find_map(|e| match &e.body {
-                                                    EventBody::RunCreated { config, .. } => Some(
-                                                        config.limits.weighted_tokens_per_session,
-                                                    ),
-                                                    _ => None,
-                                                });
-                                            ceiling
-                                                .into_iter()
-                                                .chain(a.max_weighted_tokens)
-                                                .filter(|v| *v > 0)
-                                                .min()
-                                        }
-                                        _ => None,
-                                    });
-                                let gap = needed
-                                    .map(|n| {
-                                        format!(
-                                            " The next review needs {}. Shortfall is {}.",
-                                            yunta_domain::grant::grouped(n),
-                                            yunta_domain::grant::grouped(
-                                                used.saturating_add(n).saturating_sub(*allowed)
-                                            )
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                let stopped =
-                                    yunta_domain::grant::cap_stop(node, *cap, *used, *allowed);
-                                request_question = Some(if gap.is_empty() {
-                                    stopped
-                                } else {
-                                    format!("{stopped}.{gap}")
-                                });
+                            if let Some(stop) = caps.get(node) {
+                                let before = events.get(..at).unwrap_or_default();
+                                let before = before.iter().fold(RunState::default(), fold);
+                                let visits = Some(&before.visits);
+                                request_question =
+                                    Some(yunta_domain::grant::cap_stop(node, stop, prices, visits));
                             }
                         }
                         DecisionKind::Failure => match last_failures.get(node) {
@@ -1339,14 +1393,19 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 }
                             }
                         },
-                        DecisionKind::Scope => {
-                            if let Some((paths, reason)) = parked_session.as_ref().and_then(|s| {
-                                scope_requests
-                                    .get(&(s, Some(decision)))
-                                    .or_else(|| scope_requests.get(&(s, None)))
-                            }) {
-                                request_question =
-                                    Some(format!("{}\n{reason}", scope_asks(&task, paths)));
+                        DecisionKind::OutsidePlan => {
+                            if let Some((of, plan, files, why, for_a_setting)) =
+                                outside_asked.get(decision)
+                            {
+                                let numbered = plan.zip(of.as_ref()).and_then(|(plan, step)| {
+                                    let plan = plan_accepted_at(events, plan, blobs)?;
+                                    outside::numbered(&plan, step)
+                                });
+                                let who = numbered.unwrap_or_else(|| outside::named(&task));
+                                let look = outside::look_first(files, *for_a_setting);
+                                let question = outside::question(&who, files);
+                                let said = [question, why.to_string()].into_iter().chain(look);
+                                request_question = Some(said.collect::<Vec<_>>().join("\n"));
                             }
                         }
                         DecisionKind::Contest => {
@@ -1428,6 +1487,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         target_kind.ok_or_else(|| ProtocolError::not_found("decision", decision_id.as_str()))?;
     let node =
         target_node.ok_or_else(|| ProtocolError::not_found("decision", decision_id.as_str()))?;
+
+    let of_a_step = step_question(blobs, events, decision_id, kind);
 
     let call_parent = node.parent();
     let active_call_entry = call_parent.as_ref().and_then(|cp| {
@@ -2684,8 +2745,12 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .as_ref()
                 .map_or_else(Vec::new, |steps| steps.after(&opt.id)),
             (DecisionKind::Failure | DecisionKind::Cap, "stop" | "treat_done") => Vec::new(),
+            // It is about a step of the plan, and the step that builds the plan goes on anyhow.
+            (DecisionKind::StartStep | DecisionKind::StepDone, _) => Vec::new(),
             // The option names the step it sends the work to.
             _ if opt.to.is_some() => Vec::new(),
+            // The end of the run is no step.
+            _ if node == NodePath::delivery() => Vec::new(),
             // The step that waits for the answer goes on with it.
             _ => vec![node.clone()],
         };
@@ -2710,8 +2775,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         let grant = (opt.id.as_str() == "grant")
             .then(|| caps.get(&node))
             .flatten()
-            .map(|(cap, used, allowed)| GrantProposal::for_cap(*cap, *used, *allowed, &node));
-        let label = grant.as_ref().map(GrantProposal::label);
+            .map(|stop| GrantProposal::for_cap(stop, &node));
+        let label = grant.as_ref().map(|grant| grant.label(prices));
         let label = option_name(kind, label.as_deref().unwrap_or(&opt.label));
         menu_entries.push(DecisionMenuEntry {
             option: opt.id.clone(),
@@ -2729,7 +2794,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
             label,
-            grant: grant.as_ref().map(GrantProposalView::from),
+            grant: grant
+                .as_ref()
+                .map(|grant| GrantProposalView::of(grant, None, None)),
+            leaves_undone: of_a_step
+                .as_ref()
+                .filter(|_| opt.id.as_str() == LEAVE_OUT)
+                .map(|asks| asks.without_it.clone()),
         });
     }
 
@@ -2993,15 +3064,24 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .map(|q| q.text.clone())
                 .unwrap_or_else(|| format!("Questions on {node}"))
         } else {
-            format!("{} questions on {node}", qdoc.questions.len())
+            let asked = counted(qdoc.questions.len(), "question", "questions");
+            format!("{asked} on {node}")
         }
+    } else if let Some(asks) = &of_a_step {
+        asks.asks.clone()
     } else if kind == DecisionKind::Failure {
         failure_asks(
             &red_checks.map_or_else(|| yunta_domain::outline::step_name(&node), checks_label),
         )
     } else {
-        yunta_domain::outline::gate_question(gate_node_def, &node)
+        yunta_domain::outline::gate_question(gate_node_def, &node, plan.is_some())
     };
+
+    let shows_changes = gate_node_def.is_some_and(yunta_domain::outline::shows_changes);
+    let before = events.partition_point(|event| event.seq.get() < target_opened_seq);
+    let before = events.get(..before).filter(|_| shows_changes);
+    let left_out =
+        before.and_then(|before| steps_left_out(before, &|digest| blobs.get(digest).ok()));
 
     if !diff_files.is_empty() {
         if let Some(includes) = yunta_domain::event::included_change(events) {
@@ -3016,11 +3096,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             kind,
             node: node.clone(),
             open,
+            may_not_fit: None,
             question,
+            detail: of_a_step.and_then(|asks| asks.detail).or(left_out),
             menu: menu_entries,
             recommendation,
             plan,
             card: None,
+            approval: None,
             questions,
             document_deliverers,
             base_criteria,
@@ -3044,6 +3127,27 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             default_task_proof_files: task_proof_files,
         },
     ))
+}
+
+/// What the run asks about one step of a plan, in the words of that plan. `None` for a decision
+/// about anything else.
+fn step_question<B: BlobStore>(
+    blobs: &B,
+    events: &[Event],
+    decision: &DecisionId,
+    kind: DecisionKind,
+) -> Option<StepQuestion> {
+    let step = events.iter().find_map(|event| match &event.body {
+        EventBody::DecisionOpened {
+            decision: opened,
+            about,
+            ..
+        } if opened == decision => about.as_ref(),
+        _ => None,
+    })?;
+    let plan = plan_accepted_at(events, step.plan, blobs)?;
+    let work = PlanWork::logged(&plan, &step.node, step.plan, events);
+    StepQuestion::of(&work, &step.task, kind)
 }
 
 /// Loads the [`QuestionsDocument`] associated with `decision_id`, preferring the document
@@ -3320,82 +3424,59 @@ pub fn verify_run_receipt<B: BlobStore>(
     }
 }
 
-/// Computes aggregate token and session statistics across `runs`.
-pub fn compute_stats(runs: &[RunView]) -> StatsView {
-    let mut stats = StatsView {
-        runs: runs.len(),
-        ..StatsView::default()
-    };
-    for r in runs {
-        stats.sessions = stats.sessions.saturating_add(r.sessions.len());
-        stats.tokens.uncached_input = stats
-            .tokens
-            .uncached_input
-            .saturating_add(r.usage.tokens.uncached_input);
-        stats.tokens.cache_write = stats
-            .tokens
-            .cache_write
-            .saturating_add(r.usage.tokens.cache_write);
-        stats.tokens.cache_read = stats
-            .tokens
-            .cache_read
-            .saturating_add(r.usage.tokens.cache_read);
-        stats.tokens.output = stats.tokens.output.saturating_add(r.usage.tokens.output);
-        stats.weighted_tokens = stats
-            .weighted_tokens
-            .saturating_add(r.usage.weighted_tokens);
-    }
-    stats.tokens.weighted_tokens = stats.weighted_tokens;
-    let total_in = stats.tokens.uncached_input + stats.tokens.cache_read + stats.tokens.cache_write;
-    stats.cache_hit_rate = if total_in > 0 {
-        stats.tokens.cache_read as f64 / total_in as f64
-    } else {
-        0.0
-    };
-    stats
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use yunta_domain::document::{FindingLocation, TaskCriterion};
     use yunta_domain::event::{Actor, DecisionOption};
     use yunta_domain::id::{OptionId, OutputName, Seq, Timestamp};
+    use yunta_domain::plan::card::PlanStepState;
     use yunta_domain::workflow::parse_workflow;
+    use yunta_protocol::error::ErrorCode;
     use yunta_store::blobs::LocalBlobStore;
     use yunta_testkit::plans;
 
+    /// A read of a run has each visit that failed, and its command's status without what it
+    /// printed. The limit of visits that the run reaches next is no failure of the step it did not
+    /// start.
+    ///
+    /// Reached by: `crates/domain/src/visits.rs`
     #[test]
-    fn run_read_exposes_each_command_failure_without_private_output() {
-        let id = RunId::example();
-        let failed = |visit: u32, retry_at| Event {
-            run: id.clone(),
-            seq: Seq::new(visit.into()).unwrap(),
-            at: Timestamp::from_millis(visit.into()),
-            actor: Actor::engine(),
-            body: EventBody::NodeFailed {
-                node: NodePath::parse("check").unwrap(),
-                visit,
-                failure: yunta_domain::event::Failure::Command {
-                    exit_code: Some(7),
-                    output: Some(Digest::of_bytes(b"private test detail")),
-                },
-                retry_at,
-            },
+    fn a_run_has_each_visit_that_failed_without_what_its_command_printed() {
+        let printed = Digest::of_bytes(b"private test detail");
+        let fails = |visit: u32| {
+            serde_json::json!({
+                "kind": "node_failed", "node": "check", "visit": visit,
+                "failure": { "kind": "command", "exit_code": 7, "output": printed },
+            })
         };
-        let events = [failed(1, Some(Timestamp(2))), failed(2, None)];
-        let read =
-            serde_json::to_value(project_run_view(&id, &events, None, None, &|_| None)).unwrap();
+        let at_the_limit = serde_json::json!({
+            "kind": "node_failed", "node": "check", "visit": 2,
+            "failure": { "kind": "cap", "cap": "visits", "used": 2, "allowed": 2 },
+        });
+        let enters = |visit| enters("check", visit);
+        let events = log_of(vec![enters(1), fails(1), enters(2), fails(2), at_the_limit]);
+        let run = project_run_view(&RunId::example(), &events, None, None, &|_| None);
+        let read = serde_json::to_value(&run).unwrap();
+        let twice = serde_json::json!({
+            "total": 2, "title": "Visited 2 times",
+            "parts": [{ "mark": "failed", "count": 2, "said": "failed both times" }],
+        });
         assert_eq!(
             read["failures"],
             serde_json::json!([
-                {"node":"check", "visit":1, "at":1, "kind":"command", "exit_code":7,"retry_at":2},
-                {"node":"check", "visit":2, "at":2, "kind":"command", "exit_code":7}
+                { "node": "check", "visit": 1, "at": 0, "kind": "command", "exit_code": 7 },
+                { "node": "check", "visit": 2, "at": 0, "kind": "command", "exit_code": 7,
+                  "sign": twice },
             ])
         );
-        assert!(!read
-            .to_string()
-            .contains(&Digest::of_bytes(b"private test detail").to_string()));
+        assert!(!read.to_string().contains(&printed.to_string()));
+    }
+
+    fn enters(step: &str, visit: u32) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "node_started", "node": step, "visit": visit, "base_commit": "abc1234",
+        })
     }
 
     fn log_of(bodies: Vec<serde_json::Value>) -> Vec<Event> {
@@ -3537,8 +3618,501 @@ mod tests {
         assert_eq!(replaced.plan.claim, "Cap it");
         assert!(replaced.proof_files.is_empty());
         assert_eq!(shown(&second).unwrap().proof_files.len(), 1);
-        assert_eq!(shown(&proof), None, "a proof is not a plan");
-        assert_eq!(shown(&other), None, "no step of the run wrote it");
+        for (nothing, why) in [
+            (proof, "is not a plan"),
+            (other, "no step of the run wrote it"),
+        ] {
+            assert_eq!(
+                shown(&nothing).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{why}"
+            );
+        }
+    }
+
+    /// The log of a run outlives the version that wrote it.
+    #[test]
+    fn a_plan_that_does_not_read_is_not_told_as_one_nobody_wrote() {
+        let mut documents = Documents::default();
+        let earlier = documents.keep(serde_json::json!({ "summary": "Cap it", "tasks": [] }));
+        let events = log_of(vec![accepted("plan", "tasks", &earlier)]);
+        let refused = project_run_plan(&earlier, &events, &documents.read(), alone).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Refused);
+    }
+
+    const PLANNED_AND_BUILT: &str = "version: 1
+nodes:
+  plan: { kind: agent, runner: coder, permissions: read, prompt: Plan it., outputs: { tasks: tasks } }
+  build: { kind: tasks, runner: coder, after: [plan], plan: nodes.plan.tasks, prompt: Build it. }
+";
+
+    /// The two tasks of a step after each event: who asks, what becomes of one when the other is
+    /// what failed, and what waits for its turn again when the step starts another visit. It is the
+    /// same for whoever can read the plan and for whoever has the log alone.
+    ///
+    /// Reached by: `crates/engine/src/tasks_at_work.rs`, `crates/domain/src/fold.rs`,
+    /// `crates/domain/src/visits.rs`, `crates/domain/src/plan/work.rs`
+    #[test]
+    fn a_task_goes_as_its_step_and_its_run_leave_it() {
+        let workflow = parse_workflow(PLANNED_AND_BUILT).unwrap();
+        let mut documents = Documents::default();
+        let plan = documents.keep(plans::filled(serde_json::json!({
+            "steps": [{ "id": "cap" }, { "id": "docs" }],
+        })));
+        let [on_cap, on_docs] = ["01J00000000000000000000001", "01J00000000000000000000002"];
+        let [question, failure] = ["01J00000000000000000000003", "01J00000000000000000000004"];
+        let takes = |task: &str, visit: u32| {
+            serde_json::json!({
+                "kind": "task_started", "node": "build", "task": task, "visit": visit,
+                "base_commit": "abc1234",
+            })
+        };
+        let opens = |session: &str, task: &str| {
+            serde_json::json!({
+                "kind": "session_opened", "session": session, "task": task, "node": "build",
+                "visit": 1, "provider": "claude", "model": "opus",
+                "launch": yunta_domain::launch::SessionLaunch::example(),
+            })
+        };
+        let asks = |decision: &str, kind: &str, session: Option<&str>| {
+            serde_json::json!({
+                "kind": "decision_opened", "decision": decision, "decision_kind": kind,
+                "node": "build", "menu": [], "parked_session": session,
+            })
+        };
+        let answers = |decision: &str| {
+            serde_json::json!({
+                "kind": "decision_resolved", "decision": decision, "option": "retry",
+                "how": "person",
+            })
+        };
+        let waits = |on: DecisionKind| PlanStepState::Waiting { on };
+        use PlanStepState::{Done, Failed, Pending, Proposed, Running, Stopped};
+        let told = [accepted("plan", "tasks", &plan)];
+        let steps = [
+            (
+                serde_json::json!({
+                    "kind": "node_finished", "node": "plan", "visit": 1,
+                    "outputs": { "tasks": { "digest": plan, "tasks": ["cap", "docs"] } },
+                }),
+                [Proposed, Proposed],
+            ),
+            (enters("build", 1), [Pending, Pending]),
+            (takes("cap", 1), [Running, Pending]),
+            (opens(on_cap, "cap"), [Running, Pending]),
+            (takes("docs", 1), [Running, Running]),
+            (opens(on_docs, "docs"), [Running, Running]),
+            (
+                asks(question, "questions", Some(on_docs)),
+                [Running, waits(DecisionKind::Questions)],
+            ),
+            (answers(question), [Running, Pending]),
+            (enters("build", 2), [Pending, Pending]),
+            (takes("cap", 2), [Running, Pending]),
+            (takes("docs", 2), [Running, Running]),
+            (
+                serde_json::json!({
+                    "kind": "task_closed", "node": "build", "task": "cap", "passed": true,
+                    "plan_digest": plan, "plan_origin": 1,
+                }),
+                [Done, Running],
+            ),
+            (
+                serde_json::json!({
+                    "kind": "node_failed", "node": "build", "visit": 2,
+                    "failure": { "kind": "criteria", "red": ["task:docs:c1"] },
+                }),
+                [Done, Failed],
+            ),
+            (
+                asks(failure, "failure", None),
+                [Done, waits(DecisionKind::Failure)],
+            ),
+            (answers(failure), [Done, Failed]),
+            (enters("build", 3), [Done, Pending]),
+            (takes("docs", 3), [Done, Running]),
+            (
+                serde_json::json!({ "kind": "run_stopped", "reason": { "kind": "person" } }),
+                [Done, Stopped],
+            ),
+            (
+                serde_json::json!({ "kind": "run_resumed" }),
+                [Done, Pending],
+            ),
+        ];
+        let before = told.len();
+        let told = told.into_iter();
+        let told = log_of(
+            told.chain(steps.iter().map(|(event, _)| event.clone()))
+                .collect(),
+        );
+        for (at, (event, expected)) in steps.iter().enumerate() {
+            let log = &told[..=before + at];
+            let as_read = |read: ReadBlob<'_>| {
+                let run = project_run_view(&RunId::example(), log, Some(&workflow), None, read);
+                Vec::from_iter(run.tasks.iter().map(|task| task.state))
+            };
+            assert_eq!(as_read(&documents.read()), expected, "after {event}");
+            assert_eq!(
+                as_read(&|_| None),
+                expected,
+                "from the log alone, after {event}"
+            );
+        }
+    }
+
+    /// What a plan leaves to a person or to a day is in the plan and not in its step: a task waits
+    /// for its own question while another one goes on, a day is no work, one left out takes with it
+    /// what waits for it, and one that passed older proofs is judged again.
+    ///
+    /// Reached by: `crates/engine/src/tasks_at_work.rs`, `crates/domain/src/plan/work.rs`
+    #[test]
+    fn a_task_waits_for_its_person_and_its_day_as_the_plan_says() {
+        let workflow = parse_workflow(PLANNED_AND_BUILT).unwrap();
+        let mut documents = Documents::default();
+        let plan = documents.keep(plans::filled(serde_json::json!({
+            "steps": [
+                { "id": "cap" },
+                { "id": "read", "who": "The support team" },
+                { "id": "stop", "depends_on": ["cap"],
+                  "ask_first": { "what": "Let go of the old log", "wait": "1d" } },
+                { "id": "delete", "depends_on": ["stop"] },
+            ],
+        })));
+        let proofs = documents.proof();
+        let [read, stop] = ["01J00000000000000000000001", "01J00000000000000000000002"];
+        let of = |task: &str| serde_json::json!({ "node": "build", "task": task, "plan": 1 });
+        let asks = |decision: &str, kind: &str, task: &str| {
+            serde_json::json!({
+                "kind": "decision_opened", "decision": decision, "decision_kind": kind,
+                "node": "build", "menu": [], "about": of(task),
+            })
+        };
+        let answers = |decision: &str, option: &str| {
+            serde_json::json!({
+                "kind": "decision_resolved", "decision": decision, "option": option,
+                "how": "person",
+            })
+        };
+        let takes = |task: &str| {
+            serde_json::json!({
+                "kind": "task_started", "node": "build", "task": task, "visit": 1,
+                "base_commit": "abc1234",
+            })
+        };
+        let closes = |task: &str, proofs: Option<u64>| {
+            serde_json::json!({
+                "kind": "task_closed", "node": "build", "task": task, "passed": true,
+                "plan_digest": plan, "plan_origin": 1, "spec_origin": proofs,
+            })
+        };
+        let waits = |on: DecisionKind| PlanStepState::Waiting { on };
+        use PlanStepState::{Done, LeftOut, Pending, Running};
+        let steps = [
+            (enters("build", 1), [Pending; 4]),
+            (takes("cap"), [Running, Pending, Pending, Pending]),
+            (
+                asks(read, "step_done", "read"),
+                [Running, waits(DecisionKind::StepDone), Pending, Pending],
+            ),
+            (
+                closes("cap", None),
+                [Done, waits(DecisionKind::StepDone), Pending, Pending],
+            ),
+            (
+                serde_json::json!({
+                    "kind": "task_held", "task": of("stop"), "until": 0,
+                    "because": "after_steps",
+                }),
+                [Done, waits(DecisionKind::StepDone), Pending, Pending],
+            ),
+            (
+                answers(read, "it_is_done"),
+                [Done, Pending, Pending, Pending],
+            ),
+            (
+                serde_json::json!({
+                    "kind": "task_closed", "node": "build", "task": "read", "passed": true,
+                    "plan_digest": plan, "plan_origin": 1,
+                    "closed_by": { "by": "person", "decision": read },
+                }),
+                [Done, Done, Pending, Pending],
+            ),
+            (
+                asks(stop, "start_step", "stop"),
+                [Done, Done, waits(DecisionKind::StartStep), Pending],
+            ),
+            (answers(stop, "leave_out"), [Done, Done, Pending, Pending]),
+            (
+                serde_json::json!({
+                    "kind": "task_left_out", "task": of("stop"), "decision": stop,
+                }),
+                [Done, Done, LeftOut, LeftOut],
+            ),
+            (
+                accepted("spec", "spec", &proofs),
+                [Done, Done, LeftOut, LeftOut],
+            ),
+            (closes("delete", Some(13)), [Pending, Done, LeftOut, Done]),
+        ];
+        let ready = serde_json::json!({
+            "kind": "node_finished", "node": "plan", "visit": 1,
+            "outputs": { "tasks": { "digest": plan, "tasks": ["cap", "read", "stop", "delete"] } },
+        });
+        let told = [accepted("plan", "tasks", &plan), ready].into_iter();
+        let told = log_of(
+            told.chain(steps.iter().map(|(event, _)| event.clone()))
+                .collect(),
+        );
+        let read = documents.read();
+        for (at, (event, expected)) in steps.iter().enumerate() {
+            let log = &told[..at + 3];
+            let run = project_run_view(&RunId::example(), log, Some(&workflow), None, &read);
+            let tasks: Vec<_> = run
+                .tasks
+                .iter()
+                .map(|task| (&*task.id, task.state))
+                .collect();
+            let [cap, read, stop, delete] = *expected;
+            let by_id = [
+                ("cap", cap),
+                ("delete", delete),
+                ("read", read),
+                ("stop", stop),
+            ];
+            assert_eq!(tasks, by_id, "after {event}");
+        }
+    }
+
+    /// The agent goes on to build what it planned, and starts no task of it that the log tells. What
+    /// an earlier visit built stays when the last one ends without publishing its plan.
+    ///
+    /// Reached by: `crates/engine/src/tasks_at_work.rs`
+    #[test]
+    fn a_step_that_plans_for_itself_shows_its_tasks_from_its_plan_on() {
+        let workflow = parse_workflow(
+            "version: 1
+nodes:
+  build: { kind: tasks, runner: coder, plan: self, prompt: Build it. }
+",
+        )
+        .unwrap();
+        let mut documents = Documents::default();
+        let plan = documents.plan("Cap it");
+        let another_plan = documents.keep(plans::filled(serde_json::json!({
+            "steps": [{ "id": "cap", "title": "Say the cap" }],
+        })));
+        let plans = |visit: u32, plan: &Digest| {
+            let mut event = accepted("build", "tasks", plan);
+            event["visit"] = visit.into();
+            event
+        };
+        let fails = |visit: u32, failure: serde_json::Value| {
+            serde_json::json!({
+                "kind": "node_failed", "node": "build", "visit": visit, "failure": failure,
+            })
+        };
+        let ends = |visit: u32, outputs: serde_json::Value| {
+            serde_json::json!({
+                "kind": "node_finished", "node": "build", "visit": visit, "outputs": outputs,
+            })
+        };
+        let command = serde_json::json!({ "kind": "command", "exit_code": 1 });
+        let scope = serde_json::json!({ "kind": "scope", "paths": ["Cargo.lock"] });
+        let steps = [
+            (enters("build", 1), None),
+            (
+                plans(1, &plan),
+                Some(("Cap the wait", PlanStepState::Running)),
+            ),
+            (
+                fails(1, command),
+                Some(("Cap the wait", PlanStepState::Failed)),
+            ),
+            (
+                enters("build", 2),
+                Some(("Cap the wait", PlanStepState::Pending)),
+            ),
+            (
+                plans(2, &plan),
+                Some(("Cap the wait", PlanStepState::Running)),
+            ),
+            (
+                serde_json::json!({
+                    "kind": "task_closed", "node": "build", "task": "cap", "passed": true,
+                }),
+                Some(("Cap the wait", PlanStepState::Done)),
+            ),
+            (
+                ends(2, serde_json::json!({ "tasks": { "digest": plan } })),
+                Some(("Cap the wait", PlanStepState::Done)),
+            ),
+            (
+                enters("build", 3),
+                Some(("Cap the wait", PlanStepState::Done)),
+            ),
+            (
+                plans(3, &another_plan),
+                Some(("Say the cap", PlanStepState::Running)),
+            ),
+            (
+                fails(3, scope),
+                Some(("Say the cap", PlanStepState::Failed)),
+            ),
+            (
+                ends(3, serde_json::json!({})),
+                Some(("Cap the wait", PlanStepState::Done)),
+            ),
+        ];
+        let told = log_of(steps.iter().map(|(event, _)| event.clone()).collect());
+        let read = documents.read();
+        for (at, (event, expected)) in steps.iter().enumerate() {
+            let log = &told[..=at];
+            let run = project_run_view(&RunId::example(), log, Some(&workflow), None, &read);
+            let tasks = run.tasks.iter();
+            let tasks: Vec<_> = tasks
+                .map(|task| (task.title.as_str(), task.state))
+                .collect();
+            assert_eq!(tasks, Vec::from_iter(*expected), "after {event}");
+        }
+    }
+
+    /// An answer and a hand over go on with what the session before left half done, and a retry
+    /// begins with a plan of its own.
+    ///
+    /// Reached by: `crates/engine/src/tasks_at_work.rs`, `crates/engine/src/exec_loop/cut.rs`
+    #[test]
+    fn who_goes_on_with_the_work_of_an_agent_has_the_tasks_it_planned() {
+        let workflow = parse_workflow(
+            "version: 1
+nodes:
+  build: { kind: tasks, runner: coder, plan: self, prompt: Build it. }
+",
+        )
+        .unwrap();
+        let mut documents = Documents::default();
+        let plan = documents.plan("Cap it");
+        let plans = |visit: u32, session: &str| {
+            let mut event = accepted("build", "tasks", &plan);
+            event["visit"] = visit.into();
+            event["session"] = session.into();
+            event
+        };
+        let [asks_first, takes_over, asks_again, answered, begins] = [
+            "01J00000000000000000000001",
+            "01J00000000000000000000002",
+            "01J00000000000000000000003",
+            "01J00000000000000000000004",
+            "01J00000000000000000000005",
+        ];
+        let [question, a_file, failure] = [
+            "01J00000000000000000000006",
+            "01J00000000000000000000007",
+            "01J00000000000000000000008",
+        ];
+        let opens = |session: &str, visit: u32, before: Option<&str>| {
+            serde_json::json!({
+                "kind": "session_opened", "session": session, "node": "build", "visit": visit,
+                "provider": "claude", "model": "opus", "goes_on_from": before,
+                "launch": yunta_domain::launch::SessionLaunch::example(),
+            })
+        };
+        let asks = |decision: &str, kind: &str, session: Option<&str>| {
+            serde_json::json!({
+                "kind": "decision_opened", "decision": decision, "decision_kind": kind,
+                "node": "build", "menu": [], "parked_session": session,
+            })
+        };
+        let answers = |decision: &str| {
+            serde_json::json!({
+                "kind": "decision_resolved", "decision": decision, "option": "retry",
+                "how": "person",
+            })
+        };
+        let waits = |on: DecisionKind| Some(PlanStepState::Waiting { on });
+        use PlanStepState::{Failed, Pending, Running};
+        let steps = [
+            (enters("build", 1), None),
+            (opens(asks_first, 1, None), None),
+            (plans(1, asks_first), Some(Running)),
+            (
+                asks(question, "questions", Some(asks_first)),
+                waits(DecisionKind::Questions),
+            ),
+            (answers(question), Some(Pending)),
+            (enters("build", 2), Some(Pending)),
+            (opens(takes_over, 2, Some(asks_first)), Some(Running)),
+            (
+                serde_json::json!({
+                    "kind": "session_lost", "session": takes_over, "cause": "out of quota",
+                }),
+                Some(Running),
+            ),
+            (opens(asks_again, 2, Some(takes_over)), Some(Running)),
+            (
+                asks(a_file, "outside_plan", Some(asks_again)),
+                waits(DecisionKind::OutsidePlan),
+            ),
+            (answers(a_file), Some(Pending)),
+            (enters("build", 3), Some(Pending)),
+            (opens(answered, 3, Some(asks_again)), Some(Running)),
+            (
+                serde_json::json!({
+                    "kind": "node_failed", "node": "build", "visit": 3,
+                    "failure": { "kind": "command", "exit_code": 1 },
+                }),
+                Some(Failed),
+            ),
+            (asks(failure, "failure", None), waits(DecisionKind::Failure)),
+            (answers(failure), Some(Failed)),
+            (enters("build", 4), Some(Pending)),
+            (opens(begins, 4, None), Some(Pending)),
+            (plans(4, begins), Some(Running)),
+        ];
+        let told = log_of(steps.iter().map(|(event, _)| event.clone()).collect());
+        let read = documents.read();
+        for (at, (event, expected)) in steps.iter().enumerate() {
+            let log = &told[..=at];
+            let run = project_run_view(&RunId::example(), log, Some(&workflow), None, &read);
+            let tasks: Vec<_> = run.tasks.iter().map(|task| task.state).collect();
+            assert_eq!(tasks, Vec::from_iter(*expected), "after {event}");
+        }
+    }
+
+    #[test]
+    fn checks_that_cannot_run_again_are_not_what_the_next_question_is_about() {
+        let [red, refused] = ["01J00000000000000000000001", "01J00000000000000000000002"];
+        let asks = |decision: &str| {
+            serde_json::json!({
+                "kind": "decision_opened", "decision": decision, "decision_kind": "failure",
+                "node": "delivery", "menu": [],
+            })
+        };
+        let events = log_of(vec![
+            serde_json::json!({
+                "kind": "delivery_judged", "step": "end:1", "commit": "abc1234",
+                "delivery_point": "end", "results": [{
+                    "name": "invariant:tests", "verdict": { "status": "red", "exit_code": 1 },
+                    "duration_ms": 1, "reused": false, "phase": "delivered",
+                }],
+            }),
+            asks(red),
+            serde_json::json!({
+                "kind": "decision_resolved", "decision": red, "option": "retry", "how": "person",
+            }),
+            serde_json::json!({
+                "kind": "node_failed", "node": "delivery", "visit": 1,
+                "failure": { "kind": "launch_refused", "issues": [] },
+            }),
+            asks(refused),
+        ]);
+        let run = project_run_view(&RunId::example(), &events, None, None, &|_| None);
+        let asked: Vec<_> = run
+            .decisions
+            .iter()
+            .map(|asked| (asked.id.as_str(), asked.about_the_checks))
+            .collect();
+        assert_eq!(asked, [(red, true), (refused, false)]);
     }
 
     #[test]
@@ -3552,7 +4126,7 @@ mod tests {
         let events = log_of(vec![
             accepted("plan", "tasks", &plan),
             serde_json::json!({
-                "kind": "task_started", "node": "build", "task": "cap", "attempt": 1,
+                "kind": "task_started", "node": "build", "task": "cap", "visit": 1,
                 "base_commit": "abc1234",
             }),
             serde_json::json!({
@@ -3669,7 +4243,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-a").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -3706,6 +4280,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -3825,7 +4400,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-b").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -3849,7 +4424,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-a").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -3918,6 +4493,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -3984,7 +4560,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-a").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -4025,6 +4601,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -4084,7 +4661,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-b").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -4121,6 +4698,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -4180,7 +4758,7 @@ nodes:
                 EventBody::TaskStarted {
                     node: NodePath::parse("exec-a").unwrap(),
                     task: TaskId::parse("edit").unwrap(),
-                    attempt: 1,
+                    visit: 1,
                     base_commit: "abc1234".into(),
                     isolated: false,
                     repair: None,
@@ -4233,6 +4811,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -4298,13 +4877,14 @@ nodes:
         let receipt = Receipt {
             target: None,
             pending_usage: Default::default(),
+            at_least: false,
             run: run_id.clone(),
             through: Seq::new(1).unwrap(),
             log_digest: log_digest.clone(),
             delivered_commit: None,
             accepted_without_evidence: Vec::new(),
             sessions: Vec::new(),
-            tokens: yunta_domain::document::TokenTotals::default(),
+            spent: yunta_domain::spend::Spend::default(),
             cited_objects: vec![wf_digest.clone(), prompt_digest.clone()],
             knowledge_pins: Vec::new(),
             workflow_outputs: BTreeMap::new(),
@@ -4597,6 +5177,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -4626,6 +5207,7 @@ nodes:
             Some(&wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
 
@@ -4889,6 +5471,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -4908,6 +5491,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         let approve = view_unqual
@@ -4997,6 +5581,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -5025,6 +5610,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         let revise = view_sub
@@ -5127,6 +5713,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             ev(
@@ -5147,6 +5734,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         assert!(

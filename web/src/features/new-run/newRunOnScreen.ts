@@ -16,8 +16,9 @@
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { formatWhen } from "../../lib/format";
 import { onScreenOf, settle } from "../../lib/onScreen";
-import type { RunView } from "../../protocol/generated";
+import type { Measure, RunView } from "../../protocol/generated";
 import {
   asRead,
   atTheMoment,
@@ -28,9 +29,11 @@ import {
   wordsOf,
 } from "../models/pickerOnScreen";
 import { bare, runSteps } from "../models/pickerScript";
+import { IT_RESETS, LIMIT_FOR_THIS_RUN } from "./limit";
 import { ALL_STEPS, BACK_TO_DEFAULTS, CHOOSE_BY_STEP } from "./newRun";
 import { DaemonStub, renderApp, type Sent } from "./newRunApp";
 import {
+  LIMIT_FIELDS,
   REQUEST_FIELD,
   refusalOf,
   reportOf,
@@ -56,7 +59,7 @@ export const WIDE: Way = {
 
 export const NARROW: Way = { name: "a narrow screen, with the keys", width: 390, startsBy: "keys" };
 
-type PillName = "Workflow" | "Model" | "Decisions" | "Options";
+type PillName = "Workflow" | "Model" | "Decisions" | "Limit" | "Options";
 
 /** The control that starts the run. A sheet hides it, with the page under it, from a screen reader. */
 const START = { name: /^(Start run|Starting)/, hidden: true };
@@ -105,7 +108,7 @@ class Driver {
 
   pills(): HTMLElement[] {
     return screen.queryAllByRole("button", {
-      name: /^(Workflow|Model|Decisions|Options): /,
+      name: /^((Workflow|Model|Decisions|Limit|Options): |Limit$)/,
       hidden: true,
     });
   }
@@ -117,14 +120,45 @@ class Driver {
     return notice ?? null;
   }
 
-  /** The control that holds `field`, on the box or in the picker of options. */
+  /** The control that holds `field`, on the box or in the picker of the limit or of options. */
   async field(field: string): Promise<HTMLElement> {
     if (field === REQUEST_FIELD) return this.text() ?? this.missing(field);
+    const measure = LIMIT_FIELDS[field];
+    if (measure) {
+      const picker = await this.open("Limit");
+      return picker ? this.limitField(picker, measure) : this.missing(field);
+    }
     return (
       this.input(field) ??
       ((await this.open("Options")) ? this.input(field) : null) ??
       this.missing(field)
     );
+  }
+
+  private limitField(picker: HTMLElement, measure: Measure): HTMLElement {
+    const name = { cost: "Cost", tokens: "Tokens" }[measure];
+    return within(picker).getByRole("textbox", { name });
+  }
+
+  /** Who set the limit of `measure`, which a reader hears with its field. */
+  private limitSetBy(picker: HTMLElement, measure: Measure): string | null {
+    const field = this.limitField(picker, measure);
+    if (field.getAttribute("aria-invalid") === "true") return null;
+    const describedBy = field.getAttribute("aria-describedby");
+    return describedBy ? wordsOf(document.getElementById(describedBy)) : null;
+  }
+
+  /** The line of the past runs, while the picker of the limit is open. */
+  private pastRuns() {
+    const line = openPicker()?.querySelector(".limit-past");
+    if (!line) return null;
+    const saidOf = (mark: Element) => mark.getAttribute("title");
+    return {
+      says: wordsOf(line.querySelector("figcaption")),
+      runs: [...line.querySelectorAll(".past-axis > i")].map(saidOf),
+      limit: [...line.querySelectorAll(".past-limit")].map(saidOf),
+      reader: within(line as HTMLElement).getByRole("img").ariaLabel,
+    };
   }
 
   private missing(field: string): never {
@@ -193,7 +227,7 @@ class Driver {
   }
 
   private async back() {
-    const left = wordsOf(this.models().querySelector(".picker-back h3"));
+    const left = wordsOf(this.models().querySelector(".picker-back h2"));
     if (this.way.startsBy === "button") await this.user.keyboard("{Escape}");
     else await this.user.click(this.goesBack() ?? this.missing("way back"));
     expect(document.activeElement, "the focus is on the row they left").toBe(this.stepRow(left));
@@ -229,7 +263,7 @@ class Driver {
   /** Opens the picker of a pill, unless it is open or cannot be. */
   async open(pill: PillName): Promise<HTMLElement | null> {
     return this.openFrom(() =>
-      this.pills().find((candidate) => candidate.ariaLabel?.startsWith(`${pill}: `)),
+      this.pills().find((candidate) => candidate.ariaLabel?.split(": ")[0] === pill),
     );
   }
 
@@ -261,11 +295,14 @@ class Driver {
       const offer = screen.queryByRole("button", { name: /^(Add a note|Name this run)/ });
       if (offer) await this.user.click(offer);
     }
+    const wasOpen = openPicker() !== null;
     const control = await this.field(field);
     const free = !(control as HTMLInputElement).readOnly;
+    // A limit that opens on an amount has it selected, so the first key takes its place.
+    const writesOver = field in LIMIT_FIELDS && !wasOpen && document.activeElement === control;
     if (document.activeElement !== control) await this.user.click(control);
     // user-event refuses to clear a field that takes no text; a person's keys go nowhere.
-    if (free) await this.user.clear(control);
+    if (free && !(writesOver && text)) await this.user.clear(control);
     if (text) await this.user.type(control, typed(text), { skipClick: true });
     if (free) {
       expect(document.activeElement, `\`${field}\` keeps the focus`).toBe(control);
@@ -397,6 +434,9 @@ class Driver {
       case "back_to_defaults":
         await this.user.click(screen.getByRole("button", { name: BACK_TO_DEFAULTS }));
         break;
+      case "open_limit":
+        expect((await this.open("Limit"))?.ariaLabel).toBe(LIMIT_FOR_THIS_RUN);
+        break;
       case "decide":
         await this.decide(step.gate, step.answer ?? null);
         break;
@@ -477,7 +517,7 @@ class Driver {
         expect(this.shows(await this.field(step.field))).toBe(step.text);
         break;
       case "field_says":
-        expect(this.says(await this.field(step.field))).toBe(step.words ?? null);
+        expect(asRead(this.says(await this.field(step.field)))).toBe(asRead(step.words));
         break;
       case "field_focused":
         expect(document.activeElement).toBe(await this.field(step.field));
@@ -519,6 +559,36 @@ class Driver {
         expect(bare(shown)).toEqual(bare({ ...stated, ...problem }));
         break;
       }
+      case "limit_reads":
+        expect(this.pills().map((pill) => pill.ariaLabel)).toContain(step.spoken);
+        break;
+      case "limit_set_by": {
+        const picker = (await this.open("Limit")) ?? this.missing("limit");
+        expect(this.limitSetBy(picker, "cost")).toBe(step.cost ?? null);
+        expect(this.limitSetBy(picker, "tokens")).toBe(step.tokens ?? null);
+        break;
+      }
+      case "past_runs_show": {
+        const { past } = step;
+        const stated = past && {
+          says: past.says,
+          runs: past.runs.map(({ says }) => says),
+          limit: past.limit ? [past.limit.says] : [],
+          reader: past.reader,
+        };
+        expect(this.pastRuns()).toEqual(stated ?? null);
+        break;
+      }
+      case "low_plans_show": {
+        const said = [...document.querySelectorAll(".low-plans > p")].map(wordsOf);
+        const plans = (step.plans ?? []).map(({ says, resets_at }) =>
+          resets_at === undefined
+            ? says
+            : `${says} ${IT_RESETS} ${formatWhen(resets_at, SCRIPT.now)}.`,
+        );
+        expect(said).toEqual([...plans, ...(step.text ? [step.text] : [])]);
+        break;
+      }
       case "models_open":
         expect(openPicker() !== null).toBe(step.open);
         break;
@@ -541,7 +611,7 @@ class Driver {
       case "models_show": {
         const { step: _step, ...stated } = step;
         const picker = this.models();
-        const heading = wordsOf(picker.querySelector(".picker-back h3"));
+        const heading = wordsOf(picker.querySelector(".picker-back h2"));
         const by_step = within(picker).queryByRole("button", { name: CHOOSE_BY_STEP }) !== null;
         const shown = {
           title: heading || picker.ariaLabel,

@@ -8,7 +8,6 @@ use yunta_domain::id::{Digest, SessionId, TaskId};
 use yunta_domain::plan::card::{PlanBlock, PlanBlockBody, PlanCard, PlanStepState};
 use yunta_domain::plan::PlanPlace;
 use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
-use yunta_render::run_window::evidence::steps_of;
 
 use super::Evidence;
 
@@ -110,10 +109,10 @@ pub(crate) fn work_on(entries: &[ThreadEntry], entry: &str, step: &TaskId) -> Wo
     let Some(ThreadEntryBody::Plan { sessions, card, .. }) = told.map(|held| &held.body) else {
         return Work::default();
     };
-    let line = steps_of(card).find(|line| line.step.id == *step);
+    let line = card.steps().find(|line| line.step.id == *step);
     Work {
         sessions: sessions.get(step).cloned().unwrap_or_default(),
-        goes_on: line.is_some_and(|line| line.state == PlanStepState::Working),
+        goes_on: line.is_some_and(|line| line.state == PlanStepState::Running),
     }
 }
 
@@ -126,7 +125,7 @@ impl Evidence {
             _ => None,
         };
         plans(entries).rfind(|plan| {
-            let has = |step: &TaskId| steps_of(plan.card).any(|line| line.step.id == *step);
+            let has = |step: &TaskId| plan.card.steps().any(|line| line.step.id == *step);
             plan.document == document && step.is_none_or(has)
         })
     }

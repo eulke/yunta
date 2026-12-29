@@ -11,27 +11,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::code_folds::{self, Fold, LineKind};
 use yunta_domain::document::{Part, Passage, TaskCriterion};
-use yunta_domain::event::FailureKind;
-use yunta_domain::id::NodePath;
 use yunta_domain::outline::BaseStatus;
-use yunta_domain::plan::card::{
-    Painted, PlanBlockBody, PlanCard, PlanEvidence, PlanFact, StepLine, StepRow,
-};
+use yunta_domain::plan::card::{PlanBlockBody, PlanCard, PlanEvidence, PlanFact};
 use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_protocol::thread::{
-    ChangedLine, ChangedLineKind, DecisionState, RunPlan, StepDoes, StepState, ThreadEntry,
-    ThreadEntryBody,
+    ChangedLine, ChangedLineKind, DecisionState, RunPlan, RunThread, StepDoes, ThreadEntry,
+    ThreadEntryBody, VisitState,
 };
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionView, FindingView, NodeFailureView, NoteState, NoteView,
-    PartDiffState, RunView,
+    BaseCriterionView, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
 };
 
 use super::writing::place_label;
 use super::{DecisionKind, TonedLine};
-use crate::words::counted;
 
 /// Where the round before would be, on the first round of a plan.
 pub const NOTHING_BEFORE_THIS_ROUND: &str = "Nothing came before this round.";
@@ -195,9 +190,9 @@ fn proofs_named_by<'a>(
 /// Every finding of the run as its last review left it: the open ones first, each kind in the
 /// order it was found.
 #[must_use]
-pub fn findings_of(entries: &[ThreadEntry]) -> Vec<&FindingView> {
+pub fn findings_of(thread: &RunThread) -> Vec<&FindingView> {
     let mut findings: Vec<&FindingView> = Vec::new();
-    for entry in entries {
+    for entry in thread.every_row() {
         let ThreadEntryBody::Step { findings: of, .. } = &entry.body else {
             continue;
         };
@@ -396,23 +391,6 @@ pub fn name_of_the_cost(card: &PlanCard) -> Option<String> {
     Some(cost.name.clone())
 }
 
-/// The steps of `card`, in its order.
-pub fn steps_of(card: &PlanCard) -> impl Iterator<Item = &StepLine> {
-    let views = card.blocks.iter().filter_map(|block| match &block.body {
-        PlanBlockBody::Steps(view)
-        | PlanBlockBody::Picture {
-            painted: Painted::Calendar(view),
-            ..
-        } => Some(view),
-        _ => None,
-    });
-    let rows = views.flat_map(|view| &view.rows);
-    rows.filter_map(|row| match row {
-        StepRow::Step(line) => Some(line),
-        _ => None,
-    })
-}
-
 /// `step:cap` by the title its card gives it, which the last plan that has it says.
 fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
     let task = part.strip_prefix("step:");
@@ -421,7 +399,7 @@ fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
         _ => None,
     });
     let named = plans
-        .flat_map(steps_of)
+        .flat_map(PlanCard::steps)
         .find(|line| Some(line.step.id.as_str()) == task)
         .map(|line| line.title.text.clone());
     named.unwrap_or_else(|| {
@@ -432,38 +410,13 @@ fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
 
 // What a step and a file say.
 
-/// The attempts of a visit to `node` that failed before the one its row tells: `Attempt 1 failed ·
-/// exit 101`. A limit stops a step before another attempt starts, so it is none.
-#[must_use]
-pub fn earlier_attempts(
-    run: &RunView,
-    node: &NodePath,
-    visit: u32,
-    state: StepState,
-) -> Vec<String> {
-    let failures = run.failures.iter();
-    let attempts = failures.filter(|failure| failure.kind != FailureKind::Cap);
-    let mut attempts: Vec<&NodeFailureView> = attempts
-        .filter(|failure| failure.node == *node && failure.visit == visit)
-        .collect();
-    if state == StepState::Failed {
-        // The last one is the step as its row tells it.
-        attempts.pop();
-    }
-    let says = attempts.iter().enumerate().map(|(at, failure)| {
-        let exit = failure.exit_code.map(|code| format!(" · exit {code}"));
-        format!("Attempt {} failed{}", at + 1, exit.unwrap_or_default())
-    });
-    says.collect()
-}
-
 /// What stands in a step that has nothing inside.
 #[must_use]
-pub const fn empty_says(does: StepDoes, state: StepState) -> &'static str {
+pub const fn empty_says(does: StepDoes, state: VisitState) -> &'static str {
     match (does, state) {
-        (StepDoes::Agent, StepState::Working) => "Its agent is starting.",
+        (StepDoes::Agent, VisitState::Running) => "Its agent is starting.",
         (StepDoes::Agent, _) => "Its agent said nothing.",
-        (_, StepState::Working) => "Nothing printed yet.",
+        (_, VisitState::Running) => "Nothing printed yet.",
         _ => PRINTED_NOTHING,
     }
 }
@@ -514,7 +467,7 @@ mod tests {
     #[test]
     fn a_finding_adds_the_check_it_proposes_and_its_answer() {
         let recorded = RecordedRun::in_state("ship").unwrap();
-        let mut finding = findings_of(&recorded.thread.entries)[0].clone();
+        let mut finding = findings_of(&recorded.thread)[0].clone();
         finding.proposed_criterion = None;
         finding.answer = None;
         assert_eq!(finding_adds(&finding), [""; 0]);
@@ -530,43 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn the_attempts_before_the_one_a_step_tells_are_counted_apart() {
-        let mut run = RecordedRun::in_state("cap").unwrap().run;
-        let failure = NodeFailureView {
-            kind: FailureKind::Command,
-            exit_code: Some(3),
-            ..run.failures[0].clone()
-        };
-        let timed_out = NodeFailureView {
-            exit_code: None,
-            ..failure.clone()
-        };
-        let over_the_limit = NodeFailureView {
-            kind: FailureKind::Cap,
-            ..failure.clone()
-        };
-        let of_another_visit = NodeFailureView {
-            visit: failure.visit + 1,
-            ..failure.clone()
-        };
-        let (node, visit) = (failure.node.clone(), failure.visit);
-        run.failures = vec![of_another_visit, failure, timed_out, over_the_limit];
-        let says = |state| earlier_attempts(&run, &node, visit, state);
-        assert_eq!(says(StepState::Failed), ["Attempt 1 failed · exit 3"]);
-        assert_eq!(
-            says(StepState::Working),
-            ["Attempt 1 failed · exit 3", "Attempt 2 failed"]
-        );
-    }
-
-    #[test]
     fn a_step_with_nothing_inside_says_why() {
         let of_an_agent = |state| empty_says(StepDoes::Agent, state);
         let of_a_command = |state| empty_says(StepDoes::Command, state);
-        assert_eq!(of_an_agent(StepState::Working), "Its agent is starting.");
-        assert_eq!(of_an_agent(StepState::Done), "Its agent said nothing.");
-        assert_eq!(of_a_command(StepState::Working), "Nothing printed yet.");
-        assert_eq!(of_a_command(StepState::Failed), PRINTED_NOTHING);
+        assert_eq!(of_an_agent(VisitState::Running), "Its agent is starting.");
+        assert_eq!(of_an_agent(VisitState::Done), "Its agent said nothing.");
+        assert_eq!(of_a_command(VisitState::Running), "Nothing printed yet.");
+        assert_eq!(of_a_command(VisitState::Failed), PRINTED_NOTHING);
     }
 
     #[test]

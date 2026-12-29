@@ -3,11 +3,14 @@
 
 use surco_core::{Document, IconKind, TableRow};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::learning::LearningProposal;
+use yunta_domain::mark::{Answerer, Marked};
 use yunta_domain::merge_queue::MergeQueueItem;
-use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::metrics::{EconomicsMetrics, MetricsSummaryView};
 use yunta_domain::naming::ResolvedWorkspaceNames;
+use yunta_domain::spend::{tokens_reading, Used};
 use yunta_protocol::methods::{
     AdoptionStatusView, DeploymentStatusResult, IngestionSubmitResult, InitiativeAbortResult,
     InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
@@ -17,25 +20,22 @@ use yunta_protocol::methods::{
 };
 
 use super::labels::{
-    adoption_level_label, deployment_outcome_label, initiative_stage_label, initiative_stage_tone,
-    initiative_state_label, knowledge_kind_label, knowledge_mode_label,
-    learning_proposal_status_label, learning_signal_label, merge_queue_mode_label,
-    work_status_label,
+    adoption_level_label, knowledge_kind_label, knowledge_mode_label, learning_signal_label,
+    merge_queue_mode_label,
 };
 use super::truncate_preview;
+use super::usage::cost_in_words;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, problem_callout, prose, section, section_toned, table_block, titled_doc,
 };
+use crate::mark::tone_of;
 
 /// Maximum characters shown per snippet cell in search tables.
 const SNIPPET_PREVIEW_LIMIT: usize = 96;
 
 /// Basis points divisor (`100.00% = 10_000 bps`) used when formatting percentages.
 const BASIS_POINTS_DIVISOR: f64 = 100.0;
-
-/// Cents per US dollar used when formatting estimated token costs.
-const CENTS_PER_DOLLAR: f64 = 100.0;
 
 /// Renders workspace naming preview (`yunta workspace preview`).
 #[must_use]
@@ -323,7 +323,7 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
             vec![kv_block(vec![
                 kv("total runs", f.total_runs.to_string()),
                 kv("running", f.running_runs.to_string()),
-                kv("waiting", f.waiting_runs.to_string()),
+                kv("waiting for an answer", f.waiting_runs.to_string()),
                 kv("finished", f.finished_runs.to_string()),
                 kv("delivered", f.delivered_runs.to_string()),
                 kv("median duration", format!("{} ms", f.median_duration_ms)),
@@ -334,7 +334,7 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(section(
             "Quality and rework",
             vec![kv_block(vec![
-                kv("reroutes", q.total_reroutes.to_string()),
+                kv("repeat visits", q.repeat_visits.said()),
                 kv("open findings", q.open_findings.to_string()),
                 kv("quarantined flaky", q.quarantined_flaky_tests.to_string()),
                 kv(
@@ -362,16 +362,10 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(section(
             "Economics",
             vec![kv_block(vec![
-                kv("weighted tokens", e.total_weighted_tokens.to_string()),
-                kv("cache read tokens", e.total_cache_read_tokens.to_string()),
-                kv(
-                    "avg tokens per run",
-                    e.avg_weighted_tokens_per_run.to_string(),
-                ),
-                kv(
-                    "estimated cost",
-                    format!("${:.2}", e.estimated_cost_cents as f64 / CENTS_PER_DOLLAR),
-                ),
+                kv("cost", what_runs_cost(e)),
+                kv("tokens", tokens_reading(e.tokens)),
+                kv("read from the cache", cache_share(e)),
+                kv("average cost of a run", e.avg_cost_per_run.reading()),
             ])],
         ));
     }
@@ -383,6 +377,20 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(prose("All metric quadrants are hidden by policy."));
     }
     doc
+}
+
+fn what_runs_cost(economics: &EconomicsMetrics) -> String {
+    cost_in_words(Used {
+        cost: economics.cost,
+        tokens: economics.tokens,
+        unpriced_tokens: economics.unpriced_tokens,
+    })
+}
+
+/// The part of what the models were sent that they read again: `97.6%`.
+fn cache_share(economics: &EconomicsMetrics) -> String {
+    let sent = economics.input_tokens.max(1) as f64;
+    format!("{:.1}%", economics.cache_read_tokens as f64 / sent * 100.0)
 }
 
 /// Renders flaky test observations (`yunta metrics flaky`).
@@ -484,7 +492,7 @@ pub fn render_learning_proposals(res: &LearningProposalsResult) -> Document {
         .map(|p| {
             TableRow::new(vec![
                 cell_strong(&p.proposal_id),
-                cell_plain(learning_proposal_status_label(p.status)),
+                cell_toned(tone_of(p.status.mark()), p.status.word()),
                 cell_plain(format!("{}:{}", p.target_source_id, p.target_path)),
                 cell_plain(&p.title),
             ])
@@ -506,7 +514,7 @@ pub fn render_learning_proposals(res: &LearningProposalsResult) -> Document {
 pub fn render_learning_proposal(p: &LearningProposal) -> Document {
     let mut rows = vec![
         kv_code("proposal", &p.proposal_id),
-        kv("status", learning_proposal_status_label(p.status)),
+        kv("status", p.status.word()),
         kv_code(
             "target",
             format!("{}:{}", p.target_source_id, p.target_path),
@@ -536,7 +544,10 @@ pub fn render_merge_queue_status(view: &MergeQueueStatusView) -> Document {
     let doc = titled_doc("Merge queue").with(kv_block(vec![
         kv("mode", merge_queue_mode_label(view.mode)),
         kv("paused", if view.paused { "yes" } else { "no" }),
-        kv("items", view.items.len().to_string()),
+        kv(
+            "items",
+            Breakdown::of(view.items.iter().map(|item| item.state)).total_says(("item", "items")),
+        ),
     ]));
     if view.items.is_empty() {
         return doc.with(prose("Merge queue is empty."));
@@ -548,7 +559,7 @@ pub fn render_merge_queue_status(view: &MergeQueueStatusView) -> Document {
             TableRow::new(vec![
                 cell_strong(&item.item_id),
                 cell_plain(format!("#{}", item.pr_number)),
-                cell_plain(item.state.as_str()),
+                cell_toned(tone_of(item.state.mark()), item.state.word()),
                 cell_plain(format!("{} -> {}", item.branch_name, item.target_branch)),
             ])
         })
@@ -574,7 +585,7 @@ pub fn render_merge_queue_item(item: &MergeQueueItem) -> Document {
         kv_code("run", &item.run_id),
         kv_code("branch", &item.branch_name),
         kv_code("target", &item.target_branch),
-        kv("state", item.state.as_str()),
+        kv("state", item.state.word()),
         kv("repairs", item.repair_count.to_string()),
     ];
     if let Some(sha) = &item.merge_sha {
@@ -589,7 +600,7 @@ pub fn render_merge_queue_verify(res: &MergeQueueVerifyResult) -> Document {
     let mut rows = vec![
         kv_code("item", &res.item.item_id),
         kv("verdict", if res.ok { "verified" } else { "invalid" }),
-        kv("state", res.item.state.as_str()),
+        kv("state", res.item.state.word()),
         kv("events", res.events.len().to_string()),
     ];
     if let Some(receipt) = &res.rejudgment_receipt {
@@ -606,7 +617,7 @@ pub fn render_merge_queue_verify(res: &MergeQueueVerifyResult) -> Document {
 /// Renders one multi-repository initiative (`yunta initiative get|start|pause|resume|define`).
 #[must_use]
 pub fn render_initiative(view: &InitiativeView) -> Document {
-    let mut facts = vec![kv("state", initiative_state_label(view.state))];
+    let mut facts = vec![kv("state", view.state.word())];
     if !view.description.trim().is_empty() {
         facts.push(kv("description", &view.description));
     }
@@ -628,19 +639,19 @@ pub fn render_initiative(view: &InitiativeView) -> Document {
                 None if !s.workflow.trim().is_empty() => s.workflow.clone(),
                 None => "-".to_string(),
             };
+            let word = Answerer::Unknown.word_of(&s.status);
             let status = match s.operation_status {
-                Some(op_status) => format!(
-                    "{} (operation: {})",
-                    initiative_stage_label(s.status),
-                    work_status_label(op_status)
-                ),
-                None => initiative_stage_label(s.status).to_string(),
+                Some(operation) => {
+                    let operation = Answerer::Unknown.word_of(&operation);
+                    format!("{word} (operation: {operation})")
+                }
+                None => word.to_string(),
             };
             TableRow::new(vec![
                 cell_strong(&s.id),
                 cell_plain(&s.project_id),
                 cell_plain(target),
-                cell_toned(initiative_stage_tone(s.status), status),
+                cell_toned(tone_of(s.status.mark()), status),
             ])
         })
         .collect();
@@ -707,7 +718,7 @@ pub fn render_initiative_list(res: &InitiativeListResult) -> Document {
         .map(|i| {
             TableRow::new(vec![
                 cell_strong(&i.id),
-                cell_plain(initiative_state_label(i.state)),
+                cell_toned(tone_of(i.state.mark()), i.state.word()),
                 cell_plain(i.stages.len().to_string()),
                 cell_plain(&i.description),
             ])
@@ -750,7 +761,7 @@ pub fn render_deployment_status(res: &DeploymentStatusResult) -> Document {
         kv_code("project", &res.record.project_id),
         kv("environment", &res.record.environment),
         kv_code("merge sha", &res.record.merge_sha),
-        kv("outcome", deployment_outcome_label(res.record.outcome)),
+        kv("outcome", res.record.outcome.word()),
         kv("demoted packs", res.demoted_packs.to_string()),
     ]))
 }

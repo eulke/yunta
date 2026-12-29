@@ -67,6 +67,18 @@ pub(crate) fn note(text: impl Into<String>) -> Block {
     }
 }
 
+/// Builds a muted [`Block::Paragraph`] that names `code`, a command or a setting to look at.
+#[must_use]
+pub(crate) fn hint(before: &str, code: &str, after: &str) -> Block {
+    Block::Paragraph {
+        role: TypeRole::Body,
+        wrap: WrapMode::Wrap,
+        content: RichText::toned(Tone::Muted, before)
+            .push_code(code)
+            .push_tone(Tone::Muted, after),
+    }
+}
+
 /// Builds a [`KeyValueRow`] with plain value text.
 #[must_use]
 pub(crate) fn kv(key: impl Into<String>, value: impl Into<String>) -> KeyValueRow {

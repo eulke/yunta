@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Delivered  Pull request #1 is open                                           r Record  a Side chat
-      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+      Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
+      ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ↻ 2 ── ✓ ship ── ✓ pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Record 3 of 5                                                                            Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -9,26 +9,26 @@
 
       Events  Receipt  [Usage]  Steps  Details
 
-      Weighted tokens  79,200
-      Limit            2,000,000, 1,920,800 left
-      Cost             Reading…
-      Steps            3 of 3 passed
-      Review reports   2 of 2 on this candidate
+      $0.26
+      At API prices.
 
       Compare in Health
 
+      By provider
+      █ Cache read   ▒ New input   ░ Output
+      Claude Code  Opus 5.6  8 sessions
+        tokens  ██████████████████████████████▒▒▒▒▒░                      199K
+        cost    █████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░                   $0.25
+      Claude Code  Sonnet 5.6  1 session
+        tokens  ████                                                     24.9K
+        cost    ▒░                                                       $0.02
+
+      By step
+      implement  ████████████████████████████████████████                $0.09
+      plan       ███████████████████████████                             $0.06
+      spec       ███████████████████████████                             $0.06
+      review     ████████████████████                                    $0.05
+
       By session
-      The output of a finished turn counts its reasoning too.
-
-      plan · Opus 5.6 · High · visit 1
-      Weighted 8,800 · in progress 0 · reserved 0
-      New input 3,200 · cache read 21,000 · cache write 0 · output 700 · reasoning not reported
-      Turns 1 · repairs 0 · tools 2 · tool errors 0
-      Prompt 280 bytes
-
-      spec · Opus 5.6 · High · visit 1
-      Weighted 8,800 · in progress 0 · reserved 0
-      New input 3,200 · cache read 21,000 · cache write 0 · output 700 · reasoning not reported
-      Turns 1 · repairs 0 · tools 0 · tool errors 0
-      43 more below
+      7 more below
   ↑↓ Move  ] → Next  Esc Close  ? Keys

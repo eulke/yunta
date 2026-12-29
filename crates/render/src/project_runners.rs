@@ -128,7 +128,7 @@ mod tests {
     use yunta_domain::config::{parse_config, ConfigScope};
     use yunta_domain::id::ProviderId;
     use yunta_domain::model::{Model, ModelFamily};
-    use yunta_protocol::methods::ModelRefresh;
+    use yunta_protocol::methods::Refresh;
     use yunta_protocol::views::{ModelListSource, ProviderModelsView};
 
     use super::*;
@@ -179,10 +179,10 @@ mod tests {
             note: None,
         };
         let mut lists = ModelLists::default();
-        assert_eq!(lists.opened(), Some(ModelRefresh::Never));
+        assert_eq!(lists.opened(), Some(Refresh::Never));
         assert_eq!(
-            lists.listed(ModelRefresh::Never, vec![claude]),
-            Some(ModelRefresh::WhenOld)
+            lists.listed(Refresh::Never, vec![claude]),
+            Some(Refresh::WhenOld)
         );
         lists
     }

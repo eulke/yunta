@@ -1,4 +1,5 @@
 import { GitBranch, GitFork, Layers } from "lucide-react";
+import { counted } from "../lib/words";
 import type { RunView } from "../protocol/generated";
 
 type RunTargetDetails = NonNullable<RunView["target"]>;
@@ -100,7 +101,9 @@ export function RunTarget({
               </span>
             </span>
             {protectedPaths.length ? <span>{protectedPaths.length} protected</span> : null}
-            {delivery.length ? <span>{delivery.length} delivery checks</span> : null}
+            {delivery.length ? (
+              <span>{counted(delivery.length, "delivery check", "delivery checks")}</span>
+            ) : null}
             {changed.length ? (
               <span title="Observed by tree audits; not guaranteed delivered">
                 {changed.length} audited

@@ -6,10 +6,11 @@
 
 use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_bridge::domain::grant::who_reached;
 use yunta_bridge::protocol::views::{DecisionView, RunView};
-use yunta_bridge::render::plan::review_brief;
+use yunta_bridge::render::plan::{limit_to_raise, review_brief};
 use yunta_bridge::render::views::{
-    checks_failed, failure_summary, render_receipt, stop_reason_label,
+    checks_came_to, checks_failed, failure_with_visits, render_receipt_comment, what_it_does,
 };
 use yunta_bridge::written_command::{code_items, run_name};
 
@@ -78,13 +79,11 @@ fn verification(run: &RunView) -> String {
         return "No candidate commit recorded.".into();
     }
     match run.current_delivery() {
-        Some(d) if d.failed_checks > 0 || !d.passed => format!(
-            "failed on `{head}` ({} passed, {} failed)",
-            d.passed_checks, d.failed_checks
-        ),
-        Some(d) if d.passed_checks > 0 => {
-            format!("passed on `{head}` ({} passed)", d.passed_checks)
+        Some(d) if d.failed_checks > 0 || (d.passed && d.passed_checks > 0) => {
+            let came_to = checks_came_to(d.passed_checks, d.failed_checks);
+            format!("{came_to} on `{head}`")
         }
+        Some(d) if !d.passed => format!("failed on `{head}`"),
         Some(_) => format!("no checks recorded for `{head}`"),
         None => format!("pending for `{head}`"),
     }
@@ -101,11 +100,11 @@ pub(crate) fn stopped(run: &RunView) -> Option<String> {
         return None;
     }
     let mut text = format!(
-        "### Yunta run stopped\n\nRun {} stopped because of {}.",
+        "### Yunta run stopped\n\nRun {} · {}.",
         run_name(run),
-        stop_reason_label(reason)
+        what_it_does(run)
     );
-    if let Some(failure) = failure_summary(run, None) {
+    if let Some(failure) = failure_with_visits(run, None) {
         text.push_str(&format!("\n\nLast failed step · {failure}"));
     }
     text.push_str(
@@ -129,7 +128,7 @@ pub(crate) fn finished(run: &RunView, receipt: Option<&Receipt>) -> Option<Strin
     }
     let receipt = receipt.map_or_else(
         || "The bridge cannot read the receipt.".into(),
-        |receipt| surco_markdown::description(&render_receipt(receipt), LIMIT),
+        |receipt| surco_markdown::description(&render_receipt_comment(receipt), LIMIT),
     );
     Some(format!(
         "### Yunta run finished\n\nRun {} · {}\n\n{receipt}",
@@ -142,10 +141,12 @@ pub(crate) fn finished(run: &RunView, receipt: Option<&Receipt>) -> Option<Strin
 pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     let failed = decision.kind == DecisionKind::Failure;
     let node = &decision.node;
-    let mut text = if failed {
+    let mut text = if let Some(grant) = limit_to_raise(decision) {
+        format!("### {}\n\n", who_reached(grant.cap, node.as_str()))
+    } else if failed {
         format!("### Yunta check failed at `{node}`\n\n")
     } else {
-        format!("### Yunta gate waiting: `{node}`\n\n")
+        format!("### Yunta waits for an answer: `{node}`\n\n")
     };
     if let Some(pr) = &run.pull_request {
         let address = pr.url.trim_end_matches('/');
@@ -161,7 +162,7 @@ pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     ));
     if failed {
         let checks = checks_failed(node, decision.about_the_checks);
-        if let Some(failure) = checks.or_else(|| failure_summary(run, Some(node))) {
+        if let Some(failure) = checks.or_else(|| failure_with_visits(run, Some(node))) {
             text.push_str(&format!("- {failure}\n"));
         }
     }
@@ -178,7 +179,12 @@ pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     text.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         text.push_str("\n**What happens next**\n\n");
+        text.push_str(&code_items(&brief.approval));
         text.push_str(&code_items(&brief.choices));
+    }
+    if !brief.amounts.is_empty() {
+        text.push_str("\n**You can grant**, with the amount after `grant`\n\n");
+        text.push_str(&code_items(&brief.amounts));
     }
     let id = &decision.id;
     if brief.needs_answers || brief.choices.is_empty() {
@@ -202,8 +208,12 @@ pub(crate) mod tests {
     use serde_json::json;
     use yunta_bridge::domain::document::QuestionsDocument;
     use yunta_bridge::domain::id::{DecisionId, RunId};
-    use yunta_bridge::protocol::views::{DeliveryView, UsageView};
-    use yunta_bridge::render::stories::sample_plan_review_decision;
+    use yunta_bridge::domain::visits::RepeatVisits;
+    use yunta_bridge::protocol::usage::UsageView;
+    use yunta_bridge::protocol::views::DeliveryView;
+    use yunta_bridge::render::stories::{
+        sample_limit_decision, sample_plan_review_decision, sample_second_failure,
+    };
 
     /// A run of issue `number` of `acme/app`.
     pub(crate) fn run_of(number: u64, id: &RunId, status: RunStatus) -> RunView {
@@ -211,7 +221,7 @@ pub(crate) mod tests {
             "id": id, "revision": 1, "workflow": "fix", "status": status,
             "base_sha": "abc1234", "head_commit": "def5678", "route": {"nodes": []},
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
-            "usage": UsageView::default(),
+            "usage": UsageView::default(), "repeat_visits": RepeatVisits::default(),
             "delivery": [], "external_refs": [format!("github:acme/app#{number}")],
         }))
         .unwrap()
@@ -251,8 +261,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The review shows the plan, what is at risk, how far the proof goes and where each choice
-    /// leads, and nothing that only the people of the run may read.
+    /// The review shows the plan, what is at risk, how far the proof goes, what a yes starts and how
+    /// far the run goes then, and where each choice leads, and nothing that only the people of the
+    /// run may read.
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn a_review_shows_what_follows_and_nothing_private() {
@@ -272,6 +283,8 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(line), "{text}");
         }
+        let approval = review.approval.as_ref().unwrap().lines(None);
+        assert!(approval.iter().all(|line| text.contains(line)), "{text}");
         assert!(!text.contains("PRIVATE_NOTE") && !text.contains("/yunta decide"));
 
         let private = "PRIVATE_INPUT";
@@ -279,10 +292,34 @@ pub(crate) mod tests {
         let text = asked(&review, &run);
         assert!(!text.contains(private) && !text.contains("Document fallback"));
         assert!(!text.contains("Support global pack flag"));
+        assert!(!approval.iter().any(|line| text.contains(line)), "{text}");
 
         review.kind = DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         assert!(!asked(&review, &run).contains("PRIVATE_ERROR"));
+    }
+
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_says_so_with_the_amounts_to_grant() {
+        let run = run_of(42, &RunId::example(), RunStatus::Waiting);
+        let decision = sample_limit_decision();
+        let comment = asked(&decision, &run);
+        let says = [
+            "### The run reached its limit\n",
+            "$26.45, over the run's limit of $25.",
+            "- `1. Grant the run $7 more (grant) · New limit $32, $5.55 left`\n",
+            "**You can grant**, with the amount after `grant`\n\n- `$5: New limit $30, $3.55 left`\n",
+            "- `$25: New limit $50, $23.55 left`\n",
+            &format!("`/yunta decide --decision {} <option>`", decision.id),
+        ];
+        let mut rest = comment.as_str();
+        for words in says {
+            let Some((_, after)) = rest.split_once(words) else {
+                panic!("`{words}` is not next in:\n{comment}");
+            };
+            rest = after;
+        }
     }
 
     /// What was checked before, or what a person approved, says nothing of a newer commit.
@@ -305,12 +342,13 @@ pub(crate) mod tests {
             command_ms: 0,
         };
         run.delivery.push(of_head(&run, 2, 0));
-        let failure = json!({
-            "node": "check", "visit": 2, "kind": "command", "at": 0, "exit_code": 7,
-        });
-        run.failures.push(serde_json::from_value(failure).unwrap());
+        run.failures.push(sample_second_failure(&decision.node));
         let same = asked(&decision, &run);
-        for said in ["passed on `def5678` (2 passed)", "7", "command", "reviewer"] {
+        for said in [
+            "2 checks passed on `def5678`",
+            "- check · command · exit 7 · visited 2 times: failed both times\n",
+            "reviewer",
+        ] {
             assert!(same.contains(said), "{said}: {same}");
         }
         assert!(!same.contains("private command output"), "{same}");
@@ -321,7 +359,7 @@ pub(crate) mod tests {
         run.delivery.push(of_head(&run, 1, 1));
         let failed = asked(&decision, &run);
         assert!(
-            failed.contains("failed on `dec9876` (1 passed, 1 failed)"),
+            failed.contains("1 of 2 checks failed on `dec9876`"),
             "{failed}"
         );
     }

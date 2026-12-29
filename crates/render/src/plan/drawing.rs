@@ -192,6 +192,24 @@ fn indented(by: usize, body: &[Run], width: usize) -> Vec<Runs> {
     led(indent.clone(), &indent, body, width)
 }
 
+fn shifted(by: usize, lines: Vec<Runs>) -> impl Iterator<Item = Runs> {
+    lines.into_iter().map(move |mut line| {
+        line.insert(0, blank(by));
+        line
+    })
+}
+
+/// `body` beside a name in a column of `label`. The longest name takes half of the line, and the
+/// rest of it goes on under it.
+fn labelled(name: Run, label: usize, body: &[Run], width: usize) -> Vec<Runs> {
+    let label = label.min(width / 2);
+    let rest = width.saturating_sub(label + GAP);
+    beside(vec![
+        (wrapped(&[name], label), label),
+        (wrapped(body, rest), rest),
+    ])
+}
+
 /// Columns of lines side by side, each with its width.
 fn beside(cells: Vec<(Vec<Runs>, usize)>) -> Vec<Runs> {
     let height = cells.iter().map(|(lines, _)| lines.len()).max();
@@ -528,10 +546,7 @@ fn screens(
         let own: Vec<_> = own.into_iter().filter(|item| !has.contains(item)).collect();
         if own.is_empty() || case.screen.name != first.screen.name {
             let shown = boxed(&case.screen, width.saturating_sub(2 * GAP));
-            lines.extend(shown.into_iter().map(|mut line| {
-                line.insert(0, blank(2 * GAP));
-                line
-            }));
+            lines.extend(shifted(2 * GAP, shown));
             continue;
         }
         for item in own {
@@ -694,7 +709,7 @@ fn moments(user: &str, flows: &[String], stages: &[StageView], width: usize) -> 
             place.map(|place| place.name.clone()).unwrap_or_default()
         }
     };
-    let label = widest(flows.iter().map(String::as_str)) + GAP;
+    let label = widest(flows.iter().map(String::as_str));
     let mut lines = Vec::new();
     for (at, stage) in stages.iter().enumerate() {
         if at > 0 {
@@ -702,10 +717,9 @@ fn moments(user: &str, flows: &[String], stages: &[StageView], width: usize) -> 
         }
         let name = with_steps(run(Ink::Strong, &stage.name), &stage.steps);
         lines.extend(wrapped(&name, width));
-        let mut row = |head: Run, says: Runs| {
-            let mut first = vec![blank(GAP)];
-            first.extend(padded(vec![head], label));
-            lines.extend(led(first, &vec![blank(GAP + label)], &says, width));
+        let mut row = |flow: Run, says: Runs| {
+            let goes = labelled(flow, label, &says, width.saturating_sub(GAP));
+            lines.extend(shifted(GAP, goes));
         };
         for (flow, name) in (0_u32..).zip(flows) {
             let goes: Vec<&StageFlow> = stage.flows.iter().filter(|it| it.flow == flow).collect();
@@ -923,7 +937,7 @@ fn strips(ticks: &[Tick], lanes: &[LaneView], width: usize) -> Vec<Runs> {
 fn days(route: &RouteMap, width: usize) -> Vec<Runs> {
     let name_of = |place: &u32| route.places.get(*place as usize).map(|it| it.name.clone());
     let rows = route.days.iter().flat_map(|day| &day.rows);
-    let when = widest(rows.map(|row| row.at.as_str())) + GAP;
+    let when = widest(rows.map(|row| row.at.as_str()));
     let mut lines = Vec::new();
     for (at, day) in route.days.iter().enumerate() {
         if at > 0 {
@@ -941,8 +955,7 @@ fn days(route: &RouteMap, width: usize) -> Vec<Runs> {
             // On a map a number leads to the place. Without one, its name says it.
             let place = row.place.as_ref().and_then(name_of);
             says.extend(place.map(|name| run(Ink::Quiet, format!(" · {name}"))));
-            let first = padded(vec![run(Ink::Quiet, &row.at)], when);
-            lines.extend(led(first, &vec![blank(when)], &says, width));
+            lines.extend(labelled(run(Ink::Quiet, &row.at), when, &says, width));
         }
     }
     lines
@@ -956,14 +969,14 @@ fn amounts(
     width: usize,
 ) -> Vec<Runs> {
     let all = || rows.iter().chain([total]);
-    let name = widest(heads.iter().map(String::as_str)) + GAP;
+    let name = widest(heads.iter().map(String::as_str));
     let amount = widest(all().flat_map(|row| [row.today.as_str(), row.after.as_str()]));
     let what = |row: &AmountChange, ink| with_steps(run(ink, &row.what), &row.steps);
     let label = all().map(|row| columns(&what(row, Ink::Plain))).max();
     let label = label.unwrap_or_default().min(width / 3);
     let beside_it = width >= WIDE;
-    let taken = if beside_it { label } else { 0 } + GAP;
-    let cells = width.saturating_sub(taken + name + amount + GAP);
+    let room = width.saturating_sub(if beside_it { label } else { 0 } + GAP);
+    let cells = room.saturating_sub(name + amount + 2 * GAP);
     let mut lines = Vec::new();
     for (at, row) in all().enumerate() {
         let is_total = at == rows.len();
@@ -972,31 +985,33 @@ fn amounts(
             (heads.first(), &row.today, row.today_bar, '░', Ink::Quiet),
             (heads.last(), &row.after, row.after_bar, '█', Ink::Plan),
         ];
-        let bars = sides.into_iter().map(|(head, says, bar, sign, bar_ink)| {
-            let head = run(Ink::Quiet, head.cloned().unwrap_or_default());
-            let mut line = padded(vec![head], name);
-            let bar = sign.to_string().repeat(length(bar, cells));
-            line.extend(padded(vec![run(bar_ink, bar)], cells + GAP));
-            let before = amount.saturating_sub(display_width(says));
-            let ink = if sign == '█' {
-                Ink::Strong
-            } else {
-                Ink::Quiet
-            };
-            line.extend([blank(before), run(ink, says)]);
-            line
-        });
+        let bars = sides
+            .into_iter()
+            .flat_map(|(head, says, bar, sign, bar_ink)| {
+                let head = run(Ink::Quiet, head.cloned().unwrap_or_default());
+                let ink = if sign == '█' {
+                    Ink::Strong
+                } else {
+                    Ink::Quiet
+                };
+                // No bar goes beside texts that take the whole line.
+                if cells == 0 {
+                    return labelled(head, name, &[run(ink, says)], room);
+                }
+                let mut line = padded(vec![head], name + GAP);
+                let bar = sign.to_string().repeat(length(bar, cells));
+                line.extend(padded(vec![run(bar_ink, bar)], cells + GAP));
+                let before = amount.saturating_sub(display_width(says));
+                line.extend([blank(before), run(ink, says)]);
+                vec![line]
+            });
         let bars: Vec<Runs> = bars.collect();
         if beside_it {
-            let rest = width.saturating_sub(label + GAP);
             let says = wrapped(&what(row, ink), label);
-            lines.extend(beside(vec![(says, label), (bars, rest - GAP)]));
+            lines.extend(beside(vec![(says, label), (bars, room)]));
         } else {
             lines.extend(wrapped(&what(row, ink), width));
-            lines.extend(bars.into_iter().map(|mut bar| {
-                bar.insert(0, blank(GAP));
-                bar
-            }));
+            lines.extend(shifted(GAP, bars));
         }
     }
     lines

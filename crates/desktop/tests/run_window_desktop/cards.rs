@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use serde_json::{json, Value};
 use yunta_domain::id::{SessionId, TaskId};
-use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::card::{PlanCard, PlanPanes, PlanStanding, PlanStepState};
 use yunta_domain::plan::PlanDocument;
 use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_testkit::plans;
@@ -77,6 +77,7 @@ fn recorded() -> BTreeMap<String, Recorded> {
     let drawings = of("drawings").map(|(kind, painted)| {
         let json = json!({
             "title": "Plan",
+            "standing": PlanStanding::Proposed,
             "blocks": [{
                 "id": "picture",
                 "heading": "The drawing",
@@ -116,7 +117,7 @@ const WHERE: &str = "Where does the cap live?";
 const PICKED: (&str, &str) = ("In a constant", "Every caller goes through one function.");
 const OTHER: (&str, &str) = ("In a setting", "Each customer has their own.");
 
-fn the_card(state: &str) -> Value {
+fn the_card(standing: PlanStanding, state: PlanStepState) -> Value {
     let rows = STEPS.iter().zip(1..).map(|((id, title, _), number)| {
         json!({
             "kind": "step",
@@ -151,6 +152,7 @@ fn the_card(state: &str) -> Value {
     });
     json!({
         "title": "Plan",
+        "standing": standing,
         "blocks": [
             {
                 "id": "claim",
@@ -178,8 +180,8 @@ fn the_card(state: &str) -> Value {
 }
 
 /// The card of the script with every step in `state`.
-pub fn card_of_the_script(state: &str) -> PlanCard {
-    serde_json::from_value(the_card(state)).expect("the card of the script reads")
+pub fn card_of_the_script(standing: PlanStanding, state: PlanStepState) -> PlanCard {
+    serde_json::from_value(the_card(standing, state)).expect("the card of the script reads")
 }
 
 /// `thread` as the daemon has it: each plan with its card and with who works on its steps.
@@ -215,18 +217,17 @@ pub fn with_cards(mut thread: RunThread) -> RunThread {
         *card = match (*round, decision) {
             (2, _) => PlanCard {
                 title: "Plan in progress".into(),
-                ..card_of_the_script("working")
+                ..card_of_the_script(PlanStanding::Building, PlanStepState::Running)
             },
             (3, _) => PlanCard {
                 title: "Plan done".into(),
-                ..card_of_the_script("done")
+                ..card_of_the_script(PlanStanding::Built, PlanStepState::Done)
             },
-            (_, Some(_)) => card_of_the_script("proposed"),
+            (_, Some(_)) => card_of_the_script(PlanStanding::Proposed, PlanStepState::Proposed),
             (_, None) => PlanCard {
                 title: "Plan, round 1".into(),
                 says: Some("replaced by round 2".into()),
-                replaced_by: Some(2),
-                ..card_of_the_script("proposed")
+                ..card_of_the_script(PlanStanding::Replaced, PlanStepState::Proposed)
             },
         };
     }
@@ -261,7 +262,7 @@ pub fn plan_of_the_script() -> Value {
         })
     });
     json!({
-        "card": the_card("proposed"),
+        "card": the_card(PlanStanding::Proposed, PlanStepState::Proposed),
         "panes": {
             "steps": panes.collect::<Vec<_>>(),
             "touches": { "rows": [], "outside": [] },

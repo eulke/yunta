@@ -196,7 +196,8 @@ impl Evidence {
         let Self::Finding { id } = self else {
             return None;
         };
-        let of_steps = entries.iter().rev().filter_map(|entry| match &entry.body {
+        let rows = (entries.iter().rev()).flat_map(|entry| entry.with_inside().rev());
+        let of_steps = rows.filter_map(|row| match &row.body {
             ThreadEntryBody::Step { findings, .. } => Some(findings),
             _ => None,
         });

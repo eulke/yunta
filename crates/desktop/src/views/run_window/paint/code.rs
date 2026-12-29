@@ -90,9 +90,9 @@ const fn sign(kind: DiffLineKind) -> (&'static str, &'static str) {
 /// The side of a change that is as the run found it.
 const BASE: &str = "base";
 
-/// How a line stands in what a person points at.
+/// How a line is in what a person points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stands {
+enum Picked {
     Apart,
     Chosen,
     /// The last one of it, which is the one that is read out: only one thing at a time can be.
@@ -107,13 +107,13 @@ fn ring(t: &DesktopTheme) -> Vec<BoxShadow> {
 }
 
 impl RunWindowView {
-    fn stands(&self, line: &CodeLine, cx: &Context<Self>) -> Stands {
+    fn picked(&self, line: &CodeLine, cx: &Context<Self>) -> Picked {
         let screen = self.store.read(cx).run_screen(&self.run);
         let pointed = screen.and_then(|screen| screen.pointed());
         match pointed {
-            Some(pointed) if line.ends(pointed) => Stands::Last,
-            Some(pointed) if line.is_in(pointed) => Stands::Chosen,
-            _ => Stands::Apart,
+            Some(pointed) if line.ends(pointed) => Picked::Last,
+            Some(pointed) if line.is_in(pointed) => Picked::Chosen,
+            _ => Picked::Apart,
         }
     }
 
@@ -121,7 +121,7 @@ impl RunWindowView {
         &self,
         id: SharedString,
         line: &CodeLine,
-        stands: Stands,
+        picked: Picked,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -149,11 +149,11 @@ impl RunWindowView {
                 .child(line.text.clone())
                 .into_any_element();
         };
-        let chosen = stands != Stands::Apart;
+        let chosen = picked != Picked::Apart;
         let (mark, how) = sign(line.kind);
         let label = format!("{} {how} {}", line.number, line.text.trim());
         let selector = id.to_string();
-        self.points(row, &place, stands, cx)
+        self.points(row, &place, picked, cx)
             .aria_label(label)
             .debug_selector(move || selector.clone())
             .map(|row| match fill {
@@ -181,13 +181,13 @@ impl RunWindowView {
         &self,
         row: Stateful<Div>,
         place: &Pointed,
-        stands: Stands,
+        picked: Picked,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let place = place.clone();
         row.role(Role::ListBoxOption)
-            .aria_selected(stands != Stands::Apart)
-            .when(stands == Stands::Last && self.reads_code, |row| {
+            .aria_selected(picked != Picked::Apart)
+            .when(picked == Picked::Last && self.reads_code, |row| {
                 row.aria_active_descendant()
             })
             .cursor_pointer()
@@ -225,13 +225,13 @@ impl RunWindowView {
         };
         let words: Vec<&str> = lines.iter().map(|line| &*line.text).collect();
         let (label, words) = with_code(&words.join("\n"), t);
-        let mut stand = lines.iter().map(|line| self.stands(line, cx));
-        let chosen = stand.any(|stands| stands != Stands::Apart);
+        let mut stand = lines.iter().map(|line| self.picked(line, cx));
+        let chosen = stand.any(|picked| picked != Picked::Apart);
         // All of it is one thing to point at, so it is the last one too.
-        let stands = if chosen { Stands::Last } else { Stands::Apart };
+        let picked = if chosen { Picked::Last } else { Picked::Apart };
         let selector = row.key.to_string();
         let told = div().id(row.key.clone());
-        self.points(told, &place, stands, cx)
+        self.points(told, &place, picked, cx)
             .aria_label(label)
             .debug_selector(move || selector.clone())
             .w_full()
@@ -250,7 +250,7 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.line(key.clone(), line, self.stands(line, cx), t, cx)
+        self.line(key.clone(), line, self.picked(line, cx), t, cx)
     }
 
     pub(super) fn split_line(
@@ -265,12 +265,12 @@ impl RunWindowView {
             let Some(line) = line else {
                 return half.bg(t.surface_subtle());
             };
-            let stands = match self.stands(line, cx) {
+            let picked = match self.picked(line, cx) {
                 // A line both sides have is painted in each, and is read in one.
-                Stands::Last if name == BASE && left == right => Stands::Chosen,
-                stands => stands,
+                Picked::Last if name == BASE && left == right => Picked::Chosen,
+                picked => picked,
             };
-            half.child(self.line(format!("{key}/{name}").into(), line, stands, t, cx))
+            half.child(self.line(format!("{key}/{name}").into(), line, picked, t, cx))
         };
         div()
             .w_full()

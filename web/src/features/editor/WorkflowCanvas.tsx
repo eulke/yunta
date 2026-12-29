@@ -29,8 +29,11 @@ import {
   Workflow,
 } from "lucide-react";
 import { Component, memo, useEffect, useMemo, useRef } from "react";
+import { Stands } from "../../components/count/Sign";
+import { Visits } from "../../components/count/Visits";
 import { Button } from "../../components/ui";
 import { useTheme } from "../../lib/theme";
+import { counted } from "../../lib/words";
 import type { SurcoThemeTokens } from "../../tokens/surco";
 import {
   buildStudioFlowElements,
@@ -85,7 +88,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
   data,
 }: NodeProps & { data: WorkflowNodeData }) {
   const { tokens } = useTheme();
-  const { node, faults, runStatus, runVisits, selected } = data;
+  const { node, faults, stands, visits, selected } = data;
   const accent = kindAccentColor(node.kind, node.standby, tokens);
   const hasFaults = faults.length > 0;
 
@@ -94,17 +97,6 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
     : selected
       ? tokens.borders.focus
       : tokens.borders.default;
-
-  const runStatusColor =
-    runStatus === "done" || runStatus === "delivered"
-      ? tokens.tones.success.fg
-      : runStatus === "running"
-        ? tokens.tones.info.fg
-        : runStatus === "waiting"
-          ? tokens.tones.warning.fg
-          : runStatus === "failed"
-            ? tokens.tones.danger.fg
-            : tokens.ink.muted;
 
   return (
     <div
@@ -139,7 +131,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
             color: tokens.ink.inverse,
           }}
           className="absolute -right-2 -top-2 inline-flex h-5 w-5 items-center justify-center rounded-full text-caption font-bold"
-          aria-label={`${faults.length} check issues on ${node.id}`}
+          aria-label={`${counted(faults.length, "check issue", "check issues")} on ${node.id}`}
         >
           <AlertCircle className="h-3.5 w-3.5" />
         </span>
@@ -160,6 +152,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
           <span className="break-all font-mono text-code font-semibold text-ink-primary">
             {node.id}
           </span>
+          <Visits sign={visits} />
         </div>
         <span className="shrink-0 text-caption text-ink-muted">{node.kind}</span>
       </div>
@@ -224,12 +217,9 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
       ) : null}
 
       {/* Optional live run overlay footer */}
-      {runStatus ? (
-        <div className="studio-run-state flex items-center justify-between border-t border-border-subtle px-3 py-1 text-caption font-mono">
-          <span style={{ color: runStatusColor }}>{runStatus}</span>
-          {typeof runVisits === "number" ? (
-            <span className="text-ink-muted">×{runVisits}</span>
-          ) : null}
+      {stands ? (
+        <div className="studio-run-state border-t border-border-subtle px-3 py-1 text-caption font-mono text-ink-body">
+          <Stands of={stands} />
         </div>
       ) : null}
     </div>

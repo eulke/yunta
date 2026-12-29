@@ -1771,21 +1771,6 @@ pub fn work_item_can_continue_in_initiative(item: &WorkItem) -> bool {
         && matches!(item.status, WorkStatus::NeedsSelection | WorkStatus::Ready)
 }
 
-/// Human-readable label for a [`WorkStatus`].
-#[must_use]
-pub const fn format_work_status(status: WorkStatus) -> &'static str {
-    match status {
-        WorkStatus::NeedsSelection => "Choose project",
-        WorkStatus::Ready => "Ready",
-        WorkStatus::Requested => "Awaiting review",
-        WorkStatus::Running => "Running",
-        WorkStatus::Finished => "Finished",
-        WorkStatus::Declined => "Declined",
-        WorkStatus::Stopped => "Stopped",
-        WorkStatus::Closed => "Closed",
-    }
-}
-
 /// Human-readable label for a workspace [`Access`] grant.
 #[must_use]
 pub const fn format_access(access: Access) -> &'static str {

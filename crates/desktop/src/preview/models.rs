@@ -29,7 +29,9 @@ version: 1
 project:
   base: main
 limits:
-  weighted_tokens_per_run: 1000000
+  cost_per_run: $25
+  cost_per_session: $5
+  downstream_cost: $4
 providers:
   acme-agent:
     acp: [acme-agent, --acp]
@@ -58,6 +60,8 @@ runners:
     effort: low
   auditor:
     provider: acme-agent
+permissions:
+  outside_plan: { go_on_in: [docs/**, CHANGELOG.md] }
 commands:
   test:
     cmd: cargo test

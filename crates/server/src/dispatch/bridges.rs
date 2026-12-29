@@ -38,7 +38,7 @@ fn forbidden(rule: &str, fix: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::Forbidden, Some(rule), fix)
 }
 
-fn done() -> Result<Value, ProtocolError> {
+fn done() -> Result<Answer, ProtocolError> {
     to_val(AckResult {
         ok: true,
         detail: None,
@@ -233,7 +233,7 @@ impl Dispatcher {
     }
 
     /// Refuses what a bridge asks for itself of a run that nothing of its tool names, for the
-    /// methods of [`BridgeUse::OnItsRuns`]. More tokens are an approval, which only a person gives.
+    /// methods of [`BridgeUse::OnItsRuns`]. A grant is an approval, which only a person gives.
     pub(super) fn check_its_run(
         &self,
         auth: &AuthContext,
@@ -244,7 +244,7 @@ impl Dispatcher {
         let (Some(bridge), Some(BridgeUse::OnItsRuns)) = (calling_bridge(auth)?, used) else {
             return Ok(());
         };
-        if !params.get("grant_tokens").is_none_or(Value::is_null) {
+        if !params.get("grant").is_none_or(Value::is_null) {
             return Err(for_a_person(Method::RunGrant));
         }
         let run = params.get("run_id").and_then(Value::as_str);
@@ -269,7 +269,7 @@ impl Dispatcher {
         method: &str,
         params: Value,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         match method {
             "bridge.register" => {
                 let description: BridgeDescription = parse_params(params)?;
@@ -320,7 +320,7 @@ impl Dispatcher {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         match method {
             "identity.link" => {
                 let link: AccountLink = parse_params(params)?;

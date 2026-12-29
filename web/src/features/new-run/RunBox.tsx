@@ -2,6 +2,7 @@ import {
   Bot,
   ChevronDown,
   Diamond,
+  Gauge,
   LoaderCircle,
   Plus,
   SlidersHorizontal,
@@ -16,6 +17,8 @@ import { ProviderMark } from "../models/ProviderMark";
 import { DecisionPicker } from "./DecisionPicker";
 import type { Draft } from "./draft";
 import { fieldId, InputField, invalidBy, typesInto, wordsId } from "./InputField";
+import { LimitPicker } from "./LimitPicker";
+import { LIMIT_FOR_THIS_RUN } from "./limit";
 import { MODELS, ModelPicker } from "./ModelPicker";
 import {
   type BoxText,
@@ -34,12 +37,17 @@ const PILL_SIGNS = {
   workflow: Workflow,
   model: Bot,
   decisions: Diamond,
+  limit: Gauge,
   options: SlidersHorizontal,
 } as const satisfies Record<PillKind, unknown>;
+
+/** Where the limit puts a person in, on a sheet too, whose first control is what closes it. */
+const LIMIT_STARTS_AT = fieldId({ kind: "limit", measure: "cost" });
 
 const PICKER_LABELS: Record<Exclude<PillKind, "model">, string> = {
   workflow: "Choose a workflow",
   decisions: "Decisions",
+  limit: LIMIT_FOR_THIS_RUN,
   options: "Options",
 };
 
@@ -207,7 +215,8 @@ function PillPicker({
       trigger={<PillButton pill={pill} />}
       open={picker?.name === kind && !model.isStarting()}
       onOpenChange={(open) => onPicker(open ? { name: kind } : null)}
-      startAt={picker?.startAt}
+      startAt={picker?.startAt ?? (kind === "limit" ? LIMIT_STARTS_AT : undefined)}
+      sheetTitle={kind === "limit" ? PICKER_LABELS.limit : undefined}
     >
       {kind === "workflow" ? (
         <WorkflowPicker
@@ -219,6 +228,7 @@ function PillPicker({
         />
       ) : null}
       {kind === "decisions" ? <DecisionPicker draft={draft} /> : null}
+      {kind === "limit" ? <LimitPicker draft={draft} onDone={() => onPicker(null)} /> : null}
       {kind === "options" ? <OptionPicker draft={draft} /> : null}
     </Picker>
   );

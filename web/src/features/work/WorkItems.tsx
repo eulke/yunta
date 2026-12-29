@@ -2,20 +2,16 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Check, ExternalLink, GitBranch, History, Plus, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Stands } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { RunTarget } from "../../components/RunTarget";
 import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
-import {
-  Button,
-  EvidenceDrawer,
-  ModalDialog,
-  type SemanticTone,
-  TonePill,
-} from "../../components/ui";
+import { Button, EvidenceDrawer, ModalDialog, TonePill } from "../../components/ui";
 import { WhichPlace } from "../../components/WhichPlace";
 import { Words } from "../../components/Words";
 import { sourceTitle } from "../../lib/bridges";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
+import { answererOf, marked, wordOf } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
 import { getAvailableOperationContracts } from "../../lib/workspaceAccess";
 import { hasMinimumRole, yuntaClient } from "../../protocol/client";
@@ -23,7 +19,6 @@ import type {
   Role,
   WorkItem,
   WorkRespondParams,
-  WorkStatus,
   WorkSubmitParams,
   Workspace,
 } from "../../protocol/generated";
@@ -45,39 +40,6 @@ import {
 
 const field =
   "mt-1.5 block w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-2 text-body text-ink-primary focus-visible:outline-border-focus";
-const statusLabels: Record<WorkStatus, string> = {
-  needs_selection: "Choose project",
-  ready: "Ready",
-  requested: "Awaiting review",
-  running: "Running",
-  finished: "Finished",
-  declined: "Declined",
-  stopped: "Stopped",
-  closed: "Closed",
-};
-
-function statusTone(status: string): SemanticTone {
-  switch (status) {
-    case "finished":
-    case "succeeded":
-    case "completed":
-    case "delivered":
-      return "success";
-    case "running":
-      return "info";
-    case "needs_selection":
-    case "requested":
-    case "waiting":
-    case "stopped":
-      return "warning";
-    case "declined":
-    case "failed":
-    case "aborted":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
 
 function isSafeHttpUrl(raw: string | null | undefined): raw is string {
   if (!raw) return false;
@@ -580,7 +542,7 @@ function WorkItemDetailDrawer({
 
         <section className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-2 text-caption text-ink-muted">
-            <TonePill tone={statusTone(detail.status)}>{statusLabels[detail.status]}</TonePill>
+            <Stands of={marked("WorkStatus", detail.status, answererOf(detail.can_respond))} />
             {detail.operation ? (
               <TonePill tone="info">Operation {detail.operation}</TonePill>
             ) : null}
@@ -731,14 +693,13 @@ function WorkItemDetailDrawer({
                       <span className="font-mono text-label text-ink-primary">
                         {shortRunId(run.run_id)}
                       </span>
-                      <TonePill tone={statusTone(run.status)}>
-                        {run.status.replaceAll("_", " ")}
-                      </TonePill>
-                      {run.outcome ? (
-                        <TonePill tone={statusTone(run.outcome)}>
-                          {run.outcome.replaceAll("_", " ")}
-                        </TonePill>
-                      ) : null}
+                      <Stands
+                        of={
+                          run.outcome
+                            ? marked("RunOutcome", run.outcome)
+                            : marked("RunStatus", run.status, "unknown")
+                        }
+                      />
                       {run.verified === true ? (
                         <TonePill tone="success">Verified</TonePill>
                       ) : run.verified === false ? (
@@ -841,9 +802,7 @@ function WorkItemDetailDrawer({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-label text-ink-primary">{stage.id}</span>
-                        <TonePill tone={statusTone(stage.status)}>
-                          {stage.status.replaceAll("_", " ")}
-                        </TonePill>
+                        <Stands of={marked("InitiativeStageStatus", stage.status)} />
                         <span className="text-caption text-ink-muted">
                           {stage.project_id} · {stage.operation ?? stage.workflow}
                         </span>
@@ -903,9 +862,7 @@ function WorkItemDetailDrawer({
                 >
                   <div className="flex flex-wrap items-center gap-2 text-caption text-ink-muted">
                     <span className="font-mono text-ink-primary">r{entry.revision}</span>
-                    <TonePill tone={statusTone(entry.status)}>
-                      {statusLabels[entry.status]}
-                    </TonePill>
+                    <span>{wordOf("WorkStatus", entry.status, "unknown")}</span>
                     <span className="font-mono text-ink-muted">
                       {entry.kind.replaceAll("_", " ")}
                     </span>
@@ -1257,7 +1214,7 @@ function WorkItemRow({
   return (
     <li className="space-y-2 py-4">
       <div className="flex flex-wrap items-center gap-2 text-caption text-ink-muted">
-        <TonePill tone={canRespond ? "accent" : "neutral"}>{statusLabels[item.status]}</TonePill>
+        <Stands of={marked("WorkStatus", item.status, answererOf(canRespond))} />
         {item.operation ? (
           <span className="text-ink-primary">Operation {item.operation}</span>
         ) : null}

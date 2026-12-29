@@ -30,7 +30,7 @@ import { RealtimeProvider, useInitialize } from "../../protocol/queries";
 import { RunWindowPage } from "../runs/RunWindowPage";
 import { SetupReturn } from "../work/SetupReturn";
 import { NewRunPage, type NewRunSearch } from "./NewRunPage";
-import { SCRIPT, scriptLists, scriptSummaries } from "./newRunScript";
+import { SCRIPT, scriptLists, scriptSummaries, scriptUsage } from "./newRunScript";
 
 holdCodeReader(codeReaderFromDisk());
 
@@ -72,6 +72,11 @@ export class DaemonStub {
     "project.get": () => SCRIPT.project,
     "run.list": () => ({ items: SCRIPT.recent_runs }),
     "provider.models": () => scriptLists(),
+    "workflow.usage": ({ workflow }) => {
+      const usage = scriptUsage(String(workflow));
+      if (!usage) throw new Error(`the script says nothing of what ${workflow} used`);
+      return usage;
+    },
     "policy.status": () => ({ policy: null }),
     "run.events": () => ({ items: [] }),
     "workflow.graph": () => ({ workflow: "", nodes: [], edges: [] }),
@@ -109,6 +114,7 @@ export class DaemonStub {
       moment: "",
       outlook: { text: "" },
       entries: [],
+      visits: [],
       addressees: [
         { to: { kind: "next_agent", node: "build" }, label: "builder", prompt: "Write to builder" },
       ],

@@ -1,0 +1,24 @@
+ yunta / Runs / P6VGGC                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Running  Nothing for you until ship                  $0.16
+ ✓ plan ── ✓ approve-plan ── ✓ implement ── ● review ──
+─────────────────────────────────────────── 52 more above ──
+ choices were made for you. No risks found.
+
+ Read 1 source  Where this comes from
+
+ ✓ Allowed README.md · you chose it
+ ✓ Did without ci/test.sh · you chose it
+
+ ● review · reviewer reviewer · Opus 5.6 · High       5 s ▴
+   I am reading the tests that changed before the rest.
+   · Running git diff --stat                     active now
+
+ ● review · reviewer-alt reviewer-alt · Sonnet 5.6…   5 s ▴
+   · Running git log -1                          active now
+
+┌──────────────────────────────────────────────────────────┐
+│ Message reviewer…                                        │
+│ To review · reviewer ▾         [Interrupt turn…]  [Send] │
+└──────────────────────────────────────────────────────────┘
+  m Message  Tab Next  a Side chat  Esc Back  ? Keys

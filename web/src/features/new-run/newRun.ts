@@ -33,9 +33,13 @@
 // what is held and from the last report. An issue of that report is painted while the part of the
 // request it judged stands as it was, so taking a way out clears its words before the next report
 // arrives.
+//
+// What a run may use is one more thing a person can set (`./limit`): the daemon reads the amounts
+// and says which limit holds, and a plan that is nearly used is told and holds nothing back.
 
 import type { ProjectChoice } from "../../components/projectChoices";
 import { shortRunId } from "../../lib/format";
+import { counted } from "../../lib/words";
 import {
   type EarlyAnswer,
   type EarlyDecision,
@@ -47,15 +51,17 @@ import {
   type ExecutionStep,
   type KnownCli,
   type LaunchIssueView,
+  type Measure,
   type Model,
   type ModelPick,
-  type ModelRefresh,
+  type PastRunUsage,
   PREFLIGHT_REFUSAL_RULE,
   type PreflightIssue,
   type PreflightIssueKind,
   type PreflightReport,
   type ProjectView,
   type ProviderModelsView,
+  type Refresh,
   type RemediationAction,
   type RunOutline,
   type RunPreflightParams,
@@ -64,6 +70,8 @@ import {
   type RunView,
   type WorkflowInputView,
   type WorkflowSummaryView,
+  type WorkflowUsageParams,
+  type WorkflowUsageView,
 } from "../../protocol/generated";
 import { effortFor, modelWords, spokenModel } from "../models/model";
 import {
@@ -87,7 +95,23 @@ import {
   sameModel,
   wordsOfStop,
 } from "../models/modelPicker";
-import { capital, counted, listed, sentence, timeAgo } from "../models/words";
+import { capital, listed, sentence, timeAgo } from "../models/words";
+import {
+  amountIn,
+  asWritten,
+  LIMIT_FOR_THIS_RUN,
+  type LimitPicker,
+  type LowPlans,
+  limitField,
+  limitLabel,
+  limitSetBy,
+  limitSpoken,
+  limitToAsk,
+  lowPlans,
+  MEASURES,
+  type OwnLimit,
+  pastRuns,
+} from "./limit";
 
 /** The label that opens what the summary leaves out, and the one that closes it. */
 export const DETAILS = "Details";
@@ -138,10 +162,14 @@ export interface Target {
 }
 
 /**
- * What a New run screen writes into: the text, or one declared input. The text is the one text of
- * the run, whatever the workflow uses it for: every input bound to the request reads it.
+ * What a New run screen writes into: the text, one declared input, or an amount of the limit. The
+ * text is the one text of the run, whatever the workflow uses it for: every input bound to the
+ * request reads it. An amount is empty for no limit.
  */
-export type Field = { readonly kind: "text" } | { readonly kind: "input"; readonly name: string };
+export type Field =
+  | { readonly kind: "text" }
+  | { readonly kind: "input"; readonly name: string }
+  | { readonly kind: "limit"; readonly measure: Measure };
 
 export const TEXT: Field = { kind: "text" };
 
@@ -162,6 +190,8 @@ export type Action =
   | { readonly kind: "pick_workflow"; readonly workflow: string }
   | { readonly kind: "pick_recent"; readonly run: RecentRun }
   | { readonly kind: "models"; readonly action: ModelsAction }
+  /** Opens `limitPicker`, which reads what the last runs of the workflow used. */
+  | { readonly kind: "open_limit" }
   /** Answers `gate` before the run reaches it, or takes the answer back. */
   | { readonly kind: "decide"; readonly gate: string; readonly answer: string | null }
   | { readonly kind: "ask_at_every_gate"; readonly on: boolean }
@@ -230,7 +260,12 @@ export type Call =
    * `provider.models`. Its answer goes back with its `refresh` to `modelsListed`, or its error to
    * `modelsUnlisted`.
    */
-  | { readonly kind: "list_models"; readonly refresh: ModelRefresh };
+  | { readonly kind: "list_models"; readonly refresh: Refresh }
+  /**
+   * `workflow.usage`. Its answer goes back with its workflow to `usageRead`, or its error to
+   * `usageUnread`.
+   */
+  | { readonly kind: "read_usage"; readonly params: WorkflowUsageParams };
 
 /**
  * Which `run.preflight` of a `NewRun` an answer is for. Not the request that call carries: a
@@ -240,7 +275,7 @@ export type Question = number;
 
 /** Where the focus goes. */
 export type Focus =
-  /** A field of the box, or one of `options`, whose picker the screen opens. */
+  /** A field of the box, or one of `options` or of `limitPicker`, whose picker the screen opens. */
   | { readonly kind: "field"; readonly field: Field }
   /** One of the ways out of the notice. */
   | { readonly kind: "way_out"; readonly wayOut: WayOut };
@@ -368,6 +403,7 @@ interface Setup {
   readonly answers: Map<string, string>;
   /** Asking at every gate hides the answers and sends none, and keeps them for when it is off. */
   asksAtEveryGate: boolean;
+  readonly limit: OwnLimit;
 }
 
 /** The model picker while it is open. */
@@ -435,9 +471,19 @@ export class NewRun {
   private textOpen = false;
   private readonly lists = new ModelLists();
   private picking: Picking | null = null;
+  /** What the last runs of a workflow used, the last one asked about. */
+  private used: { readonly workflow: string; readonly runs: ReadonlyArray<PastRunUsage> } | null =
+    null;
+  /** The workflow the `workflow.usage` on its way is about. */
+  private readingUsage: string | null = null;
 
   private open = false;
   private questions = 0;
+  /**
+   * How many questions were sent before the last lists of models arrived. A report that answers
+   * one of them can be from before the daemon had those lists.
+   */
+  private beforeTheLists = 0;
   private asked: Asked | null = null;
   private answer: Answer | null = null;
   private start: Start = { kind: "ready" };
@@ -499,7 +545,7 @@ export class NewRun {
       this.picking = null;
     }
     let focus: Focus | null = null;
-    let listing: ModelRefresh | null = null;
+    let reads: ReadonlyArray<Call> = [];
     switch (action.kind) {
       case "type":
         this.typeText(action.field, action.text);
@@ -515,7 +561,7 @@ export class NewRun {
         this.picking = null;
         break;
       case "open":
-        listing = this.lists.opened();
+        reads = listModels(this.lists.opened());
         focus = this.firstToWrite();
         break;
       case "leave":
@@ -524,6 +570,9 @@ export class NewRun {
         this.asked = null;
         break;
       case "leave_field":
+        break;
+      case "open_limit":
+        reads = this.readUsage();
         break;
       case "open_text":
         this.textOpen = true;
@@ -556,7 +605,7 @@ export class NewRun {
         this.uncommitted = action.on;
         break;
     }
-    return { send: [...this.ask(), ...listModels(listing)], focus };
+    return { send: [...this.ask(), ...reads], focus };
   }
 
   private typeText(field: Field, text: string): void {
@@ -577,6 +626,15 @@ export class NewRun {
   private hold(field: Field, text: string): void {
     if (field.kind === "text") {
       this.text = text.trim();
+      return;
+    }
+    if (field.kind === "limit") {
+      // Going through a field is no choice of what it shows.
+      const written = text.trim();
+      const limit = written === this.limitText(field.measure) ? null : this.setupToChange()?.limit;
+      if (limit) {
+        limit[field.measure] = written;
+      }
       return;
     }
     const input = this.input(field.name);
@@ -605,9 +663,7 @@ export class NewRun {
   // The models a person picks.
 
   /** Takes a step inside the model picker. Gives the question about the lists to send. */
-  private pickModel(
-    action: Exclude<ModelsAction, { readonly kind: "close" }>,
-  ): ModelRefresh | null {
+  private pickModel(action: Exclude<ModelsAction, { readonly kind: "close" }>): Refresh | null {
     if (action.kind === "open") {
       if (this.rows().length > 0) {
         this.goTo(null);
@@ -707,7 +763,7 @@ export class NewRun {
     return (row?.seats ?? []).map(({ step }) => ({ kind: "of_step", step: step.path, runner }));
   }
 
-  private pickInList(action: PickerAction, picking: Picking): ModelRefresh | null {
+  private pickInList(action: PickerAction, picking: Picking): Refresh | null {
     const { picker } = picking;
     const at = this.at();
     if (!at) {
@@ -1004,6 +1060,38 @@ export class NewRun {
     };
   }
 
+  // What the run may use.
+
+  /** The question about what the last runs of the workflow used, unless one is on its way. */
+  private readUsage(): ReadonlyArray<Call> {
+    const workflow = this.workflow();
+    if (workflow === null || this.readingUsage === workflow) {
+      return [];
+    }
+    this.readingUsage = workflow;
+    const { project } = this.target;
+    return [{ kind: "read_usage", params: { ...(project ? { project } : {}), workflow } }];
+  }
+
+  /** What the field of `measure` shows: what the person typed, else the amount in force. */
+  private limitText(measure: Measure): string {
+    const own = this.typed({ kind: "limit", measure }) ?? this.setup()?.limit[measure];
+    if (own !== undefined) {
+      return own;
+    }
+    const answer = this.lastAnswer();
+    // An answer about an amount the person wrote does not say what is configured.
+    const isConfigured = answer !== null && answer.run.limit?.[measure] == null;
+    return (isConfigured && amountIn(answer.report.execution?.limit ?? {}, measure)) || "";
+  }
+
+  /** Whether `judged` has what the field of `measure` holds. */
+  private judgedLimit(judged: RunRequest, measure: Measure): boolean {
+    const typed = this.typed({ kind: "limit", measure })?.trim();
+    const own = typed ?? this.setup()?.limit[measure];
+    return (own === undefined ? null : asWritten(own)) === (judged.limit?.[measure] ?? null);
+  }
+
   // What the daemon answers.
 
   /** The project the screen starts runs in, from `project.get`. */
@@ -1034,21 +1122,41 @@ export class NewRun {
 
   /**
    * The lists of models that answer the `provider.models` sent with `refresh`. The daemon may now
-   * know the version of a runner of this run that the last report did not, so it is asked again.
+   * know the version of a runner of this run that the last report did not, so it is asked again. A
+   * report still on its way is compared with them when it lands.
    */
-  modelsListed(refresh: ModelRefresh, lists: ReadonlyArray<ProviderModelsView>): Reaction {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Reaction {
     const next = this.lists.listed(refresh, lists);
-    const asks = this.open && !this.isStarting() && this.reportIsBehind();
-    const run = asks ? this.request() : null;
-    return {
-      send: [...(run ? [this.question(run, false)] : []), ...listModels(next)],
-      focus: null,
-    };
+    this.beforeTheLists = this.questions;
+    return { send: [...this.askIfBehind(), ...listModels(next)], focus: null };
   }
 
   /** The `provider.models` sent with `refresh` got an error. The picker keeps what it has. */
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.lists.unanswered(refresh);
+  }
+
+  /** The answer to the `workflow.usage` about `workflow`. */
+  usageRead(workflow: string, { runs }: WorkflowUsageView): void {
+    this.usageUnread(workflow);
+    this.used = { workflow, runs };
+  }
+
+  /**
+   * The `workflow.usage` about `workflow` got an error. What was read stays, and opening the limit
+   * asks again.
+   */
+  usageUnread(workflow: string): void {
+    if (this.readingUsage === workflow) {
+      this.readingUsage = null;
+    }
+  }
+
+  /** The question once more, when the last report is behind the lists. */
+  private askIfBehind(): ReadonlyArray<Call> {
+    const asks = this.open && !this.isStarting() && this.reportIsBehind();
+    const run = asks ? this.request() : null;
+    return run ? [this.question(run, false)] : [];
   }
 
   /** Whether the lists say another version than the last report for a runner this run uses. */
@@ -1073,7 +1181,11 @@ export class NewRun {
     this.recent = recent;
   }
 
-  /** The report that answers `question`. One that answers an older question changes nothing. */
+  /**
+   * The report that answers `question`. One that answers an older question changes nothing. One
+   * asked for before the last lists of models arrived, and behind them, is asked for once more. The
+   * next is taken as it comes, so a version the daemon does not give is no reason to ask for ever.
+   */
   checked(question: Question, report: PreflightReport): Reaction {
     const asked = this.asked;
     if (asked?.question !== question) {
@@ -1083,7 +1195,10 @@ export class NewRun {
     const confirmed = before.filter((issue) => report.issues.some((other) => same(other, issue)));
     this.learnWhereItStarts(asked.run, report);
     this.answer = { run: asked.run, report, confirmed };
-    return this.start.kind === "asking" ? this.startOrStop(this.start.run) : NOTHING;
+    if (this.start.kind === "asking") {
+      return this.startOrStop(this.start.run);
+    }
+    return question <= this.beforeTheLists ? { send: this.askIfBehind(), focus: null } : NOTHING;
   }
 
   /**
@@ -1213,6 +1328,7 @@ export class NewRun {
     const setup = this.setup() ?? emptySetup();
     const { asksAtEveryGate } = setup;
     const answers = asksAtEveryGate ? new Map<string, string>() : setup.answers;
+    const limit = limitToAsk(setup.limit);
     return {
       workflow,
       ...(this.target.project ? { project: this.target.project } : {}),
@@ -1224,6 +1340,7 @@ export class NewRun {
       ...(this.startsFrom !== null ? { base: this.startsFrom } : {}),
       ...(this.uncommitted ? { with_changes: true } : {}),
       ...(setup.models.length ? { models: [...setup.models] } : {}),
+      ...(limit ? { limit } : {}),
     };
   }
 
@@ -1308,6 +1425,9 @@ export class NewRun {
     if (field.kind === "text") {
       return (typed ?? this.text).trim() || null;
     }
+    if (field.kind === "limit") {
+      return (typed?.trim() ?? this.setup()?.limit[field.measure]) || null;
+    }
     if (typed === null) {
       return this.setup()?.inputs.get(field.name) ?? null;
     }
@@ -1373,6 +1493,8 @@ export class NewRun {
         return same(judged.models, run.models);
       case "override_invalid":
         return same(judged.models, run.models) && same(judged.gates, run.gates);
+      case "limit_invalid":
+        return this.judgedLimit(judged, issue.kind.measure);
       case "base_ref_invalid":
         return judged.base === run.base;
       case "project_not_initialized":
@@ -1386,10 +1508,13 @@ export class NewRun {
   }
 
   /**
-   * The field an input issue names; `null` for any other issue, and for an input the screen has no
-   * field for.
+   * The field an issue names; `null` for one about anything else, and for an input the screen has
+   * no field for.
    */
   private fieldNamed({ kind }: PreflightIssue): Field | null {
+    if (kind.code === "limit_invalid") {
+      return { kind: "limit", measure: kind.measure };
+    }
     if (kind.code !== "input_missing" && kind.code !== "input_invalid") {
       return null;
     }
@@ -1908,11 +2033,19 @@ export class NewRun {
     if (!issue) {
       return null;
     }
-    return issue.kind.code === "input_missing" ? this.wordsForMissing(field) : issue.message;
+    switch (issue.kind.code) {
+      case "input_missing":
+        return this.wordsForMissing(field);
+      case "limit_invalid":
+        // A person who wrote no amount wants to know how one is written.
+        return `${sentence(issue.message)} ${sentence(issue.fix)}`;
+      default:
+        return issue.message;
+    }
   }
 
   private wordsForMissing(field: Field): string {
-    if (field.kind === "text") {
+    if (field.kind !== "input") {
       return "Write a request to start.";
     }
     const kind = this.input(field.name)?.kind.type;
@@ -1940,9 +2073,13 @@ export class NewRun {
             ...pillOf("workflow", workflow, false, false),
             opens: this.subject.kind === "draft",
           };
-    return [first, this.modelPill(), this.decisionsPill(), this.optionsPill()].filter(
-      (pill) => pill !== null,
-    );
+    return [
+      first,
+      this.modelPill(),
+      this.decisionsPill(),
+      this.limitPill(),
+      this.optionsPill(),
+    ].filter((pill) => pill !== null);
   }
 
   private modelPill(): Pill | null {
@@ -2001,6 +2138,30 @@ export class NewRun {
       }
     }
     return pillOf("decisions", label, everyGate || given.length > 0, false);
+  }
+
+  /** The control of the limit. A workflow with no agents uses nothing, so it has none. */
+  private limitPill(): Pill | null {
+    const plan = this.planWithAgents();
+    if (!plan) {
+      return null;
+    }
+    const wrong = MEASURES.some((measure) => this.wordsAt({ kind: "limit", measure }) !== null);
+    const own = this.setup()?.limit ?? {};
+    const changed = MEASURES.some((measure) => own[measure] !== undefined);
+    if (wrong) {
+      return { ...pillOf("limit", PILL_NAMES.limit, changed, wrong), spoken: PILL_NAMES.limit };
+    }
+    return {
+      ...pillOf("limit", limitLabel(plan.limit ?? {}), changed, wrong),
+      spoken: `${PILL_NAMES.limit}: ${limitSpoken(plan)}`,
+    };
+  }
+
+  /** The plan of the last report, for a workflow with agents: any other uses nothing. */
+  private planWithAgents(): ExecutionPlan | null {
+    const plan = this.plan();
+    return plan && plan.steps.length > 0 ? plan : null;
   }
 
   private optionsPill(): Pill | null {
@@ -2138,6 +2299,18 @@ export class NewRun {
     });
     const leftOut = plan?.truncated ? [STEPS_LEFT_OUT] : [];
     return [...new Set([...ranOut, ...leftOut, ...(this.report()?.warnings ?? [])])];
+  }
+
+  /** The plans that are nearly used and limit a model of the run, as they stand at `now`. */
+  lowPlans(now: number): LowPlans | null {
+    const answer = this.lastAnswer();
+    // Another model may not be under the plan, and nobody said yet.
+    if (!answer || !same(this.setup()?.models ?? [], answer.run.models ?? [])) {
+      return null;
+    }
+    const workflow = this.workflow();
+    const ran = this.recent.some((run) => run.workflow === workflow);
+    return lowPlans(answer.report.execution?.low_quotas ?? [], now, ran);
   }
 
   /**
@@ -2345,6 +2518,31 @@ export class NewRun {
     };
   }
 
+  /** The fields of the limit and what stands beside them. `null` while no pill opens it. */
+  limitPicker(): LimitPicker | null {
+    const plan = this.planWithAgents();
+    const answer = this.lastAnswer();
+    if (!plan || !answer) {
+      return null;
+    }
+    const workflow = this.workflow();
+    const used = this.used?.workflow === workflow ? this.used : null;
+    return {
+      title: LIMIT_FOR_THIS_RUN,
+      fields: MEASURES.map((measure) => {
+        const isOwn = answer.run.limit?.[measure] != null;
+        const isJudged = this.judgedLimit(answer.run, measure);
+        return limitField({
+          measure,
+          text: this.limitText(measure),
+          setBy: isJudged ? limitSetBy(plan, measure, isOwn) : null,
+          words: this.wordsAt({ kind: "limit", measure }),
+        });
+      }),
+      past: used && pastRuns(used.workflow, used.runs, plan.limit ?? {}),
+    };
+  }
+
   /** The branches a run can start from, or `null` until the project is read. */
   startFromPicker(): StartFromPicker | null {
     const { project } = this;
@@ -2455,13 +2653,14 @@ export interface Pill {
   readonly opens: boolean;
 }
 
-export type PillKind = "workflow" | "model" | "decisions" | "options";
+export type PillKind = "workflow" | "model" | "decisions" | "limit" | "options";
 
 /** What a reader who does not see the pill's icon is told it is. */
 export const PILL_NAMES: Readonly<Record<PillKind, string>> = {
   workflow: "Workflow",
   model: "Model",
   decisions: "Decisions",
+  limit: "Limit",
   options: "Options",
 };
 
@@ -2693,7 +2892,7 @@ function standsForToday(rule: string, list: ProviderModelsView): Model | null {
   return models.find(isIt) ?? null;
 }
 
-function listModels(refresh: ModelRefresh | null): ReadonlyArray<Call> {
+function listModels(refresh: Refresh | null): ReadonlyArray<Call> {
   return refresh === null ? [] : [{ kind: "list_models", refresh }];
 }
 
@@ -2710,6 +2909,7 @@ function emptySetup(): Setup {
     models: [],
     answers: new Map(),
     asksAtEveryGate: false,
+    limit: {},
   };
 }
 

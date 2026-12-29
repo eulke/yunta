@@ -22,6 +22,7 @@ use yunta_client::http::HttpClient;
 use yunta_client::socket::UnixSocketClient;
 use yunta_domain::event::{Actor, Surface};
 use yunta_domain::id::Timestamp;
+use yunta_domain::spend::{Cost, ModelSpend, Spend, SpendLimit, TokenTotals, Usd};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
@@ -34,8 +35,8 @@ use yunta_protocol::methods::{
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_protocol::views::{
-    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
-    WorkflowSourceView,
+    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, SessionStanding, SessionView,
+    WorkflowPlace, WorkflowSourceView,
 };
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -159,8 +160,12 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
     let session = SessionId::example();
     let decision = DecisionId::example();
     let mut config = engine.load_config();
-    config.run.limits.weighted_tokens_per_run = 1_000;
-    config.run.limits.weighted_tokens_per_session = 600;
+    let of = |dollars, tokens| SpendLimit {
+        cost: Usd::from_dollars(dollars),
+        tokens: Some(tokens),
+    };
+    config.run.limits.run = of(10.0, 1_000);
+    config.run.limits.session = of(6.0, 600);
     let mut bodies = vec![
         EventBody::RunCreated {
             target: None,
@@ -188,7 +193,6 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             visit: 1,
             base_commit: "a".repeat(40),
             reads: vec![],
-            owed_by_route: None,
             run_changed_digest: None,
         },
         EventBody::SessionOpened {
@@ -216,7 +220,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
                 task: None,
                 role: None,
                 implementation: true,
-                tokens: 600,
+                reserved: of(6.0, 600),
             }),
             carried_messages: vec![],
         },
@@ -256,6 +260,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
         parked_session: Some(session.clone()),
         discarded_auto: None,
         allowed_approvers: None,
+        about: None,
     });
     for (seq, body) in (1..).zip(bodies) {
         engine
@@ -333,9 +338,14 @@ async fn restart_releases_a_dead_process_without_answering_its_question_or_waivi
     assert!(state.active_sessions.is_empty());
     assert!(state.open_decisions.contains_key(&decision));
     assert!(state.parked_sessions.contains_key(&session));
-    assert_eq!(state.committed_and_reserved(&BTreeMap::new()), 600);
+    let held = state.occupied(&BTreeMap::new());
+    assert_eq!(
+        (Some(held.cost), held.tokens),
+        (Usd::from_dollars(6.0), 600)
+    );
     let view = engine.get_run(&id).unwrap();
-    assert!(view.sessions.iter().any(|s| s.parked && !s.active));
+    let waits = |s: &SessionView| s.standing == SessionStanding::Waiting && !s.active;
+    assert!(view.sessions.iter().any(waits));
     dispatcher.resume_interrupted_runs().await;
     assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
 }
@@ -497,7 +507,7 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
 /// Reached by: `crates/domain/src/resolution.rs`, `crates/domain/src/grant.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
 async fn a_grant_answers_what_the_engine_raised() {
-    use yunta_domain::event::CapKind;
+    use yunta_domain::event::{CapKind, LimitStop};
     use yunta_protocol::methods::DecisionResolveResult;
 
     let config = format!(
@@ -507,11 +517,11 @@ async fn a_grant_answers_what_the_engine_raised() {
     let (_tmp, _forge, dispatcher) = server_fixture(&config, "build", BUILDER_WORKFLOW);
     let (run, first) = waiting_on_a_decision(
         &dispatcher,
-        yunta_providers::port::SessionFailureCause::CapExceeded {
-            cap: CapKind::WallTime,
-            used: 1_800_400,
-            limit: 1_800_000,
-        },
+        yunta_providers::port::SessionFailureCause::CapExceeded(LimitStop::at(
+            CapKind::WallTime,
+            1_800_400,
+            1_800_000,
+        )),
     )
     .await;
     let grant = |decision: &yunta_domain::id::DecisionId, text: Option<&str>| json!({ "run_id": run.id, "decision_id": decision, "option": "grant", "text": text });
@@ -521,7 +531,7 @@ async fn a_grant_answers_what_the_engine_raised() {
     let offered = menu.iter().find(|entry| entry["option"] == "grant");
     assert_eq!(
         offered.unwrap()["grant"]["written"],
-        json!({ "kind": "grants", "label": "Grant 10m more" })
+        json!({ "kind": "grants", "label": "Grant 10m more", "line": "New limit 40m" })
     );
 
     let mut next = None;
@@ -782,6 +792,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
                 models: Vec::new(),
                 idempotency_key: Some("transport-1".into()),
                 project: None,
+                limit: Default::default(),
             },
         )
         .await
@@ -1023,6 +1034,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
                 models: Vec::new(),
                 idempotency_key: Some("wh-1".into()),
                 project: None,
+                limit: Default::default(),
             },
         )
         .await
@@ -1967,6 +1979,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     // Seed a real run, verify its gateway token is refused immediately once stopped.
     use yunta_store::traits::EventStore as _;
     let live_run = yunta_domain::id::RunId::from_parts(1_700_000_000_000, 999);
+    let mut config = Box::<yunta_domain::config::RunConfig>::default();
+    config.limits.run.tokens = Some(1_000);
     disp.engine()
         .store_arc()
         .append(&yunta_domain::event::Event {
@@ -1979,7 +1993,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("quick").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"quick"),
-                config: Box::default(),
+                config,
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: std::collections::BTreeMap::new(),
                 given_gates: std::collections::BTreeMap::new(),
@@ -2022,7 +2036,10 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 task: None,
                 role: None,
                 implementation: false,
-                tokens: 3_000,
+                reserved: SpendLimit {
+                    cost: None,
+                    tokens: Some(3_000),
+                },
             }),
             carried_messages: Vec::new(),
         },
@@ -2034,12 +2051,15 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             ..Default::default()
         }),
         session: session.clone(),
-        usage: yunta_domain::document::TokenTotals {
-            uncached_input: 500,
-            output,
-            weighted_tokens: 500 + 5 * output,
-            ..Default::default()
-        },
+        spent: Spend::from_iter([ModelSpend {
+            model: Some("claude-sonnet-4-6".into()),
+            tokens: TokenTotals {
+                uncached_input: 500,
+                output,
+                ..Default::default()
+            },
+            cost: Cost::Unpriced,
+        }]),
         stop_reason: "interrupted".into(),
     };
     append(3, receipt(450, true));
@@ -2066,7 +2086,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 1_000,
+            max_tokens: Some(1_000),
             expires_at_ms: now_ms + 60_000,
             key_id: disp.policy().keypair().key_id().into(),
         },
@@ -2087,10 +2107,9 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
 
     // The late receipt replaces the partial counters exactly once.
     append(4, receipt(475, false));
-    assert_eq!(
-        disp.engine().live_gateway_usage(live_run.as_str()).unwrap(),
-        Some(975)
-    );
+    let live = disp.engine().live_gateway_usage(live_run.as_str()).unwrap();
+    let live = live.expect("a run under way");
+    assert_eq!((live.used, live.limit), (975, Some(1_000)));
 
     // Opening a decision transitions the run to `Waiting` — gateway MUST STILL treat the run
     // as live (in-flight tool-call turns & parallel sibling tasks finish while a gate is open).
@@ -2111,6 +2130,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         })
         .unwrap();
@@ -2128,12 +2148,31 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "Waiting run must stay live for in-flight turns (hits 403 budget cap, never 401 gateway_run_not_live)"
     );
 
+    // What a person grants counts for the token the run already has, whose cap was signed before:
+    // the request passes and reaches the provider, which nothing serves here.
+    append(
+        6,
+        yunta_domain::event::EventBody::GrantRecorded {
+            cap: yunta_domain::event::CapKind::Tokens,
+            amount: 500,
+            node: None,
+        },
+    );
+    let granted = http
+        .post(format!("http://{endpoint}/gateway/v1/messages"))
+        .bearer_auth(&run_jwt)
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 40 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(granted.status().as_u16(), 502);
+
     // Stopping the run immediately invalidates its still-unexpired gateway JWT (`401`).
     disp.engine()
         .store_arc()
         .append(&yunta_domain::event::Event {
             run: live_run.clone(),
-            seq: yunta_domain::id::Seq::new(6).unwrap(),
+            seq: yunta_domain::id::Seq::new(7).unwrap(),
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_002_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunStopped {

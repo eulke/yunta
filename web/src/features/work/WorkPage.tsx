@@ -4,11 +4,7 @@ import {
   Archive,
   ArrowRight,
   ArrowUpRight,
-  CircleCheck,
-  CircleDot,
-  Diamond,
   MoreHorizontal,
-  PauseCircle,
   Play,
   Plus,
   RefreshCw,
@@ -21,6 +17,9 @@ import {
 import { ContextMenu, DropdownMenu } from "radix-ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { Sign } from "../../components/count/Sign";
+import { Filled, Part } from "../../components/count/Total";
+import { Visits } from "../../components/count/Visits";
 import { deliveryTabs } from "../../components/Navigation";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
@@ -30,27 +29,23 @@ import {
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { Button, ModalDialog } from "../../components/ui";
+import { UsageMeter } from "../../components/UsageMeter";
+import { Button } from "../../components/ui";
+import { breakdownOf, failedOf, STEPS, totalOf } from "../../lib/breakdown";
 import {
   decodeUlidTimestampMs,
   formatBytes,
   formatRelativeAge,
   formatStopReason,
-  formatTokens,
-  groupRuns,
-  RUN_GROUP_LABELS,
-  RUN_GROUP_ORDER,
+  goesOnByItself,
+  isLive,
   shortRunId,
 } from "../../lib/format";
+import { answererOf, markWord, wordOf } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
+import { counted, grouped } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
-import {
-  CAP_KINDS,
-  type CapKind,
-  RUN_ONLY_CAP_KINDS,
-  type RunPruneResult,
-  type RunView,
-} from "../../protocol/generated";
+import type { RunPruneResult, RunView } from "../../protocol/generated";
 import {
   useMaintenanceState,
   useOptionalRealtimeConnectionState,
@@ -59,14 +54,30 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { counted } from "../models/words";
-import { checksFailed, focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
+import { capital } from "../models/words";
+import {
+  checksFailed,
+  focusStep,
+  groupedRuns,
+  limitReached,
+  namedDecision,
+  type RunGroup,
+  reviewLabel,
+  runGroup,
+  runGroupSays,
+  runStands,
+  tasksOf,
+} from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
+import { RaiseLimitDialog } from "./RaiseLimitDialog";
 import { WorkItems } from "./WorkItems";
 
 export type WorkTab = "runs" | (typeof deliveryTabs)[number][0];
 export type RunStatusFilter = "active" | "waiting" | "running" | "stopped" | "finished" | "all";
+
+/** The groups of the runs that wait for a person. */
+const WAITING: readonly RunGroup[] = ["needs_you", "waiting_for_approver"];
 
 export interface WorkSearchParams {
   tab?: WorkTab;
@@ -117,10 +128,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   } | null>(null);
   const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
+  /** A run that stopped is not closed, so the daemon asks to be told twice. */
+  const forced = deleteTarget?.status === "stopped";
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
-  const [grantCap, setGrantCap] = useState<CapKind>(CAP_KINDS[0]);
-  const [grantNode, setGrantNode] = useState("");
-  const [grantAmount, setGrantAmount] = useState("");
 
   // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
   const [pruneOpen, setPruneOpen] = useState(false);
@@ -155,10 +165,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       .filter((run) => {
         if (statusFilter === "active" && (run.status === "closed" || run.status === "finished"))
           return false;
-        if (statusFilter === "running" && run.status !== "running") return false;
+        if (statusFilter === "running" && !goesOnByItself(run.status)) return false;
         if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
           return false;
-        if (statusFilter === "waiting" && run.status !== "waiting") return false;
+        if (statusFilter === "waiting" && !WAITING.includes(runGroup(run))) return false;
         if (statusFilter === "stopped" && run.status !== "stopped") return false;
         if (workflowFilter && run.workflow !== workflowFilter) return false;
         if (q) {
@@ -171,7 +181,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       .sort((a, b) => b.id.localeCompare(a.id));
   }, [rawRuns, statusFilter, workflowFilter, queryText]);
 
-  const grouped = useMemo(() => groupRuns(filteredRuns), [filteredRuns]);
+  const groups = useMemo(() => groupedRuns(filteredRuns), [filteredRuns]);
   const workflowsPresent = useMemo(
     () => Array.from(new Set(rawRuns.map((r) => r.workflow))).sort(),
     [rawRuns],
@@ -194,21 +204,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     );
   };
 
-  // A cap that is the run's alone rises for the whole run; the engine refuses a node for it.
-  const grantTakesNode = !(RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(grantCap);
-  const amount = grantAmount.trim();
-  const parsedGrantAmount = /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(amount)
-    ? Number(amount.replaceAll(",", ""))
-    : Number.NaN;
-  const isDuration = grantCap === "wall_time";
-  const isSize = grantCap === "disk" || grantCap === "memory";
-  const grantAmountValid =
-    isDuration || isSize
-      ? amount.length > 0
-      : Number.isSafeInteger(parsedGrantAmount) &&
-        parsedGrantAmount > 0 &&
-        (grantCap !== "tokens" ||
-          Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
   const actionBlocker = (target: RunView | null) => {
     if (!target) return undefined;
     if (!connected || runsQuery.isPaused)
@@ -224,15 +219,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const closeBlocker = actionBlocker(closeTarget);
   const deleteBlocker = actionBlocker(deleteTarget);
   const grantBlocker = actionBlocker(grantTarget);
-  const grantUnit =
-    grantCap === "tokens"
-      ? "weighted tokens"
-      : grantCap === "session_tokens"
-        ? "session tokens"
-        : grantCap;
-  const grantLabel =
-    isDuration || isSize ? amount : `${parsedGrantAmount.toLocaleString()} ${grantUnit}`;
-  const grantReady = canApprove && !grantBlocker && grantAmountValid;
   const actionMutation = pendingAction?.action === "stop" ? mutations.stopRun : mutations.resumeRun;
 
   return (
@@ -333,9 +319,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   [
                     ["all", "All"],
                     ["active", "Unfinished"],
-                    ["waiting", "Waiting"],
-                    ["running", "Running"],
-                    ["stopped", "Stopped"],
+                    ["waiting", runGroupSays("needs_you")],
+                    ["running", runGroupSays("running")],
+                    ["stopped", runGroupSays("stopped")],
                     ["finished", "History"],
                   ] as const
                 ).map(([val, label]) => (
@@ -434,22 +420,19 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               />
             ) : (
               <div className="space-y-6">
-                {RUN_GROUP_ORDER.map((groupKey) => {
-                  const items = grouped[groupKey];
-                  const groupName =
-                    groupKey === "needs_you" ? "Waiting for review" : RUN_GROUP_LABELS[groupKey];
-                  if (items.length === 0) {
-                    return null;
-                  }
+                {groups.map(({ group, runs }) => {
+                  const name = runGroupSays(group);
                   return (
-                    <section key={groupKey} aria-label={groupName}>
-                      <div className="mb-2 flex items-center justify-between">
-                        <h2 className="text-label font-medium text-ink-muted">
-                          {groupName} ({items.length})
-                        </h2>
-                      </div>
-                      <ul className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
-                        {items.map((run) => (
+                    <section key={group} aria-label={name}>
+                      <h2 className="mb-2 flex items-center gap-2 text-label font-medium text-ink-muted">
+                        <span className="text-ink-body">{name}</span>
+                        <span className="tabular-nums">{grouped(runs.length)}</span>
+                        {failedOf(breakdownOf(runs.map(runStands))).map((part) => (
+                          <Part key={part.mark} of={part} />
+                        ))}
+                      </h2>
+                      <ul className="@container divide-y divide-border-subtle rounded-lg border border-border-subtle">
+                        {runs.map((run) => (
                           <RunListRow
                             key={run.id}
                             filters={search}
@@ -469,9 +452,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onGrant={() => {
                               mutations.grantRun.reset();
                               setGrantTarget(run);
-                              setGrantCap(CAP_KINDS[0]);
-                              setGrantNode("");
-                              setGrantAmount("");
                             }}
                             onSync={() => mutations.syncRun.mutate(run.id)}
                             onClose={() => {
@@ -501,7 +481,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           description={
             pendingAction.action === "stop"
               ? "This interrupts active work."
-              : "This continues from the same base and may use more of the run budget."
+              : "This continues from the same base and may use more."
           }
           confirmLabel={pendingAction.action === "stop" ? "Stop run" : "Resume run"}
           confirmTone={pendingAction.action === "stop" ? "danger" : "primary"}
@@ -568,16 +548,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }}
         title={deleteTarget ? `Delete run ${shortRunId(deleteTarget.id)}` : "Delete run"}
         description="Permanently deletes the event log, snapshots, worktrees, and unreferenced blobs for this run."
-        confirmLabel={
-          deleteTarget?.status === "stopped" ? "Force delete stopped run" : "Delete run"
-        }
+        confirmLabel={forced ? "Force delete stopped run" : "Delete run"}
         confirmTone="danger"
         busy={mutations.deleteRun.isPending}
         disabled={!canAdmin || !!deleteBlocker || immutableRetention}
         onConfirm={() => {
           if (!deleteTarget || !canAdmin || deleteBlocker || immutableRetention) return;
           mutations.deleteRun.mutate(
-            { run_id: deleteTarget.id, force: deleteTarget.status === "stopped" },
+            { run_id: deleteTarget.id, force: forced },
             { onSuccess: () => setDeleteTarget(null) },
           );
         }}
@@ -592,120 +570,22 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         ) : null}
       </ConfirmModal>
 
-      <ModalDialog
-        open={Boolean(grantTarget)}
-        dismissDisabled={mutations.grantRun.isPending}
-        onOpenChange={(open) => {
-          if (!open && !mutations.grantRun.isPending) {
+      {grantTarget ? (
+        <RaiseLimitDialog
+          run={grantTarget}
+          blocker={grantBlocker}
+          mayGrant={canApprove}
+          isGranting={mutations.grantRun.isPending}
+          error={mutations.grantRun.error}
+          onGrant={(grant) =>
+            mutations.grantRun.mutate(grant, { onSuccess: () => setGrantTarget(null) })
+          }
+          onClose={() => {
             setGrantTarget(null);
             mutations.grantRun.reset();
-          }
-        }}
-        title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              disabled={mutations.grantRun.isPending}
-              onClick={() => {
-                setGrantTarget(null);
-                mutations.grantRun.reset();
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!grantReady || mutations.grantRun.isPending}
-              onClick={() => {
-                if (!grantTarget || !grantReady) return;
-                mutations.grantRun.mutate(
-                  {
-                    run_id: grantTarget.id,
-                    cap: grantCap,
-                    amount: grantAmount.trim(),
-                    ...(grantTakesNode && grantNode ? { node: grantNode } : {}),
-                  },
-                  { onSuccess: () => setGrantTarget(null) },
-                );
-              }}
-            >
-              {grantAmountValid ? `Add ${grantLabel}` : "Grant cap"}
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <label className="block">
-            <span className="text-label text-ink-primary">Cap</span>
-            <select
-              value={grantCap}
-              onChange={(e) => {
-                setGrantCap(e.target.value as CapKind);
-                setGrantNode("");
-                setGrantAmount("");
-              }}
-              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-            >
-              {CAP_KINDS.map((cap) => (
-                <option key={cap} value={cap}>
-                  {cap}
-                </option>
-              ))}
-            </select>
-          </label>
-          {grantTakesNode ? (
-            <label className="block">
-              <span className="text-label text-ink-primary">Node</span>
-              <select
-                value={grantNode}
-                onChange={(e) => setGrantNode(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-              >
-                <option value="">the whole run</option>
-                {(grantTarget?.route.nodes ?? []).map((node) => (
-                  <option key={node.path} value={node.path}>
-                    {node.path}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          <label className="block">
-            <span className="text-label text-ink-primary">Amount to add</span>
-            <input
-              type="text"
-              placeholder={isDuration ? "10m or 1h 30m" : isSize ? "512MiB" : "1,000"}
-              aria-invalid={amount !== "" && !grantAmountValid}
-              value={grantAmount}
-              onChange={(e) => setGrantAmount(e.target.value)}
-              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-            />
-          </label>
-          {grantTarget ? (
-            <div className="space-y-1 text-label" role="status">
-              <p>
-                {grantTarget.project} · {grantTarget.workflow} · Revision {grantTarget.revision}
-              </p>
-              {grantBlocker ? (
-                <p className="text-tone-warning-fg">{grantBlocker}</p>
-              ) : !grantAmountValid ? (
-                <p>Enter a positive whole number within the supported range.</p>
-              ) : grantCap === "tokens" && grantTarget.usage.cap > 0 ? (
-                <p>
-                  {grantTarget.usage.cap.toLocaleString()} →{" "}
-                  {(grantTarget.usage.cap + parsedGrantAmount).toLocaleString()} weighted tokens.
-                  This run has used {grantTarget.usage.weighted_tokens.toLocaleString()}.
-                </p>
-              ) : (
-                <p>This adds {grantLabel} to the current allowance.</p>
-              )}
-              <p>After a grant the run stays stopped. Resume it separately.</p>
-            </div>
-          ) : null}
-          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
-        </div>
-      </ModalDialog>
+          }}
+        />
+      ) : null}
 
       <ConfirmModal
         open={pruneOpen}
@@ -752,8 +632,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           ) : (
             <div className="rounded-md border border-border-subtle bg-surface-subtle p-3 space-y-1.5 text-caption">
               <p className="text-label text-ink-primary">
-                {prunePreview.deleted_runs.length} runs · {prunePreview.removed_trees.length}{" "}
-                worktrees · {prunePreview.removed_branches.length} branches ·{" "}
+                {counted(prunePreview.deleted_runs.length, "run", "runs")} ·{" "}
+                {counted(prunePreview.removed_trees.length, "worktree", "worktrees")} ·{" "}
+                {counted(prunePreview.removed_branches.length, "branch", "branches")} ·{" "}
                 {formatBytes(prunePreview.reclaimed_bytes)} reclaimed
               </p>
               <div className="flex flex-wrap gap-1.5 font-mono">
@@ -798,23 +679,22 @@ function RunListRow({
   onClose: () => void;
   onDelete: () => void;
 }) {
-  const openDecision = runDecision(run, canApprove);
+  const openDecision = namedDecision(run);
   const historyState = { runList: { filters, id: run.id } };
-  const incident = openDecision?.kind === "failure";
-  const checks = openDecision ? checksFailed(openDecision) : null;
+  const limit = limitReached(run, openDecision);
+  const { mark, word } = runStands(run);
+  const incident = mark === "failed_needs_you";
+  const checks = incident && openDecision ? checksFailed(openDecision) : null;
   const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
-  const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
-  const stopReasonText = formatStopReason(run.stop_reason);
-  const Icon = incident
-    ? AlertTriangle
-    : openDecision
-      ? Diamond
-      : run.status === "stopped"
-        ? PauseCircle
-        : run.status === "running"
-          ? CircleDot
-          : CircleCheck;
+  const live =
+    run.status === "running" && run.sessions.some((s) => s.active && s.standing === "running");
+  const stopReasonText =
+    limit && openDecision ? null : (limit?.title ?? formatStopReason(run.stop_reason));
   const node = focusStep(run, openDecision);
+  const isClosed = run.status === "closed";
+  const asks = incident || mark === "needs_you";
+  const visits = run.route.nodes.find(({ path }) => path === node)?.sign;
+  const tasks = tasksOf(run);
   const workItem = run.target?.work_item;
   const location = [run.target?.workspace, run.target?.project_id ?? run.project]
     .filter(Boolean)
@@ -846,7 +726,7 @@ function RunListRow({
         </ItemComp>
       ) : null}
 
-      {canRun && (run.status === "waiting" || run.status === "running") ? (
+      {canRun && isLive(run.status) ? (
         <ItemComp
           onSelect={onStop}
           className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
@@ -886,12 +766,11 @@ function RunListRow({
           className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
         >
           <ShieldAlert className="h-3.5 w-3.5 text-ink-muted" />
-          Grant cap…
+          Raise a limit…
         </ItemComp>
       ) : null}
 
-      {canRun &&
-      (run.status === "waiting" || run.status === "running" || run.status === "stopped") ? (
+      {canRun && (isLive(run.status) || run.status === "stopped") ? (
         <>
           <ItemComp
             onSelect={onSync}
@@ -928,12 +807,11 @@ function RunListRow({
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
         <li className="px-4 py-3.5 hover:bg-ctrl-highlight/40 transition-colors [overflow-wrap:anywhere]">
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <Icon
-              aria-hidden="true"
-              className={`size-5 self-start mt-1 shrink-0 ${incident ? "text-tone-danger-fg" : openDecision ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
-            />
-            <div className="min-w-0 flex-1 basis-44 space-y-1">
+          <div className="grid grid-cols-[20px_minmax(0,1fr)] items-center gap-x-4 gap-y-1 @[640px]:grid-cols-[20px_minmax(0,1fr)_136px_196px]">
+            <span className="self-start mt-1 [&>svg]:size-5">
+              <Sign of={mark} />
+            </span>
+            <div className="min-w-0 space-y-1">
               <Link
                 to="/runs/$runId"
                 params={{ runId: run.id }}
@@ -945,26 +823,29 @@ function RunListRow({
               </Link>
               <p className="text-label">
                 <span
-                  className={
-                    incident
-                      ? "font-semibold text-tone-danger-fg"
-                      : openDecision
-                        ? "font-medium text-tone-warning-fg"
-                        : "font-medium text-ink-body"
-                  }
+                  data-mark={mark}
+                  data-toned={asks}
+                  className={incident ? "font-semibold" : "font-medium"}
                 >
-                  {checks ?? (incident ? "Step failed" : statusOf(run, openDecision, canApprove))}
+                  {checks ?? (incident ? "Step failed" : capital(word))}
                 </span>
-                {node && !checks && <> · {node}</>}
-                {failed && !checks && (incident || run.status === "stopped") ? (
-                  <span>
+                {limit && openDecision ? <> · {limit.title}</> : null}
+                {node && !checks && !limit && (
+                  <>
                     {" "}
-                    · Attempt {failed.visit}
-                    {failed.exit_code != null ? ` · Exit ${failed.exit_code}` : ""}
-                  </span>
+                    · {node} <Visits sign={visits} />
+                  </>
+                )}
+                {failed?.exit_code != null &&
+                !limit &&
+                !checks &&
+                (incident || run.status === "stopped")
+                  ? ` · Exit ${failed.exit_code}`
+                  : null}
+                {incident && openDecision ? (
+                  <> · {capital(markWord("needs_you", answererOf(openDecision.can_resolve)))}</>
                 ) : null}
-                {incident ? <span> · {statusOf(run, openDecision, canApprove)}</span> : null}
-                {run.status === "closed" && run.outcome ? " · closed" : null}
+                {run.outcome && isClosed ? ` · ${wordOf("RunStatus", run.status)}` : null}
               </p>
               <p className="text-caption text-ink-muted">
                 <span>{run.workflow}</span> ·{" "}
@@ -981,17 +862,17 @@ function RunListRow({
                     ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
                     : null,
                   run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
-                  run.tasks.length ? counted(run.tasks.length, "step", "steps") : null,
-                  run.usage.weighted_tokens
-                    ? `${formatTokens(run.usage.weighted_tokens)} tokens`
-                    : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                {totalOf(tasks) > 0 ? (
+                  <>
+                    {" "}
+                    · <Filled counts={tasks} noun={STEPS} named />
+                  </>
+                ) : null}
               </p>
-              {stopReasonText && (
-                <p className="text-caption text-tone-danger-fg">{stopReasonText}</p>
-              )}
+              {stopReasonText && <p className="text-caption text-ink-muted">{stopReasonText}</p>}
               {(run.target || run.branch) && (
                 <details>
                   <summary className="cursor-pointer text-caption text-ink-muted hover:text-tone-accent-fg">
@@ -1023,7 +904,12 @@ function RunListRow({
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {run.usage.meter ? (
+              <div className="col-start-2 mt-2 min-w-0 @[640px]:col-start-3 @[640px]:mt-0">
+                <UsageMeter of={run.usage.meter} />
+              </div>
+            ) : null}
+            <div className="col-start-2 flex items-center justify-end gap-2 @[640px]:col-start-4">
               {openDecision ? (
                 <RunAction run={run} decision={openDecision} canApprove={canApprove} />
               ) : (

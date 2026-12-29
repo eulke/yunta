@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 use gpui::SharedString;
 use yunta_domain::id::SessionId;
+use yunta_domain::mark::{Mark, Marked};
 use yunta_render::relay::{Along, Relay};
 use yunta_render::run_window::{Action, Said, TalkLine, ToolGroup, ToolRow};
-use yunta_render::voice::CallStatus;
 
 use super::super::paint::line_of_the_wording;
 use super::super::piece::{Does, Piece, Telling, Voice};
@@ -240,7 +240,8 @@ impl Talks {
         above: f32,
     ) {
         let last = row.last();
-        tell.inside(INSIDE, |tell| {
+        let inset = tell.inset().max(INSIDE);
+        tell.inside(inset, |tell| {
             let mut comes = false;
             for session in row {
                 let stretches = self.of(tell.screen, row, session);
@@ -395,7 +396,7 @@ fn relay_row(tell: &mut Telling, relay: &Rc<Relay>, line: Line, above: f32) {
     if open && relay.list_of.is_some() {
         row = row.control(format!("{key}/choose"));
     }
-    row.inset = 0.;
+    row.inset = tell.inset() - INSIDE;
     row.line = line;
     tell.add(row);
 }
@@ -412,17 +413,10 @@ fn tools(
     let name = format!("{session}/tools:{at}");
     let mut air = above;
     let mut shown: Vec<&ToolRow> = group.calls.iter().collect();
-    if let Some(summary) = group.summary() {
+    if let Some(calls) = group.count() {
         let row = tell.key(&name);
         let open = tell.is_open(&row, !group.rests_folded());
-        tell.press(
-            &name,
-            air,
-            Piece::Fold {
-                label: summary.into(),
-                open,
-            },
-        );
+        tell.press(&name, air, Piece::Tools { calls, open });
         air = 2.;
         if !open {
             return;
@@ -430,7 +424,7 @@ fn tools(
     }
     if works {
         // The line of a session at work says what it runs.
-        shown.retain(|call| call.status != CallStatus::Running);
+        shown.retain(|call| call.status.mark() != Mark::Running);
     }
     for (at, call) in shown.into_iter().enumerate() {
         one_call(tell, &format!("{name}/{at}"), call, air);

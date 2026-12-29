@@ -1,7 +1,6 @@
-//! The small words every page and screen writes the same way: counts, lists, sentences and how
-//! long ago something was.
+//! The small words every page and screen writes the same way: lists, sentences and how long ago
+//! something was.
 
-use yunta_domain::grant::grouped;
 use yunta_domain::id::Timestamp;
 
 /// Milliseconds in a minute: under one, a moment reads as now.
@@ -28,12 +27,6 @@ pub fn time_ago(then: Timestamp, now: Timestamp) -> String {
             days => format!("{days} days ago"),
         },
     }
-}
-
-/// `1 file`, `1,200 files`.
-pub(crate) fn counted(count: usize, one: &str, many: &str) -> String {
-    let noun = if count == 1 { one } else { many };
-    format!("{} {noun}", grouped(count as u64))
 }
 
 /// `a`, `a and b`, `a, b and c`.

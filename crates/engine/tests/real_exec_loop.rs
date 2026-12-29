@@ -20,33 +20,39 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use yunta_contract::tools::RunTool;
-use yunta_domain::config::{Config, ScopeRequestMode};
+use yunta_domain::config::Config;
 use yunta_domain::document::{
     DocumentKind, Part, Passage, SpecDocument, SpecFile, SpecTest, TaskCriterion, TaskSpec,
 };
-use yunta_domain::event::{Actor, EventBody, RunStatus, StopReason, Surface};
+use yunta_domain::event::{Actor, Event, EventBody, LimitStop, RunStatus, StopReason, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunnerName, SessionId,
-    TaskId, Timestamp,
+    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunId, RunnerName, Seq,
+    SessionId, TaskId, Timestamp,
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::model::ModelPick;
-use yunta_domain::outline::{RouteStopMark, RunOutline};
+use yunta_domain::outline::{RunOutline, SessionStanding, StepStanding};
+use yunta_domain::outside_plan::{AskedUnder, Asker, StepScope};
+use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::plan::{PlanDocument, PlanStep, PlannedChange};
+use yunta_domain::spend::{Measure, Prices, SpendLimit};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::notes::AnswerDraft;
+use yunta_engine::outside::Outside;
 use yunta_engine::thread::RunReader;
 use yunta_engine::tools::session_handler::{
     CarriedNoteInfo, CommandEvalOutcome, SessionRunToolHandler, SessionToolRuntime,
     SessionToolState,
 };
+use yunta_engine::tools::validate::PlanGoes;
 use yunta_engine::tools::RunToolServer;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{
-    DecisionNoteParams, DecisionResolveParams, RunRequest, RunResumeParams, SessionMessageParams,
+    DecisionNoteParams, DecisionResolveParams, GrantAmount, RunRequest, RunResumeParams,
+    SessionMessageParams,
 };
-use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WrittenAmount};
+use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WrittenAmount};
 use yunta_providers::port::{DefaultPolicyBroker, PermissionDecision, PolicyBroker};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::traits::BlobStore;
@@ -58,6 +64,28 @@ fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_750_000_000_000))
 }
 
+/// The tokens `run` used so far.
+fn tokens_used(run: &RunView) -> u64 {
+    let meter = run.usage.meter.as_ref();
+    meter.map_or(0, |meter| meter.spent.plus(meter.in_progress).tokens)
+}
+
+/// The tokens its open turns set aside beyond what they used.
+fn tokens_set_aside(run: &RunView) -> u64 {
+    run.usage.meter.as_ref().map_or(0, |m| m.reserved.tokens)
+}
+
+/// The tokens `run` may use, with what it was granted.
+fn tokens_allowed(run: &RunView) -> Option<u64> {
+    run.usage.meter.as_ref()?.limit.tokens
+}
+
+/// The tokens another session of `run` may still use.
+fn tokens_left(run: &RunView) -> Option<u64> {
+    let taken = tokens_used(run) + tokens_set_aside(run);
+    Some(tokens_allowed(run)?.saturating_sub(taken))
+}
+
 fn init_git_repo(dir: &Path, scratch: &Path) {
     let git = HermeticGit::new(scratch.to_path_buf(), &yunta_testkit::host::path_var())
         .expect("hermetic git");
@@ -65,6 +93,19 @@ fn init_git_repo(dir: &Path, scratch: &Path) {
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
         .expect("git commit");
+}
+
+/// `bodies` as the log of a run holds them.
+fn as_a_log(bodies: &[EventBody]) -> Vec<Event> {
+    let numbered = (1_u64..).zip(bodies);
+    let events = numbered.map(|(seq, body)| Event {
+        run: RunId::example(),
+        seq: Seq::new(seq).unwrap(),
+        at: Timestamp::from_millis(0),
+        actor: Actor::engine(),
+        body: body.clone(),
+    });
+    events.collect()
 }
 
 async fn socket_rpc(
@@ -165,7 +206,6 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             vec![tree.join(".yunta"), tree.join(".git")],
             true,
         )
-        .unwrap()
         .with_protected_patterns(&[".github/**".to_string(), "*.lock".to_string()])
         .unwrap(),
     );
@@ -183,14 +223,15 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     ));
 
     let mut cfg = Config::default();
-    cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-    cfg.run.permissions.scope_requests_allow = vec!["tests/**".to_string()];
-    cfg.run.permissions.scope_requests_max_files = 4;
+    let layers = &mut cfg.run.permissions.outside_plan;
+    layers.organization = Some("{ go_on_in: [tests/**] }".parse().unwrap());
+    layers.person = Some("{ ask_after_files: 4 }".parse().unwrap());
     cfg.run.permissions.paths_deny = vec!["*.lock".to_string()];
     cfg.run.judges = vec![".github/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sink = Arc::clone(&events_log);
+    let (events_read, events_taken) = (Arc::clone(&events_log), Arc::clone(&events_log));
     let state = Arc::new(Mutex::new(SessionToolState::default()));
 
     let mut declared_outputs = BTreeMap::new();
@@ -208,6 +249,16 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     let foreign_fid = yunta_domain::id::FindingId::from_parts(1_750_000_000_000, 999);
     let foreign_fid_str = foreign_fid.as_str().to_string();
 
+    let mut run = yunta_domain::fold::RunState::default();
+    run.config = cfg.run.clone();
+    let workflow = "version: 1\nnodes:\n  plan: { kind: agent, prompt: plan it }\n";
+    let leeway = yunta_domain::outside_plan::Leeway::of(
+        &run,
+        &yunta_domain::workflow::parse_workflow(workflow).unwrap(),
+        &yunta_domain::id::NodeId::parse("plan").unwrap(),
+        None,
+        &["tests/spec_locked.rs".to_string()],
+    );
     let policy_expand = Arc::clone(&policy);
     let foreign_fid_for_list = foreign_fid_str.clone();
     let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
@@ -236,14 +287,23 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             text: "Add error path coverage".to_string(),
             excerpt: None,
         }],
+        owed_tests: Vec::new(),
         spec_protected_files: vec!["tests/spec_locked.rs".to_string()],
         approved_judge_paths: std::collections::BTreeSet::new(),
         effective_level: None,
         has_tasks_exec_node: false,
-        builds_a_plan: false,
+        plan_goes: PlanGoes::Nowhere,
         is_merge_repair: false,
         gate_approvers: BTreeMap::new(),
-        node_ask: None,
+        outside: Outside {
+            asker: Asker {
+                node: NodePath::parse("plan").unwrap(),
+                task: None,
+                plan: AskedUnder::Accepted(None),
+            },
+            scope: StepScope::of_a_plan(Vec::new()),
+            leeway,
+        },
         allows_protected_proposal: Vec::new(),
         contest_rounds_used: 0,
         blobs: Arc::clone(&blobs),
@@ -291,11 +351,18 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 "status": "open"
             })]
         }),
-        expand_scope: Arc::new(move |extra| {
-            policy_expand
-                .add_writable_patterns(extra)
-                .map_err(|e| e.to_string())
+        read_log: Arc::new(move || Ok(as_a_log(&events_read.lock().unwrap()))),
+        append_together: Arc::new(move |seen, places, bodies| {
+            let record = || {
+                let mut events = events_taken.lock().unwrap();
+                assert_eq!(events.len() as u64, seen, "one session writes this log");
+                events.extend(bodies);
+                Ok(true)
+            };
+            let taken = policy_expand.let_into(places, record);
+            taken.map_err(|e| e.to_string())
         }),
+        changed_files: Arc::new(Vec::new),
         state: Arc::clone(&state),
     }));
 
@@ -306,7 +373,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         RunTool::Submit,
         RunTool::PatchSubmission,
         RunTool::Ask,
-        RunTool::RequestScope,
+        RunTool::GoOutsidePlan,
         RunTool::Contest,
         RunTool::RequestReopen,
         RunTool::PostFinding,
@@ -507,15 +574,15 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         "patch failed: {accepted}"
     );
 
-    // 4. `request_scope` expands live DefaultPolicyBroker under `rules` mode and refuses `.yunta/`.
+    // 4. `go_outside_plan` expands live DefaultPolicyBroker in a place to go on in and refuses `.yunta/`.
     let scope_ok = socket_rpc(
         &mut reader,
         &mut wr,
         5,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["tests/new_test.rs"], "reason": "add regression test" }
+            "name": "go_outside_plan",
+            "arguments": { "files": ["tests/new_test.rs"], "why": "add regression test" }
         }),
     )
     .await;
@@ -534,8 +601,8 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         6,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": [".yunta/config.yaml"], "reason": "bypass" }
+            "name": "go_outside_plan",
+            "arguments": { "files": [".yunta/config.yaml"], "why": "bypass" }
         }),
     )
     .await;
@@ -557,6 +624,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         (651, "*/**"),
         (652, "[a-z]*/**"),
         (653, "{tests,src}/**"),
+        (654, "tests/{a.rs,b.rs}"),
     ] {
         let resp = socket_rpc(
             &mut reader,
@@ -564,8 +632,8 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             rpc_id,
             "tools/call",
             json!({
-                "name": "request_scope",
-                "arguments": { "paths": [bad_path], "reason": "test glob protection" }
+                "name": "go_outside_plan",
+                "arguments": { "files": [bad_path], "why": "test glob protection" }
             }),
         )
         .await;
@@ -579,41 +647,24 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         );
     }
 
-    // Brace-alternation path under `Rules` mode (`tests/{a.rs,b.rs}`) must NOT auto-grant
-    // (would bypass both single-file counting and wildcard allowlist restrictions).
-    let brace_resp = socket_rpc(
-        &mut reader,
-        &mut wr,
-        654,
-        "tools/call",
-        json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["tests/{a.rs,b.rs}"], "reason": "brace bypass attempt" }
-        }),
-    )
-    .await;
-    assert!(
-        brace_resp["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "brace alternation must park instead of auto-granting: {brace_resp}"
-    );
     assert!(matches!(
         policy.authorize_write(&tree.join("tests/a.rs")),
         PermissionDecision::Deny { .. }
     ));
 
-    // Cumulative `scope_requests_max_files` check in `Rules` mode: 1 file was already granted
-    // above (`tests/new_test.rs`), max_files is 4, so requesting 4 more files cumulatively (5 > 4)
-    // must park on a person decision rather than auto-granting!
+    // The count goes on from one request to the next: 1 file was already granted above
+    // (`tests/new_test.rs`) and `ask_after_files` is 4, so requesting 4 more (5 > 4) must park on
+    // a person decision rather than auto-granting!
     let cum_resp = socket_rpc(
         &mut reader,
         &mut wr,
         655,
         "tools/call",
         json!({
-            "name": "request_scope",
+            "name": "go_outside_plan",
             "arguments": {
-                "paths": ["tests/second.rs", "tests/third.rs", "tests/fourth.rs", "tests/fifth.rs"],
-                "reason": "exceeds cumulative max_files"
+                "files": ["tests/second.rs", "tests/third.rs", "tests/fourth.rs", "tests/fifth.rs"],
+                "why": "exceeds cumulative max_files"
             }
         }),
     )
@@ -626,27 +677,34 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     // Clear parked_decision so subsequent assertions proceed cleanly.
     state.lock().unwrap().parked_decision = None;
 
-    // Bracket wildcard `[a-z]` inside `scope_requests_allow` under `Rules` mode must not auto-grant.
+    // A name with brackets is one file, and not every file that they match as a pattern.
     let bracket_resp = socket_rpc(
         &mut reader,
         &mut wr,
         656,
         "tools/call",
         json!({
-            "name": "request_scope",
+            "name": "go_outside_plan",
             "arguments": {
-                "paths": ["tests/[a-z].rs"],
-                "reason": "bracket wildcard must require person"
+                "files": ["tests/[a-z].rs"],
+                "why": "a page with a parameter"
             }
         }),
     )
     .await;
-    assert_eq!(bracket_resp["result"]["isError"], false);
-    assert!(
-        bracket_resp["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "bracket glob must not auto-grant under Rules mode: {bracket_resp}"
+    assert_eq!(
+        bracket_resp["result"]["structuredContent"]["result"]["taken"],
+        json!(["tests/[a-z].rs"]),
+        "{bracket_resp}"
     );
-    state.lock().unwrap().parked_decision = None;
+    assert_eq!(
+        policy.authorize_write(&tree.join("tests/[a-z].rs")),
+        PermissionDecision::Allow
+    );
+    assert!(matches!(
+        policy.authorize_write(&tree.join("tests/a.rs")),
+        PermissionDecision::Deny { .. }
+    ));
 
     // Verify `validate_tasks_static` detects directory-exact `task.scope = [".github"]`
     // overlapping `judges = [".github/**"]` and opens a `JudgeChange` decision.
@@ -712,23 +770,22 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         );
     }
 
-    // Paths outside `scope_requests_allow` under `rules` mode must park on a person `Scope` decision
-    // rather than auto-granting!
+    // A file outside the places to go on in waits for a person.
     let scope_needs_person = socket_rpc(
         &mut reader,
         &mut wr,
         66,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["docs/new.md"], "reason": "needs person approval" }
+            "name": "go_outside_plan",
+            "arguments": { "files": ["docs/new.md"], "why": "needs person approval" }
         }),
     )
     .await;
     assert_eq!(scope_needs_person["result"]["isError"], false);
     assert!(
         scope_needs_person["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "outside scope_requests_allow must wait for person: {scope_needs_person}"
+        "outside the places to go on in must wait for person: {scope_needs_person}"
     );
     assert!(matches!(
         policy.authorize_write(&tree.join("docs/new.md")),
@@ -1214,7 +1271,7 @@ nodes:
     let turn_usage = events
         .iter()
         .find_map(|e| match &e.body {
-            EventBody::TurnFinished { usage, .. } => Some(*usage),
+            EventBody::TurnFinished { spent, .. } => Some(spent.tokens()),
             _ => None,
         })
         .expect("TurnFinished event");
@@ -1488,6 +1545,7 @@ nodes:
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let unchanged = engine2
         .resolve_decision(&rebind(&decision), Actor::person("alice", Surface::Cli))
@@ -1548,6 +1606,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1847,6 +1906,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1928,6 +1988,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         },
     ];
@@ -1954,7 +2015,19 @@ nodes:
     assert_eq!(quoted, vec![(2, "    assert_eq!(2 + 2, 4);".to_string())]);
 }
 
-/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
+/// How many sessions of `run` wait for a person, and how many of its tasks.
+fn asking(run: &RunView) -> (usize, usize) {
+    let waits = |standing| standing == SessionStanding::Waiting;
+    let sessions = run
+        .sessions
+        .iter()
+        .filter(|session| waits(session.standing));
+    let asks = |state| matches!(state, PlanStepState::Waiting { .. });
+    let tasks = run.tasks.iter().filter(|task| asks(task.state));
+    (sessions.count(), tasks.count())
+}
+
+/// Reached by: `crates/engine/src/exec_loop/steps.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -1969,7 +2042,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
 
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -2183,7 +2256,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                 let (mut rd, mut wr) =
                                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                                 let resp = socket_rpc(&mut rd, &mut wr, 1, "tools/call", json!({
-                                    "name":"request_scope","arguments":{"paths":["extra-b"],"reason":"repair integration"}
+                                    "name":"go_outside_plan","arguments":{"files":["extra-b"],"why":"repair integration"}
                                 })).await;
                                 assert_eq!(resp["result"]["isError"], false, "{resp}");
                             } else {
@@ -2203,14 +2276,14 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                                 let path = if is_a { "extra-a" } else { "extra-b" };
                                 let resp = socket_rpc(&mut rd,&mut wr,1,"tools/call",json!({
-                                    "name":"request_scope","arguments":{"paths":[path],"reason":format!("check {done}")}
+                                    "name":"go_outside_plan","arguments":{"files":[path],"why":format!("check {done}")}
                                 })).await;
                                 assert_eq!(resp["result"]["isError"], false, "{resp}");
                                 if let Some(race) = &race {
                                     race.asked.notify_one();
                                 } else if finish_b {
                                     let other = socket_rpc(&mut rd,&mut wr,2,"tools/call",json!({
-                                        "name":"request_scope","arguments":{"paths":["extra-denied"],"reason":"check done-a separately"}
+                                        "name":"go_outside_plan","arguments":{"files":["extra-denied"],"why":"check done-a separately"}
                                     })).await;
                                     assert_eq!(other["result"]["isError"], false, "{other}");
                                 }
@@ -2265,6 +2338,17 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                 scenario,
                                 Scenario::Regress | Scenario::PauseRepair | Scenario::RefuseRepair
                             ) {
+                                // The first of two steps to end lands first, and here that is `t1`.
+                                let name = spec.tree.file_name().unwrap().to_str().unwrap();
+                                let (run, _) = name.split_once("-task-").unwrap();
+                                let short = run[run.len() - 8..].to_lowercase();
+                                let tree_of_the_run = format!("proj/{short}/src/a.txt");
+                                let landed = spec.tree.with_file_name(tree_of_the_run);
+                                while std::fs::read_to_string(&landed).unwrap_or_default()
+                                    != "done-a\n"
+                                {
+                                    tokio::task::yield_now().await;
+                                }
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
                                 // and rolls `run_tree` back so `src/poison.txt` never lands!
@@ -2276,9 +2360,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::from_counters(
-                                    35, 0, 0, 0, None,
-                                )),
+                                usage: Some(yunta_testkit::usage::turn_of(35)),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -2471,12 +2553,13 @@ nodes:
         let params = DecisionResolveParams {
             run_id: run.id.clone(),
             decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
-            option: OptionId::parse("approve").unwrap(),
+            option: OptionId::parse("allow").unwrap(),
             text: None,
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         };
         let reply = engine.resolve_decision(&params, Actor::person("alice", Surface::Web));
         tokio::pin!(reply);
@@ -2522,15 +2605,7 @@ nodes:
             .unwrap();
         let count = if finish_b { 1 } else { 2 };
         assert_eq!(waiting.decisions.iter().filter(|d| d.open).count(), 2);
-        assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), count);
-        assert_eq!(
-            waiting
-                .tasks
-                .iter()
-                .filter(|t| t.status == "waiting")
-                .count(),
-            count
-        );
+        assert_eq!(asking(&waiting), (count, count));
         let prefix = format!("run-{}-task-", waiting.id);
         let tree = std::fs::read_dir(engine.workspace().worktrees_root())
             .unwrap()
@@ -2556,9 +2631,9 @@ nodes:
                         run_id: waiting.id.clone(),
                         decision_id: d.id.clone(),
                         option: OptionId::parse(if detail.question.contains("extra-denied") {
-                            "deny"
+                            "without"
                         } else {
-                            "approve"
+                            "allow"
                         })
                         .unwrap(),
                         text: None,
@@ -2566,6 +2641,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: Some(waiting.revision),
+                        outside_plan: None,
                     },
                     Actor::person("alice", Surface::Web),
                 )
@@ -2580,7 +2656,7 @@ nodes:
                     .resume_run(
                         &RunResumeParams {
                             run_id: waiting.id.clone(),
-                            grant_tokens: None,
+                            grant: None,
                             runner_override: None,
                             model: None,
                         },
@@ -2593,15 +2669,7 @@ nodes:
             };
             if left == 1 {
                 assert_eq!(waiting.status, RunStatus::Waiting);
-                assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), 1);
-                assert_eq!(
-                    waiting
-                        .tasks
-                        .iter()
-                        .filter(|t| t.status == "waiting")
-                        .count(),
-                    1
-                );
+                assert_eq!(asking(&waiting), (1, 1));
             }
             assert_eq!(
                 waiting.decisions.iter().filter(|d| d.open).count(),
@@ -2610,7 +2678,7 @@ nodes:
             );
         }
         assert_eq!(waiting.status, RunStatus::Finished, "{waiting:?}");
-        assert!(waiting.tasks.iter().all(|t| t.status == "passed"));
+        assert!(waiting.tasks.iter().all(|t| t.state == PlanStepState::Done));
     }
     let paused = engine
         .start_run(
@@ -2674,12 +2742,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: repairing.id.clone(),
                 decision_id: request.id.clone(),
-                option: OptionId::parse("approve").unwrap(),
+                option: OptionId::parse("allow").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(repairing.revision),
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Web),
         )
@@ -2734,9 +2803,12 @@ nodes:
                     ..
                 }
             )));
-            assert!(!log
-                .iter()
-                .any(|e| matches!(e.body, EventBody::TaskClosed { .. })));
+            // The step beside it was at work already, and what it did fits the branch.
+            let closed = log.iter().filter_map(|e| match &e.body {
+                EventBody::TaskClosed { task, .. } => Some(task.as_str()),
+                _ => None,
+            });
+            assert_eq!(closed.collect::<Vec<_>>(), ["t2"]);
             let run_tree = log
                 .iter()
                 .find_map(|e| match &e.body {
@@ -2821,13 +2893,15 @@ nodes:
         "done-a\n"
     );
 
-    // Each turn spends 35. Exhaustion can prevent the repair from starting
-    // or be reported at its end. Neither grants an automatic merge retry.
-    for (limit, used, turns) in [(35, 35, 3), (50, 70, 4)] {
+    // Each turn spends 35, and a limit stops the next one. A session with no room left never
+    // starts its repair, and no merge retry comes of it. One with some room is judged by what its
+    // repair left: the merge is still broken, so the retry the author asked for opens a new
+    // session, and the limit stops that one before its third turn.
+    for (limit, used, retried, turns, sessions) in [(35, 35, false, 3, 3), (50, 70, true, 6, 4)] {
         let name = format!("repair-limit-{limit}");
         let workflow = wf_real_parallel.replace(
             "    concurrency: 2",
-            &format!("    concurrency: 2\n    max_weighted_tokens: {limit}\n    on_failure: {{ merge: {{ retry: 1 }}, \"*\": ask }}"),
+            &format!("    concurrency: 2\n    max_tokens: {limit}\n    on_failure: {{ merge: {{ retry: 1 }}, \"*\": ask }}"),
         );
         engine2
             .workflows()
@@ -2863,14 +2937,20 @@ nodes:
                 _ => None,
             })
             .collect();
+        let (last, before) = failures.split_last().unwrap();
         assert_eq!(
-            failures,
-            [&yunta_domain::event::Failure::Cap {
-                cap: yunta_domain::event::CapKind::SessionTokens,
+            **last,
+            yunta_domain::event::Failure::Cap(LimitStop::at(
+                yunta_domain::event::CapKind::SessionTokens,
                 used,
-                allowed: limit
-            }]
+                limit,
+            ))
         );
+        let merges = before
+            .iter()
+            .filter(|failure| matches!(failure, yunta_domain::event::Failure::Merge { .. }));
+        assert_eq!(merges.count(), usize::from(retried), "{failures:?}");
+        assert_eq!(before.len(), usize::from(retried), "{failures:?}");
         assert_eq!(
             history
                 .iter()
@@ -2883,7 +2963,7 @@ nodes:
                 .iter()
                 .filter(|e| matches!(e.body, EventBody::SessionOpened { .. }))
                 .count(),
-            3
+            sessions
         );
     }
 
@@ -3188,6 +3268,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3252,6 +3333,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3655,7 +3737,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -3733,6 +3815,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3783,6 +3866,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: Some(at_ship.revision),
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -3823,6 +3907,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4063,7 +4148,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -4113,11 +4198,11 @@ nodes:
             ..
         }
     )));
-    assert!(!history
+    // The first of the two to end lands, and the other one is left in conflict with it.
+    let closed = history
         .iter()
-        .any(|e| matches!(&e.body, EventBody::TaskClosed {
-        task, passed: true, ..
-    } if task.as_str() == "t2")));
+        .filter(|e| matches!(&e.body, EventBody::TaskClosed { passed: true, .. }));
+    assert_eq!(closed.count(), 1);
 
     let p_a = Arc::new(RepairDouble {
         plan: plan_conflict,
@@ -4252,7 +4337,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
     std::fs::write(proj.join("src/untouched.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -4321,7 +4406,7 @@ nodes:
         "`scope: run` must fail with Failure::Scope when touching untouched files: {evs:#?}"
     );
 
-    // 2. Denied-then-approved `request_scope` through the real `Engine` grants ONLY the approved
+    // 2. Denied-then-approved `go_outside_plan` through the real `Engine` grants ONLY the approved
     //    path (`src/approved.txt`) and NEVER leaks the previously denied path (`src/denied.txt`).
     std::fs::write(proj.join("src/denied.txt"), "base\n").unwrap();
     std::fs::write(proj.join("src/approved.txt"), "base\n").unwrap();
@@ -4333,7 +4418,7 @@ nodes:
 
     let wf_scope = r#"
 version: 1
-description: Verify denied-then-approved request_scope grants only approved path
+description: Verify denied-then-approved go_outside_plan grants only approved path
 defaults:
   runner: builder
   on_failure: { "*": ask }
@@ -4421,10 +4506,10 @@ nodes:
                                     1,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
+                                        "name": "go_outside_plan",
                                         "arguments": {
-                                            "paths": ["src/denied.txt"],
-                                            "reason": "want denied file"
+                                            "files": ["src/denied.txt"],
+                                            "why": "want denied file"
                                         }
                                     }),
                                 )
@@ -4438,10 +4523,10 @@ nodes:
                                     2,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
+                                        "name": "go_outside_plan",
                                         "arguments": {
-                                            "paths": ["src/approved.txt"],
-                                            "reason": "want approved file"
+                                            "files": ["src/approved.txt"],
+                                            "why": "want approved file"
                                         }
                                     }),
                                 )
@@ -4464,7 +4549,7 @@ nodes:
                                             .authorize_write(&spec.tree.join("src/denied.txt")),
                                         PermissionDecision::Deny { .. }
                                     ),
-                                    "previously denied scope path must NOT leak into granted_scope!"
+                                    "a file that a person refused must stay closed when they allow another"
                                 );
                                 std::fs::write(spec.tree.join("src/approved.txt"), "ok\n").unwrap();
                             }
@@ -4474,7 +4559,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -4512,7 +4597,7 @@ nodes:
     let dec1 = wait1
         .decisions
         .iter()
-        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Scope)
+        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::OutsidePlan)
         .expect("expected first Scope decision");
 
     // Person DENIES Request 1 -> re-enters -> Step 1 parks on Request 2 (`src/approved.txt`).
@@ -4521,12 +4606,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: wait1.id.clone(),
                 decision_id: dec1.id.clone(),
-                option: OptionId::parse("deny").unwrap(),
+                option: OptionId::parse("without").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4535,7 +4621,7 @@ nodes:
     let dec2 = wait2
         .decisions
         .iter()
-        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Scope)
+        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::OutsidePlan)
         .unwrap_or_else(|| {
             panic!(
                 "expected second Scope decision; wait2={wait2:#?}; events={:#?}",
@@ -4549,12 +4635,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: wait1.id.clone(),
                 decision_id: dec2.id.clone(),
-                option: OptionId::parse("approve").unwrap(),
+                option: OptionId::parse("allow").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4751,7 +4838,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -4814,6 +4901,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4976,7 +5064,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -5034,7 +5122,7 @@ nodes:
             EventBody::NodeRouted { from, to, rule, .. }
                 if from.as_str() == "review-pr"
                 && to.as_str() == "fix"
-                && rule == "gate:changes_requested"
+                && rule.to_string() == "gate:changes_requested"
         )),
         "expected NodeRouted from review-pr to fix: {evs:#?}"
     );
@@ -5212,7 +5300,7 @@ nodes:
                                 ),
                                 "unrelated judge .github/workflows/ci.yml must remain denied"
                             );
-                            // `request_scope` must ALWAYS refuse judge paths even after JudgeChange!
+                            // `go_outside_plan` must ALWAYS refuse judge paths even after JudgeChange!
                             let sock = spec.mcp_socket.as_ref().unwrap();
                             let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             for bad in ["judge.sh", ".github/workflows/ci.yml"] {
@@ -5222,14 +5310,14 @@ nodes:
                                     10,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
-                                        "arguments": { "paths": [bad], "reason": "attempt judge scope" }
+                                        "name": "go_outside_plan",
+                                        "arguments": { "files": [bad], "why": "attempt judge scope" }
                                     }),
                                 )
                                 .await;
                                 assert_eq!(
                                     rs["result"]["isError"], true,
-                                    "request_scope must refuse {bad}: {rs}"
+                                    "go_outside_plan must refuse {bad}: {rs}"
                                 );
                                 assert_eq!(
                                     rs["result"]["structuredContent"]["refused"]["rule"],
@@ -5262,7 +5350,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -5324,6 +5412,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -5356,6 +5445,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -5530,7 +5620,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -5786,7 +5876,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -5861,6 +5951,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -5890,7 +5981,7 @@ nodes:
                     run_id: run_id.clone(),
                     runner_override: None,
                     model: None,
-                    grant_tokens: None,
+                    grant: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -5948,6 +6039,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6008,6 +6100,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6290,7 +6383,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -6858,7 +6951,7 @@ nodes:
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: Some(yunta_providers::port::Usage::default()),
+                                usage: Some(yunta_providers::port::TurnUsage::default()),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -6938,8 +7031,8 @@ nodes:
     let evs2 = engine.events_for_run(&run2.id).unwrap();
     assert_eq!(run2.tasks.len(), 1);
     assert_eq!(
-        (&*run2.tasks[0].id, &*run2.tasks[0].status),
-        ("self1", "passed")
+        (&*run2.tasks[0].id, run2.tasks[0].state),
+        ("self1", PlanStepState::Done)
     );
     assert_eq!(
         run2.status,
@@ -7013,13 +7106,13 @@ async fn token_caps_enforce_session_node_run_budgets_and_turn_end_usage() {
         }
     };
 
-    // Case A: Downstream node with `max_weighted_tokens: 900` succeeds even though prior node
-    // already spent 800 weighted tokens (cumulative run = 1600 > 900, per-session = 800 <= 900).
+    // Case A: Downstream node with `max_tokens: 900` succeeds even though prior node
+    // already spent 800 tokens (cumulative run = 1600 > 900, per-session = 800 <= 900).
     let (status_a, evs_a) = run_case(
         r#"version: 1
 limits:
-  weighted_tokens_per_run: 5000
-  weighted_tokens_per_session: 2000
+  tokens_per_run: 5000
+  tokens_per_session: 2000
 runners:
   w: { provider: claude, model: sonnet }
 "#,
@@ -7039,29 +7132,29 @@ nodes:
     kind: agent
     after: [first]
     permissions: read
-    max_weighted_tokens: 900
+    max_tokens: 900
     prompt: "Second step"
     criteria:
       - expect: 'open("major") == 0'
         proves: no major findings
 "#,
-        300,
-        100, // weighted = 300 + 5*100 = 800 per session
+        700,
+        100, // 800 per session
     )
     .await;
     assert_eq!(
         status_a,
         RunStatus::Finished,
-        "downstream node max_weighted_tokens must check session usage, not cumulative run tokens: {evs_a:#?}"
+        "downstream node max_tokens must check session usage, not cumulative run tokens: {evs_a:#?}"
     );
 
-    // Case B: Exceeding `limits.weighted_tokens_per_session` when usage arrives ONLY on `TurnEnded`
-    // must identify the session as the limiting resource.
+    // Case B: A turn whose usage arrives ONLY on `TurnEnded` and leaves its output undone has no
+    // second one past `limits.tokens_per_session`, and the session is the limiting resource.
     let (status_b, evs_b) = run_case(
         r#"version: 1
 limits:
-  weighted_tokens_per_run: 10000
-  weighted_tokens_per_session: 500
+  tokens_per_run: 10000
+  tokens_per_session: 500
 runners:
   w: { provider: claude, model: sonnet }
 "#,
@@ -7074,12 +7167,10 @@ nodes:
     kind: agent
     permissions: read
     prompt: "Exceed session cap"
-    criteria:
-      - expect: 'open("major") == 0'
-        proves: no major findings
+    outputs: { summary: text }
 "#,
-        300,
-        100, // weighted = 800 > 500
+        700,
+        100, // 800 > 500
     )
     .await;
     assert_eq!(status_b, RunStatus::Waiting, "{evs_b:#?}");
@@ -7087,24 +7178,26 @@ nodes:
         evs_b.iter().any(|e| matches!(
             &e.body,
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Cap {
+                failure: yunta_domain::event::Failure::Cap(LimitStop {
                     cap: yunta_domain::event::CapKind::SessionTokens,
                     used: 800,
                     allowed: 500,
-                },
+                    wanted: None,
+                    ..
+                }),
                 ..
             }
         )),
-        "limits.weighted_tokens_per_session must fail on TurnEnded-only usage: {evs_b:#?}"
+        "limits.tokens_per_session must fail on TurnEnded-only usage: {evs_b:#?}"
     );
 
-    // Case C: A node with `max_weighted_tokens` larger than `weighted_tokens_per_run` must still
+    // Case C: A node with `max_tokens` larger than `tokens_per_run` must still
     // be capped by the run ceiling (500).
     let (status_c, evs_c) = run_case(
         r#"version: 1
 limits:
-  weighted_tokens_per_run: 500
-  weighted_tokens_per_session: 1000
+  tokens_per_run: 500
+  tokens_per_session: 1000
 runners:
   w: { provider: claude, model: sonnet }
 "#,
@@ -7116,14 +7209,12 @@ nodes:
   step:
     kind: agent
     permissions: read
-    max_weighted_tokens: 5000
+    max_tokens: 5000
     prompt: "Exceed run cap"
-    criteria:
-      - expect: 'open("major") == 0'
-        proves: no major findings
+    outputs: { summary: text }
 "#,
-        300,
-        100, // weighted = 800 > run cap 500
+        700,
+        100, // 800 > run cap 500
     )
     .await;
     assert_eq!(status_c, RunStatus::Waiting, "{evs_c:#?}");
@@ -7131,15 +7222,17 @@ nodes:
         evs_c.iter().any(|e| matches!(
             &e.body,
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Cap {
+                failure: yunta_domain::event::Failure::Cap(LimitStop {
                     cap: yunta_domain::event::CapKind::Tokens,
                     used: 800,
                     allowed: 500,
-                },
+                    wanted: Some(200),
+                    ..
+                }),
                 ..
             }
         )),
-        "node max_weighted_tokens must not bypass weighted_tokens_per_run ceiling: {evs_c:#?}"
+        "node max_tokens must not bypass tokens_per_run ceiling: {evs_c:#?}"
     );
 }
 
@@ -7159,7 +7252,7 @@ async fn a_session_token_grant_raises_the_ceiling_of_the_node_it_names() {
     std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  weighted_tokens_per_run: 10000\n  weighted_tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
     )
     .unwrap();
     init_git_repo(&repo, tmp.path());
@@ -7202,10 +7295,10 @@ nodes:
             &ExpectedRevision::Absent,
         )
         .unwrap();
-    // Every session spends 300 + 5 * 100 = 800 weighted tokens.
+    // Every session spends 800 tokens.
     engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnEndedUsageOnly {
-            input: 300,
+        ProtocolTestMode::CountsFirst {
+            input: 700,
             output: 100,
         },
         TestProviderTrace::new(),
@@ -7228,7 +7321,7 @@ nodes:
     let view = engine.get_decision(&run.id, &decision).unwrap();
     assert_eq!(
         view.question,
-        "sort stopped: 800 weighted tokens, over its limit of 500"
+        "sort reached its limit: 800 tokens, over its limit of 500 for one session"
     );
     let menu: Vec<(&str, &str)> = view
         .menu
@@ -7237,7 +7330,7 @@ nodes:
         .collect();
     assert_eq!(
         menu,
-        [("grant", "Grant 300 more tokens"), ("stop", "Stop run")]
+        [("grant", "Grant 310 more tokens"), ("stop", "Stop run")]
     );
     let proposal = view.menu[0].grant.as_ref().unwrap();
     assert_eq!(
@@ -7246,7 +7339,7 @@ nodes:
             proposal.amount.as_str(),
             proposal.node.as_ref()
         ),
-        (CapKind::SessionTokens, "300", Some(&sort))
+        (CapKind::SessionTokens, "310", Some(&sort))
     );
 
     engine
@@ -7258,6 +7351,7 @@ nodes:
                 node: Some(report.clone()),
             },
             actor.clone(),
+            Prices::Shown,
         )
         .unwrap();
     let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
@@ -7269,6 +7363,7 @@ nodes:
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let short = engine
         .resolve_decision(&grant(decision, Some("100")), actor.clone())
@@ -7283,11 +7378,11 @@ nodes:
             EventBody::NodeFailed {
                 node,
                 failure:
-                    Failure::Cap {
+                    Failure::Cap(LimitStop {
                         cap: CapKind::SessionTokens,
                         allowed,
                         ..
-                    },
+                    }),
                 ..
             } => Some((node.to_string(), *allowed)),
             _ => None,
@@ -7326,7 +7421,7 @@ nodes:
                 Some(sort.clone()),
                 "alice".into()
             ),
-            (CapKind::SessionTokens, 200, Some(sort), "alice".into()),
+            (CapKind::SessionTokens, 210, Some(sort), "alice".into()),
         ]
     );
 }
@@ -7376,11 +7471,11 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     engine.set_provider_factory(ProtocolTestProvider::factory(
         ProtocolTestMode::RefusedBy {
             provider: "claude".into(),
-            cause: SessionFailureCause::CapExceeded {
-                cap: CapKind::Memory,
-                used: 2 * GIB + 1,
-                limit: 2 * GIB,
-            },
+            cause: SessionFailureCause::CapExceeded(LimitStop::at(
+                CapKind::Memory,
+                2 * GIB + 1,
+                2 * GIB,
+            )),
         },
         TestProviderTrace::new(),
     ));
@@ -7410,7 +7505,9 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     assert_eq!(
         would(" 1GiB "),
         Some(WrittenAmount::Grants {
-            label: "Grant 1GiB more".to_string()
+            label: "Grant 1GiB more".to_string(),
+            line: "New limit 3GiB".to_string(),
+            then: None,
         })
     );
 
@@ -7423,6 +7520,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let refused = engine
         .resolve_decision(&grant(first.clone(), Some("lots")), actor.clone())
@@ -7431,7 +7529,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     assert_eq!(refused.rule.as_deref(), Some("grant_amount"));
     assert_eq!(
         refused.fix,
-        "`lots` is not a size; give a size such as 512MiB, or none to grant the proposed 512MiB"
+        "`lots` is not a size; give a size such as 512MiB"
     );
     assert_eq!(
         would("lots"),
@@ -7532,7 +7630,7 @@ nodes:
 
 /// Room to grant tokens, and for every run a test starts.
 const LIMITED: &str = "version: 1
-limits: { weighted_tokens_per_run: 100000, parallel_runs: 100 }
+limits: { tokens_per_run: 100000, parallel_runs: 100 }
 runners:
   builder: { provider: claude, model: sonnet }
 ";
@@ -7615,6 +7713,7 @@ fn answer(
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     }
 }
 
@@ -7664,8 +7763,9 @@ fn called_workflows(node_yaml: &str) -> [(&'static str, String); 2] {
     ]
 }
 
-/// A cap decision on a node inside a called workflow grants that node: once the grant is
-/// recorded the node runs, and the decision does not open again.
+/// The visits limit is the run's, so a node inside a called workflow that meets it asks for more
+/// visits of the run: once the grant is recorded the node runs, and the decision does not open
+/// again.
 ///
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -7701,7 +7801,7 @@ async fn a_grant_from_a_cap_decision_inside_a_called_workflow_lets_its_node_run(
     let proposal = grant_entry(view).grant.unwrap();
     assert_eq!(
         (proposal.cap, proposal.node.as_ref().map(NodePath::as_str)),
-        (CapKind::Visits, Some("sub/x"))
+        (CapKind::Visits, None)
     );
 
     let done = engine
@@ -7741,13 +7841,13 @@ async fn a_session_token_grant_raises_the_ceiling_of_a_node_inside_a_call() {
     );
     let engine = engine_with(
         &tmp,
-        "version: 1\nlimits:\n  weighted_tokens_per_run: 10000\n  weighted_tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
         &workflows.each_ref().map(|(name, source)| (*name, source.as_str())),
     );
-    // Every session spends 300 + 5 * 100 = 800 weighted tokens.
+    // Every session spends 800 tokens.
     engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnEndedUsageOnly {
-            input: 300,
+        ProtocolTestMode::CountsFirst {
+            input: 700,
             output: 100,
         },
         TestProviderTrace::new(),
@@ -7777,11 +7877,11 @@ async fn a_session_token_grant_raises_the_ceiling_of_a_node_inside_a_call() {
             EventBody::NodeFailed {
                 node,
                 failure:
-                    Failure::Cap {
+                    Failure::Cap(LimitStop {
                         cap: CapKind::SessionTokens,
                         allowed,
                         ..
-                    },
+                    }),
                 ..
             } => Some((node.as_str(), *allowed)),
             _ => None,
@@ -7790,7 +7890,7 @@ async fn a_session_token_grant_raises_the_ceiling_of_a_node_inside_a_call() {
     assert_eq!(stops, [("sub/sort", 500)], "{events:#?}");
     assert!(events.iter().any(|e| matches!(
         &e.body,
-        EventBody::GrantRecorded { cap: CapKind::SessionTokens, amount: 300, node: Some(node) }
+        EventBody::GrantRecorded { cap: CapKind::SessionTokens, amount: 310, node: Some(node) }
             if node.as_str() == "sub/sort"
     )));
 }
@@ -7807,17 +7907,17 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     let tmp = TempDir::new().unwrap();
     let engine = engine_with(
         &tmp,
-        "version: 1\nlimits:\n  weighted_tokens_per_run: 80000\n  weighted_tokens_per_session: 1000000\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 80000\n  tokens_per_session: 1000000\nrunners:\n  w: { provider: claude, model: sonnet }\n",
         &[(
             "cap-test",
             "version: 1\ndefaults:\n  runner: w\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    permissions: read\n    prompt: \"Exceed run cap\"\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: no major findings\n",
         )],
     );
-    // Every session spends 80,000 + 5 * 400 = 82,000 weighted tokens.
+    // Every session spends 82,000 tokens.
     engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnEndedUsageOnly {
+        ProtocolTestMode::CountsFirst {
             input: 80_000,
-            output: 400,
+            output: 2_000,
         },
         TestProviderTrace::new(),
     ));
@@ -7851,13 +7951,13 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            "Grant the run 20,000 more tokens".to_string(),
-            Some((CapKind::Tokens, "20000".to_string()))
+            "Grant the run 20K more tokens".to_string(),
+            Some((CapKind::Tokens, "20K".to_string()))
         )
     );
 
     engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
-        max_tokens_per_run: Some(90_000),
+        per_run: SpendLimit::only(Measure::Tokens, 90_000),
         ..yunta_domain::policy::OrgPolicy::default()
     }));
     let (bounded, decision) = start().await;
@@ -7866,17 +7966,18 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            "Grant the run 10,000 more tokens".to_string(),
-            Some((CapKind::Tokens, "10000".to_string()))
+            "Grant the run 10K more tokens".to_string(),
+            Some((CapKind::Tokens, "10K".to_string()))
         )
     );
     let would = |text| what_an_amount_would_do(&engine, &bounded, &decision, text);
-    assert_eq!(
-        would("2,500"),
-        Some(WrittenAmount::Grants {
-            label: "Grant the run 2,500 more tokens".to_string()
-        })
-    );
+    let Some(WrittenAmount::Grants { label, line, then }) = would("2,500") else {
+        panic!("2,500 tokens can be granted");
+    };
+    assert_eq!(label, "Grant the run 2.5K more tokens");
+    assert_eq!(line, "New limit 82.5K, 500 left");
+    let then = then.expect("a meter of the run");
+    assert_eq!((then.limit.tokens, then.percent), (Some(82_500), Some(99)));
     let over = answer(&bounded, &decision, "grant", Some("10,001"));
     let refused = engine.resolve_decision(&over, actor.clone()).await;
     assert_eq!(
@@ -7905,7 +8006,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     assert!(!entry.offered);
     assert_eq!(
         entry.not_offered_reason.as_deref(),
-        Some("the organization caps a run at 90,000 weighted tokens and the run is at that ceiling, so a grant changes nothing")
+        Some("your organization lets a run use 90K, and this run may use that much already")
     );
     let refused = engine
         .resolve_decision(&answer(&bounded, &at_ceiling, "grant", None), actor)
@@ -8136,11 +8237,7 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
     let tmp = TempDir::new().unwrap();
     // A project layer cannot lift the built-in token budget; the person's own layer can.
     std::fs::create_dir_all(tmp.path().join("person")).unwrap();
-    std::fs::write(
-        tmp.path().join("person/config.yaml"),
-        "version: 1\nlimits:\n  weighted_tokens_per_run: 0\n",
-    )
-    .unwrap();
+    std::fs::write(tmp.path().join("person/config.yaml"), "version: 1\n").unwrap();
     let engine = engine_with(
         &tmp,
         "version: 1\nrunners:\n  w: { provider: claude, model: sonnet }\n",
@@ -8166,19 +8263,19 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
             CapKind::Tokens,
             "5000",
             None,
-            "has no `tokens` limit, so a grant has nothing to raise",
+            "The run has no limit of tokens, so there is nothing to raise",
         ),
         (
             CapKind::Memory,
             "512MiB",
             Some("step"),
-            "has no `memory` limit at `step`, so a grant has nothing to raise",
+            "step has no limit of memory, so there is nothing to raise",
         ),
         (
             CapKind::WallTime,
             "10m",
             Some("step"),
-            "has no `wall_time` limit at `step`, so a grant has nothing to raise",
+            "step has no limit of wall time, so there is nothing to raise",
         ),
     ] {
         let refused = engine
@@ -8190,6 +8287,7 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
                     node: node.map(|n| NodePath::parse(n).unwrap()),
                 },
                 actor.clone(),
+                Prices::Shown,
             )
             .unwrap_err();
         assert_eq!(refused.rule.as_deref(), Some("grant_no_limit"), "{cap}");
@@ -8260,10 +8358,14 @@ async fn grants_that_arrive_together_stay_under_the_ceiling() {
     for round in 1..=ROUNDS {
         let granted = 500 * u64::try_from(round).unwrap();
         engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
-            max_tokens_per_run: Some(100_000 + granted),
+            per_run: SpendLimit::only(Measure::Tokens, 100_000 + granted),
             ..yunta_domain::policy::OrgPolicy::default()
         }));
-        let answers = answers_at_once(|| engine.grant_run(&grant, actor.clone()).map(drop));
+        let answers = answers_at_once(|| {
+            engine
+                .grant_run(&grant, actor.clone(), Prices::Shown)
+                .map(drop)
+        });
         let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
         assert_eq!(refused.len(), answers.len() - 1, "{round}: {answers:?}");
         for refusal in refused {
@@ -8313,9 +8415,13 @@ nodes:
         model: "claude-opus-5-6".into(),
         ..ModelPick::default()
     };
-    for (grant_tokens, runner_override, model) in [
+    let more = GrantAmount {
+        cap: Measure::Tokens,
+        amount: "500".into(),
+    };
+    for (grant, runner_override, model) in [
         (None, None, None),
-        (Some(500), None, None),
+        (Some(more), None, None),
         (None, Some(builder), None),
         (None, None, Some(opus)),
     ] {
@@ -8323,14 +8429,14 @@ nodes:
         let resume = RunResumeParams {
             run_id: run.clone(),
             runner_override,
-            grant_tokens,
+            grant,
             model,
         };
         for round in 1..=ROUNDS {
             engine.stop_run(&run, actor.clone()).await.unwrap();
             let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone()));
             let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
-            let turned_down = grant_tokens.map_or(0, |_| answers.len() - 1);
+            let turned_down = resume.grant.as_ref().map_or(0, |_| answers.len() - 1);
             assert_eq!(refused.len(), turned_down, "{round}: {answers:?}");
             for refusal in refused {
                 let rule = refusal.rule.as_deref();
@@ -8338,7 +8444,7 @@ nodes:
             }
             let resumed = |body: &EventBody| matches!(body, EventBody::RunResumed { .. });
             assert_eq!(how_many(&engine, &run, resumed), round, "{resume:?}");
-            let grants = grant_tokens.map_or(0, |_| round);
+            let grants = resume.grant.as_ref().map_or(0, |_| round);
             assert_eq!(how_many(&engine, &run, is_a_grant), grants);
             let picked = |body: &EventBody| matches!(body, EventBody::ModelPicked { .. });
             let picks = resume.model.as_ref().map_or(0, |_| round);
@@ -8365,7 +8471,9 @@ async fn a_write_looks_again_at_a_run_that_moved_and_gives_up_on_one_that_never_
             if let Some(run) = on.get() {
                 let more = still.try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
                 if more.is_ok() {
-                    engine.grant_run(&more_tokens(run), ben.clone()).unwrap();
+                    engine
+                        .grant_run(&more_tokens(run), ben.clone(), Prices::Shown)
+                        .unwrap();
                 }
             }
         },
@@ -8378,12 +8486,14 @@ async fn a_write_looks_again_at_a_run_that_moved_and_gives_up_on_one_that_never_
     let grant = more_tokens(run.get_or_init(|| started.id));
 
     others.store(10, Ordering::SeqCst);
-    engine.grant_run(&grant, actor.clone()).unwrap();
+    engine
+        .grant_run(&grant, actor.clone(), Prices::Shown)
+        .unwrap();
     assert_eq!(others.load(Ordering::SeqCst), 0);
     assert_eq!(how_many(&engine, &grant.run_id, is_a_grant), 11);
 
     others.store(1_000, Ordering::SeqCst);
-    let refused = engine.grant_run(&grant, actor).unwrap_err();
+    let refused = engine.grant_run(&grant, actor, Prices::Shown).unwrap_err();
     assert_eq!(refused.code, yunta_protocol::error::ErrorCode::Conflict);
     assert_eq!(refused.rule.as_deref(), Some("concurrent_run_event"));
 }
@@ -8413,7 +8523,9 @@ async fn a_gate_that_opens_again_asks_though_somebody_grants_more_at_that_instan
                     .any(|d| d.open);
             if about_to_ask && granted.load(Ordering::SeqCst) < 8 {
                 granted.fetch_add(1, Ordering::SeqCst);
-                engine.grant_run(&more_tokens(run), ben.clone()).unwrap();
+                engine
+                    .grant_run(&more_tokens(run), ben.clone(), Prices::Shown)
+                    .unwrap();
             }
         },
     );
@@ -8458,10 +8570,7 @@ forge:
   repo: acme/demo
   token: { env: GH_TOKEN }
 permissions:
-  scope_requests:
-    mode: rules
-    allow: ["src/**"]
-    max_files: 2
+  outside_plan: { ask_in: [src/**], ask_after_files: 2 }
 "#,
     )
     .unwrap();
@@ -8471,9 +8580,7 @@ permissions:
 runners:
   rev: { provider: claude, model: claude-sonnet-4-6 }
 permissions:
-  scope_requests:
-    allow: ["src/lib.rs", "outside/**"]
-    max_files: 10
+  outside_plan: { go_on_in: [src/lib.rs, "outside/**"] }
 "#,
     )
     .unwrap();
@@ -8550,7 +8657,7 @@ nodes:
         "premature clean exit must emit NodeFailed(Failure::Session): {evs_eof:#?}"
     );
 
-    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/scope_requests!
+    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/outside_plan!
     let created_cfg = evs_eof
         .iter()
         .find_map(|e| match &e.body {
@@ -8565,15 +8672,14 @@ nodes:
         created_cfg.default_loads,
         yunta_domain::config::LoadsPolicy::Person
     );
+    // Each layer keeps what it said, so whoever reads the run can tell who said it.
     assert_eq!(
-        created_cfg.permissions.scope_requests_mode,
-        ScopeRequestMode::Rules
+        serde_json::to_value(&created_cfg.permissions.outside_plan).unwrap(),
+        json!({
+            "person": { "ask_in": ["src/**"], "ask_after_files": 2 },
+            "project": { "go_on_in": ["src/lib.rs", "outside/**"] },
+        })
     );
-    assert_eq!(
-        created_cfg.permissions.scope_requests_allow,
-        vec!["src/lib.rs"]
-    );
-    assert_eq!(created_cfg.permissions.scope_requests_max_files, 2);
 
     // Sub-case B: `TurnEnded { stop_reason: MaxTokens }` with `attempts: 1` must fail cleanly
     // instead of silently passing closing judgment on a truncated review.
@@ -8839,10 +8945,10 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         outline
             .stops
             .iter()
-            .map(|stop| (stop.label.clone(), stop.mark))
+            .map(|stop| (stop.label.clone(), stop.standing))
             .collect::<Vec<_>>()
     };
-    let ahead = |label: &str| (label.to_owned(), RouteStopMark::Ahead);
+    let ahead = |label: &str| (label.to_owned(), StepStanding::Ahead);
 
     let asked = outline(&fix);
     assert_eq!(
@@ -8854,7 +8960,7 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         vec![
             ahead("fix"),
             ahead("tests"),
-            ("ship".into(), RouteStopMark::Asks),
+            ("ship".into(), StepStanding::Asks),
             ahead("pr"),
         ]
     );
@@ -8897,7 +9003,7 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         vec![
             ahead("fix"),
             ahead("tests"),
-            ("ship: Keep on local branch".into(), RouteStopMark::Answered),
+            ("ship: Keep on local branch".into(), StepStanding::Answered),
         ]
     );
     assert_eq!(answered.decisions, asked.decisions);
@@ -9191,6 +9297,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             actor,
         )
@@ -9219,7 +9326,9 @@ async fn fragua_routes_triage_before_delivery_and_discards_failed_batches() {
         std::fs::write(
             project.join("config.yaml"),
             include_str!("../../domain/tests/fixtures/pack-config.yaml")
-                .replace("cargo test", "echo ok"),
+                .replace("cargo test", "echo ok")
+                // The step limits its dollars, so the model it runs has to have a price.
+                .replace("model: haiku", "model: claude-haiku-4-5"),
         )
         .unwrap();
         let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/fragua");
@@ -9238,7 +9347,7 @@ defaults: {runner: triage, on_failure: {"*": ask}}
 nodes:
   sort:
     kind: agent
-    max_weighted_tokens: 80000
+    max_tokens: 80000
     prompt: Inspect
     criteria: [{ expect: 'open("major") == 0', proves: No major findings }]
   ship:
@@ -9280,8 +9389,8 @@ nodes:
             engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
         } else {
             engine.set_provider_factory(ProtocolTestProvider::factory(
-                ProtocolTestMode::TurnEndedUsageOnly {
-                    input: 82_942,
+                ProtocolTestMode::CountsFirst {
+                    input: 600_000,
                     output: 0,
                 },
                 TestProviderTrace::new(),
@@ -9329,8 +9438,8 @@ async fn usage_cap_survives_ended_failed_cumulative_tasks_and_command_spec_secre
         repo1.join(".yunta/config.yaml"),
         r#"version: 1
 limits:
-  weighted_tokens_per_run: 500
-  weighted_tokens_per_session: 500
+  tokens_per_run: 500
+  tokens_per_session: 500
 runners:
   w: { provider: claude, model: sonnet }
 "#,
@@ -9453,7 +9562,7 @@ nodes:
                         // Emit mid-turn Usage exceeding 500, immediately followed by Ended(Failed(Died)).
                         let _ = events_tx
                             .send(yunta_providers::port::SessionEvent::Usage(
-                                yunta_providers::port::Usage::from_counters(300, 0, 0, 100, None),
+                                yunta_testkit::usage::request_of(800),
                             ))
                             .await;
                         let _ = events_tx
@@ -9497,11 +9606,13 @@ nodes:
         evs1.iter().any(|e| matches!(
             &e.body,
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Cap {
+                failure: yunta_domain::event::Failure::Cap(LimitStop {
                     cap: yunta_domain::event::CapKind::Tokens,
                     used: 800,
                     allowed: 500,
-                },
+                    wanted: None,
+                    ..
+                }),
                 ..
             }
         )),
@@ -9509,7 +9620,7 @@ nodes:
     );
 
     // 2. Multi-task cumulative run cap: two sequential tasks inside a single `tasks` node
-    // each spending 800 weighted tokens must fail on task 2 when `weighted_tokens_per_run: 1200`.
+    // each spending 800 tokens must fail on task 2 when `tokens_per_run: 1200`.
     let tmp2 = TempDir::new().unwrap();
     let repo2 = tmp2.path().join("repo");
     std::fs::create_dir_all(repo2.join(".yunta")).unwrap();
@@ -9519,8 +9630,8 @@ nodes:
         repo2.join(".yunta/config.yaml"),
         r#"version: 1
 limits:
-  weighted_tokens_per_run: 1200
-  weighted_tokens_per_session: 1000
+  tokens_per_run: 1200
+  tokens_per_session: 1000
 runners:
   w: { provider: claude, model: sonnet }
 "#,
@@ -9618,7 +9729,10 @@ nodes:
             let plan = self.0.clone();
             let steering = self.1.clone();
             Box::pin(async move {
-                struct Ctrl(tokio::sync::mpsc::Sender<yunta_providers::port::Turn>);
+                struct Ctrl(
+                    tokio::sync::mpsc::Sender<yunta_providers::port::Turn>,
+                    Arc<tokio::sync::Notify>,
+                );
                 impl yunta_providers::port::SessionControl for Ctrl {
                     fn send(
                         &self,
@@ -9639,6 +9753,7 @@ nodes:
                         '_,
                         Result<(), yunta_providers::port::ProviderError>,
                     > {
+                        self.1.notify_one();
                         Box::pin(async { Ok(()) })
                     }
                     fn close(
@@ -9659,6 +9774,8 @@ nodes:
                 let (events_tx, events_rx) = tokio::sync::mpsc::channel(16);
                 let (turns_tx, mut turns_rx) =
                     tokio::sync::mpsc::channel::<yunta_providers::port::Turn>(4);
+                let interrupted = Arc::new(tokio::sync::Notify::new());
+                let cut = Arc::clone(&interrupted);
                 tokio::spawn(async move {
                     if let Some(turn) = turns_rx.recv().await {
                         if step.starts_with("plan@") {
@@ -9682,14 +9799,13 @@ nodes:
                                 .send(yunta_providers::port::SessionEvent::TurnEnded {
                                     turn_id: turn.id,
                                     stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                    usage: Some(yunta_providers::port::Usage::from_counters(
-                                        100, 0, 0, 0, None,
-                                    )),
+                                    usage: Some(yunta_testkit::usage::turn_of(100)),
                                     response_text: "planned".into(),
                                 })
                                 .await;
                         } else {
-                            // Task sessions: update a.txt / b.txt and spend 800 weighted tokens each.
+                            // Task sessions: update a.txt / b.txt and spend 800 tokens each.
+                            let mut stop_reason = yunta_providers::port::StopReason::EndTurn;
                             if turn.prompt.contains("Current Task (`t1`)") {
                                 std::fs::write(tree.join("a.txt"), "done\n").unwrap();
                             } else {
@@ -9714,15 +9830,23 @@ nodes:
                                             .unwrap();
                                         release.notified().await;
                                     }
+                                } else {
+                                    // The edit is there, and the agent is still at work when its
+                                    // count passes the limit.
+                                    let request = yunta_testkit::usage::request_of(800);
+                                    events_tx
+                                        .send(yunta_providers::port::SessionEvent::Usage(request))
+                                        .await
+                                        .unwrap();
+                                    cut.notified().await;
+                                    stop_reason = yunta_providers::port::StopReason::Interrupted;
                                 }
                             }
                             let _ = events_tx
                                 .send(yunta_providers::port::SessionEvent::TurnEnded {
                                     turn_id: turn.id,
-                                    stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                    usage: Some(yunta_providers::port::Usage::from_counters(
-                                        300, 0, 0, 100, None,
-                                    )),
+                                    stop_reason,
+                                    usage: Some(yunta_testkit::usage::turn_of(800)),
                                     response_text: "done".into(),
                                 })
                                 .await;
@@ -9735,7 +9859,7 @@ nodes:
                         .await;
                 });
                 Ok(yunta_providers::port::Session {
-                    control: Arc::new(Ctrl(turns_tx)),
+                    control: Arc::new(Ctrl(turns_tx, interrupted)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
                     backend: yunta_domain::launch::SandboxBackend::External,
@@ -9767,18 +9891,20 @@ nodes:
         evs2.iter().any(|e| matches!(
             &e.body,
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Cap {
+                failure: yunta_domain::event::Failure::Cap(LimitStop {
                     cap: yunta_domain::event::CapKind::Tokens,
                     used: 1700,
                     allowed: 1200,
-                },
+                    wanted: None,
+                    ..
+                }),
                 ..
             }
         )),
         "task 2 must observe task 1's live persisted spend and trigger Failure::Cap(1700 > 1200): {evs2:#?}"
     );
 
-    // A completed turn can exhaust its allowance before the closing judgment.
+    // The limit cut the turn before the closing judgment.
     // Recheck the recovered edit against the same proof and guards before buying a turn.
     let resumed = engine2
         .resolve_decision(
@@ -9791,13 +9917,14 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(run2.revision),
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
         .await
         .unwrap();
     assert_eq!(resumed.status, RunStatus::Finished);
-    assert_eq!(resumed.usage.weighted_tokens, 1700);
+    assert_eq!(tokens_used(&resumed), 1700);
     assert_eq!(resumed.sessions.len(), 3);
     let charges = resumed
         .sessions
@@ -9805,21 +9932,20 @@ nodes:
         .map(|s| s.accounting.as_ref().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(
-        charges
-            .iter()
-            .map(|a| a.tokens.weighted_tokens)
-            .sum::<u64>(),
-        resumed.usage.weighted_tokens
+        charges.iter().map(|a| a.tokens.total()).sum::<u64>(),
+        tokens_used(&resumed)
     );
     assert!(charges
         .iter()
-        .all(|a| a.in_flight_weighted == 0 && a.prompt_bytes > 0 && a.turns == 1));
+        .all(|a| a.meter.as_ref().unwrap().in_progress.is_zero()
+            && a.prompt_bytes > 0
+            && a.turns == 1));
 
     assert_eq!(
         resumed
             .tasks
             .iter()
-            .filter(|t| t.status == "passed")
+            .filter(|t| t.state == PlanStepState::Done)
             .count(),
         2
     );
@@ -9882,6 +10008,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(pending.revision),
+                outside_plan: None,
             },
             actor,
         )
@@ -9889,7 +10016,7 @@ nodes:
         .unwrap();
     assert_eq!(resumed.status, RunStatus::Finished);
     assert_eq!(resumed.sessions.len(), 4);
-    assert_eq!(resumed.usage.weighted_tokens, 2500);
+    assert_eq!(tokens_used(&resumed), 2500);
     assert!(engine2
         .events_for_run(&resumed.id)
         .unwrap()
@@ -9917,17 +10044,27 @@ nodes:
         .await
         .unwrap();
     assert_eq!(held.status, RunStatus::Waiting);
-    assert_eq!(held.usage.weighted_tokens, 900);
+    assert_eq!(tokens_used(&held), 900);
     assert_eq!(held.sessions.len(), 2);
     assert_eq!(held.tasks.len(), 2);
     assert!(held
         .tasks
         .iter()
-        .any(|t| t.id == "t2" && t.status == "pending"));
-    assert!(held
+        .any(|t| t.id == "t2" && t.state == PlanStepState::Pending));
+    let asks = held
         .decisions
         .iter()
-        .any(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Cap));
+        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Cap)
+        .unwrap();
+    let asked = engine2.get_decision(&held.id, &asks.id).unwrap().question;
+    let says = "The run reached its limit: 900 tokens used of the run's 1.2K, which keeps 300 for after the plan, and the next session sets aside 1K";
+    assert_eq!(asked, says);
+    let listed = asks.limit_reached.as_ref().unwrap();
+    assert_eq!(
+        listed.in_a_line(),
+        says,
+        "a list says what the tasks leave for the steps after them"
+    );
 
     // 3. `execute_run_command` must propagate `commands.<name>.secrets` and `commands.<name>.network`
     // declared in `.yunta/config.yaml` when invoked via `run: <name>`.
@@ -10245,9 +10382,9 @@ nodes:
         let events = engine.events_for_run(&run.id).unwrap();
         let failed_at = events.iter().find_map(|event| match &event.body {
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Protected { paths },
+                failure: yunta_domain::event::Failure::Scope { paths },
                 ..
-            } => Some(paths.iter().map(|(path, _)| path.as_str()).collect()),
+            } => Some(paths.iter().map(String::as_str).collect()),
             _ => None,
         });
         let committed = events
@@ -10416,12 +10553,13 @@ nodes:
 mod review_recovery {
     use super::*;
     use tokio::sync::{mpsc, Notify};
-    use yunta_protocol::views::RunView;
+    use yunta_domain::spend::Usd;
     use yunta_providers::declaration::ProviderKind;
     use yunta_providers::port::{
         classify_provider_error, BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session,
-        SessionControl, SessionEvent, SessionSpec, StopReason as TurnStop, Turn, Usage,
+        SessionControl, SessionEvent, SessionSpec, StopReason as TurnStop, Turn, TurnUsage,
     };
+    use yunta_testkit::usage::{request_of, turn_at, turn_of};
 
     fn project(implement: bool) -> TempDir {
         let tmp = TempDir::new().unwrap();
@@ -10516,6 +10654,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -10530,7 +10669,7 @@ nodes:
                     run_id: stopped.id.clone(),
                     runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
                     model: None,
-                    grant_tokens: None,
+                    grant: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -10606,27 +10745,24 @@ nodes:
                     .as_deref()
                     .and_then(|m| m.strip_prefix("refuse-"))
                 {
-                    let charge = Usage {
-                        cost_usd: Some(0.5),
-                        ..Default::default()
-                    };
-                    if message == "429-price-stream" {
+                    let half_a_dollar = Usd::parse("0.50").unwrap();
+                    if message == "429-tokens-stream" {
                         self.tx
-                            .send(SessionEvent::Usage(charge))
+                            .send(SessionEvent::Usage(request_of(35)))
                             .await
                             .map_err(|_| ProviderError::Closed)?;
                     }
                     let usage = match message {
-                        "insufficient_quota-partial" => Some(Usage {
+                        "insufficient_quota-partial" => Some(TurnUsage {
                             uncertain: true,
-                            ..Usage::from_counters(35, 0, 0, 0, None)
+                            ..turn_of(35)
                         }),
-                        "429-price-end" => Some(Usage {
+                        "429-price-end" => Some(TurnUsage {
                             uncertain: true,
-                            ..charge
+                            ..turn_at(0, half_a_dollar)
                         }),
-                        "429-price-only" => Some(charge),
-                        "429-price-known" => Some(Usage::from_counters(35, 0, 0, 0, Some(0.5))),
+                        "429-price-only" => Some(turn_at(0, half_a_dollar)),
+                        "429-price-known" => Some(turn_at(35, half_a_dollar)),
                         _ => None,
                     };
                     self.tx
@@ -10642,16 +10778,17 @@ nodes:
                 }
                 if self.model.as_deref() == Some("lost-ack") {
                     self.tx
-                        .send(SessionEvent::Usage(Usage::from_counters(35, 0, 0, 0, None)))
+                        .send(SessionEvent::Usage(request_of(35)))
                         .await
                         .map_err(|_| ProviderError::Closed)?;
                     return Err(ProviderError::Protocol("start acknowledgement lost".into()));
                 }
                 if matches!(self.model.as_deref(), Some("lost-usage" | "partial-usage")) {
-                    let usage = (self.model.as_deref() == Some("partial-usage")).then(|| Usage {
-                        uncertain: true,
-                        ..Usage::from_counters(35, 0, 0, 0, None)
-                    });
+                    let usage =
+                        (self.model.as_deref() == Some("partial-usage")).then(|| TurnUsage {
+                            uncertain: true,
+                            ..turn_of(35)
+                        });
                     return self
                         .tx
                         .send(SessionEvent::TurnEnded {
@@ -10734,9 +10871,9 @@ nodes:
                     .send(SessionEvent::TurnEnded {
                         turn_id: turn.id,
                         stop_reason,
-                        usage: Some(Usage {
+                        usage: Some(TurnUsage {
                             uncertain: self.model.as_deref() == Some("uncertain-total"),
-                            ..Usage::from_counters(charge, 0, 0, 0, None)
+                            ..turn_of(charge)
                         }),
                         response_text: summary.into(),
                     })
@@ -10818,6 +10955,7 @@ nodes:
                 ..ModelPick::default()
             }),
             expected_revision: None,
+            outside_plan: None,
         };
         let alice = || Actor::person("alice", Surface::Cli);
         let before = engine.events_for_run(&run.id).unwrap();
@@ -10849,17 +10987,19 @@ nodes:
         std::fs::write(config, source).unwrap();
         let person = tmp.path().join("person");
         std::fs::create_dir_all(&person).unwrap();
-        std::fs::write(person.join("config.yaml"),
-            "version: 1\nlimits:\n  weighted_tokens_per_run: 400\n  weighted_tokens_per_session: 0\n"
-        ).unwrap();
+        std::fs::write(
+            person.join("config.yaml"),
+            "version: 1\nlimits:\n  tokens_per_run: 400\n",
+        )
+        .unwrap();
         let engine = open(&tmp);
         let trace = reviewers(&engine, None);
         let run = start(&engine).await;
         assert_eq!(run.status, RunStatus::Finished);
         assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
-        assert_eq!(run.usage.weighted_tokens, 200);
-        assert_eq!(run.available_tokens(), Some(200));
-        assert_eq!(run.pending_tokens(), (0, 0));
+        assert_eq!(tokens_used(&run), 200);
+        assert_eq!(tokens_left(&run), Some(200));
+        assert_eq!(tokens_set_aside(&run), 0);
         assert!(run
             .sessions
             .iter()
@@ -10874,7 +11014,7 @@ nodes:
             "401",
             "429",
             "insufficient_quota-partial",
-            "429-price-stream",
+            "429-tokens-stream",
             "429-price-end",
             "429-price-only",
             "429-price-known",
@@ -10884,9 +11024,7 @@ nodes:
             let mut source = std::fs::read_to_string(&config)
                 .unwrap()
                 .replace("model: sonnet", &format!("model: refuse-{message}"));
-            source.push_str(
-                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
-            );
+            source.push_str("limits:\n  tokens_per_run: 100\n  tokens_per_session: 100\n");
             std::fs::write(config, source).unwrap();
             let engine = open(&tmp);
             let trace = reviewers(&engine, None);
@@ -10906,18 +11044,26 @@ nodes:
             );
             drop(engine);
             let run = open(&tmp).get_run(&blocked.id).unwrap();
-            if message.ends_with("-partial") {
-                assert_eq!(run.pending_tokens(), (35, 65));
-                assert_eq!(run.available_tokens(), Some(0));
+            if message.ends_with("-partial") || message == "429-tokens-stream" {
+                assert_eq!((tokens_used(&run), tokens_set_aside(&run)), (35, 65));
+                assert_eq!(tokens_left(&run), Some(0));
             } else if message == "429-price-known" {
-                assert_eq!(run.pending_tokens(), (0, 0));
-                assert_eq!(run.available_tokens(), Some(65));
+                assert_eq!((tokens_used(&run), tokens_set_aside(&run)), (35, 0));
+                assert_eq!(tokens_left(&run), Some(65));
             } else if message.starts_with("429-price-") {
-                assert_eq!(run.pending_tokens(), (0, 100), "{message}");
-                assert_eq!(run.available_tokens(), Some(0));
+                assert_eq!(
+                    (tokens_used(&run), tokens_set_aside(&run)),
+                    (0, 100),
+                    "{message}"
+                );
+                assert_eq!(tokens_left(&run), Some(0));
             } else {
-                assert_eq!(run.pending_tokens(), (0, 0), "{message}");
-                assert_eq!(run.available_tokens(), Some(100), "{message}");
+                assert_eq!(
+                    (tokens_used(&run), tokens_set_aside(&run)),
+                    (0, 0),
+                    "{message}"
+                );
+                assert_eq!(tokens_left(&run), Some(100), "{message}");
             }
         }
     }
@@ -10930,9 +11076,7 @@ nodes:
             let mut source = std::fs::read_to_string(&config)
                 .unwrap()
                 .replace("model: sonnet", &format!("model: {model}"));
-            source.push_str(
-                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
-            );
+            source.push_str("limits:\n  tokens_per_run: 100\n  tokens_per_session: 100\n");
             std::fs::write(config, source).unwrap();
             let engine = open(&tmp);
             let trace = reviewers(&engine, None);
@@ -10941,8 +11085,12 @@ nodes:
             drop(engine);
             let run = open(&tmp).get_run(&blocked.id).unwrap();
             assert_eq!(run.status, RunStatus::Waiting);
-            assert_eq!(run.pending_tokens(), (observed, 100 - observed), "{model}");
-            assert_eq!(run.available_tokens(), Some(0));
+            assert_eq!(
+                (tokens_used(&run), tokens_set_aside(&run)),
+                (observed, 100 - observed),
+                "{model}"
+            );
+            assert_eq!(tokens_left(&run), Some(0));
             assert!(run
                 .sessions
                 .iter()
@@ -11060,18 +11208,22 @@ nodes:
         let tmp = project(false);
         let config = tmp.path().join("repo/.yunta/config.yaml");
         let mut source = std::fs::read_to_string(&config).unwrap();
-        source.push_str(
-            "limits:\n  weighted_tokens_per_run: 600\n  weighted_tokens_per_session: 90\n",
-        );
+        source.push_str("limits:\n  tokens_per_run: 600\n  tokens_per_session: 90\n");
         std::fs::write(config, source).unwrap();
         let engine = open(&tmp);
-        reviewers(&engine, None);
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::CountsFirst {
+                input: 100,
+                output: 0,
+            },
+            TestProviderTrace::new(),
+        ));
         let run = start(&engine).await;
         let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
         let decision = engine.get_decision(&run.id, id).unwrap();
         assert_eq!(
             decision.question,
-            "review stopped: 100 weighted tokens, over its limit of 90"
+            "review reached its limit: 100 tokens, over its limit of 90 for one session"
         );
         let grant = decision
             .menu
@@ -11092,9 +11244,11 @@ nodes:
         let project = tmp.path().join("repo/.yunta");
         let person = tmp.path().join("person");
         std::fs::create_dir_all(&person).unwrap();
-        std::fs::write(person.join("config.yaml"),
-            "version: 1\nlimits:\n  weighted_tokens_per_run: 6000000\n  weighted_tokens_per_session: 600000\n"
-        ).unwrap();
+        std::fs::write(
+            person.join("config.yaml"),
+            "version: 1\nlimits:\n  tokens_per_run: 6000000\n  tokens_per_session: 600000\n",
+        )
+        .unwrap();
         std::fs::write(
             project.join("config.yaml"),
             r#"version: 1
@@ -11127,19 +11281,21 @@ nodes:
         assert!(
             run.tasks
                 .iter()
-                .all(|t| t.status == "passed" && t.commit.is_some()),
+                .all(|t| t.state == PlanStepState::Done && t.commit.is_some()),
             "{run:?}"
         );
         assert_eq!(run.review_progress(), (1, 2), "{run:?}");
         assert_eq!(calls.opened_providers.lock().unwrap().len(), 10);
-        assert_eq!(run.usage.weighted_tokens, 5_505_222);
-        assert_eq!(run.available_tokens(), Some(494_778));
+        assert_eq!(tokens_used(&run), 5_505_222);
+        assert_eq!(tokens_left(&run), Some(494_778));
         let decision = run.decisions.iter().find(|d| d.open).unwrap();
         assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Cap);
         assert_eq!(decision.node.as_str(), "review");
         let view = engine.get_decision(&run.id, &decision.id).unwrap();
         assert!(
-            view.question.contains("Shortfall is 105,222."),
+            view.question.ends_with(
+                "5.51M tokens used of the run's 6M, and the next session sets aside 600K"
+            ),
             "{}",
             view.question
         );
@@ -11160,6 +11316,7 @@ nodes:
             notes: Vec::new(),
             answers: BTreeMap::new(),
             model: None,
+            outside_plan: None,
         };
         let done = recovered
             .resolve_decision(&reply, Actor::person("owner", Surface::Cli))
@@ -11168,8 +11325,8 @@ nodes:
         assert_eq!(done.status, RunStatus::Finished, "{done:?}");
         assert_eq!(done.review_progress(), (2, 2));
         assert_eq!(done.tasks, run.tasks);
-        assert_eq!(done.usage.cap, 6_105_222);
-        assert_eq!(done.usage.weighted_tokens, 5_505_322);
+        assert_eq!(tokens_allowed(&done), Some(6_105_222));
+        assert_eq!(tokens_used(&done), 5_505_322);
         assert_eq!(*resumed.opened_providers.lock().unwrap(), ["codex"]);
     }
 
@@ -11178,22 +11335,25 @@ nodes:
         let tmp = project(false);
         let config = tmp.path().join("repo/.yunta/config.yaml");
         let mut source = std::fs::read_to_string(&config).unwrap();
-        source.push_str(
-            "limits:\n  weighted_tokens_per_run: 600050\n  weighted_tokens_per_session: 600000\n",
-        );
+        source.push_str("limits:\n  tokens_per_run: 600050\n  tokens_per_session: 600000\n");
         std::fs::write(config, source).unwrap();
         let engine = open(&tmp);
         let trace = reviewers(&engine, None);
         let run = start(&engine).await;
         assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
         assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
-        assert_eq!(run.usage.weighted_tokens, 100);
-        assert_eq!(run.available_tokens(), Some(599950));
+        assert_eq!(tokens_used(&run), 100);
+        assert_eq!(tokens_left(&run), Some(599950));
         assert_eq!(run.review_progress(), (1, 2));
         let decision = run.decisions.iter().find(|d| d.open).unwrap();
         assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Cap);
         let question = engine.get_decision(&run.id, &decision.id).unwrap().question;
-        assert!(question.contains("Shortfall is 50."), "{question}");
+        assert!(
+            question.ends_with(
+                "100 tokens used of the run's 600.05K, and the next session sets aside 600K"
+            ),
+            "{question}"
+        );
         let mut reply = yunta_protocol::methods::DecisionResolveParams {
             run_id: run.id.clone(),
             decision_id: decision.id.clone(),
@@ -11203,6 +11363,7 @@ nodes:
             notes: Vec::new(),
             answers: BTreeMap::new(),
             model: None,
+            outside_plan: None,
         };
         let actor = Actor::person("owner", Surface::Cli);
         let not_an_amount = engine
@@ -11218,8 +11379,8 @@ nodes:
             .unwrap();
         assert_eq!(done.status, RunStatus::Finished, "{done:?}");
         assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
-        assert_eq!(done.usage.cap, 600100);
-        assert_eq!(done.usage.weighted_tokens, 200);
+        assert_eq!(tokens_allowed(&done), Some(600_100));
+        assert_eq!(tokens_used(&done), 200);
         assert_eq!(
             engine
                 .resolve_decision(&reply, actor)
@@ -11306,7 +11467,7 @@ nodes:
         let stopped = stop_at_decision(&engine, &start(&engine).await).await;
         assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:?}");
         assert_eq!(stopped.stop_reason, Some(StopReason::Person));
-        assert_eq!(stopped.usage.weighted_tokens, 117);
+        assert_eq!(tokens_used(&stopped), 117);
         assert_eq!(initial.opened_providers.lock().unwrap().len(), 2);
         let first = stopped
             .sessions
@@ -11328,7 +11489,7 @@ nodes:
             &[quota.as_str()],
             "the completed {covered} review must survive a restart"
         );
-        assert_eq!(done.usage.weighted_tokens, 217);
+        assert_eq!(tokens_used(&done), 217);
         assert_eq!(done.head_commit, stopped.head_commit);
         let reports = |events: &[yunta_domain::event::Event]| {
             events
@@ -11353,10 +11514,7 @@ nodes:
                 .find(|s| report["session"] == s.id.as_str())
                 .unwrap();
             assert_eq!(report["role"], session.runner);
-            assert_eq!(
-                session.accounting.as_ref().unwrap().tokens.weighted_tokens,
-                100
-            );
+            assert_eq!(session.accounting.as_ref().unwrap().tokens.total(), 100);
             let expected = if session.runner == "logic" {
                 "logic passes"
             } else {
@@ -11429,7 +11587,7 @@ nodes:
         assert_eq!(done.status, RunStatus::Finished, "{done:?}");
         assert_eq!(done.head_commit, stopped.head_commit);
         assert_eq!(retry.opened_providers.lock().unwrap().len(), 2);
-        assert_eq!(done.usage.weighted_tokens, 317);
+        assert_eq!(tokens_used(&done), 317);
     }
 
     /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/knowledge.rs`

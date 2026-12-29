@@ -16,7 +16,7 @@ use yunta_bridge::command::BridgeCommand;
 use yunta_bridge::domain::ingestion::AskedWork;
 use yunta_bridge::protocol::error::ProtocolError;
 use yunta_bridge::protocol::methods::IngestionSubmitResult;
-use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, Commander};
+use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, status_is_private, Commander};
 use yunta_bridge::render::plan::{lines_after_command, Applied};
 use yunta_bridge::written_command::{
     asks_for_a_run, code_items, RunChoice, RunQuestion, WrittenCommand,
@@ -113,6 +113,9 @@ impl Jira {
         let mut written = WrittenCommand::read(command.written)?;
         if let BridgeCommand::Run(asked) = written.command {
             return Ok(Relayed::Submitted(self.submit(command, asked).await?));
+        }
+        if written.command == BridgeCommand::Status {
+            return Err(status_is_private());
         }
         if self.bridge.has_workspaces().await? {
             return Err(runs_of_teams());
@@ -219,6 +222,7 @@ impl Jira {
 const fn bridge_command_verb(command: &BridgeCommand) -> &'static str {
     match command {
         BridgeCommand::Run(_) => "run",
+        BridgeCommand::Status => "status",
         BridgeCommand::Say { .. } => "say",
         BridgeCommand::Decide { .. } => "decide",
         BridgeCommand::Note { .. } => "note",

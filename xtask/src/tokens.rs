@@ -10,6 +10,7 @@ use std::path::Path;
 use surco_tokens::export::{
     export_default_css_bundle, export_default_dtcg_json, export_default_ts_tokens, CssExportOptions,
 };
+use yunta_domain::breakdown::counted;
 
 use crate::{workspace_root, Mode};
 
@@ -82,8 +83,8 @@ fn check_dir(out_dir: &Path, expected: &[GeneratedTokenFile]) -> Result<(), Stri
         }
     }
     println!(
-        "tokens: {TOKENS_DIR} matches surco-tokens ({} files)",
-        expected.len()
+        "tokens: {TOKENS_DIR} matches surco-tokens ({})",
+        counted(expected.len(), "file", "files")
     );
     Ok(())
 }

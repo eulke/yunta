@@ -1,0 +1,77 @@
+== 100 columns, limits of a project
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mRun…^[[0;90mModel                                                               If it can't run^[[0m           ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90m  + Add runner^[[0m                                                                                    ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost $25^[[0m        Tokens 40M                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   Tokens 2M                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Kept for after the plan    ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                                       ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Side chat, each day        ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Parallel sessions            ^[[0;90m3 · inherited^[[0m                                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Parallel runs                ^[[0;90m4 · inherited^[[0m                                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mlimits.cost_per_run^[[0m                                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mWhat one run may use. Set a cost, tokens, or both: the run stops at whichever it reaches first.^[[0m   ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mEmpty is no limit.^[[0m                                                                                ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m/ find   + runner   c command   a field   y YAML^[[0m                                                  ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m project  Enter edit  x reset  w save  Tab scope  ? keys
+
+== 100 columns, nobody set a limit
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mRun…^[[0;90mModel                                                               If it can't run^[[0m           ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90m  + Add runner^[[0m                                                                                    ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Kept for after the plan    ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                                       ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Side chat, each day        ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Parallel sessions            ^[[0;90m3 · inherited^[[0m                                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Parallel runs                ^[[0;90m4 · inherited^[[0m                                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mlimits.cost_per_run^[[0m                                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mWhat one run may use. Set a cost, tokens, or both: the run stops at whichever it reaches first.^[[0m   ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mEmpty is no limit.^[[0m                                                                                ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m/ find   + runner   c command   a field   y YAML^[[0m                                                  ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m project  Enter edit  x reset  w save  Tab scope  ? keys
+
+== 100 columns, prices of a person
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings · person · 63/68 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;1;44m person ^[[0m ^[[0;90m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mDelivery^[[0m                                                                                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Git remote                   ^[[0;90morigin · inherited^[[0m                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Repository                   ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Pull request title           ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Polling interval             ^[[0;90m1m (60s) · inherited^[[0m                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Merge method                 ^[[0;90mYunta merges through the PR API · inherited^[[0m                        ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Stale approvals              ^[[0;90mSync the base before approval · inherited^[[0m                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Repair attempts              ^[[0;90m2 · inherited^[[0m                                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mPrices^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1;44m▸ Price list                   Inherited^[[0m                                                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  internal-coder-2                                                                                ^[[0;96m│^[[0m
+^[[0;96m│^[[0m     Input $2   ^[[0;90mCache read Not set^[[0m   ^[[0;90mCache write Not set^[[0m   ^[[0;90mOne-hour cache write Not set^[[0m           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m     Output $10                                                                                   ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mprices.source^[[0m                                                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mAn https address with a list of your own, or off to download none. Empty is the public list.^[[0m      ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m/ find   + runner   c command   p price   a field   y YAML^[[0m                                        ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m person  Enter edit  x reset  w save  Tab scope  ? keys

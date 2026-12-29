@@ -1,12 +1,13 @@
 // The plan of a run as its card says it, against a real daemon whose agent is its protocol double:
-// a person reads it, follows it, writes on it and asks for another one. And every card the
-// repository records, read whole at each width.
+// a person reads it, follows it, writes on it, asks for another one and says yes to it with another
+// way for the run to go on. And every card the repository records, read whole at each width and with
+// the colors of the system.
 
 import fs from "node:fs";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
 import { capture } from "./capture";
-import { unreadable } from "./fits";
+import { lostToSystemColors, unreadable } from "./fits";
 import { newRunOf } from "./newRun";
 import { testOver } from "./ownDaemon";
 import { accessible, overflowOf, runWindow } from "./runWindow";
@@ -21,7 +22,10 @@ for (const { criteria } of PLAN.steps) {
 }
 const FILES = PLAN.sources.read.filter((source: string) => source.includes("/"));
 const REQUEST = "Webhook retries end up waiting for hours. Cap the wait at 30 seconds.";
-const QUESTION = "Build it like this?";
+/** What the workflow adds to the words Yunta takes from the plan. */
+const ADDS = "Deploys stop on Friday at noon.";
+/** The widths of a wide screen, a laptop, a tablet, a phone and a small phone. */
+const WIDTHS = [1440, 1024, 728, 390, 360];
 const test = testOver({
   files: Object.fromEntries(FILES.map((file: string) => [file, "// A line.\n".repeat(40)])),
   config: `project: { base: main }
@@ -39,7 +43,7 @@ runners:
     kind: gate
     after: [plan]
     ask: always
-    message: ${QUESTION}
+    message: ${ADDS}
     shows: [nodes.plan.tasks]
     options:
       - { id: approve, label: Approve plan }
@@ -62,9 +66,8 @@ async function planned(page: Page) {
   await page.getByRole("textbox", { name: "Request" }).fill(REQUEST);
   await page.getByRole("button", { name: "Start run", exact: true }).click();
   const window = runWindow(page);
-  await expect(window.box.getByRole("heading", { name: QUESTION })).toBeVisible({
-    timeout: 40_000,
-  });
+  // It is the workflow's own, under what the yes starts.
+  await expect(window.box.getByText(ADDS, { exact: true })).toBeVisible({ timeout: 40_000 });
   return { ...window, card: page.getByRole("region", { name: "Plan", exact: true }) };
 }
 
@@ -119,11 +122,62 @@ test("reads a plan, follows it and writes on it", async ({ page, yunta }, info) 
   await accessible(page);
 });
 
-/** The widths of a wide screen, a laptop, a tablet, a phone and a small phone. */
-const WIDTHS = [1440, 1024, 728, 390, 360];
+test("says yes to a plan with another way to go on, without a mouse, and the run holds it", async ({
+  page,
+  yunta,
+}, info) => {
+  await yunta.start({ plan: PLAN });
+  const { box, confirmation, evidence, reads } = await planned(page);
+  const opens = box.locator(".run-leeway").getByRole("button");
+  const ways = box.getByRole("radiogroup", { name: "Only for this plan" });
+  await expect(opens).toHaveText("on its own");
+  await opens.focus();
+  await page.keyboard.press("Enter");
+  await expect(ways).toBeVisible();
+  await expect(opens).toBeFocused();
+  await accessible(page);
+  await capture(page, "plan-ways");
+  if (info.project.name === "chromium-desktop") {
+    const yes = box.getByRole("button", { name: /^Approve plan/ });
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await unreadable(page, ".run-ways"), `at ${width}`).toEqual([]);
+      expect(await overflowOf(page), `at ${width}`).toBeLessThanOrEqual(0);
+      // On a short screen the ways scroll, and the answers stay.
+      await page.setViewportSize({ width, height: 640 });
+      await expect(yes, `at ${width}`).toBeInViewport({ ratio: 1 });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
 
-test("is read whole at every width, whatever the plan", async ({ page, yunta }, info) => {
-  test.skip(info.project.name !== "chromium-desktop", "It goes through the widths by itself");
+  await page.keyboard.press("Tab");
+  await expect(ways.getByRole("radio", { name: "Go on and say so" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(ways.getByRole("radio", { name: "Always ask first" })).toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(ways).toBeHidden();
+  await expect(opens).toBeFocused();
+  await expect(opens).toHaveText("asks you before it goes outside the plan");
+
+  await box.getByRole("button", { name: /^Approve plan/ }).press("Enter");
+  await expect(confirmation).toContainText("It asks you before it goes outside the plan");
+  await expect(confirmation).toContainText("Only for this plan.");
+  const accepts = confirmation.getByRole("checkbox");
+  if (await accepts.count()) await accepts.press("Space");
+  const sign = confirmation.locator(".run-bar [data-main]");
+  await confirmation.locator(".run-to-sign").evaluate((all) => all.scrollTo(0, all.scrollHeight));
+  await expect(sign).toBeEnabled();
+  await sign.press("Enter");
+  await expect(confirmation).toBeHidden();
+
+  await reads("Events");
+  const answer = evidence.getByRole("listitem").filter({ hasText: "decision_resolved" });
+  await answer.locator("summary").press("Enter");
+  await expect(answer.locator("pre")).toContainText('"picked": "ask"');
+});
+
+/** Every card and every drawing the repository records, one after another in the same run. */
+async function* everyCard(page: Page): AsyncGenerator<string> {
   const { cards, drawings } = read("plan_cards.json");
   const picture = (painted: unknown) => ({
     title: "Plan",
@@ -147,16 +201,31 @@ test("is read whole at every width, whatever the plan", async ({ page, yunta }, 
     for (const { body } of answer.result.entries) if (body.kind === "plan") body.card = shown;
     await route.fulfill({ response, json: answer });
   });
-  await yunta.start({ plan: PLAN });
   await planned(page);
   for (const [name, card] of all) {
     shown = card;
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.locator(".plan-card")).toBeVisible();
+    yield name;
+  }
+}
+
+test("is read whole at every width, whatever the plan", async ({ page, yunta }, info) => {
+  test.skip(info.project.name !== "chromium-desktop", "It goes through the widths by itself");
+  await yunta.start({ plan: PLAN });
+  for await (const name of everyCard(page)) {
     for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       expect(await unreadable(page, ".plan-card"), `${name} at ${width}`).toEqual([]);
       expect(await overflowOf(page), `${name} at ${width}`).toBeLessThanOrEqual(0);
     }
+  }
+});
+
+test("keeps every drawing with the colors of the system", async ({ page, yunta }, info) => {
+  test.skip(info.project.name !== "chromium-desktop", "The colors are the same on every screen");
+  await yunta.start({ plan: PLAN });
+  for await (const name of everyCard(page)) {
+    expect(await lostToSystemColors(page, ".plan-card"), name).toEqual([]);
   }
 });

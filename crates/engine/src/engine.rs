@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
@@ -19,9 +20,9 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    RunFollows, RunStatus, StopReason,
+    LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason, TaskCloser, TaskRef,
 };
-use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
+use yunta_domain::fold::{fold, ActiveCallFrame, OpenDecision, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName,
@@ -43,11 +44,16 @@ use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::outline::{Judgment, Route};
+use yunta_domain::outside_plan::{AnsweredBy, OutsideAnswer, OutsidePlan, PickedForPlan};
 use yunta_domain::plan::telling::{Around, Stands, Telling};
 use yunta_domain::plan::PlanDocument;
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
+use yunta_domain::spend::{ChosenLimit, Prices, Spend, SpendLimit, Usd, Used, WrittenLimit};
+use yunta_domain::visits::ordinal;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_environments::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -63,16 +69,16 @@ use yunta_protocol::methods::{
     KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
     LearningProposalsResult, LearningSignalsParams, LearningSignalsResult, LearningTriggerParams,
     LearningTriggerResult, MetricsExportResult, MetricsFlakyResult, PartNote, PreflightMode,
-    RunDeleteParams, RunDeleteResult, RunGrantParams, RunGrantResult, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, RunResumeResult, RunStartParams, RunVoiceParams,
-    SessionMessageParams, WorkspacePreviewParams,
+    RunDeleteParams, RunDeleteResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    RunResumeResult, RunStartParams, RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::thread::RunPlan;
+use yunta_protocol::usage::{LimitOrigin, PlanFitView};
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind,
-    PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView,
-    RemediationAction, RunOutline, RunView, RunnerChangeView, RunnerModelView, StatsView,
-    VerifyReport, VoiceMessage, WorkflowInputView, WrittenAmount,
+    DecisionView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView, RemediationAction,
+    RunOutline, RunView, RunnerChangeView, RunnerModelView, VerifyReport, VoiceMessage,
+    WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_sandbox::env::SecretRedactor;
@@ -81,39 +87,47 @@ use yunta_sandbox::process::ProcessMark;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
-use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
+use yunta_store::traits::{BlobStore, DueTask, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::git::WorkspaceError;
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorktreeManager;
 
-use crate::exec_loop::prompt::ResolvedRunner;
+use crate::exec_loop::budget::{run_limit, LiveSpends, NO_EXACT_LIMIT};
+use crate::exec_loop::prompt::{plan_shown_at, ResolvedRunner};
+use crate::exec_loop::steps::{IT_IS_DONE, LEAVE_OUT};
 use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::follow::{self, FollowedRun, NoStartPoint};
+use crate::gap::{Gap, Gaps, InTheGap};
+use crate::grants::{granted_on_resume, OfferedGrant};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
+use crate::left_out::steps_nobody_does;
 use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
-    launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
-    MODELS_NOT_LISTED,
+    launches_judged, runner_warnings, unpriced_warnings, what_stops, Asked, Problem, Providers,
+    StartModels, MODELS_NOT_LISTED,
 };
-use crate::model_views::{rule_in_words, SessionModels};
+use crate::model_views::rule_in_words;
 use crate::notes::AnswerDraft;
 use crate::packs::PackManager;
+use crate::prices::{ListAddress, ListClient, PriceFeed, Pricing};
 use crate::projection::{
-    compute_stats, decision_diff_files, load_questions_document_for_decision, project_run_plan,
-    project_run_view, verify_run_receipt,
+    decision_diff_files, load_questions_document_for_decision, project_run_plan,
+    project_run_view_spending, verify_run_receipt, Spending,
 };
 use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::recent::Recent;
+use crate::run_wake::RunWakes;
 use crate::thread::words::option_name;
 use crate::thread::RunReader;
+use crate::tools::validate::PlanGoes;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -156,8 +170,19 @@ pub struct GatewayTokenRequest<'a> {
     pub project: &'a str,
     /// Who started the run.
     pub actor: &'a str,
-    pub max_tokens: u64,
+    /// What the run may use in tokens, all its sessions together: the gateway counts what the run
+    /// used through it against this. `None` when the run has no limit in tokens.
+    pub max_tokens: Option<u64>,
     pub ttl_ms: i64,
+}
+
+/// What a run used and may use in tokens, for the gateway to hold a token of it against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveGatewayUsage {
+    /// Every token its log knows of.
+    pub used: u64,
+    /// Its limit at this moment, with every grant. `None` when it has none.
+    pub limit: Option<u64>,
 }
 
 /// Optional gateway session hook minting a short-lived run token and gateway endpoint for a
@@ -193,6 +218,12 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str, path_var: &str)
     let url = res?;
     let trimmed = url.stdout.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// A figure of a chart, from millionths of a dollar. Not an amount to add up: a float rounds.
+#[allow(clippy::cast_precision_loss)]
+fn in_dollars(cost: Usd) -> f64 {
+    cost.micros() as f64 / 1e6
 }
 
 fn empty_append() -> ProtocolError {
@@ -271,16 +302,6 @@ pub(crate) struct LiveDrift {
     pub(crate) frozen: Vec<String>,
     /// The layer whose file defines the changed runners now, when one layer does.
     pub(crate) defined_in: Option<ConfigScope>,
-}
-
-/// What the organization's ceiling leaves for a grant of one cap to one run. Read when a cap
-/// decision is shown and again when it resolves, never stored: a grant or a new policy changes
-/// it.
-struct OrgGrantRoom {
-    /// The organization's ceiling, in the cap's base unit.
-    ceiling: u64,
-    /// The most a grant may add before the run's cap passes `ceiling`.
-    room: u64,
 }
 
 /// Pre-validated configuration bundle carried from RPC dispatch into work-item ingestion
@@ -907,7 +928,9 @@ pub struct AdmittedWorkItem {
 #[derive(Debug, Clone)]
 pub struct StageCompletion {
     pub status: yunta_domain::initiative::InitiativeStageStatus,
-    pub expected_attempt: Option<u32>,
+    /// The visit of the stage that ends. One that ends late, after the stage started again, is
+    /// refused.
+    pub expected_visit: Option<u32>,
     pub pr_url: Option<String>,
     pub head_sha: Option<String>,
     pub merge_sha: Option<String>,
@@ -922,7 +945,7 @@ impl StageCompletion {
     pub fn new(status: yunta_domain::initiative::InitiativeStageStatus) -> Self {
         Self {
             status,
-            expected_attempt: None,
+            expected_visit: None,
             pr_url: None,
             head_sha: None,
             merge_sha: None,
@@ -1033,6 +1056,46 @@ const MS_PER_SECOND: i64 = 1_000;
 
 /// Four attempts absorb racing checkpoints while bounding a contended worker transition.
 const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
+
+/// The last thing the log says of `question` itself, by its sequence: that somebody asks it, or a
+/// note on it. Zero for one nobody asked.
+fn last_word_on(events: &[Event], question: &DecisionId) -> u64 {
+    let of_the_question = events.iter().rev().find(|event| {
+        let (EventBody::DecisionOpened { decision, .. }
+        | EventBody::DecisionNoted { decision, .. }) = &event.body
+        else {
+            return false;
+        };
+        decision == question
+    });
+    of_the_question.map_or(0, |event| event.seq.get())
+}
+
+/// What says that whoever answered `decision` has `step` done. Nothing is judged: the run has no
+/// proof of what somebody does outside it.
+fn closed_by_a_person(events: &[Event], step: TaskRef, decision: DecisionId) -> EventBody {
+    let mut accepted = events.iter().filter(|event| event.seq == step.plan);
+    let plan_digest = accepted.find_map(|event| match &event.body {
+        EventBody::DocumentAccepted { digest, .. } => Some(digest.clone()),
+        _ => None,
+    });
+    EventBody::TaskClosed {
+        node: step.node,
+        task: step.task,
+        passed: true,
+        commit: None,
+        plan_digest,
+        plan_origin: Some(step.plan.get()),
+        spec_digest: None,
+        spec_origin: None,
+        closed_by: TaskCloser::Person { decision },
+    }
+}
+
+/// Whether what `err` refuses waits for one of the places the runs share, and nothing is wrong.
+fn finds_no_place(err: &ProtocolError) -> bool {
+    err.rule.as_deref() == Some("parallel_runs")
+}
 
 /// How often a write looks at its run before it gives up. It looks again only when another write
 /// was recorded first, so as many as this can arrive at once and each of them gets its turn.
@@ -1604,10 +1667,14 @@ fn expr_value_to_json(val: &yunta_domain::expr::ExprValue) -> Option<serde_json:
     }
 }
 
-/// Callback invoked by the engine to record per-turn weighted tokens (`delta > 0`) and/or
-/// verify daily/monthly organization spend ceilings (`delta == 0`) for a project, with optional resolved model.
-pub type SpendHook =
-    Arc<dyn Fn(&str, u64, Option<&str>) -> Result<(), ProtocolError> + Send + Sync>;
+/// Records what one turn of a project used, with its cost as the log keeps it. Called once for
+/// each turn, when it ends.
+pub type SpendHook = Arc<dyn Fn(&str, Used) -> Result<(), ProtocolError> + Send + Sync>;
+
+/// The organization's limit for a day or a month that a project reached, if it reached one. Asked
+/// before each turn. Not what a run may use: a run has its own limit, which a grant raises.
+pub type SpendLimitHook =
+    Arc<dyn Fn(&str) -> Result<Option<ProjectLimit>, ProtocolError> + Send + Sync>;
 
 /// Summary of stale worktrees and unreferenced blobs reclaimed (or dry-run matched) by [`Engine::gc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1813,6 +1880,8 @@ pub struct Engine {
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
+    spend_limit_hook: Arc<Mutex<Option<SpendLimitHook>>>,
+    price_feed: Arc<Mutex<PriceFeed>>,
     workspace: WorktreeManager,
     workflows: WorkflowStore,
     packs: PackManager,
@@ -1840,7 +1909,10 @@ pub struct Engine {
     provider_factory: Arc<Mutex<ProviderFactory>>,
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) model_lists: Arc<crate::model_lists::ModelLists>,
+    pub(crate) quotas: Arc<crate::quotas::Quotas>,
     run_drivers: RunDrivers,
+    run_wakes: Arc<RunWakes>,
+    gaps: Arc<Gaps>,
     pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
     host_paths: HostPaths,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
@@ -1861,6 +1933,8 @@ pub struct Engine {
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
+    pub(crate) recently_found: Arc<crate::changes::RecentlyFound>,
+    pub(crate) recent_texts: Arc<crate::changes::RecentTexts>,
     recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
     pub(crate) threads: Arc<crate::thread::KeptThreads>,
     /// Where the days of a plan begin. Absent for the zone of this machine.
@@ -2021,6 +2095,7 @@ impl Engine {
         let default_forge_factory: Arc<dyn ForgeFactory> =
             Arc::new(StaticForgeFactory::new(Arc::clone(&forge)));
         let model_lists = Arc::new(crate::model_lists::ModelLists::open(&data_dir));
+        let quotas = crate::quotas::open(&data_dir);
 
         Ok(Self {
             project_root,
@@ -2041,6 +2116,10 @@ impl Engine {
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
             spend_hook: Arc::new(Mutex::new(None)),
+            spend_limit_hook: Arc::new(Mutex::new(None)),
+            price_feed: Arc::new(Mutex::new(PriceFeed::fixed(
+                crate::prices::built_in().prices,
+            ))),
             workspace,
             workflows,
             packs,
@@ -2067,7 +2146,10 @@ impl Engine {
             provider_factory: Arc::new(Mutex::new(default_provider_factory())),
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_lists,
+            quotas,
             run_drivers: Arc::default(),
+            run_wakes: Arc::default(),
+            gaps: Arc::default(),
             budgets: Arc::default(),
             host_paths,
             voice_sink: Arc::new(Mutex::new(None)),
@@ -2090,6 +2172,8 @@ impl Engine {
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recent_diffs: Arc::new(crate::changes::recent_diffs()),
+            recently_found: Arc::new(crate::changes::recently_found()),
+            recent_texts: Arc::new(crate::changes::recent_texts()),
             recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
             threads: Arc::default(),
             time_zone: Arc::default(),
@@ -2150,6 +2234,8 @@ impl Engine {
             ingest_permits: Arc::clone(&self.ingest_permits),
             ingest_queue: Arc::clone(&self.ingest_queue),
             spend_hook: Arc::clone(&self.spend_hook),
+            spend_limit_hook: Arc::clone(&self.spend_limit_hook),
+            price_feed: Arc::clone(&self.price_feed),
             workspace,
             workflows,
             packs,
@@ -2176,7 +2262,10 @@ impl Engine {
             provider_factory: Arc::clone(&self.provider_factory),
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_lists: Arc::clone(&self.model_lists),
+            quotas: Arc::clone(&self.quotas),
             run_drivers: Arc::clone(&self.run_drivers),
+            run_wakes: Arc::clone(&self.run_wakes),
+            gaps: Arc::clone(&self.gaps),
             budgets: Arc::clone(&self.budgets),
             host_paths: self.host_paths.clone(),
             voice_sink: Arc::clone(&self.voice_sink),
@@ -2197,6 +2286,8 @@ impl Engine {
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
             recent_diffs: Arc::clone(&self.recent_diffs),
+            recently_found: Arc::clone(&self.recently_found),
+            recent_texts: Arc::clone(&self.recent_texts),
             recent_blobs: Arc::clone(&self.recent_blobs),
             threads: Arc::clone(&self.threads),
             time_zone: Arc::clone(&self.time_zone),
@@ -2247,6 +2338,16 @@ impl Engine {
         }
     }
 
+    /// Has `who` stand in every [`Gap`] of this engine. Only a test does.
+    pub fn stand_in_the_gaps(&self, who: InTheGap) {
+        self.gaps.stands(who);
+    }
+
+    /// Goes through `gap`, where a test can stand.
+    pub(crate) fn pass(&self, gap: Gap) {
+        self.gaps.pass(gap);
+    }
+
     /// Registers a live run-event sink invoked after each durable event commit.
     pub fn set_run_event_sink(&self, sink: RunEventSink) {
         if let Ok(mut guard) = self.run_event_sink.lock() {
@@ -2254,11 +2355,66 @@ impl Engine {
         }
     }
 
-    /// Registers a spend accounting and ceiling enforcement hook evaluated around each provider turn.
+    /// Registers what records the spend of each turn against its project.
     pub fn set_spend_hook(&self, hook: SpendHook) {
         if let Ok(mut guard) = self.spend_hook.lock() {
             *guard = Some(hook);
         }
+    }
+
+    /// Registers what says whether a project may start another turn today and this month.
+    pub fn set_spend_limit_hook(&self, hook: SpendLimitHook) {
+        if let Ok(mut guard) = self.spend_limit_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Gives this engine, and every peer built from it, the prices one daemon keeps. Until then
+    /// the list inside the binary prices everything and nothing asks the network.
+    pub fn set_price_feed(&self, feed: PriceFeed) {
+        if let Ok(mut guard) = self.price_feed.lock() {
+            *guard = feed;
+        }
+    }
+
+    /// Gives this engine, and every peer built from it, the prices kept in its data directory.
+    /// `lists` brings newer ones once somebody runs [`PriceFeed::keep_fresh`].
+    pub fn open_price_feed(&self, lists: Arc<dyn ListClient>) {
+        let source = &self.load_config_arc().host.prices.source;
+        let (address, clock) = (ListAddress::of(source), Arc::clone(&self.clock));
+        self.set_price_feed(PriceFeed::open(&self.data_dir, address, lists, clock));
+    }
+
+    /// The prices this engine shares with every engine of its daemon.
+    #[must_use]
+    pub fn price_feed(&self) -> PriceFeed {
+        (self.price_feed.lock())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Asks for the prices, from here on, where the configuration says. Whatever is priced does it
+    /// too, so this is for who changes the configuration and does not wait for a turn to end.
+    pub fn follow_price_source(&self) {
+        self.pricing();
+    }
+
+    /// The prices of now: the daemon's list under the ones this project's configuration sets.
+    pub(crate) fn pricing(&self) -> Pricing {
+        Pricing::of(self.price_feed(), &self.load_config_arc().host.prices)
+    }
+
+    /// What the organization lets any run use, read live so a new policy holds over the runs
+    /// under way.
+    pub(crate) fn limit_for_any_run(&self) -> SpendLimit {
+        (self.active_policy()).map_or(SpendLimit::NONE, |policy| policy.per_run)
+    }
+
+    /// Whether the organization lets people see what things cost, read live. They do with no
+    /// policy.
+    #[must_use]
+    pub fn prices(&self) -> Prices {
+        (self.active_policy()).map_or(Prices::Shown, |policy| policy.prices())
     }
 
     /// Registers a presentation-layer PR receipt Markdown renderer supplied by the composition root.
@@ -2329,37 +2485,39 @@ impl Engine {
         fallback.to_string()
     }
 
-    /// Checks whether organization spend ceilings currently block starting another turn for `run_id`.
-    pub(crate) fn check_turn_spend_ceiling(
+    /// The limit of a day or of a month that the project of `run_id` reached, so no turn of it may
+    /// start.
+    pub(crate) fn project_limit_reached(
         &self,
         run_id: &RunId,
         fallback_project: &str,
-    ) -> Result<(), ProtocolError> {
-        let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
-        if let Some(f) = hook {
-            let project_id = self.resolve_spend_project(run_id, fallback_project);
-            f(&project_id, 0, None)?;
-        }
-        Ok(())
+    ) -> Result<Option<ProjectLimit>, ProtocolError> {
+        let hook = self.spend_limit_hook.lock().ok().and_then(|g| g.clone());
+        let Some(reached) = hook else {
+            return Ok(None);
+        };
+        reached(&self.resolve_spend_project(run_id, fallback_project))
     }
 
-    /// Records realized weighted token usage for one completed provider turn on `run_id`.
-    pub(crate) fn record_turn_spend(
-        &self,
-        run_id: &RunId,
-        fallback_project: &str,
-        weighted_tokens: u64,
-        model: Option<&str>,
-    ) {
-        if weighted_tokens == 0 {
+    /// Records what one turn of `run_id` used against its project. Called once for each turn that
+    /// used something.
+    pub(crate) fn record_turn_spend(&self, run_id: &RunId, fallback_project: &str, used: Used) {
+        if used.is_zero() {
             return;
         }
         let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
-        if let Some(f) = hook {
+        if let Some(record) = hook {
             let project_id = self.resolve_spend_project(run_id, fallback_project);
-            // best-effort: record completed turn spend against durable UTC daily/monthly totals.
-            let _ = f(&project_id, weighted_tokens, model);
+            // best-effort: the run's log keeps the spend whether or not the project's total does.
+            let _ = record(&project_id, used);
         }
+    }
+
+    /// What the turns under way of each run used so far, in this process. None of it is in what
+    /// the spend hook was told, which is what ended turns used.
+    #[must_use]
+    pub fn used_by_open_turns(&self) -> Vec<(RunId, Used)> {
+        self.budgets.open()
     }
 
     /// Registers a hook returning live daemon-level secrets (gateway API keys, webhook secrets,
@@ -2427,7 +2585,24 @@ impl Engine {
         yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
+    /// Who waits for the log of a run to grow.
+    pub(crate) fn run_wakes(&self) -> &RunWakes {
+        &self.run_wakes
+    }
+
+    /// Has whoever waits for `run_id` in this daemon read its log again, for what another daemon
+    /// wrote there.
+    pub fn wake_run(&self, run_id: &RunId) {
+        self.run_wakes.wake(run_id);
+    }
+
+    /// The same for every run, when nobody knows which ones another daemon wrote on.
+    pub fn wake_all_runs(&self) {
+        self.run_wakes.wake_all();
+    }
+
     pub(crate) fn emit_run_event(&self, run_id: &RunId) {
+        self.run_wakes.wake(run_id);
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
@@ -2466,6 +2641,8 @@ impl Engine {
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
             run_event_sink: Arc::clone(&self.run_event_sink),
+            run_wakes: Arc::clone(&self.run_wakes),
+            gaps: Arc::clone(&self.gaps),
             run_environments: Arc::clone(&self.run_environments),
             rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
@@ -2873,7 +3050,8 @@ impl Engine {
     /// Appends the failure of `node`'s `visit` for a login account its session replaced, also
     /// once graceful shutdown began: the restarted daemon then finds the node failed and opens
     /// its failure decision instead of resuming work on the swapped login. Every other automated
-    /// write stops at the shutdown gate, and only a [`LoginChange`] reaches this one.
+    /// write stops at the shutdown gate, but for the end of a turn
+    /// ([`Self::append_turn_of_a_stopping_daemon`]).
     pub(crate) fn append_login_change(
         &self,
         run_id: &RunId,
@@ -2889,7 +3067,6 @@ impl Engine {
                     node: node.clone(),
                     visit,
                     failure: change.into_failure(),
-                    retry_at: None,
                 },
             )],
         )
@@ -2923,31 +3100,139 @@ impl Engine {
         }
     }
 
+    /// The same, and tells who follows the run.
+    pub(crate) fn append_at(
+        &self,
+        run: &RunId,
+        seq: u64,
+        body: EventBody,
+    ) -> Result<bool, ProtocolError> {
+        let written = self.try_append_at_revision(run, seq, body)?;
+        if written {
+            self.emit_run_event(run);
+        }
+        Ok(written)
+    }
+
     /// Two drivers may compute the same next step. Only the writer holding the
     /// scheduling revision can claim it, including the interval spent judging.
+    ///
+    /// A node that rested goes on with the visit it had. `builds` is the plan whose steps the
+    /// visit works on: the questions about the steps of another plan of the node end here, with
+    /// nobody left to read an answer. A run that rested has given its place back, so this is
+    /// refused with the rule `parallel_runs` while there is none for it.
     pub(crate) fn claim_visit(
         &self,
         run: &RunId,
         state: &RunState,
         node: &NodePath,
         visit: u32,
+        builds: Option<Seq>,
     ) -> Result<bool, ProtocolError> {
-        let owned = self.try_append_at_revision(
-            run,
-            state.last_seq,
+        if self.is_shutting_down() {
+            return Err(ProtocolError::refused(
+                "daemon_shutting_down",
+                "The daemon is stopping",
+            ));
+        }
+        let root = self.fold_run_state(run)?;
+        if root.last_seq != state.last_seq {
+            return Ok(false);
+        }
+        let of_another_plan = root.open_decisions.values().filter(|open| {
+            let about = open.about.as_ref();
+            about.is_some_and(|step| step.node == *node && Some(step.plan) != builds)
+        });
+        let mut batch = Vec::new();
+        for open in of_another_plan {
+            batch.push(EventBody::DecisionResolved {
+                decision: open.decision.clone(),
+                option: OptionId::parse(yunta_domain::event::PLAN_REPLACED).map_err(|err| {
+                    ProtocolError::new(ErrorCode::Internal, Some("option"), err.to_string())
+                })?,
+                text: None,
+                checked_revision: None,
+                how: DecisionResolutionHow::Rule,
+                outside_plan: None,
+            });
+        }
+        let rested = root.nodes.get(node);
+        let goes_on = rested.is_some_and(|rested| rested.work.rests() && rested.visits == visit);
+        batch.push(if goes_on {
+            EventBody::TasksTakenUp {
+                node: node.clone(),
+                visit,
+            }
+        } else {
             EventBody::NodeStarted {
                 node: node.clone(),
                 visit,
                 base_commit: state.head_commit.clone(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
-            },
-        )?;
-        if owned {
-            self.emit_run_event(run);
+            }
+        });
+        let batch: Vec<_> = batch
+            .into_iter()
+            .map(|body| (Actor::engine(), body))
+            .collect();
+        let (seq, now) = (state.last_seq, (self.clock)());
+        let places = self.load_config().run.limits.parallel_runs;
+        let claimed = self
+            .store
+            .append_admitted_batch(run, seq, now, batch, places, None);
+        match claimed {
+            Ok(Some(_)) => {
+                self.emit_run_event(run);
+                Ok(true)
+            }
+            Ok(None) => Err(ProtocolError::not_found("run", run.as_str())),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(false),
+            Err(error) => Err(store_err(error)),
         }
-        Ok(owned)
+    }
+
+    /// Appends the start of a node, which a run that rested needs a place for. Refused with the
+    /// rule `parallel_runs` while there is none.
+    pub(crate) fn append_node_start(
+        &self,
+        run: &RunId,
+        start: EventBody,
+    ) -> Result<(), ProtocolError> {
+        refuse_while_shutting_down(self.is_shutting_down())?;
+        let places = Some(self.load_config().run.limits.parallel_runs);
+        let batch = vec![(Actor::engine(), start)];
+        self.record_checked(run, None, places, |_, _| Ok((batch.clone(), ())))
+    }
+
+    /// Appends `batch` after what else is written meanwhile, for as long as `goes_on` holds of the
+    /// run. `false` once it does not, or the run is over, or the daemon stops.
+    pub(crate) fn append_while(
+        &self,
+        run: &RunId,
+        goes_on: impl Fn(&RunState) -> bool,
+        batch: &[(Actor, EventBody)],
+    ) -> Result<bool, ProtocolError> {
+        loop {
+            let state = self.fold_run_state(run)?;
+            if self.is_shutting_down() || !goes_on(&state) {
+                return Ok(false);
+            }
+            match self.store.append_checked_batch(
+                run,
+                state.last_seq,
+                (self.clock)(),
+                batch.to_vec(),
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(run);
+                    return Ok(true);
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
+                Err(StoreError::SequenceMismatch { .. }) => {}
+                Err(error) => return Err(store_err(error)),
+            }
+        }
     }
 
     /// Close a review only if its owner, visit and checkout still match after provider teardown.
@@ -2958,37 +3243,15 @@ impl Engine {
         visit: u32,
         candidate: &str,
         owner: Option<&SessionId>,
-        batch: Vec<(Actor, EventBody)>,
+        batch: &[(Actor, EventBody)],
     ) -> Result<bool, ProtocolError> {
-        loop {
-            let state = self.fold_run_state(run)?;
-            if self.is_shutting_down()
-                || !(state.status == RunStatus::Running
-                    || owner.is_some() && state.status == RunStatus::Waiting)
-                || state.head_commit != candidate
-                || !state
-                    .nodes
-                    .get(node)
-                    .is_some_and(|n| n.in_flight && n.visits == visit)
-                || owner.is_some_and(|session| state.active_sessions.get(session) != Some(node))
-            {
-                return Ok(false);
-            }
-            match self.store.append_checked_batch(
-                run,
-                state.last_seq,
-                (self.clock)(),
-                batch.clone(),
-            ) {
-                Ok(Some(_)) => {
-                    self.emit_run_event(run);
-                    return Ok(true);
-                }
-                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
-                Err(StoreError::SequenceMismatch { .. }) => continue,
-                Err(error) => return Err(store_err(error)),
-            }
-        }
+        let is_the_same = |state: &RunState| {
+            let owned = |session| state.active_sessions.get(session) == Some(node);
+            state.works_at(node, visit)
+                && state.head_commit == candidate
+                && owner.map_or_else(|| !state.asks_about_the_run(), owned)
+        };
+        self.append_while(run, is_the_same, batch)
     }
 
     /// Transfer any live state to the durable event before subscribers read the run.
@@ -2999,14 +3262,25 @@ impl Engine {
         body: EventBody,
         handoff: impl FnOnce(),
     ) -> Result<(), ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.persist_next_batch(run_id, vec![(actor, body)])?
+            .pop()
+            .ok_or_else(empty_append)?;
+        handoff();
+        self.emit_run_event(run_id);
+        Ok(())
+    }
+
+    /// Appends the end of a turn the shutdown of the daemon cut, with what it used: the provider
+    /// charges for it, and the turn that resumes the conversation starts counting after it.
+    /// `handoff` is as in [`Self::append_next_event_with_handoff`].
+    pub(crate) fn append_turn_of_a_stopping_daemon(
+        &self,
+        run_id: &RunId,
+        turn_finished: EventBody,
+        handoff: impl FnOnce(),
+    ) -> Result<(), ProtocolError> {
+        self.persist_next_batch(run_id, vec![(Actor::engine(), turn_finished)])?
             .pop()
             .ok_or_else(empty_append)?;
         handoff();
@@ -3019,13 +3293,7 @@ impl Engine {
         run_id: &RunId,
         batch: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.append_next_batch_raw(run_id, batch)
     }
 
@@ -3073,13 +3341,7 @@ impl Engine {
         run_id: &RunId,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.append_next_batch_raw(run_id, items)
     }
 
@@ -3217,6 +3479,7 @@ impl Engine {
         // interrupt/teardown exits quietly without writing NodeFailed or RunStopped events.
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        self.run_wakes.wake_all();
 
         self.end_own_side_chats().over().await;
         let handles: Vec<LiveSessionHandle> = {
@@ -3712,7 +3975,9 @@ impl Engine {
         summary: &MetricsSummaryView,
     ) {
         use prometheus_client::metrics::counter::Counter;
+        use prometheus_client::metrics::family::Family;
         use prometheus_client::metrics::gauge::Gauge;
+        use std::sync::atomic::AtomicU64;
 
         if let Some(ref f) = summary.flow {
             let runs = Counter::<u64>::default();
@@ -3736,12 +4001,20 @@ impl Engine {
             );
         }
         if let Some(ref q) = summary.quality_rework {
-            let reroutes = Counter::<u64>::default();
-            reroutes.inc_by(q.total_reroutes);
+            let repeat_visits = Family::<[(&str, &str); 1], Counter>::default();
+            for (reason, visits) in [
+                ("after_failure", q.repeat_visits.after_failure),
+                ("sent_back", q.repeat_visits.sent_back),
+            ] {
+                let visits = u64::from(visits);
+                repeat_visits
+                    .get_or_create(&[("reason", reason)])
+                    .inc_by(visits);
+            }
             registry.register(
-                "yunta_factory_reroutes",
-                "Total workflow reroutes triggered by failures or rejections",
-                reroutes,
+                "yunta_factory_repeat_visits",
+                "Times a run came back to a step or to a delivery check",
+                repeat_visits,
             );
 
             let findings = Gauge::<i64>::default();
@@ -3802,36 +4075,52 @@ impl Engine {
             );
         }
         if let Some(ref e) = summary.economics {
-            let tokens = Counter::<u64>::default();
-            tokens.inc_by(e.total_weighted_tokens);
+            let cost = Counter::<f64, AtomicU64>::default();
+            cost.inc_by(in_dollars(e.cost));
             registry.register(
-                "yunta_factory_weighted_tokens",
-                "Cumulative weighted tokens consumed across factory runs",
+                "yunta_factory_cost_usd",
+                "Cost of the tokens that have a price, in US dollars, across factory runs",
+                cost,
+            );
+
+            let avg_cost = Gauge::<f64, AtomicU64>::default();
+            avg_cost.set(in_dollars(e.avg_cost_per_run));
+            registry.register(
+                "yunta_factory_avg_cost_per_run_usd",
+                "Average cost of a run, in US dollars",
+                avg_cost,
+            );
+
+            let tokens = Counter::<u64>::default();
+            tokens.inc_by(e.tokens);
+            registry.register(
+                "yunta_factory_tokens",
+                "Every token used across factory runs, with a price or not",
                 tokens,
             );
 
+            let unpriced = Counter::<u64>::default();
+            unpriced.inc_by(e.unpriced_tokens);
+            registry.register(
+                "yunta_factory_unpriced_tokens",
+                "Tokens of models that have no price, which the cost leaves out",
+                unpriced,
+            );
+
+            let input = Counter::<u64>::default();
+            input.inc_by(e.input_tokens);
+            registry.register(
+                "yunta_factory_input_tokens",
+                "Tokens sent to the models across factory runs, those read from the cache included",
+                input,
+            );
+
             let cache_read = Counter::<u64>::default();
-            cache_read.inc_by(e.total_cache_read_tokens);
+            cache_read.inc_by(e.cache_read_tokens);
             registry.register(
                 "yunta_factory_cache_read_tokens",
-                "Cumulative prompt cache read tokens across factory runs",
+                "Input tokens read from the prompt cache across factory runs",
                 cache_read,
-            );
-
-            let avg_tokens = Gauge::<i64>::default();
-            avg_tokens.set(i64::try_from(e.avg_weighted_tokens_per_run).unwrap_or(i64::MAX));
-            registry.register(
-                "yunta_factory_avg_weighted_tokens_per_run",
-                "Average weighted tokens consumed per workflow run",
-                avg_tokens,
-            );
-
-            let cost_cents = Counter::<u64>::default();
-            cost_cents.inc_by(e.estimated_cost_cents);
-            registry.register(
-                "yunta_factory_estimated_cost_cents",
-                "Estimated cumulative compute spend in USD cents",
-                cost_cents,
             );
         }
     }
@@ -5239,6 +5528,7 @@ impl Engine {
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
         }
+        freeze_limit(&mut cfg, &wf, &ChosenLimit::default());
         let no_overrides = BTreeMap::new();
         let reach = Reach {
             workflows: &self.workflows,
@@ -5554,6 +5844,7 @@ impl Engine {
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: Some(Vec::new()),
+                        about: None,
                     },
                 )],
                 false,
@@ -5626,8 +5917,8 @@ impl Engine {
         })
     }
 
-    /// Previews one layer over the layers it inherits from. A broken parent leaves
-    /// the editable draft available without claiming an effective value.
+    /// Previews one layer over the layers it inherits from. While one of those does not read, the
+    /// draft stays there to edit and says no effective value.
     pub fn preview_config(
         &self,
         scope: ConfigScope,
@@ -5637,19 +5928,31 @@ impl Engine {
     ) -> Result<yunta_domain::settings::ConfigForm, String> {
         let include_person =
             allow_person && !self.is_remote_mode() && scope == ConfigScope::Project;
-        let parents = read_trusted_host_layers(
-            &self.data_dir,
-            include_person.then_some(self.person_root.as_path()),
-        );
+        let person_root = include_person.then_some(self.person_root.as_path());
+        let project =
+            (scope == ConfigScope::Person).then(|| self.load_config_report_scoped(false).effective);
+        let project = project.as_ref();
+        let project =
+            project.and_then(|config| config.run.permissions.outside_plan.project.as_ref());
         let policy = self.active_policy();
-        yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
+        let policy = |resolved: &mut Config| {
             if let Some(policy) = &policy {
-                apply_policy_to_config(resolved, policy);
+                show_policy_in_config(resolved, policy);
                 let ceiling = policy.adoption_max_level;
                 resolved.run.adoption_level =
                     Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
             }
-        })
+        };
+        let Ok(parents) = read_trusted_host_layers(&self.data_dir, person_root) else {
+            let machine = Path::new("/etc/yunta/config.yaml");
+            let mut read = load_trusted_layers(machine, &self.data_dir, person_root);
+            policy(&mut read);
+            let standing = &read.run.permissions.outside_plan;
+            return yunta_domain::settings::form_over_a_broken_layer(
+                source, scope, edits, standing,
+            );
+        };
+        yunta_domain::settings::layered_form(source, scope, edits, parents, project, policy)
     }
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
@@ -5684,7 +5987,7 @@ impl Engine {
     fn config_with_policy(&self, cfg_arc: Arc<Config>) -> Arc<Config> {
         if let Some(pol) = self.active_policy() {
             let mut clamped = (*cfg_arc).clone();
-            apply_policy_to_config(&mut clamped, &pol);
+            show_policy_in_config(&mut clamped, &pol);
             Arc::new(clamped)
         } else {
             cfg_arc
@@ -6682,6 +6985,21 @@ impl Engine {
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
                 warnings.extend(runner_warnings(launched(), &cfg, &providers));
+                let person = req.limit.read().unwrap_or_else(|refusals| {
+                    issues.extend(refusals.into_iter().map(PreflightIssue::from));
+                    ChosenLimit::default()
+                });
+                let organization = policy.map_or(SpendLimit::NONE, |policy| policy.per_run);
+                let (limit, limit_from) =
+                    LimitOrigin::settle(run_cfg.run.limits.run, wf.limit, &person, organization);
+                let of_sessions = launchable_wfs
+                    .iter()
+                    .flat_map(|workflow| workflow.nodes.values())
+                    .map(yunta_domain::workflow::Node::session_limit)
+                    .fold(run_cfg.run.limits.session, SpendLimit::tighter);
+                if limit.tighter(of_sessions).cost.is_some() {
+                    warnings.extend(unpriced_warnings(launched(), &providers, &self.pricing()));
+                }
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
                 let request = crate::execution::Request {
                     config: &cfg,
@@ -6691,7 +7009,12 @@ impl Engine {
                     ran_out: &|id| (self.quota_notices).recent(&self.project_root, id, self.now()),
                     remote: is_remote,
                 };
-                execution = crate::execution::plan(launchable, &request, &check);
+                execution = yunta_protocol::views::ExecutionPlan {
+                    limit,
+                    limit_from,
+                    ..crate::execution::plan(launchable, &request, &check)
+                };
+                execution.low_quotas = self.low_quotas(&execution, &cfg.host);
                 let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6699,27 +7022,19 @@ impl Engine {
                 });
 
                 if workflow_uses_providers
-                    && cfg.run.limits.strict_token_budget
-                    && (cfg.run.limits.weighted_tokens_per_run > 0
-                        || cfg.run.limits.weighted_tokens_per_session > 0
-                        || wf.nodes.values().any(|n| match &n.kind {
-                            NodeKind::Agent(a) => a.max_weighted_tokens.is_some_and(|v| v > 0),
-                            NodeKind::Tasks(t) => t.max_weighted_tokens.is_some_and(|v| v > 0),
-                            _ => false,
-                        }))
+                    && cfg.run.limits.strict_budget
+                    && !limit.tighter(of_sessions).is_none()
                 {
                     // Every session of the run fails with these words, so none may start.
                     issues.push(PreflightIssue {
                         kind: PreflightIssueKind::ConfigInvalid {
                             scope: "effective".to_string(),
-                            path: "limits.strict_token_budget".to_string(),
+                            path: "limits.strict_budget".to_string(),
                             line: None,
                             column: None,
                         },
-                        message:
-                            "Strict weighted token limits require an enforceable provider ceiling"
-                                .to_string(),
-                        fix: "turn off `limits.strict_token_budget` or remove every weighted token limit; no provider enforces a hard token ceiling"
+                        message: NO_EXACT_LIMIT.to_string(),
+                        fix: "turn off `limits.strict_budget`, or remove every limit of cost and tokens"
                             .to_string(),
                         remediation: None,
                     });
@@ -7056,7 +7371,7 @@ impl Engine {
         let (base_sha, follows) =
             start.map_or((None, None), |start| (Some(start.base_sha), start.follows));
 
-        let active_running = self.count_active_running_runs()?;
+        let active_running = self.count_places_taken()?;
         if active_running >= usize::try_from(cfg.run.limits.parallel_runs).unwrap_or(usize::MAX) {
             let msg = format!(
                 "parallel_runs cap reached ({active_running} active running runs; waiting runs do not count)"
@@ -7439,7 +7754,7 @@ impl Engine {
         let reach = self.reach_of_a_request(req, &cfg.run, allow_person);
         let reachable = reach.from(wf.clone(), Some(&req.workflow), None);
         let StartModels {
-            config: run_cfg,
+            config: mut run_cfg,
             models,
             problems,
             ..
@@ -7453,6 +7768,14 @@ impl Engine {
         if let Some(problem) = problems.first() {
             return Err(problem.refusal());
         }
+        let limit = req.limit.read().map_err(|refusals| {
+            let said = refusals.into_iter().map(PreflightIssue::from);
+            let said: Vec<_> = said
+                .map(|issue| format!("{}; {}", issue.message, issue.fix))
+                .collect();
+            ProtocolError::invalid("limit_invalid", said.join(". "))
+        })?;
+        freeze_limit(&mut run_cfg, &wf, &limit);
         let sessions = reachable.sessions(&run_cfg, &models);
         validate_start_gateways(&sessions, &run_cfg, &models, &req.runners)
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
@@ -7728,7 +8051,12 @@ impl Engine {
             (by.clone(), EventBody::FindingSettled { id, how })
         });
         settled
-            .chain(Self::gate_completion(state, open, option, "gate"))
+            .chain(Self::gate_completion(
+                state,
+                open,
+                option,
+                RoutingDecision::Gate,
+            ))
             .collect()
     }
 
@@ -7737,7 +8065,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
-        rule: &str,
+        decided: RoutingDecision,
     ) -> Vec<(Actor, EventBody)> {
         let visit = state.nodes.get(&open.node).map_or(1, |n| n.visits.max(1));
         let mut batch = vec![(
@@ -7748,7 +8076,7 @@ impl Engine {
                 outputs: BTreeMap::new(),
             },
         )];
-        if let Some(route) = Self::decision_route(state, open, option, rule) {
+        if let Some(route) = Self::decision_route(state, open, option, decided) {
             batch.push(route);
         }
         batch
@@ -7758,7 +8086,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
-        rule: &str,
+        decided: RoutingDecision,
     ) -> Option<(Actor, EventBody)> {
         let target = open.menu.iter().find(|o| o.id == *option)?.to.as_ref()?;
         let round = state
@@ -7771,7 +8099,10 @@ impl Engine {
                 from: open.node.clone(),
                 to: target.clone(),
                 round,
-                rule: format!("{rule}:{option}"),
+                rule: RouteRule::Option {
+                    of: decided,
+                    option: option.clone(),
+                },
             },
         ))
     }
@@ -7832,9 +8163,15 @@ impl Engine {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Expiry,
+                    outside_plan: None,
                 },
             ));
-            batch.extend(Self::gate_completion(state, open, option, "gate_expiry"));
+            batch.extend(Self::gate_completion(
+                state,
+                open,
+                option,
+                RoutingDecision::GateExpiry,
+            ));
         }
         if batch.is_empty() {
             return Ok(Written::Nothing);
@@ -7845,24 +8182,45 @@ impl Engine {
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
-        // A reply can arrive before the previous task batch releases its worktrees.
-        // Queue its drive, then fold the latest log under exclusive ownership of this run.
-        let driver = turn_for(&self.run_drivers, run_id);
-        let _guard = driver.lock().await;
-        match Box::pin(self.drive_run_inner(run_id, actor)).await {
-            Ok(()) => Ok(()),
-            Err(err)
-                if self.is_shutting_down()
-                    || err.rule.as_deref() == Some("daemon_shutting_down") =>
+        loop {
+            let driven = {
+                // A reply can arrive before the previous task batch releases its worktrees.
+                // Queue its drive, then fold the latest log under exclusive ownership of this run.
+                let driver = turn_for(&self.run_drivers, run_id);
+                let _guard = driver.lock().await;
+                let driven = Box::pin(self.drive_run_inner(run_id, actor.clone())).await;
+                match driven {
+                    Err(err) if !finds_no_place(&err) && !self.is_shutdown_err(&err) => {
+                        // Clients may already have a durable acknowledgment. Preserve a
+                        // recoverable stop under the driver lock even after they disconnect.
+                        self.stop_failed_drive(run_id, &err)?;
+                        return Err(err);
+                    }
+                    driven => driven,
+                }
+            };
+            if self.is_shutting_down() || !driven.is_err_and(|err| finds_no_place(&err)) {
+                return Ok(());
+            }
+            self.wait_for_a_place(run_id).await?;
+        }
+    }
+
+    /// Waits until there is a place for `run_id`, which rested and has a node to start, or until
+    /// it has nothing to start any more.
+    async fn wait_for_a_place(&self, run_id: &RunId) -> Result<(), ProtocolError> {
+        let mut any_run = self.run_wakes.follow_any();
+        loop {
+            any_run.mark_seen();
+            let places = self.load_config().run.limits.parallel_runs;
+            let taken = self.count_places_taken()?;
+            if taken < usize::try_from(places).unwrap_or(usize::MAX)
+                || self.is_shutting_down()
+                || !self.fold_run_state(run_id)?.goes_on()
             {
-                Ok(())
+                return Ok(());
             }
-            Err(err) => {
-                // Clients may already have a durable acknowledgment. Preserve a
-                // recoverable stop under the driver lock even after they disconnect.
-                self.stop_failed_drive(run_id, &err)?;
-                Err(err)
-            }
+            any_run.woken().await;
         }
     }
 
@@ -7873,9 +8231,7 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let events = self.events_for_run(run_id)?;
-            if events.is_empty()
-                || events.iter().fold(RunState::default(), fold).status != RunStatus::Running
-            {
+            if events.is_empty() || !events.iter().fold(RunState::default(), fold).goes_on() {
                 return Ok(());
             }
             let fault_id = error.rule.clone().unwrap_or_else(|| "run_execution".into());
@@ -7897,6 +8253,22 @@ impl Engine {
         ))
     }
 
+    /// Stops the run that `err` broke while the engine did something of it. A lack of place breaks
+    /// nothing.
+    fn stop_for(
+        &self,
+        run_id: &RunId,
+        err: &ProtocolError,
+        unnamed: &str,
+    ) -> Result<(), ProtocolError> {
+        if finds_no_place(err) || !self.fold_run_state(run_id)?.goes_on() {
+            return Ok(());
+        }
+        let fault_id = err.rule.clone().unwrap_or_else(|| unnamed.to_owned());
+        let reason = StopReason::EngineFault { fault_id };
+        crate::exec_loop::judge::emit_run_stopped(self, run_id, reason)
+    }
+
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
         if self.is_shutting_down() {
             return Ok(());
@@ -7904,7 +8276,7 @@ impl Engine {
         let (initial_pol, mut checked_gen) = self.active_policy_snapshot();
         if let Some(ref org) = initial_pol {
             let initial_state = self.fold_run_state(run_id)?;
-            if initial_state.status == RunStatus::Running {
+            if initial_state.goes_on() {
                 self.validate_run_continuation_or_fault(run_id, &initial_state, org)?;
             }
         }
@@ -7913,7 +8285,7 @@ impl Engine {
                 return Ok(());
             }
             let cur_state = self.fold_run_state(run_id)?;
-            if cur_state.status == RunStatus::Running {
+            if cur_state.goes_on() {
                 crate::exec_loop::judge::emit_run_stopped(
                     self,
                     run_id,
@@ -7935,19 +8307,7 @@ impl Engine {
 
         let initial_visits_cap = self
             .fold_run_state(run_id)
-            .map(|s| {
-                // A grant of visits at any node adds a visit the driver must reach.
-                let granted = s
-                    .grants
-                    .iter()
-                    .filter(|(scope, _)| scope.cap == CapKind::Visits)
-                    .fold(0u64, |sum, (_, amount)| sum.saturating_add(*amount));
-                s.config
-                    .limits
-                    .visits
-                    .saturating_add(u32::try_from(granted).unwrap_or(u32::MAX))
-            })
-            .unwrap_or(256);
+            .map_or(256, |state| state.effective_visits_cap());
         let max_driver_iters = usize::try_from(initial_visits_cap)
             .unwrap_or(256)
             .saturating_mul(8)
@@ -7962,7 +8322,7 @@ impl Engine {
             if current_gen != checked_gen {
                 if let Some(ref org) = live_pol {
                     let live_state = self.fold_run_state(run_id)?;
-                    if live_state.status == RunStatus::Running {
+                    if live_state.goes_on() {
                         self.validate_run_continuation_or_fault(run_id, &live_state, org)?;
                     }
                 }
@@ -7971,7 +8331,7 @@ impl Engine {
                         return Ok(());
                     }
                     let cur_state = self.fold_run_state(run_id)?;
-                    if cur_state.status == RunStatus::Running {
+                    if cur_state.goes_on() {
                         crate::exec_loop::judge::emit_run_stopped(
                             self,
                             run_id,
@@ -7990,17 +8350,13 @@ impl Engine {
                 checked = refreshed;
                 checked_gen = current_gen;
             }
-            let mut state = self.fold_run_state(run_id)?;
-            if state.status != RunStatus::Running {
+            let mut state = self.with_its_change_kept(run_id)?;
+            if !state.goes_on() {
                 settled = true;
                 break;
             }
 
-            let active_call = state
-                .active_calls
-                .iter()
-                .max_by_key(|(_, f)| f.call_depth)
-                .map(|(p, f)| (p.clone(), f.clone()));
+            let active_call = state.innermost_call().map(|(p, f)| (p.clone(), f.clone()));
             let (active_call_frame, active_call_depth, mut active_state, active_checked, steps) =
                 if let Some((call_path, frame)) = active_call {
                     let Some(child_checked) =
@@ -8060,8 +8416,8 @@ impl Engine {
                 } else if index > 0 {
                     // A completed visit can fail, change routing or park the run even
                     // when its executor returns success. Only execute still-ready work.
-                    state = self.fold_run_state(run_id)?;
-                    if state.status != RunStatus::Running {
+                    state = self.with_its_change_kept(run_id)?;
+                    if !state.goes_on() {
                         break;
                     }
                     let still_ready = match &active_call_frame {
@@ -8155,17 +8511,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .clone()
-                                        .unwrap_or_else(|| "call_execution".to_string());
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "call_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8188,17 +8534,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .clone()
-                                        .unwrap_or_else(|| "agent_execution".to_string());
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "agent_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8221,17 +8557,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .clone()
-                                        .unwrap_or_else(|| "task_execution".to_string());
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "task_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8306,6 +8632,7 @@ impl Engine {
                                 parked_session: None,
                                 discarded_auto: None,
                                 allowed_approvers: Some(gate_approvers),
+                                about: None,
                             },
                         )];
                         if auto_by_fit {
@@ -8317,6 +8644,7 @@ impl Engine {
                                     text: None,
                                     checked_revision: None,
                                     how: DecisionResolutionHow::Fit,
+                                    outside_plan: None,
                                 },
                             ));
                         }
@@ -8352,17 +8680,17 @@ impl Engine {
                     } => {
                         let dec_id = self.next_decision_id();
                         let decision_kind =
-                            if matches!(failure, yunta_domain::event::Failure::Cap { .. }) {
+                            if matches!(failure, yunta_domain::event::Failure::Cap(_)) {
                                 DecisionKind::Cap
                             } else {
                                 DecisionKind::Failure
                             };
                         if matches!(
                             failure,
-                            yunta_domain::event::Failure::Cap {
+                            yunta_domain::event::Failure::Cap(LimitStop {
                                 cap: CapKind::Visits,
                                 ..
-                            }
+                            })
                         ) {
                             let visit = state.nodes.get(&node).map_or(1, |n| n.visits.max(1));
                             self.append_next_event(
@@ -8372,7 +8700,6 @@ impl Engine {
                                     node: node.clone(),
                                     visit,
                                     failure,
-                                    retry_at: None,
                                 },
                             )?;
                         }
@@ -8389,6 +8716,7 @@ impl Engine {
                                 parked_session: None,
                                 discarded_auto: None,
                                 allowed_approvers: None,
+                                about: None,
                             },
                         )?;
                         waited = true;
@@ -8397,6 +8725,7 @@ impl Engine {
                         step,
                         commit,
                         delivery_point,
+                        includes_enclosing_invariants,
                     } => {
                         let events = self.events_for_run(run_id)?;
                         // Enforce all enclosing workflows' invariants before any child `pull_request`
@@ -8404,15 +8733,8 @@ impl Engine {
                         // Child `shows: [changes]` gates and `sub/end` judge only the child's own
                         // invariants and never satisfy `delivered_pr_judged_commits` or root judgment.
                         let mut extra_invariant_plans: Vec<(String, Workflow)> = Vec::new();
-                        let mut includes_enclosing_invariants = active_call_frame.is_none();
                         if let Some((ref call_path, _)) = active_call_frame {
-                            let is_child_pr = delivery_point
-                                .rsplit_once('/')
-                                .and_then(|(_, leaf)| NodeId::parse(leaf).ok())
-                                .and_then(|nid| active_checked.workflow.nodes.get(&nid))
-                                .is_some_and(|n| matches!(n.kind, NodeKind::PullRequest(_)));
-                            if is_child_pr {
-                                includes_enclosing_invariants = true;
+                            if includes_enclosing_invariants {
                                 extra_invariant_plans
                                     .push((String::new(), checked.workflow.clone()));
                                 let mut outer: Vec<(&NodePath, &ActiveCallFrame)> = state
@@ -8514,17 +8836,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .clone()
-                                        .unwrap_or_else(|| "call_completion".to_string());
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "call_completion")?;
                                 return Err(err);
                             }
                             if let Ok(mut map) = self.run_workflows.lock() {
@@ -8590,7 +8902,6 @@ impl Engine {
                                         failure: yunta_domain::event::Failure::LaunchRefused {
                                             issues: vec![issue],
                                         },
-                                        retry_at: None,
                                     },
                                 )?;
                             }
@@ -8620,7 +8931,7 @@ impl Engine {
         if !settled
             && !finished
             && !self.is_shutting_down()
-            && self.fold_run_state(run_id)?.status == RunStatus::Running
+            && self.fold_run_state(run_id)?.goes_on()
         {
             crate::exec_loop::judge::emit_run_stopped(
                 self,
@@ -8815,6 +9126,7 @@ impl Engine {
             &crate::exec_loop::confinement::CommandConfinementInput {
                 tree: &self.project_root,
                 project_root: &self.project_root,
+                git_folder: self.workspace.git_folder(),
                 data_dir: &self.data_dir,
                 session_dir: &sess_dir,
                 process_mark: &process_mark,
@@ -8978,6 +9290,7 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
             &AnswerDraft::default(),
+            Prices::Shown,
         )?;
         let diff_files = decision_diff_files(decision_id, events, self.blobs.as_ref());
         let finding_ids: Vec<&str> = shown.findings.iter().map(|f| f.id.as_str()).collect();
@@ -9201,20 +9514,38 @@ impl Engine {
         events: &[Event],
     ) -> Result<bool, ProtocolError> {
         let mut opened_kind: Option<DecisionKind> = None;
+        let mut is_about_a_step = false;
         for ev in events {
             match &ev.body {
                 EventBody::DecisionOpened {
                     decision,
                     decision_kind,
+                    about,
                     ..
                 } if decision == &params.decision_id => {
                     opened_kind = Some(*decision_kind);
+                    is_about_a_step = about.is_some();
+                }
+                EventBody::DecisionResolved {
+                    decision,
+                    option,
+                    how: DecisionResolutionHow::Rule,
+                    ..
+                } if decision == &params.decision_id
+                    && option.as_str() == yunta_domain::event::PLAN_REPLACED =>
+                {
+                    return Err(ProtocolError::conflict(
+                        "question_ended",
+                        serde_json::json!({ "option": option }),
+                        "another plan replaced the one this question was about, so nobody reads an answer to it any more",
+                    ));
                 }
                 EventBody::DecisionResolved {
                     decision,
                     option,
                     text: existing_text,
                     checked_revision,
+                    outside_plan,
                     ..
                 } if decision == &params.decision_id => {
                     let same_answer = if option != &params.option {
@@ -9249,7 +9580,9 @@ impl Engine {
                                 .map(|p| Digest::of_bytes(p.as_bytes()))
                                 == *existing_text
                     };
+                    let picked = outside_plan.as_ref().map(|chosen| &chosen.picked);
                     let same_answer = same_answer
+                        && picked == params.outside_plan.as_ref()
                         && crate::notes::DecisionNotes::read(events).holds(
                             decision,
                             &params.notes,
@@ -9261,7 +9594,8 @@ impl Engine {
                             || (actor.kind == ev.actor.kind
                                 && actor.id == ev.actor.id
                                 && actor.relayed_by == ev.actor.relayed_by));
-                    if let Some(expected_rev) = expected_revision {
+                    // The run went on while the person read a question about one step.
+                    if let Some(expected_rev) = expected_revision.filter(|_| !is_about_a_step) {
                         let current_rev = events.last().map_or(0, |e| e.seq.get());
                         if *checked_revision != Some(expected_rev) {
                             return Err(ProtocolError::conflict(
@@ -9315,9 +9649,62 @@ impl Engine {
         self.get_run(&params.run_id)
     }
 
+    /// The plan the answer of `params` says yes to, with what it chose for the files the plan
+    /// does not name. Refused when the answer says yes to no plan a step waits for, and with the
+    /// words the decision has for a choice nobody can pick here.
+    fn picked_with_the_yes(
+        &self,
+        params: &DecisionResolveParams,
+        events: &[Event],
+        gate: &OpenDecision,
+        picked: &OutsidePlan,
+        remote: bool,
+    ) -> Result<PickedForPlan, ProtocolError> {
+        let to_approve = self.to_approve(&params.run_id, &params.decision_id, remote)?;
+        let says_yes = to_approve.filter(|plan| plan.approval.yes.contains(&params.option));
+        let plan = match &says_yes {
+            Some(_) => self.plan_asked_about(&params.run_id, events, gate)?,
+            None => None,
+        };
+        let (plan, to_approve) = plan.zip(says_yes).ok_or_else(|| {
+            ProtocolError::invalid(
+                "outside_plan_without_a_plan",
+                "`outside_plan` goes with the yes to a plan, and this answer says yes to none",
+            )
+        })?;
+        if let Some(line) = to_approve.leeway.refusal(picked) {
+            return Err(ProtocolError::refused("outside_plan_too_loose", line));
+        }
+        Ok(PickedForPlan {
+            plan,
+            picked: picked.clone(),
+        })
+    }
+
+    /// The plan a person says yes or no to at a gate, by the sequence of its `DocumentAccepted`.
+    fn plan_asked_about(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        gate: &OpenDecision,
+    ) -> Result<Option<Seq>, ProtocolError> {
+        let opened = events.partition_point(|event| event.seq < gate.opened_at_seq);
+        let history = events.get(..opened).unwrap_or_default();
+        let Some(workflow) = self.workflow_for_node_path(run_id, history, &gate.node) else {
+            return Ok(None);
+        };
+        plan_shown_at(self.blobs.as_ref(), &workflow, &gate.node, history)
+            .map_err(|detail| ProtocolError::refused("gate_inputs", detail))
+    }
+
     /// Records the answer and its effects together. Only the winning writer may
     /// continue execution. Stops and equivalent replays need no continuation. A refusal names
     /// no path of the daemon's machine to a `remote` caller.
+    ///
+    /// What a person read of a question about the whole run is what they answer, so an answer
+    /// to one that anything was written after is refused. A question about a step stands beside
+    /// steps that work and write, so its answer goes in while the question is open, and an
+    /// `expected_revision` is held against the last that was said of it.
     pub fn commit_decision(
         &self,
         request: &DecisionSubmission,
@@ -9326,6 +9713,20 @@ impl Engine {
         remote: bool,
     ) -> Result<bool, ProtocolError> {
         let asked = asked.into();
+        self.until_written(&request.answer.run_id, || {
+            self.try_commit_decision(request, &asked, actor_groups, remote)
+        })
+    }
+
+    /// One look of [`Self::commit_decision`]: nothing when the run moved while it answered a
+    /// question about a step.
+    fn try_commit_decision(
+        &self,
+        request: &DecisionSubmission,
+        asked: &AskedBy,
+        actor_groups: &[String],
+        remote: bool,
+    ) -> Result<Option<bool>, ProtocolError> {
         let actor = &asked.actor;
         let params = &request.answer;
         let expected_revision = params.expected_revision;
@@ -9339,14 +9740,21 @@ impl Engine {
         };
         let events = self.events_for_run(&params.run_id)?;
         if is_there(&events)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let mut state = RunState::default();
         for ev in &events {
             state = fold(state, ev);
         }
+        let open_dec = state.open_decisions.get(&params.decision_id).cloned();
+        let step = open_dec.as_ref().and_then(|open| open.about.clone());
         if let Some(expected_rev) = expected_revision {
-            if state.last_seq != expected_rev {
+            let said_since = if step.is_some() {
+                last_word_on(&events, &params.decision_id) > expected_rev
+            } else {
+                state.last_seq != expected_rev
+            };
+            if said_since {
                 return Err(ProtocolError::conflict(
                     "stale_review_revision",
                     serde_json::json!({
@@ -9360,11 +9768,21 @@ impl Engine {
                 ));
             }
         }
-        let open_dec = state
-            .open_decisions
-            .get(&params.decision_id)
-            .ok_or_else(|| ProtocolError::not_found("decision", params.decision_id.as_str()))?
-            .clone();
+        let open_dec = open_dec.ok_or_else(|| {
+            if last_word_on(&events, &params.decision_id) == 0 {
+                return ProtocolError::not_found("decision", params.decision_id.as_str());
+            }
+            // Nothing but the end of the run closes a question without an answer to it.
+            ProtocolError::conflict(
+                "question_ended",
+                serde_json::json!({ "status": state.status }),
+                format!(
+                    "run `{}` is {} and nobody reads an answer to this question any more",
+                    params.run_id,
+                    state.status.as_str()
+                ),
+            )
+        })?;
 
         self.verify_open_decision_gate_approvers(
             &params.run_id,
@@ -9453,20 +9871,27 @@ impl Engine {
             _ => None,
         };
 
-        let cap_grant_spec = if open_dec.kind == DecisionKind::Cap
-            && params.option.as_str() == "grant"
-        {
-            let offered = self.offered_grant(&params.run_id, &state, &events, &open_dec.node)?;
-            let grant = match written(params.text.as_deref()) {
-                Some(text) => {
-                    self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
-                }
-                None => offered,
+        let cap_grant_spec =
+            if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
+                let offered = self
+                    .offered_grant(
+                        &params.run_id,
+                        &state,
+                        &events,
+                        &LiveSpends::new(),
+                        &open_dec.node,
+                    )?
+                    .proposal;
+                let grant = match written(params.text.as_deref()) {
+                    Some(text) => {
+                        self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
+                    }
+                    None => offered,
+                };
+                Some((grant.cap, grant.amount, grant.node))
+            } else {
+                None
             };
-            Some((grant.cap, grant.amount, grant.node))
-        } else {
-            None
-        };
         // What the answer changes of what the run launches. `rebind` applies what the
         // configuration says now, computed again here: the person may have edited the file since
         // the decision was shown.
@@ -9487,6 +9912,13 @@ impl Engine {
             Vec::new()
         };
 
+        let outside_plan = match &params.outside_plan {
+            Some(picked) => {
+                Some(self.picked_with_the_yes(params, &events, &open_dec, picked, remote)?)
+            }
+            None => None,
+        };
+
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
@@ -9505,6 +9937,7 @@ impl Engine {
             text: text_digest,
             checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
+            outside_plan,
         };
         // The last answer unblocks scheduling. Make its notes and its grant or waiver visible
         // in the same transaction so another driver cannot observe half a reply.
@@ -9524,20 +9957,19 @@ impl Engine {
                     ));
                 }
             }
-            DecisionKind::Scope => {
-                let sess = open_dec
-                    .parked_session
-                    .clone()
-                    .unwrap_or_else(SessionId::example);
-                batch.push((
-                    actor.clone(),
-                    EventBody::ScopeDecided {
-                        decision: Some(params.decision_id.clone()),
-                        session: sess,
-                        granted: params.option.as_str() == "approve",
-                        by: actor.id.clone(),
-                    },
-                ));
+            DecisionKind::OutsidePlan => {
+                let answer = OutsideAnswer::of(&params.option);
+                let answer = answer.zip(open_dec.parked_session.clone());
+                batch.extend(answer.map(|(answer, session)| {
+                    let decision = params.decision_id.clone();
+                    let by = AnsweredBy::Person { decision };
+                    let body = EventBody::OutsideDecided {
+                        session,
+                        answer,
+                        by,
+                    };
+                    (actor.clone(), body)
+                }));
             }
             DecisionKind::Contest => {
                 let open_idx = events
@@ -9577,18 +10009,20 @@ impl Engine {
                             _ => None,
                         }
                     });
+                // One about a step ends with the plan of that step.
                 if params.option.as_str() != "deny"
                     && (contested_crit.is_none()
-                        || events.iter().skip(open_idx).any(|ev| {
-                            matches!(
-                                ev.body,
-                                EventBody::DocumentAccepted {
-                                    doc_kind: yunta_domain::document::DocumentKind::Tasks
-                                        | yunta_domain::document::DocumentKind::Spec,
-                                    ..
-                                }
-                            )
-                        }))
+                        || step.is_none()
+                            && events.iter().skip(open_idx).any(|ev| {
+                                matches!(
+                                    ev.body,
+                                    EventBody::DocumentAccepted {
+                                        doc_kind: yunta_domain::document::DocumentKind::Tasks
+                                            | yunta_domain::document::DocumentKind::Spec,
+                                        ..
+                                    }
+                                )
+                            }))
                 {
                     return Err(ProtocolError::refused("stale_criterion", "The proof or plan changed. Review the current criterion before granting an exception."));
                 }
@@ -9606,6 +10040,19 @@ impl Engine {
                 ));
             }
             _ => {}
+        }
+        if let Some(task) = step.clone() {
+            let decision = params.decision_id.clone();
+            let says = match (open_dec.kind, params.option.as_str()) {
+                (DecisionKind::StartStep | DecisionKind::StepDone, LEAVE_OUT) => {
+                    Some(EventBody::TaskLeftOut { task, decision })
+                }
+                (DecisionKind::StepDone, IT_IS_DONE) => {
+                    Some(closed_by_a_person(&events, task, decision))
+                }
+                _ => None,
+            };
+            batch.extend(says.map(|says| (actor.clone(), says)));
         }
         if let Some(binding) = interruption.filter(|_| will_stop_run) {
             // Stop postpones the choice. Keep a fresh question bound to the
@@ -9627,9 +10074,9 @@ impl Engine {
                     .find_map(|ev| match &ev.body {
                         EventBody::NodeFailed {
                             node,
-                            failure: yunta_domain::event::Failure::Cap { cap, .. },
+                            failure: yunta_domain::event::Failure::Cap(stop),
                             ..
-                        } if node == &open_dec.node => Some(*cap),
+                        } if node == &open_dec.node => Some(stop.cap),
                         _ => None,
                     })
                     .unwrap_or(CapKind::Tokens);
@@ -9652,7 +10099,7 @@ impl Engine {
                     ));
                 }
             }
-            if self.try_stop_and_fence(&params.run_id, &asked, reason, &events, batch)? {
+            if self.try_stop_and_fence(&params.run_id, asked, reason, &events, batch)? {
                 self.release_all_leases_for_run(&params.run_id);
             } else if !is_there(&self.events_for_run(&params.run_id)?)? {
                 return Err(ProtocolError::new(
@@ -9661,7 +10108,7 @@ impl Engine {
                     "review changed concurrently before stop",
                 ));
             }
-            return Ok(false);
+            return Ok(Some(false));
         }
         if let Some((cap, amount, node)) = cap_grant_spec {
             batch.push((
@@ -9673,12 +10120,12 @@ impl Engine {
         if open_dec.kind == DecisionKind::Failure
             || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
         {
-            let rule = if open_dec.kind == DecisionKind::Failure {
-                "failure"
+            let decided = if open_dec.kind == DecisionKind::Failure {
+                RoutingDecision::Failure
             } else {
-                "reopen"
+                RoutingDecision::Reopen
             };
-            if let Some(route) = Self::decision_route(&state, &open_dec, &params.option, rule) {
+            if let Some(route) = Self::decision_route(&state, &open_dec, &params.option, decided) {
                 batch.push(route);
             }
         }
@@ -9725,6 +10172,7 @@ impl Engine {
             } else {
                 None
             };
+            self.pass(Gap::BeforeAnswer);
             let appended = self.store.append_decision_batch(
                 &params.run_id,
                 expected_rev,
@@ -9740,7 +10188,12 @@ impl Engine {
                 Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
                     if is_there(&self.events_for_run(&params.run_id)?)? =>
                 {
-                    return Ok(false);
+                    return Ok(Some(false));
+                }
+                Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
+                    if step.is_some() =>
+                {
+                    return Ok(None);
                 }
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
@@ -9788,7 +10241,7 @@ impl Engine {
                 }
             }
         }
-        Ok(!will_close_untrusted_entry)
+        Ok(Some(!will_close_untrusted_entry))
     }
 
     /// Returns `true` only when `decision_id` is the synthetic pre-agent entry gate
@@ -9857,11 +10310,12 @@ impl Engine {
     }
 
     /// What the answer to `decision` applied to `run`, as screens read it. Read from the log, so
-    /// an answer sent again reads what the first one applied.
+    /// an answer sent again reads what the first one applied. Worded for who sees `prices`.
     pub fn decision_applied(
         &self,
         run: &RunId,
         decision: &DecisionId,
+        prices: Prices,
     ) -> Result<AppliedAnswer, ProtocolError> {
         let events = self.events_for_run(run)?;
         let applied = yunta_domain::resolution::applied(&events, decision);
@@ -9879,7 +10333,8 @@ impl Engine {
             })
             .collect();
         let granted = applied.grant.map(|grant| {
-            yunta_domain::grant::granted(grant.scope.cap, grant.amount, grant.scope.node.as_ref())
+            let (cap, node) = (grant.scope.cap, grant.scope.node.as_ref());
+            yunta_domain::grant::granted(cap, grant.amount, node, prices)
         });
         Ok(AppliedAnswer {
             rebound,
@@ -9962,7 +10417,7 @@ impl Engine {
             return Ok(Written::Nothing);
         };
         if deadline_passed(&state, dec, self.now().as_millis()) {
-            let plan = self.checked_workflow_of_gate(run_id, &state, dec);
+            let plan = self.checked_workflow_of(run_id, &state, &dec.node);
             let expires_to = plan
                 .as_ref()
                 .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
@@ -9994,10 +10449,16 @@ impl Engine {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Forge,
+                    outside_plan: None,
                 },
             ),
         ];
-        batch.extend(Self::gate_completion(&state, dec, option, "gate"));
+        batch.extend(Self::gate_completion(
+            &state,
+            dec,
+            option,
+            RoutingDecision::Gate,
+        ));
         self.commit_automatic_decision(run_id, &state, batch)
     }
 
@@ -10057,8 +10518,8 @@ impl Engine {
                 Err(ProtocolError::invalid(
                     "ambiguous_run_id",
                     format!(
-                        "run reference `{run_ref}` matches {} runs ({}); specify a longer unique suffix or full run ID",
-                        ids.len(),
+                        "run reference `{run_ref}` matches {} ({}); specify a longer unique suffix or full run ID",
+                        counted(ids.len(), "run", "runs"),
                         ids.join(", ")
                     ),
                 )
@@ -10317,7 +10778,7 @@ impl Engine {
     /// Records what `decide` makes of the run as it stands, nothing when it makes nothing of it,
     /// and gives back what else `decide` answers. The delivery that brings it goes with it, and so
     /// does one of the `places` there are for active runs, when it can set the run going.
-    fn record_checked<T>(
+    pub(crate) fn record_checked<T>(
         &self,
         run_id: &RunId,
         delivery_key: Option<&str>,
@@ -10397,7 +10858,7 @@ impl Engine {
         org: &OrgPolicy,
     ) -> Result<(), ProtocolError> {
         if let Err(err) = self.validate_run_continuation_policy_with_org(run_id, state, org) {
-            if state.status == RunStatus::Running
+            if state.goes_on()
                 && !self.is_shutdown_err(&err)
                 && matches!(
                     err.rule.as_deref(),
@@ -10866,7 +11327,12 @@ impl Engine {
     ) -> LiveDrift {
         let allow_person = !state.remote_caller;
         let now = match self.config_a_start_freezes(allow_person, remote_reader) {
-            Ok(now) => now,
+            Ok(mut now) => {
+                // The run froze this limit from its workflow and its person too, so it can differ
+                // from a configuration nobody changed.
+                now.config.run.limits.run = state.config.limits.run;
+                now
+            }
             Err(refusal) => {
                 return LiveDrift {
                     change: BTreeMap::new(),
@@ -11087,7 +11553,7 @@ impl Engine {
     /// run that already goes on takes a plain resume without a trace: sent twice, or sent by two
     /// people at once, it counts once. It refuses a resume that would also raise a limit, which
     /// would count again each time it is sent, or that would change who works, while they work.
-    /// The organization's ceiling is judged before that refusal, which says to grant the tokens
+    /// The organization's limit is judged before that refusal, which says to grant the run more
     /// instead.
     pub(crate) fn sets_going(
         &self,
@@ -11096,10 +11562,11 @@ impl Engine {
         state: &RunState,
     ) -> Result<bool, ProtocolError> {
         let run_id = &params.run_id;
-        if let Some(amount) = params.grant_tokens {
-            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
+        let granted = granted_on_resume(params)?;
+        if let Some((cap, amount)) = granted {
+            self.check_grant(run_id, state, events, cap, amount, None)?;
         }
-        if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+        if !state.status.is_live() {
             return Ok(true);
         }
         let leased = self.store.get_worker_lease(run_id.as_str());
@@ -11107,11 +11574,11 @@ impl Engine {
         if !at_work && yunta_domain::cluster::waits_for_a_worker(events) {
             return Ok(true);
         }
-        let raises_a_limit = params.grant_tokens.is_some();
+        let raises_a_limit = granted.is_some();
         let changes_who_works = params.runner_override.is_some() || params.model.is_some();
         let sets_going = !at_work
             && match state.status {
-                RunStatus::Waiting => changes_who_works && !raises_a_limit,
+                RunStatus::Waiting | RunStatus::Held => changes_who_works && !raises_a_limit,
                 _ => state.has_work_under_way(),
             };
         if sets_going || !(raises_a_limit || changes_who_works) {
@@ -11134,78 +11601,6 @@ impl Engine {
         drivers
             .get(run_id)
             .is_some_and(|driver| driver.strong_count() > 0)
-    }
-
-    /// Whether `amount` of `cap`, in its base unit, may be granted to `node` of `run_id`, or to
-    /// the whole run when `node` is absent: the scope suits the cap, the node is the run's, the
-    /// run holds a limit of the cap there for the grant to raise, and the amount fits the room
-    /// the organization's ceiling leaves. `run.grant`, `run.resume` and a cap decision's `grant`
-    /// all apply this one rule, over the run's `events` and the `state` they fold to.
-    fn check_grant(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        cap: CapKind,
-        amount: u64,
-        node: Option<&NodePath>,
-    ) -> Result<(), ProtocolError> {
-        if let Some(node) = node {
-            if cap.belongs_to_run() {
-                return Err(ProtocolError::refused(
-                    "grant_scope",
-                    format!(
-                        "`{cap}` is the run's budget and no node's; grant `session_tokens` to `{node}` to raise what its sessions may spend, or grant `{cap}` with no node"
-                    ),
-                ));
-            }
-        }
-        let workflow = match node {
-            Some(node) => Some(
-                self.workflow_for_node_path(run_id, events, node)
-                    .filter(|workflow| workflow.nodes.contains_key(&node.leaf()))
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "unknown_node",
-                            format!(
-                                "run `{run_id}` has no node `{node}`; name a node of its workflow"
-                            ),
-                        )
-                    })?,
-            ),
-            None => self.workflow_for_run(run_id),
-        };
-        let raised = workflow.iter().flat_map(|workflow| {
-            workflow
-                .nodes
-                .iter()
-                .filter(|(id, _)| node.is_none_or(|node| **id == node.leaf()))
-                .map(|(_, def)| def)
-        });
-        if !cap.limited(&state.config.limits, raised) {
-            let at = node.map(|node| format!(" at `{node}`")).unwrap_or_default();
-            return Err(ProtocolError::refused(
-                "grant_no_limit",
-                format!(
-                    "run `{run_id}` has no `{cap}` limit{at}, so a grant has nothing to raise; a grant adds to a limit and never sets one"
-                ),
-            ));
-        }
-        if let Some(org) = self.org_grant_room(state, cap) {
-            if amount > org.room {
-                return Err(ProtocolError::refused(
-                    "policy_max_tokens_per_run",
-                    format!(
-                        "token grant would raise run cap to {}, exceeding organization ceiling {}",
-                        yunta_domain::grant::grouped(
-                            state.effective_token_cap().saturating_add(amount)
-                        ),
-                        yunta_domain::grant::grouped(org.ceiling)
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 
     fn steering_target(
@@ -11456,11 +11851,11 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            let goes_on = matches!(state.status, RunStatus::Waiting | RunStatus::Running);
+            let goes_on = state.status.is_live();
             if !goes_on || !deadline_passed(&state, open, now_ms) {
                 continue;
             }
-            let Some(plan) = self.checked_workflow_of_gate(&row.run, &state, open) else {
+            let Some(plan) = self.checked_workflow_of(&row.run, &state, &open.node) else {
                 continue;
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
@@ -11475,6 +11870,46 @@ impl Engine {
             }
         }
         Ok(expired)
+    }
+
+    /// The steps of every live run whose time came by `now_ms`, oldest first.
+    pub fn due_tasks(&self, now_ms: i64) -> Result<Vec<DueTask>, ProtocolError> {
+        self.store
+            .due_tasks(Timestamp::from_millis(now_ms))
+            .map_err(store_err)
+    }
+
+    /// Records that the time of `due` came, which sets the node of its step going. The caller
+    /// drives the run. `false` when the step waits for it no longer, and when there is no place
+    /// for the run, which the next round tries again.
+    pub fn commit_due_task(&self, due: &DueTask) -> Result<bool, ProtocolError> {
+        let places = self.load_config().run.limits.parallel_runs;
+        self.until_written(&due.run, || {
+            let state = self.fold_run_state(&due.run)?;
+            if !state.status.is_live() || !state.held_tasks.contains_key(&due.held) {
+                return Ok(Some(false));
+            }
+            let came = EventBody::DeadlineReached {
+                source_seq: due.held,
+                deadline_kind: yunta_domain::event::DeadlineKind::TaskHold,
+            };
+            let batch = vec![(Actor::engine(), came)];
+            let (seq, now) = (state.last_seq, (self.clock)());
+            let written = self
+                .store
+                .append_admitted_batch(&due.run, seq, now, batch, places, None);
+            match written {
+                Ok(Some(_)) => {
+                    self.emit_run_event(&due.run);
+                    Ok(Some(true))
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. } | StoreError::ParallelRuns) => {
+                    Ok(Some(false))
+                }
+                Err(StoreError::SequenceMismatch { .. }) => Ok(None),
+                Err(err) => Err(store_err(err)),
+            }
+        })
     }
 
     /// Resumes a stopped run and drives it until it settles.
@@ -11513,7 +11948,7 @@ impl Engine {
                 return Ok(Default::default());
             }
             let said = (given.model.clone(), given.warnings.clone());
-            let batch = given.resumes(params).into_iter();
+            let batch = given.resumes(params)?.into_iter();
             Ok((batch.map(|body| (actor.clone(), body)).collect(), said))
         });
         let (model, warnings) = recorded?;
@@ -11521,34 +11956,6 @@ impl Engine {
             run: self.get_run(&params.run_id)?,
             model,
             warnings,
-        })
-    }
-
-    /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
-    pub fn grant_run(
-        &self,
-        params: &RunGrantParams,
-        asked: impl Into<AskedBy>,
-    ) -> Result<RunGrantResult, ProtocolError> {
-        let AskedBy {
-            actor,
-            delivery_key,
-        } = asked.into();
-        let amount = amount_to_grant(params)?;
-        let node = params.node.as_ref();
-        let key = delivery_key.as_deref();
-        self.record_checked(&params.run_id, key, None, |events, state| {
-            self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
-            let granted = EventBody::GrantRecorded {
-                cap: params.cap,
-                amount,
-                node: params.node.clone(),
-            };
-            Ok((vec![(actor.clone(), granted)], ()))
-        })?;
-        Ok(RunGrantResult {
-            run: self.get_run(&params.run_id)?,
-            granted: yunta_domain::grant::granted(params.cap, amount, node),
         })
     }
 
@@ -11583,109 +11990,6 @@ impl Engine {
             Ok((vec![(actor.clone(), linked)], ()))
         })?;
         self.get_run(run_id)
-    }
-
-    /// What the organization's ceiling leaves for a grant of `cap` to the run of `state`, or
-    /// `None` for a cap the organization does not bound. It bounds the run's tokens alone. A run
-    /// with no token cap of its own is held at the ceiling already, so a grant has no room.
-    fn org_grant_room(&self, state: &RunState, cap: CapKind) -> Option<OrgGrantRoom> {
-        if cap != CapKind::Tokens {
-            return None;
-        }
-        let ceiling = self
-            .active_policy()?
-            .max_tokens_per_run
-            .filter(|n| *n > 0)?;
-        let run_cap = state.effective_token_cap();
-        let room = if run_cap == 0 {
-            0
-        } else {
-            ceiling.saturating_sub(run_cap)
-        };
-        Some(OrgGrantRoom { ceiling, room })
-    }
-
-    /// The grant a cap decision on `node` of `run_id` offers now: the proposal of the cap that
-    /// stopped `node`, at most the room the organization's ceiling leaves, once it passes
-    /// `check_grant`. A decision's view and `decision.resolve` both read it when they run, so a
-    /// grant with no amount applies what the view shows. Refused, with the reason `grant` is
-    /// withheld, when no cap stopped `node`, when the ceiling leaves no room, and when
-    /// `check_grant` refuses the proposal.
-    fn offered_grant(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        node: &NodePath,
-    ) -> Result<GrantProposal, ProtocolError> {
-        let mut proposal = events
-            .iter()
-            .rev()
-            .find_map(|ev| match &ev.body {
-                EventBody::NodeFailed {
-                    node: failed,
-                    failure: yunta_domain::event::Failure::Cap { cap, used, allowed },
-                    ..
-                } if failed == node => Some(GrantProposal::for_cap(*cap, *used, *allowed, node)),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                ProtocolError::refused(
-                    "grant_without_cap",
-                    format!(
-                        "no cap stopped `{node}`, so there is nothing to grant; choose another option"
-                    ),
-                )
-            })?;
-        if let Some(org) = self.org_grant_room(state, proposal.cap) {
-            if org.room == 0 {
-                return Err(ProtocolError::refused(
-                    "option_not_offered",
-                    format!(
-                        "the organization caps a run at {} weighted tokens and the run is at that ceiling, so a grant changes nothing",
-                        yunta_domain::grant::grouped(org.ceiling)
-                    ),
-                ));
-            }
-            proposal.amount = proposal.amount.min(org.room);
-        }
-        self.check_grant(
-            run_id,
-            state,
-            events,
-            proposal.cap,
-            proposal.amount,
-            proposal.node.as_ref(),
-        )?;
-        Ok(proposal)
-    }
-
-    /// `offered` with the amount a person wrote in `text`. Refused where the answer that carries
-    /// it would be.
-    fn grant_as_written(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        offered: &GrantProposal,
-        text: &str,
-    ) -> Result<GrantProposal, ProtocolError> {
-        let notation = offered.cap.notation();
-        let amount = notation.parse(text).map_err(|refusal| {
-            ProtocolError::invalid(
-                "grant_amount",
-                format!(
-                    "{refusal}, or none to grant the proposed {}",
-                    notation.reading(offered.amount)
-                ),
-            )
-        })?;
-        let node = offered.node.as_ref();
-        self.check_grant(run_id, state, events, offered.cap, amount, node)?;
-        Ok(GrantProposal {
-            amount,
-            ..offered.clone()
-        })
     }
 
     /// Whether the merge queue judged `sha`, a commit of the pull request `number` of `run_id`. It
@@ -11941,7 +12245,7 @@ impl Engine {
         force: bool,
     ) -> Result<(), ProtocolError> {
         match status {
-            RunStatus::Running | RunStatus::Waiting => Err(ProtocolError::refused(
+            RunStatus::Running | RunStatus::Waiting | RunStatus::Held => Err(ProtocolError::refused(
                 "run_active",
                 format!(
                     "run `{run_id}` is `{}` and cannot be deleted while active; stop or close it first",
@@ -12435,8 +12739,27 @@ impl Engine {
             .flatten();
         let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
         let req = self.request_of(run_id, &events);
-        let mut view =
-            project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
+        let session_limit = |node: &NodePath| {
+            let called;
+            let workflow = if node.parent().is_none() {
+                wf
+            } else {
+                called = self.workflow_for_node_path(run_id, &events, node);
+                called.as_ref()
+            };
+            let step = workflow.and_then(|workflow| workflow.nodes.get(&node.leaf()));
+            step.map_or(
+                SpendLimit::NONE,
+                yunta_domain::workflow::Node::session_limit,
+            )
+        };
+        let spending = Spending {
+            live: &live,
+            organization: self.limit_for_any_run(),
+            session_limit: &session_limit,
+        };
+        let read = |digest: &Digest| self.recent_blob(digest);
+        let mut view = project_run_view_spending(run_id, &events, wf, req, &read, &spending);
         self.ended_pull_requests.show_in(&mut view);
         if let Some(follows) = &view.follows {
             if self
@@ -12451,22 +12774,22 @@ impl Engine {
         if let Some(checked) = checked.as_ref() {
             let state = events.iter().fold(RunState::default(), fold);
             let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
+            let calls = self.called_workflows(run_id, &events, &state);
+            let route = Route::of(&state, checked, &calls);
+            view.route.stops = route.stops();
+            let mut steps = route.steps_now();
             for entry in &mut view.route.nodes {
-                entry.excluded_reason = reasons.get(&entry.path).map(|s| s.to_string());
-                entry.in_walk = entry.excluded_reason.is_none();
-            }
-            view.route.stops = yunta_domain::outline::stops(&state, checked);
-            let stopped = |stop: &&yunta_domain::outline::RouteStop| {
-                stop.mark == yunta_domain::outline::RouteStopMark::Stopped
-            };
-            for stop in view.route.stops.iter().filter(stopped) {
-                let mut nodes = view.route.nodes.iter_mut();
-                if let Some(step) = nodes.find(|step| Some(&step.path) == stop.node.as_ref()) {
-                    step.status = "stopped".to_string();
+                if let Some(now) = steps.remove(&entry.path) {
+                    entry.standing = now.standing;
+                    entry.visits = now.visits;
+                    entry.sign = now.sign;
                 }
+                let excluded = reasons.get(&entry.path);
+                entry.in_walk = excluded.is_none();
+                entry.excluded_reason = excluded
+                    .filter(|_| entry.visits == 0)
+                    .map(ToString::to_string);
             }
-            view.usage.cap =
-                crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
         }
         if view.status == RunStatus::Stopped {
             let state = events.iter().fold(RunState::default(), fold);
@@ -12482,13 +12805,6 @@ impl Engine {
                     distinct(&workflow.nodes.get(&session.node.leaf())?.kind)
                 });
             }
-            if let Some(a) = &mut session.accounting {
-                if let Some(reported) = live.get(&session.id) {
-                    let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
-                    a.in_flight_weighted = *reported;
-                    a.reserved_weighted = held.saturating_sub(*reported);
-                }
-            }
         }
         Ok(view)
     }
@@ -12500,33 +12816,30 @@ impl Engine {
         self.run_counts.snapshot()
     }
 
-    /// Returns the observed raw token floor and liveness at one log revision.
-    /// A waiting run can have sibling turns in flight. Storage failure cannot
-    /// authorize an empty budget.
-    pub fn live_gateway_usage(&self, run_id: &str) -> Result<Option<u64>, ProtocolError> {
+    /// What the gateway holds a token of the run against. `None` for a run that is not under way:
+    /// a waiting one can have turns in flight. Storage failure cannot authorize an empty budget.
+    pub fn live_gateway_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<LiveGatewayUsage>, ProtocolError> {
         let Ok(parsed) = RunId::parse(run_id) else {
             return Ok(None);
         };
         // A question about a run spends under an id of its own, which no run has.
         if self.is_side_ledger(&parsed)? {
-            return Ok(Some(0));
+            return Ok(Some(LiveGatewayUsage::default()));
         }
         let state = self.fold_run_state(&parsed)?;
-        if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+        if state.last_seq == 0 || !state.status.is_live() {
             return Ok(None);
         }
-        let mut t = state.tokens;
-        // Gateway quotas count raw observed tokens. A final receipt removes the
-        // partial observation in the same fold that adds its settled counters.
-        for reported in state.partial_usage.values() {
-            t.add_assign(*reported);
-        }
-        Ok(Some(
-            t.uncached_input
-                .saturating_add(t.cache_write)
-                .saturating_add(t.cache_read)
-                .saturating_add(t.output),
-        ))
+        // The end of a turn takes its partial observation away in the same fold that counts it.
+        let open = state.partial_usage.values().map(Spend::used);
+        let used = open.fold(state.spent().used(), Used::plus);
+        Ok(Some(LiveGatewayUsage {
+            used: used.tokens,
+            limit: run_limit(self, &state).tokens,
+        }))
     }
 
     /// Lists the runs in the store as [`RunView`] snapshots, without those whose own log does not
@@ -12568,6 +12881,17 @@ impl Engine {
         self.store.events_for_run(run_id).map_err(store_err)
     }
 
+    /// Returns the raw events of `run_id` written after `seq`.
+    pub(crate) fn events_for_run_after(
+        &self,
+        run_id: &RunId,
+        seq: u64,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        self.store
+            .events_for_run_after(run_id, seq)
+            .map_err(store_err)
+    }
+
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`, as a local reader sees
     /// it.
     pub fn get_decision(
@@ -12585,7 +12909,8 @@ impl Engine {
     /// for them, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
     /// as they may read it. What an open decision offers that the configuration or the organization
     /// decides is read now: the runner `rebind` applies, and the grant a cap decision proposes.
-    /// A plan comes with its card, as it stands in the thread of the run.
+    /// A plan comes with its card, as it stands in the thread of the run. Its sentences are worded
+    /// for who sees prices as `reader` does.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
@@ -12593,8 +12918,8 @@ impl Engine {
         draft: &AnswerDraft,
         reader: &RunReader,
     ) -> Result<DecisionView, ProtocolError> {
-        let remote = reader.remote;
-        let events = self.events_for_run(run_id)?;
+        let (remote, prices) = (reader.remote, reader.prices);
+        let (events, live) = self.budgets.snapshot(self, run_id)?;
         let state = events.iter().fold(RunState::default(), fold);
         let answered = AnswerDraft::default();
         let draft = if state.open_decisions.contains_key(decision_id) {
@@ -12619,6 +12944,7 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
             draft,
+            prices,
         )?;
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let failure = view.kind == DecisionKind::Failure;
@@ -12634,29 +12960,65 @@ impl Engine {
                 show_live_drift(&mut view, &host, &state, drift);
             }
             if grant {
-                let offered = self.offered_grant(run_id, &state, &events, &view.node);
+                let offered = self.offered_grant(run_id, &state, &events, &live, &view.node);
                 let text = written(draft.text.as_deref());
                 let written = offered.as_ref().ok().zip(text).map(|(offered, text)| {
-                    self.grant_as_written(run_id, &state, &events, offered, text)
+                    self.grant_as_written(run_id, &state, &events, &offered.proposal, text)
                 });
-                show_offered_grant(&mut view, offered, written);
+                show_offered_grant(&mut view, offered, written, prices);
             }
         }
         if let Some((plan, document)) = view.plan.as_ref().zip(read_from.plan.as_ref()) {
             let as_read = self.card_at(run_id, decision_id, document, reader);
-            view.card = Some(as_read.unwrap_or_else(|| self.alone(plan).card()));
+            view.card = Some(as_read.unwrap_or_else(|| untold(plan, prices).card()));
         }
+        if let Some(differs) = self.caution_at(run_id, decision_id).filter(|_| view.open) {
+            let said = view.detail.take();
+            let said = said.into_iter().chain([differs.says]);
+            view.detail = Some(said.collect::<Vec<_>>().join(" "));
+        }
+        if view.open && view.plan.is_some() {
+            // A run whose workflow is gone still shows its decision, and refuses a pick for it.
+            let to_approve = self.to_approve(run_id, decision_id, remote);
+            view.approval = to_approve.ok().flatten().map(|plan| plan.approval);
+        }
+        view.may_not_fit = (read_from.plan.as_ref())
+            .and_then(|document| self.may_not_fit(&view, document, &events, &state, &live));
         Ok(view)
     }
 
-    /// A plan the thread of its run does not show: nobody asks about it, and nothing else is known
-    /// of it.
-    fn alone<'a>(&self, plan: &'a PlanDocument) -> Telling<'a> {
-        Telling {
-            stands: Stands::Settled,
-            prices: self.shows_prices(),
-            ..Telling::alone(plan)
-        }
+    /// Why the steps an answer to `view` lets start may not fit in what the run has left, with
+    /// the plan it shows read from `document`. `None` for a decision that starts none.
+    fn may_not_fit(
+        &self,
+        view: &DecisionView,
+        document: &Digest,
+        events: &[Event],
+        state: &RunState,
+        live: &LiveSpends,
+    ) -> Option<PlanFitView> {
+        let plan = view.plan.as_ref().filter(|_| view.open)?;
+        let builds: Vec<&NodePath> = match view.kind {
+            DecisionKind::Gate | DecisionKind::Reopen => {
+                let entries = view.menu.iter();
+                let starts_it = entries.filter(|entry| entry.next_task_count.is_some());
+                starts_it.flat_map(|entry| &entry.next_nodes).collect()
+            }
+            // The step that asks goes on with it, and the rest of the plan is still to come.
+            DecisionKind::OutsidePlan
+            | DecisionKind::Contest
+            | DecisionKind::StartStep
+            | DecisionKind::StepDone => vec![&view.node],
+            DecisionKind::Questions
+            | DecisionKind::Failure
+            | DecisionKind::Cap
+            | DecisionKind::JudgeChange => Vec::new(),
+        };
+        let organization = self.limit_for_any_run();
+        builds.into_iter().find_map(|node| {
+            let left_out = steps_nobody_does(events, node, plan, document);
+            PlanFitView::of(state, live, organization, node, plan, &left_out)
+        })
     }
 
     /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
@@ -12691,9 +13053,10 @@ impl Engine {
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
-        let files = self.files_at_base(run_id, &events);
+        let state = events.iter().fold(RunState::default(), fold);
+        let found = self.found_by(run_id, &state);
         // With no repository to ask, no file reads as new.
-        let in_base = |path: &str| files.as_ref().is_none_or(|files| files.contains(path));
+        let in_base = |path: &str| found.as_ref().is_none_or(|it| it.files.contains(path));
         let around = Around {
             in_base: &in_base,
             planned_by: None,
@@ -12702,11 +13065,10 @@ impl Engine {
         project_run_plan(document, &events, &read, |plan| {
             let as_read = self.plan_as_read(run_id, document, reader, &in_base);
             as_read.unwrap_or_else(|| {
-                let alone = self.alone(plan);
+                let alone = untold(plan, reader.prices);
                 (alone.card(), alone.panes(around))
             })
         })
-        .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
     }
 
     /// Verifies receipt integrity for `run_id`.
@@ -12727,40 +13089,6 @@ impl Engine {
             .unwrap_or_default()
             .into_iter()
             .collect()
-    }
-
-    /// Returns aggregate [`StatsView`] across all runs (or filtered to one run/workflow).
-    pub fn stats(
-        &self,
-        run_id: Option<&RunId>,
-        workflow: Option<&str>,
-    ) -> Result<StatsView, ProtocolError> {
-        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
-            return Err(ProtocolError::refused(
-                "feature_disabled",
-                "organization metrics are disabled by policy",
-            ));
-        }
-        let runs: Vec<RunView> = if let Some(id) = run_id {
-            vec![self.get_run(id)?]
-        } else {
-            self.list_runs()?
-                .into_iter()
-                .filter(|r| workflow.is_none_or(|w| r.workflow == w))
-                .collect()
-        };
-        Ok(compute_stats(&runs))
-    }
-
-    /// Computes aggregate [`StatsView`] over an already-authorized slice of runs.
-    pub fn stats_for_runs(&self, runs: &[RunView]) -> Result<StatsView, ProtocolError> {
-        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
-            return Err(ProtocolError::refused(
-                "feature_disabled",
-                "organization metrics are disabled by policy",
-            ));
-        }
-        Ok(compute_stats(runs))
     }
 
     /// Runs workspace and blob garbage collection keeping worktrees for live runs
@@ -12853,23 +13181,51 @@ impl Engine {
         })
     }
 
-    /// Recover a driver's state after restart. A waiting run can lose its process
-    /// between opening a question and closing the session. Release only process
-    /// ownership, preserving parked handles, pending decisions and token claims.
+    /// Whether a driver has something to look at in `run_id` after a restart. A run that somebody
+    /// is asked about waits for the answer, once no session is left open in it.
+    pub fn was_interrupted(&self, run_id: &RunId) -> Result<bool, ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        Ok(state.goes_on() || state.status.is_live() && !state.active_sessions.is_empty())
+    }
+
+    /// Goes on with a run that another daemon left.
+    ///
+    /// It waits its turn before it reads the run. An answer or a day that came can set a drive
+    /// going as this daemon starts, and that drive finds nothing to do while the log gives the work
+    /// to the daemon that went away.
     pub async fn resume_interrupted_run(
         &self,
         run_id: &RunId,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
+        let goes_on = {
+            let driver = turn_for(&self.run_drivers, run_id);
+            let _guard = driver.lock().await;
+            self.recover_run(run_id, &actor)?
+        };
+        if goes_on {
+            self.drive_run(run_id, actor).await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Recover a driver's state after restart, and say whether the run goes on. A run with a
+    /// question about all of it can lose its process between opening the question and closing the
+    /// session. Release only process ownership, preserving parked handles, pending decisions and
+    /// token claims. Any other live run goes on: one that works while somebody is asked about a
+    /// step, and one at rest, which stays as it is unless a node is ready.
+    ///
+    /// The caller has the turn of the run, so all that its log says is under way was somebody
+    /// else's.
+    fn recover_run(&self, run_id: &RunId, actor: &Actor) -> Result<bool, ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
-            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
-                || self.is_driven(run_id)
-            {
-                return Ok(());
+            if !state.status.is_live() {
+                return Ok(false);
             }
-            let waiting = state.status == RunStatus::Waiting;
-            let recovery = if waiting {
+            let asks = state.asks_about_the_run();
+            let recovery = if asks {
                 state
                     .active_sessions
                     .keys()
@@ -12911,14 +13267,11 @@ impl Engine {
                 ) {
                     Ok(Some(_)) => self.emit_run_event(run_id),
                     Err(StoreError::SequenceMismatch { .. }) => continue,
-                    Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(()),
+                    Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
                     Err(err) => return Err(store_err(err)),
                 }
             }
-            if waiting {
-                return Ok(());
-            }
-            return self.drive_run(run_id, actor).await;
+            return Ok(!asks);
         }
         Err(ProtocolError::new(
             ErrorCode::Conflict,
@@ -14256,8 +14609,7 @@ impl Engine {
                                 == cur_item.project_id
                                 && state.merge_repair_item_id.as_deref()
                                     == Some(cur_item.item_id.as_str());
-                            let goes_on =
-                                matches!(state.status, RunStatus::Running | RunStatus::Waiting);
+                            let goes_on = state.status.is_live();
                             if !of_the_item || goes_on {
                                 continue;
                             }
@@ -15533,6 +15885,7 @@ impl Engine {
                 ask_always: false,
                 runners: BTreeMap::new(),
                 models: Vec::new(),
+                limit: WrittenLimit::default(),
                 base: Some(diff_base),
                 with_changes: false,
                 // Each round makes a run of its own, and the item's revision says which counts.
@@ -16214,7 +16567,7 @@ impl Engine {
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold)
             .status;
-        if !matches!(folded_status, RunStatus::Running | RunStatus::Waiting) {
+        if !folded_status.is_live() {
             rollback();
             let rule = if folded_status == RunStatus::Stopped {
                 "run_stopped"
@@ -16690,13 +17043,9 @@ impl Engine {
                 .iter()
                 .any(|ev| matches!(ev.body, EventBody::TurnFinished { .. }));
             if has_turn_finished {
-                let mut models = SessionModels::default();
                 let mut fallback_project = "default".to_string();
                 let recorded = self.events_for_run(&params.run_id).unwrap_or_default();
-                // A batch can hold turns of two models, so each one goes to the model that ran
-                // when it ended.
                 for ev in &recorded {
-                    models.read(&ev.body);
                     match &ev.body {
                         EventBody::RunCreated { spend_project, .. } => {
                             if let Some(proj) = spend_project
@@ -16707,15 +17056,11 @@ impl Engine {
                                 fallback_project = proj.to_string();
                             }
                         }
-                        EventBody::TurnFinished { session, usage, .. }
+                        EventBody::TurnFinished { spent, .. }
                             if committed.iter().any(|new| new.seq == ev.seq) =>
                         {
-                            self.record_turn_spend(
-                                &params.run_id,
-                                &fallback_project,
-                                usage.weighted_tokens,
-                                models.of(session).map(|model| model.now().id.as_str()),
-                            );
+                            let used = spent.used();
+                            self.record_turn_spend(&params.run_id, &fallback_project, used);
                         }
                         _ => {}
                     }
@@ -16966,7 +17311,6 @@ impl Engine {
                     network,
                     secrets: Vec::new(),
                 },
-                retry_at: None,
             },
         )];
         let work_spec_digest = work_spec
@@ -17026,6 +17370,7 @@ impl Engine {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             (
@@ -17559,7 +17904,7 @@ impl Engine {
                 for rt in &mut view.stages {
                     if rt.status == InitiativeStageStatus::Failed {
                         rt.status = InitiativeStageStatus::Pending;
-                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.visit = rt.visit.saturating_add(1);
                         rt.run_id = None;
                         rt.work_item_id = None;
                         rt.operation_status = None;
@@ -17650,8 +17995,12 @@ impl Engine {
                 id,
                 now_ms,
                 &format!(
-                    "initiative aborted ({} stages require revert compensation)",
-                    compensation_reverts.len()
+                    "initiative aborted ({} revert compensation)",
+                    counted(
+                        compensation_reverts.len(),
+                        "stage requires",
+                        "stages require"
+                    )
                 ),
             )
             .map_err(store_err)?;
@@ -17678,7 +18027,7 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
         let StageCompletion {
             status,
-            expected_attempt,
+            expected_visit,
             pr_url,
             head_sha,
             merge_sha,
@@ -17689,18 +18038,19 @@ impl Engine {
         let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
             return Err(ProtocolError::not_found("initiative_stage", stage_id));
         };
-        if let Some(expected) = expected_attempt {
-            if rt.attempt != expected {
+        if let Some(expected) = expected_visit {
+            if rt.visit != expected {
                 return Err(ProtocolError::conflict(
-                    "initiative_stage_attempt",
+                    "initiative_stage_visit",
                     serde_json::json!({
                         "stage_id": stage_id,
-                        "expected_attempt": expected,
-                        "current_attempt": rt.attempt,
+                        "expected_visit": expected,
+                        "current_visit": rt.visit,
                     }),
                     format!(
-                        "stage `{stage_id}` is on attempt {}, not attempt {expected}",
-                        rt.attempt
+                        "stage `{stage_id}` is on its {} visit, not its {}",
+                        ordinal(rt.visit),
+                        ordinal(expected)
                     ),
                 ));
             }
@@ -18220,9 +18570,9 @@ impl Engine {
             .map_err(store_err)
     }
 
-    /// Returns the number of runs currently in [`RunStatus::Running`] from the store projection.
-    pub fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {
-        self.store.count_running_runs().map_err(store_err)
+    /// Returns the number of runs that hold one of the `parallel_runs` places.
+    pub fn count_places_taken(&self) -> Result<usize, ProtocolError> {
+        self.store.count_places_taken().map_err(store_err)
     }
 
     pub(crate) fn checked_workflow_for_run(&self, run_id: &RunId) -> Option<CheckedWorkflow> {
@@ -18508,15 +18858,45 @@ impl Engine {
         Ok(restored_wfs)
     }
 
-    /// The workflow that declares the node of `open`: the run's own, or the one of the call it is
-    /// in.
-    fn checked_workflow_of_gate(
+    /// Where the run takes a plan that `writer` hands in, a step of the workflow `its_own`. A step of
+    /// a called workflow writes for the ones of the workflow that calls it too.
+    pub(crate) fn where_a_plan_goes(
+        &self,
+        run_id: &RunId,
+        writer: &NodePath,
+        its_own: &CheckedWorkflow,
+    ) -> PlanGoes {
+        let run = self.checked_workflow_for_run(run_id);
+        if run.as_ref().unwrap_or(its_own).builds_a_plan() {
+            return PlanGoes::StepByStep;
+        }
+        let calls_it = |state: &RunState| {
+            let mut calls = std::iter::successors(writer.parent(), NodePath::parent);
+            calls.any(|call| {
+                let caller = self.checked_workflow_of(run_id, state, &call);
+                caller.is_some_and(|caller| caller.is_worked_from(&call.leaf()))
+            })
+        };
+        let is_worked_from = its_own.is_worked_from(&writer.leaf())
+            || (writer.parent().is_some()
+                && self
+                    .fold_run_state(run_id)
+                    .is_ok_and(|state| calls_it(&state)));
+        if is_worked_from {
+            PlanGoes::ToOneAgent
+        } else {
+            PlanGoes::Nowhere
+        }
+    }
+
+    /// The workflow that declares `node`: the run's own, or the one of the call it is in.
+    fn checked_workflow_of(
         &self,
         run_id: &RunId,
         state: &RunState,
-        open: &yunta_domain::fold::OpenDecision,
+        node: &NodePath,
     ) -> Option<CheckedWorkflow> {
-        match open.node.parent() {
+        match node.parent() {
             Some(call_path) => state
                 .active_calls
                 .get(&call_path)
@@ -18563,6 +18943,25 @@ impl Engine {
             frame,
             &ancestor_wfs,
         )
+    }
+
+    /// The workflow of each call the run is in, by the path of the call. Each is parsed from its
+    /// blob, so there are none while no delivery can be judged, which is what they tell of.
+    fn called_workflows(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+    ) -> BTreeMap<NodePath, CheckedWorkflow> {
+        if !Judgment::may_be_under_way(state) {
+            return BTreeMap::new();
+        }
+        let calls = state.active_calls.iter();
+        let calls = calls.filter_map(|(call, frame)| {
+            let checked = self.checked_workflow_for_call_in(run_id, events, state, call, frame)?;
+            Some((call.clone(), checked))
+        });
+        calls.collect()
     }
 
     /// Canonical call-frame reconstruction helper shared by live execution (`checked_workflow_for_call`)
@@ -19063,7 +19462,6 @@ impl Engine {
                     visit,
                     base_commit: root_state.head_commit.clone(),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -19341,7 +19739,6 @@ impl Engine {
                                 frame.workflow
                             )],
                         },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(());
@@ -19430,13 +19827,22 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
             cfg.run.permissions.paths_deny.push(denied.clone());
         }
     }
-    if let Some(cap) = policy.max_tokens_per_run.filter(|&c| c > 0) {
-        cfg.run.limits.weighted_tokens_per_run = if cfg.run.limits.weighted_tokens_per_run == 0 {
-            cap
-        } else {
-            cfg.run.limits.weighted_tokens_per_run.min(cap)
-        };
-    }
+}
+
+/// [`apply_policy_to_config`] for a person who reads what holds for their runs, with what the
+/// organization lets one use. No run freezes that part: it is read live, so a new policy holds over
+/// the runs under way too.
+fn show_policy_in_config(cfg: &mut Config, policy: &OrgPolicy) {
+    apply_policy_to_config(cfg, policy);
+    cfg.run.limits.run = cfg.run.limits.run.tighter(policy.per_run);
+}
+
+/// Freezes in `cfg` what a run of `workflow` may use, as [`LimitOrigin::settle`] decides it with
+/// what the `person` chose for this run. The organization's limit stays out: it holds live.
+fn freeze_limit(cfg: &mut Config, workflow: &Workflow, person: &ChosenLimit) {
+    let configured = cfg.run.limits.run;
+    let (limit, _) = LimitOrigin::settle(configured, workflow.limit, person, SpendLimit::NONE);
+    cfg.run.limits.run = limit;
 }
 
 /// Built-ins and named profiles share one effective identity across status and discovery.
@@ -19524,13 +19930,6 @@ impl Written {
             Self::Overtaken => None,
         }
     }
-}
-
-/// What `params` grants in the cap's base unit, read from the text a person wrote in the cap's
-/// notation.
-fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
-    (params.cap.notation().parse(&params.amount))
-        .map_err(|refusal| ProtocolError::invalid("grant_amount", refusal.to_string()))
 }
 
 /// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.
@@ -20063,43 +20462,43 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
     });
 }
 
+/// A plan the thread of its run does not show: nobody asks about it, and nothing else is known of
+/// it.
+fn untold(plan: &PlanDocument, prices: Prices) -> Telling<'_> {
+    Telling {
+        stands: Stands::Settled,
+        prices,
+        ..Telling::alone(plan)
+    }
+}
+
 /// The text a person wrote, when they wrote some.
-fn written(text: Option<&str>) -> Option<&str> {
+pub(crate) fn written(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 /// Puts the grant a cap decision offers now into its view: the amount and the words of `grant`,
 /// with what the amount a person wrote would do, or, when the grant would be refused, why it is
-/// withheld.
+/// withheld. Worded for who sees `prices`.
 fn show_offered_grant(
     view: &mut DecisionView,
-    offered: Result<GrantProposal, ProtocolError>,
+    offered: Result<OfferedGrant, ProtocolError>,
     written: Option<Result<GrantProposal, ProtocolError>>,
+    prices: Prices,
 ) {
     let kind = view.kind;
-    let label = |grant: &GrantProposal| option_name(kind, &grant.label());
     let mut menu = view.menu.iter_mut();
     let Some(entry) = menu.find(|entry| entry.option.as_str() == "grant") else {
         return;
     };
-    match &offered {
-        Ok(proposal) => {
-            entry.label = label(proposal);
-            entry.grant = Some(GrantProposalView {
-                written: written.map(|grant| match grant {
-                    Ok(grant) => WrittenAmount::Grants {
-                        label: label(&grant),
-                    },
-                    Err(refusal) => WrittenAmount::Refused {
-                        reason: refusal.fix,
-                    },
-                }),
-                ..GrantProposalView::from(proposal)
-            });
+    match offered {
+        Ok(offered) => {
+            entry.label = option_name(kind, &offered.proposal.label(prices));
+            entry.grant = Some(offered.view(written, prices));
         }
         Err(refusal) => {
             entry.offered = false;
-            entry.not_offered_reason = Some(refusal.fix.clone());
+            entry.not_offered_reason = Some(refusal.for_prices(prices).fix);
         }
     }
 }
@@ -20673,6 +21072,18 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], ProtocolError> {
 /// answer, which can answer the next time.
 const UNREADABLE_RECORD: &str = "unreadable_record";
 
+/// Refuses a write once the daemon began to stop.
+pub(crate) fn refuse_while_shutting_down(is_shutting_down: bool) -> Result<(), ProtocolError> {
+    if is_shutting_down {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_shutting_down"),
+            "daemon is shutting down",
+        ));
+    }
+    Ok(())
+}
+
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],
 /// logging raw storage details via `tracing::error!` rather than exposing SQLite or
 /// PostgreSQL internals directly on the wire.
@@ -20775,7 +21186,7 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
     }
 }
 
-fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+pub(crate) fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     store_error_to_protocol(err)
 }
 
@@ -21137,6 +21548,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 actor.clone(),
             )
@@ -21806,6 +22218,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: Some(run.revision),
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -22524,6 +22937,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: Some(run.revision),
+                        outside_plan: None,
                     },
                     actor.clone(),
                 )
@@ -22627,6 +23041,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: None,
+                        outside_plan: None,
                     },
                     actor,
                 )
@@ -22726,6 +23141,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: Some(run.revision),
+            outside_plan: None,
         };
         assert!(engine
             .commit_decision(

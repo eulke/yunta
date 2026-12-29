@@ -1,0 +1,2143 @@
+=== yunta status 000A40 · 45 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
+^[[0;37mcover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████▓▓^[[0;2m░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel           ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Clau^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, ^[[0m…   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 · 80 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 · 120 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full · 45 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
+^[[0;37mcover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████▓▓^[[0;2m░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel           ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Clau^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, ^[[0m…   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37m$1.12^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mCost by step^[[0m
+
+implement  ^[[0;94m██████████████████████████^[[0m  ^[[0;37m$17.51^[[0m
+plan       ^[[0;94m██████^[[0m                       ^[[0;37m$4.37^[[0m
+sort       ^[[0;94m█^[[0m                            ^[[0;37m$0.43^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full · 80 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37m$1.12^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mCost by step^[[0m
+
+implement  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$17.51^[[0m
+plan       ^[[0;94m██████████^[[0m                                 ^[[0;37m$4.37^[[0m
+sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.43^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full · 120 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mcost^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m   ^[[0;37m$5.56^[[0m        ^[[0;37m$5.56^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m  ^[[0;37m$1.12^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mCost by step^[[0m
+
+implement  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$17.51^[[0m
+plan       ^[[0;94m██████████^[[0m                                 ^[[0;37m$4.37^[[0m
+sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.43^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full, with prices hidden · 45 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
+^[[0;37mcover the attempt 64 overflow^[[0m
+
+^[[0;2mused^[[0;37m  ^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m█████████████▓▓▓▓^[[0;2m░░^[[0m
+
+^[[0;1;37mModel                   ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m     ^[[0;37m8.68M^[[0m
+^[[0;1;37mGemini 4 Neon, Antigrav^[[0m…   ^[[0;37m8.19M^[[0m        ^[[0;37m8.19M^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or …^[[0m  ^[[0;1;37mModel       ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m       ^[[0;37mHaiku 5.5^[[0m     ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;37mFable 5.2^[[0m     ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;37mGemini 4 Ne^[[0m…          ^[[0;37m22%^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mUsed by step^[[0m
+
+implement  ^[[0;94m█████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+plan       ^[[0;94m█████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+sort       ^[[0;94m█████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full, with prices hidden · 80 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mused^[[0;37m  ^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m        ^[[0;37m8.19M^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m          ^[[0;37m22%^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mUsed by step^[[0m
+
+implement  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+plan       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+sort       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 000A40 --full, with prices hidden · 120 columns
+^[[0;1;37mrun 000A40 (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;2mused^[[0;37m  ^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mIn progress^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m8.19M^[[0m        ^[[0;37m8.19M^[[0m
+
+^[[0;2mid^[[0m        ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
+
+^[[0;1;37mSessions^[[0m
+
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
+^[[0;1;37mimplement^[[0m     ^[[0;37mGemini 4 Neon^[[0m          ^[[0;37m22%^[[0m  ^[[0;37mrunning^[[0m
+
+^[[0;1;37mUsed by step^[[0m
+
+implement  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+plan       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+sort       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m210K tokens^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
+=== yunta status 0013PC, which its project's limit stopped · 45 columns
+^[[0;1;37mrun 0013PC (fragua)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mKeep the retry queue after a restart^[[0m
+
+^[[0;2mcost^[[0;37m  $3.15^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m   ^[[0;37m2.05M^[[0m  ^[[0;37m$3.15^[[0m
+
+^[[0;2mid^[[0m            ^[[0;37m01JABCDEFGHJKMNPQRST0013PC^[[0m
+^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
+^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily^[[0m
+              ^[[0;37mlimit: $100.40, over the^[[0m
+              ^[[0;37mproject's limit of $100 a day^[[0m
+^[[0;2mstarts again^[[0m  ^[[0;37m2026-12-28 00:00 UTC^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
+=== yunta status 0013PC, which its project's limit stopped · 80 columns
+^[[0;1;37mrun 0013PC (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mKeep the retry queue after a restart^[[0m
+
+^[[0;2mcost^[[0;37m  $3.15^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m   ^[[0;37m2.05M^[[0m  ^[[0;37m$3.15^[[0m
+
+^[[0;2mid^[[0m            ^[[0;37m01JABCDEFGHJKMNPQRST0013PC^[[0m
+^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
+^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily limit: $100.40, over the project's^[[0m
+              ^[[0;37mlimit of $100 a day^[[0m
+^[[0;2mstarts again^[[0m  ^[[0;37m2026-12-28 00:00 UTC^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
+=== yunta status 0013PC, which its project's limit stopped · 120 columns
+^[[0;1;37mrun 0013PC (fragua)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
+
+^[[0;37mKeep the retry queue after a restart^[[0m
+
+^[[0;2mcost^[[0;37m  $3.15^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m   ^[[0;37m2.05M^[[0m  ^[[0;37m$3.15^[[0m
+
+^[[0;2mid^[[0m            ^[[0;37m01JABCDEFGHJKMNPQRST0013PC^[[0m
+^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
+^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
+^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
+^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily limit: $100.40, over the project's limit of $100 a day^[[0m
+^[[0;2mstarts again^[[0m  ^[[0;37m2026-12-28 00:00 UTC^[[0m
+
+^[[0;1;37mRoute^[[0m
+
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
+=== yunta run fragua, while it goes on · 45 columns
+^[[0;2m000A40  fragua  implement^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m
+=== yunta run fragua, while it goes on · 80 columns
+^[[0;2m000A40  fragua  implement^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m████████████████████████▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+=== yunta run fragua, while it goes on · 120 columns
+^[[0;2m000A40  fragua  implement^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+=== yunta list --runs · 45 columns
+^[[0;1;37mRuns^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;33mNeeds you 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary  ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mKeep the^[[0m…  ^[[0;91m! ^[[0;37m$3.15^[[0m
+
+^[[0;1;94mRunning 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary   ^[[0m  ^[[0;1;37m    Cost^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mCap webho^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
+
+^[[0;1;2mFinished and closed 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary     ^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m002Q^[[0m  ^[[0;92mfinished^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mSay in the ^[[0m…  ^[[0;37m$0.30^[[0m
+=== yunta list --runs · 80 columns
+^[[0;1;37mRuns^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;33mNeeds you 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
+
+^[[0;1;94mRunning 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                    ^[[0m  ^[[0;1;37m    Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds an^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
+
+^[[0;1;2mFinished and closed 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                     ^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m002Q^[[0m  ^[[0;92mfinished^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mSay in the guide when the wait stops growing^[[0m  ^[[0;37m$0.30^[[0m
+=== yunta list --runs · 120 columns
+^[[0;1;37mRuns^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;33mNeeds you 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
+
+^[[0;1;94mRunning 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                                                  ^[[0m  ^[[0;1;37m    Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m  ^[[0;33m! ^[[0;37m$22.31^[[0m
+
+^[[0;1;2mFinished and closed 1^[[0m
+
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                     ^[[0m  ^[[0;1;37m Cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;2m00^[[0;94m002Q^[[0m  ^[[0;92mfinished^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mSay in the guide when the wait stops growing^[[0m  ^[[0;37m$0.30^[[0m
+=== yunta receipt 000A40 · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$26.45 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for^[[0m
+       ^[[0;37m$4.28^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Cl^[[0m…   ^[[0;37m8,679,906^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;2mreported^[[0m
+^[[0;1;37mGemini 4 Neon^[[0m…  ^[[0;37m18,442,094^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344^[[0m
+             ^[[0;37mdb3e7779953c0db907ee053ce83971dc^[[0m
+             ^[[0;37m1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef^[[0m
+             ^[[0;37m01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== yunta receipt 000A40 · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$26.45 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for $4.28^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,679,906^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;2mreported^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b3^[[0m
+             ^[[0;37m59f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== yunta receipt 000A40 · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$26.45 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for $4.28^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,679,906^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;2mreported^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== yunta receipt, with a turn that said nothing and a model with no price · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37mat least $27.65 and 2.10M tokens with^[[0m
+       ^[[0;37mno price, at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for^[[0m
+       ^[[0;37m$4.28^[[0m
+
+^[[0;1;37mModel      ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2,^[[0m…   ^[[0;37m8,709,906^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;2mreported ^[[0m…
+^[[0;1;37mGemini 4 N^[[0m…  ^[[0;37m18,442,094^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+^[[0;1;37minternal-c^[[0m…   ^[[0;37m2,100,000^[[0m  ^[[0;37mno price^[[0m
+
+^[[0;2mrun^[[0m                 ^[[0;37m01JABCDEFGHJKMNPQRST000A4^[[0m
+                    ^[[0;37m0^[[0m
+^[[0;2mthrough seq^[[0m         ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m          ^[[0;37msha256:c1f1acdbf00d6518c6^[[0m
+                    ^[[0;37m5142344db3e7779953c0db907^[[0m
+                    ^[[0;37mee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m           ^[[0;37m0123456789abcdef012345678^[[0m
+                    ^[[0;37m9abcdef01234567^[[0m
+^[[0;2msessions^[[0m            ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mGemini 4 Neon^[[0m
+^[[0;2munsettled turn 214^[[0m  ^[[0;37mused at least $1.20, and^[[0m
+                    ^[[0;37mnever said what it used^[[0m
+                    ^[[0;37min all^[[0m
+=== yunta receipt, with a turn that said nothing and a model with no price · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37mat least $27.65 and 2.10M tokens with no price, at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for $4.28^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,709,906^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;2mreported and published^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+^[[0;1;37minternal-coder-2^[[0m             ^[[0;37m2,100,000^[[0m  ^[[0;37mno price^[[0m
+
+^[[0;2mrun^[[0m                 ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m         ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m          ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce839^[[0m
+                    ^[[0;37m71dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m           ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m            ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mGemini 4 Neon^[[0m
+^[[0;2munsettled turn 214^[[0m  ^[[0;37mused at least $1.20, and never said what it used in all^[[0m
+=== yunta receipt, with a turn that said nothing and a model with no price · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37mat least $27.65 and 2.10M tokens with no price, at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m25,888,473 tokens read again, for $4.28^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,709,906^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;2mreported and published^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;2mpublished^[[0m
+^[[0;1;37minternal-coder-2^[[0m             ^[[0;37m2,100,000^[[0m  ^[[0;37mno price^[[0m
+
+^[[0;2mrun^[[0m                 ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m         ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m          ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m           ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m            ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m               ^[[0;37mGemini 4 Neon^[[0m
+^[[0;2munsettled turn 214^[[0m  ^[[0;37mused at least $1.20, and never said what it used in all^[[0m
+=== yunta receipt, of a model that costs nothing · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$0.00 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m7,912,807 tokens read again, for $0.00^[[0m
+
+^[[0;1;37mModel               ^[[0m  ^[[0;1;37m   Tokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude C^[[0m…  ^[[0;37m8,679,906^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;2myours^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344^[[0m
+             ^[[0;37mdb3e7779953c0db907ee053ce83971dc^[[0m
+             ^[[0;37m1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef^[[0m
+             ^[[0;37m01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m1^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+=== yunta receipt, of a model that costs nothing · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$0.00 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m7,912,807 tokens read again, for $0.00^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37m   Tokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m  ^[[0;37m8,679,906^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;2myours^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b3^[[0m
+             ^[[0;37m59f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m1^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+=== yunta receipt, of a model that costs nothing · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mcost^[[0m   ^[[0;37m$0.00 at API prices^[[0m
+^[[0;2mcache^[[0m  ^[[0;37m7,912,807 tokens read again, for $0.00^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37m   Tokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mPrice^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m  ^[[0;37m8,679,906^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;2myours^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m1^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+=== yunta receipt, with prices hidden · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mtokens^[[0m  ^[[0;37m27,122,000^[[0m
+^[[0;2mcache^[[0m   ^[[0;37m25,888,473 tokens read again^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,679,906^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344^[[0m
+             ^[[0;37mdb3e7779953c0db907ee053ce83971dc^[[0m
+             ^[[0;37m1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef^[[0m
+             ^[[0;37m01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== yunta receipt, with prices hidden · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mtokens^[[0m  ^[[0;37m27,122,000^[[0m
+^[[0;2mcache^[[0m   ^[[0;37m25,888,473 tokens read again^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,679,906^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b3^[[0m
+             ^[[0;37m59f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== yunta receipt, with prices hidden · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mtokens^[[0m  ^[[0;37m27,122,000^[[0m
+^[[0;2mcache^[[0m   ^[[0;37m25,888,473 tokens read again^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37m    Tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Neon, Antigravity^[[0m  ^[[0;37m18,442,094^[[0m
+^[[0;1;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8,679,906^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+=== the body of a pull request, with one provider that a plan pays · 45 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mAt API prices, not billed by your plans. 1^[[0m
+^[[0;37msession.^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Cl^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████^[[0m…
+=== the body of a pull request, with one provider that a plan pays · 80 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mAt API prices, not billed by your plans. 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, with one provider that a plan pays · 120 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mAt API prices, not billed by your plans. 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, with one provider that a key pays · 45 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mBilled to your API key, 1 session.^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Cl^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████^[[0m…
+=== the body of a pull request, with one provider that a key pays · 80 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mBilled to your API key, 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, with one provider that a key pays · 120 columns
+^[[0;1;37mCost: $16.75^[[0m
+
+^[[0;37mBilled to your API key, 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, of a model that costs nothing · 45 columns
+^[[0;1;37mCost: $0.00^[[0m
+
+^[[0;37mAt API prices, 1 session.^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mShare of the …^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Cl^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;37m████████████ ^[[0m…
+=== the body of a pull request, of a model that costs nothing · 80 columns
+^[[0;1;37mCost: $0.00^[[0m
+
+^[[0;37mAt API prices, 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, of a model that costs nothing · 120 columns
+^[[0;1;37mCost: $0.00^[[0m
+
+^[[0;37mAt API prices, 1 session.^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m   ^[[0;37m8.68M^[[0m  ^[[0;37m$0.00^[[0m  ^[[0;37m████████████ 100%^[[0m
+=== the body of a pull request, with two providers · 45 columns
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Cl^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon^[[0m…   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the body of a pull request, with two providers · 80 columns
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the body of a pull request, with two providers · 120 columns
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the body of a pull request, with gaps · 45 columns
+^[[0;1;37mCost: at least $27.65 and 2.10M tokens with^[[0m
+^[[0;1;37mno price^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel        ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mShare of th…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, C^[[0m…   ^[[0;37m8.71M^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;37m████████ 65%^[[0m
+^[[0;37mGemini 4 Neo^[[0m…   ^[[0;37m18.4M^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;37m████ 35%^[[0m
+^[[0;37minternal-cod^[[0m…   ^[[0;37m2.10M^[[0m  ^[[0;37mno price^[[0m
+=== the body of a pull request, with gaps · 80 columns
+^[[0;1;37mCost: at least $27.65 and 2.10M tokens with no price^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.71M^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;37m████████ 65%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;37m████ 35%^[[0m
+^[[0;37minternal-coder-2^[[0m             ^[[0;37m2.10M^[[0m  ^[[0;37mno price^[[0m
+=== the body of a pull request, with gaps · 120 columns
+^[[0;1;37mCost: at least $27.65 and 2.10M tokens with no price^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m    Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.71M^[[0m    ^[[0;37m$17.95^[[0m  ^[[0;37m████████ 65%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m     ^[[0;37m$9.69^[[0m  ^[[0;37m████ 35%^[[0m
+^[[0;37minternal-coder-2^[[0m             ^[[0;37m2.10M^[[0m  ^[[0;37mno price^[[0m
+=== the body of a pull request, with prices hidden · 45 columns
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel             ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tok…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, An^[[0m…   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== the body of a pull request, with prices hidden · 80 columns
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== the body of a pull request, with prices hidden · 120 columns
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== the comment on the issue of a run that ended · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344^[[0m
+             ^[[0;37mdb3e7779953c0db907ee053ce83971dc^[[0m
+             ^[[0;37m1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef^[[0m
+             ^[[0;37m01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel         ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Cl^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon^[[0m…   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the comment on the issue of a run that ended · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b3^[[0m
+             ^[[0;37m59f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the comment on the issue of a run that ended · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mCost: $26.45^[[0m
+
+^[[0;37mAt API prices, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37m  Cost^[[0m  ^[[0;1;37mShare of the cost^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m$16.75^[[0m  ^[[0;37m████████ 63%^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m   ^[[0;37m$9.69^[[0m  ^[[0;37m████ 37%^[[0m
+=== the comment on the issue of a run that ended, with prices hidden · 45 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344^[[0m
+             ^[[0;37mdb3e7779953c0db907ee053ce83971dc^[[0m
+             ^[[0;37m1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef^[[0m
+             ^[[0;37m01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel             ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tok…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, An^[[0m…   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude^[[0m…   ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== the comment on the issue of a run that ended, with prices hidden · 80 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b3^[[0m
+             ^[[0;37m59f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== the comment on the issue of a run that ended, with prices hidden · 120 columns
+^[[0;1;37mRun receipt^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mrun^[[0m          ^[[0;37m01JABCDEFGHJKMNPQRST000A40^[[0m
+^[[0;2mthrough seq^[[0m  ^[[0;37m1^[[0m
+^[[0;2mlog digest^[[0m   ^[[0;37msha256:c1f1acdbf00d6518c65142344db3e7779953c0db907ee053ce83971dc1b359f3^[[0m
+^[[0;2mdelivered^[[0m    ^[[0;37m0123456789abcdef0123456789abcdef01234567^[[0m
+^[[0;2msessions^[[0m     ^[[0;37m2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mFable 5.2^[[0m
+^[[0;2mmodel^[[0m        ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mUsage^[[0m
+
+^[[0;37m27.1M tokens, 2 sessions.^[[0m
+
+^[[0;1;37mModel                     ^[[0m  ^[[0;1;37mTokens^[[0m  ^[[0;1;37mShare of the tokens^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;37mGemini 4 Neon, Antigravity^[[0m   ^[[0;37m18.4M^[[0m  ^[[0;37m████████ 68%^[[0m
+^[[0;37mFable 5.2, Claude Code^[[0m       ^[[0;37m8.68M^[[0m  ^[[0;37m████ 32%^[[0m
+=== yunta stats · 45 columns
+^[[0;37m$33.55 in 3 runs, 36 sessions^[[0m
+
+Fable 5.2      ^[[0;94m██████████████████████^[[0m  ^[[0;37m$20.70^[[0m
+Gemini 4 Neon  ^[[0;94m██████████████^[[0m          ^[[0;37m$12.85^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats · 80 columns
+^[[0;37m$33.55 in 3 runs, 36 sessions^[[0m
+
+Fable 5.2      ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$20.70^[[0m
+Gemini 4 Neon  ^[[0;94m█████████████████████████^[[0m                 ^[[0;37m$12.85^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats · 120 columns
+^[[0;37m$33.55 in 3 runs, 36 sessions^[[0m
+
+Fable 5.2      ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$20.70^[[0m
+Gemini 4 Neon  ^[[0;94m█████████████████████████^[[0m                 ^[[0;37m$12.85^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats, with prices hidden · 45 columns
+^[[0;37m36.2M tokens in 3 runs, 36 sessions^[[0m
+
+Gemini 4 Neon  ^[[0;94m████████████████^[[0m  ^[[0;37m24.3M tokens^[[0m
+Fable 5.2      ^[[0;94m████████^[[0m          ^[[0;37m11.9M tokens^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats, with prices hidden · 80 columns
+^[[0;37m36.2M tokens in 3 runs, 36 sessions^[[0m
+
+Gemini 4 Neon  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m24.3M tokens^[[0m
+Fable 5.2      ^[[0;94m████████████████████^[[0m                      ^[[0;37m11.9M tokens^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats, with prices hidden · 120 columns
+^[[0;37m36.2M tokens in 3 runs, 36 sessions^[[0m
+
+Gemini 4 Neon  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m24.3M tokens^[[0m
+Fable 5.2      ^[[0;94m████████████████████^[[0m                      ^[[0;37m11.9M tokens^[[0m
+
+^[[0;2mWall clock: 7h 2m^[[0m
+=== yunta stats, with nothing used · 45 columns
+^[[0;37mNo usage recorded in 0 runs, 0 sessions.^[[0m
+=== yunta stats, with nothing used · 80 columns
+^[[0;37mNo usage recorded in 0 runs, 0 sessions.^[[0m
+=== yunta stats, with nothing used · 120 columns
+^[[0;37mNo usage recorded in 0 runs, 0 sessions.^[[0m
+=== a run that reached its limit · 45 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit,^[[0m
+^[[0;1;37mwaiting for an answer, node implement)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go^[[0m
+^[[0;37mon?^[[0m
+^[[0;37m$26.45, over the run's limit of $25.^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Grant the run $7 more (grant)^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2m2. Stop run (stop)^[[0m
+=== a run that reached its limit · 80 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, waiting for an answer, node^[[0m
+^[[0;1;37mimplement)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go on?^[[0m
+^[[0;37m$26.45, over the run's limit of $25.^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Grant the run $7 more (grant)^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2m2. Stop run (stop)^[[0m
+=== a run that reached its limit · 120 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, waiting for an answer, node implement)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go on?^[[0m
+^[[0;37m$26.45, over the run's limit of $25.^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Grant the run $7 more (grant)^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2m2. Stop run (stop)^[[0m
+=== a plan that may not fit · 45 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside^[[0m
+^[[0;1;37mplan, waiting for an answer, node implement)^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
+
+^[[0;1;33mthe plan may not fit^[[0m
+
+^[[0;37m$9.40 left. At the average so far, the 4^[[0m
+^[[0;37msteps that did not start may use about^[[0m
+^[[0;37m$11.20.^[[0m
+
+^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████╌╌╌╌^[[0;37m┃^[[0m  ^[[0;2m$9.40 left^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Stop run (stop)^[[0m
+=== a plan that may not fit · 80 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside plan, waiting for an answer, node^[[0m
+^[[0;1;37mimplement)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
+
+^[[0;1;33mthe plan may not fit^[[0m
+
+^[[0;37m$9.40 left. At the average so far, the 4 steps that did not start may use about^[[0m
+^[[0;37m$11.20.^[[0m
+
+^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████████████████████╌╌╌╌╌╌╌╌╌╌╌╌╌╌^[[0;37m┃^[[0;94m╌╌^[[0m  ^[[0;2m$9.40 left^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Stop run (stop)^[[0m
+=== a plan that may not fit · 120 columns
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside plan, waiting for an answer, node implement)^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
+
+^[[0;1;33mthe plan may not fit^[[0m
+
+^[[0;37m$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.^[[0m
+
+^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████████████████████╌╌╌╌╌╌╌╌╌╌╌╌╌╌^[[0;37m┃^[[0;94m╌╌^[[0m  ^[[0;2m$9.40 left^[[0m
+
+^[[0;1;37moptions^[[0m
+
+^[[0;2m1. Stop run (stop)^[[0m
+=== /yunta status, in a chat · 45 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
+^[[0;37mcover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m  ^[[0;2m$2.69 left^[[0m
+=== /yunta status, in a chat · 80 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+=== /yunta status, in a chat · 120 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m  ^[[0;2m$2.69 left^[[0m
+=== /yunta status, in a chat, with prices hidden · 45 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
+^[[0;37mcover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m█████████████████▓▓▓▓▓^[[0;2m░░░^[[0m
+=== /yunta status, in a chat, with prices hidden · 80 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+=== /yunta status, in a chat, with prices hidden · 120 columns
+^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
+
+^[[0;37mWorking on implement^[[0m
+
+^[[0;33m!^[[0;37m 89%^[[0;2m of its limit^[[0m  ^[[0;33m███████████████████████████▓▓▓▓▓▓▓▓▓^[[0;2m░░░░^[[0m
+=== a run that reached its limit, in a chat · 45 columns
+^[[0;1;37mimplement · VWXY01^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go^[[0m
+^[[0;37mon? $26.45, over the run's limit of $25.^[[0m
+
+^[[0;37m1. Grant the run $7 more (grant) · New limit^[[0m
+^[[0;37m$32, $5.55 left^[[0m
+
+^[[0;37m2. Stop run (stop)^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;94m• ^[[0;37m$5: New limit $30, $3.55 left^[[0m
+^[[0;94m• ^[[0;37m$7: New limit $32, $5.55 left^[[0m
+^[[0;94m• ^[[0;37m$10: New limit $35, $8.55 left^[[0m
+^[[0;94m• ^[[0;37m$25: New limit $50, $23.55 left^[[0m
+=== a run that reached its limit, in a chat · 80 columns
+^[[0;1;37mimplement · VWXY01^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go on? $26.45, over the run's limit of^[[0m
+^[[0;37m$25.^[[0m
+
+^[[0;37m1. Grant the run $7 more (grant) · New limit $32, $5.55 left^[[0m
+
+^[[0;37m2. Stop run (stop)^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;94m• ^[[0;37m$5: New limit $30, $3.55 left^[[0m
+^[[0;94m• ^[[0;37m$7: New limit $32, $5.55 left^[[0m
+^[[0;94m• ^[[0;37m$10: New limit $35, $8.55 left^[[0m
+^[[0;94m• ^[[0;37m$25: New limit $50, $23.55 left^[[0m
+=== a run that reached its limit, in a chat · 120 columns
+^[[0;1;37mimplement · VWXY01^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe run reached its limit. How should it go on? $26.45, over the run's limit of $25.^[[0m
+
+^[[0;37m1. Grant the run $7 more (grant) · New limit $32, $5.55 left^[[0m
+
+^[[0;37m2. Stop run (stop)^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;94m• ^[[0;37m$5: New limit $30, $3.55 left^[[0m
+^[[0;94m• ^[[0;37m$7: New limit $32, $5.55 left^[[0m
+^[[0;94m• ^[[0;37m$10: New limit $35, $8.55 left^[[0m
+^[[0;94m• ^[[0;37m$25: New limit $50, $23.55 left^[[0m
+=== yunta grant 000A40 --preview · 45 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 --preview · 80 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 --preview · 120 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 '$12' --preview · 45 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;37mGrant the run $12 more^[[0m
+
+^[[0;37mNew limit $37, $10.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 '$12' --preview · 80 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;37mGrant the run $12 more^[[0m
+
+^[[0;37mNew limit $37, $10.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 '$12' --preview · 120 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;37mGrant the run $12 more^[[0m
+
+^[[0;37mNew limit $37, $10.55 left^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 twelve --preview · 45 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91m`twelve` is not an amount: write it like^[[0m 
+^[[0;1;91m┃^[[0m ^[[0;1;91m`$7` or `0.50`^[[0m                             
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 twelve --preview · 80 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91m`twelve` is not an amount: write it like `$7` or `0.50`^[[0m                     
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 twelve --preview · 120 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m$26.45 of $25^[[0m
+
+^[[0;1;37mYou can grant^[[0m
+
+^[[0;2m$5^[[0m   ^[[0;37mNew limit $30, $3.55 left^[[0m
+^[[0;2m$7^[[0m   ^[[0;37mNew limit $32, $5.55 left^[[0m
+^[[0;2m$10^[[0m  ^[[0;37mNew limit $35, $8.55 left^[[0m
+^[[0;2m$25^[[0m  ^[[0;37mNew limit $50, $23.55 left^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91m`twelve` is not an amount: write it like `$7` or `0.50`^[[0m                                                             
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 --preview, with prices hidden · 45 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m105% of its limit^[[0m
+
+^[[0;2mThere is no amount to propose while prices^[[0m
+^[[0;2mare hidden. Write yours.^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 --preview, with prices hidden · 80 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m105% of its limit^[[0m
+
+^[[0;2mThere is no amount to propose while prices are hidden. Write yours.^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta grant 000A40 --preview, with prices hidden · 120 columns
+^[[0;1;37mRaise a limit^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37mcost of the run^[[0m
+^[[0;2mused^[[0m   ^[[0;37m105% of its limit^[[0m
+
+^[[0;2mThere is no amount to propose while prices are hidden. Write yours.^[[0m
+
+^[[0;2mNothing is granted yet.^[[0m
+=== yunta provider prices · 45 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mFor a million tokens.^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;1;37mModel    ^[[0m  ^[[0;1;37mNew …^[[0m  ^[[0;1;37mCache …^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutp…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2^[[0m     ^[[0;37m$8^[[0m    ^[[0;37m$0.20^[[0m   ^[[0;37m$10 or $16^[[0m    ^[[0;37m$40^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel       ^[[0m  ^[[0;1;37mNew i…^[[0m  ^[[0;1;37mCache …^[[0m  ^[[0;1;37mCache …^[[0m  ^[[0;1;37mOutp…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mGPT 6.2 Sol^[[0m       ^[[0;37m$2^[[0m    ^[[0;37m$0.10^[[0m    ^[[0;37m$2.50^[[0m    ^[[0;37m$10^[[0m
+^[[0;1;37mGPT 6.2 Sol^[[0m…      ^[[0;37m$4^[[0m    ^[[0;37m$0.20^[[0m       ^[[0;37m$5^[[0m    ^[[0;37m$15^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel       ^[[0m  ^[[0;1;37mNew i…^[[0m  ^[[0;1;37mCache r…^[[0m  ^[[0;1;37mCache…^[[0m  ^[[0;1;37mOutp…^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Ne^[[0m…      ^[[0;37m$3^[[0m     ^[[0;37m$0.15^[[0m    ^[[0;37mnone^[[0m    ^[[0;37m$15^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;1;37mModel      ^[[0m  ^[[0;1;37mNew in…^[[0m  ^[[0;1;37mCache …^[[0m  ^[[0;1;37mCache…^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m─────────────────────────────────────────────^[[0m
+^[[0;1;37mqwen4-coder^[[0m       ^[[0;37m$0^[[0m       ^[[0;37m$0^[[0m      ^[[0;37m$0^[[0m      ^[[0;37m$0^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00^[[0m
+^[[0;2mUTC.^[[0m
+=== yunta provider prices · 80 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mFor a million tokens.^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;1;37mModel    ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2^[[0m         ^[[0;37m$8^[[0m       ^[[0;37m$0.20^[[0m   ^[[0;37m$10 or $16^[[0m     ^[[0;37m$40^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGPT 6.2 Sol^[[0m                    ^[[0;37m$2^[[0m       ^[[0;37m$0.10^[[0m        ^[[0;37m$2.50^[[0m     ^[[0;37m$10^[[0m
+^[[0;1;37mGPT 6.2 Sol, over 272K^[[0m         ^[[0;37m$4^[[0m       ^[[0;37m$0.20^[[0m           ^[[0;37m$5^[[0m     ^[[0;37m$15^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel        ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Neon^[[0m         ^[[0;37m$3^[[0m       ^[[0;37m$0.15^[[0m         ^[[0;37mnone^[[0m     ^[[0;37m$15^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;1;37mModel      ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mqwen4-coder^[[0m         ^[[0;37m$0^[[0m          ^[[0;37m$0^[[0m           ^[[0;37m$0^[[0m      ^[[0;37m$0^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
+=== yunta provider prices · 120 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mFor a million tokens.^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;1;37mModel    ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mFable 5.2^[[0m         ^[[0;37m$8^[[0m       ^[[0;37m$0.20^[[0m   ^[[0;37m$10 or $16^[[0m     ^[[0;37m$40^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel                 ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGPT 6.2 Sol^[[0m                    ^[[0;37m$2^[[0m       ^[[0;37m$0.10^[[0m        ^[[0;37m$2.50^[[0m     ^[[0;37m$10^[[0m
+^[[0;1;37mGPT 6.2 Sol, over 272K^[[0m         ^[[0;37m$4^[[0m       ^[[0;37m$0.20^[[0m           ^[[0;37m$5^[[0m     ^[[0;37m$15^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;1;37mModel        ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mGemini 4 Neon^[[0m         ^[[0;37m$3^[[0m       ^[[0;37m$0.15^[[0m         ^[[0;37mnone^[[0m     ^[[0;37m$15^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;1;37mModel      ^[[0m  ^[[0;1;37mNew input^[[0m  ^[[0;1;37mCache read^[[0m  ^[[0;1;37mCache write^[[0m  ^[[0;1;37mOutput^[[0m
+^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;1;37mqwen4-coder^[[0m         ^[[0;37m$0^[[0m          ^[[0;37m$0^[[0m           ^[[0;37m$0^[[0m      ^[[0;37m$0^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
+=== yunta provider prices, before any model is known · 45 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;37mThe models of your runners show here once^[[0m
+^[[0;37mYunta has listed them, and the ones your runs^[[0m
+^[[0;37muse.^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00^[[0m
+^[[0;2mUTC.^[[0m
+=== yunta provider prices, before any model is known · 80 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe models of your runners show here once Yunta has listed them, and the ones^[[0m
+^[[0;37myour runs use.^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
+=== yunta provider prices, before any model is known · 120 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;37mThe models of your runners show here once Yunta has listed them, and the ones your runs use.^[[0m
+
+^[[0;2mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
+=== yunta provider prices, with prices hidden and an old list · 45 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;94m• ^[[0;37mFable 5.2^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGPT 6.2 Sol^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;94m• ^[[0;37mqwen4-coder^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;2mPublished prices, as they came with this^[[0m
+^[[0;2mversion of Yunta.^[[0m
+
+^[[0;2mYunta looks for no newer ones: the^[[0m
+^[[0;2mconfiguration has ^[[0;37mprices.source: off^[[0;2m.^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91mThe newest prices did not arrive: the^[[0m    
+^[[0;1;91m┃^[[0m ^[[0;1;91mserver did not answer^[[0m
+=== yunta provider prices, with prices hidden and an old list · 80 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;94m• ^[[0;37mFable 5.2^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGPT 6.2 Sol^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;94m• ^[[0;37mqwen4-coder^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;2mPublished prices, as they came with this version of Yunta.^[[0m
+
+^[[0;2mYunta looks for no newer ones: the configuration has ^[[0;37mprices.source: off^[[0;2m.^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91mThe newest prices did not arrive: the server did not answer^[[0m
+=== yunta provider prices, with prices hidden and an old list · 120 columns
+^[[0;1;37mPrices^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mReported by Claude Code^[[0m
+
+^[[0;94m• ^[[0;37mFable 5.2^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGPT 6.2 Sol^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;37mPublished price^[[0m
+
+^[[0;94m• ^[[0;37mGemini 4 Neon^[[0m
+
+^[[0;1;37mkiln^[[0m
+
+^[[0;37mNo price^[[0m
+
+^[[0;94m• ^[[0;37minternal-coder-2^[[0m
+
+^[[0;1;37mlocal^[[0m
+
+^[[0;37mYour price^[[0m
+
+^[[0;94m• ^[[0;37mqwen4-coder^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;2mPublished prices, as they came with this version of Yunta.^[[0m
+
+^[[0;2mYunta looks for no newer ones: the configuration has ^[[0;37mprices.source: off^[[0;2m.^[[0m
+
+^[[0;1;91m┃^[[0m ^[[0;91m▲ ^[[0;1;91mThe newest prices did not arrive: the server did not answer^[[0m
+=== yunta provider plans · 45 columns
+^[[0;1;37mYour plans^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mSigned in with a plan^[[0m
+
+^[[0;2m5 hours: ^[[0;37m62% used, starts again 2026-12-27^[[0m
+^[[0;37m18:00 UTC^[[0m
+^[[0;2mWeek: ^[[0;37m41% used, starts again 2027-01-01 18:00^[[0m
+^[[0;37mUTC^[[0m
+^[[0;2mWeek, Fable: ^[[0;37m! 84% used, starts again^[[0m
+^[[0;37m2027-01-01 18:00 UTC^[[0m
+
+^[[0;2mRead 2026-12-27 12:00 UTC^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mSigned in with an API key^[[0m
+
+^[[0;2mAn API key has no windows: it pays what it^[[0m
+^[[0;2muses.^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;2mNobody has asked it yet what is left.^[[0m
+
+^[[0;1;37mlocal-agent^[[0m
+
+^[[0;2mYunta does not know how to ask it what is^[[0m
+^[[0;2mleft.^[[0m
+
+^[[0;1;37mClaude Code (work)^[[0m
+
+^[[0;2mClaude Code (work) did not answer in time.^[[0m
+
+^[[0;1;37mCodex (spare)^[[0m
+
+^[[0;2mIt is not installed, so nobody can ask it^[[0m
+^[[0;2mwhat is left.^[[0m
+=== yunta provider plans · 80 columns
+^[[0;1;37mYour plans^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mSigned in with a plan^[[0m
+
+5 hours      ^[[0;94m████████████^[[0m            ^[[0;37m62% used, starts again 2026-12-27 18:00 UTC^[[0m
+Week         ^[[0;94m████████^[[0m                ^[[0;37m41% used, starts again 2027-01-01 18:00 UTC^[[0m
+Week, Fable  ^[[0;33m█████████████████^[[0m     ^[[0;37m! 84% used, starts again 2027-01-01 18:00 UTC^[[0m
+
+^[[0;2mRead 2026-12-27 12:00 UTC^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mSigned in with an API key^[[0m
+
+^[[0;2mAn API key has no windows: it pays what it uses.^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;2mNobody has asked it yet what is left.^[[0m
+
+^[[0;1;37mlocal-agent^[[0m
+
+^[[0;2mYunta does not know how to ask it what is left.^[[0m
+
+^[[0;1;37mClaude Code (work)^[[0m
+
+^[[0;2mClaude Code (work) did not answer in time.^[[0m
+
+^[[0;1;37mCodex (spare)^[[0m
+
+^[[0;2mIt is not installed, so nobody can ask it what is left.^[[0m
+=== yunta provider plans · 120 columns
+^[[0;1;37mYour plans^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mClaude Code^[[0m
+
+^[[0;37mSigned in with a plan^[[0m
+
+5 hours      ^[[0;94m█████████████████████████^[[0m                   ^[[0;37m62% used, starts again 2026-12-27 18:00 UTC^[[0m
+Week         ^[[0;94m████████████████^[[0m                            ^[[0;37m41% used, starts again 2027-01-01 18:00 UTC^[[0m
+Week, Fable  ^[[0;33m██████████████████████████████████^[[0m        ^[[0;37m! 84% used, starts again 2027-01-01 18:00 UTC^[[0m
+
+^[[0;2mRead 2026-12-27 12:00 UTC^[[0m
+
+^[[0;1;37mCodex^[[0m
+
+^[[0;37mSigned in with an API key^[[0m
+
+^[[0;2mAn API key has no windows: it pays what it uses.^[[0m
+
+^[[0;1;37mAntigravity^[[0m
+
+^[[0;2mNobody has asked it yet what is left.^[[0m
+
+^[[0;1;37mlocal-agent^[[0m
+
+^[[0;2mYunta does not know how to ask it what is left.^[[0m
+
+^[[0;1;37mClaude Code (work)^[[0m
+
+^[[0;2mClaude Code (work) did not answer in time.^[[0m
+
+^[[0;1;37mCodex (spare)^[[0m
+
+^[[0;2mIt is not installed, so nobody can ask it what is left.^[[0m
+=== yunta workflow usage fragua · 45 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m██████████████████████^[[0m  ^[[0;37m$22.31 so far^[[0m
+0006M0  ^[[0;94m████^[[0m                            ^[[0;37m$3.95^[[0m
+0013PC  ^[[0;94m███^[[0m                             ^[[0;37m$3.15^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;37m$0.10 to $0.43, 3 sessions^[[0m
+implement            ^[[0;37m$6.21, 1 session^[[0m
+=== yunta workflow usage fragua · 80 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$22.31 so far^[[0m
+0006M0  ^[[0;94m███████^[[0m                                           ^[[0;37m$3.95^[[0m
+0013PC  ^[[0;94m██████^[[0m                                            ^[[0;37m$3.15^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;94m███^[[0m                                       ^[[0;37m$0.10 to $0.43, 3 sessions^[[0m
+implement  ^[[0;94m████████████████████████████████████████^[[0m            ^[[0;37m$6.21, 1 session^[[0m
+=== yunta workflow usage fragua · 120 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m$22.31 so far^[[0m
+0006M0  ^[[0;94m███████^[[0m                                           ^[[0;37m$3.95^[[0m
+0013PC  ^[[0;94m██████^[[0m                                            ^[[0;37m$3.15^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;94m███^[[0m                                       ^[[0;37m$0.10 to $0.43, 3 sessions^[[0m
+implement  ^[[0;94m████████████████████████████████████████^[[0m            ^[[0;37m$6.21, 1 session^[[0m
+=== yunta workflow usage fragua, with prices hidden · 45 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m████████████████^[[0m  ^[[0;37m1.00M tokens so far^[[0m
+0006M0  ^[[0;94m████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+0013PC  ^[[0;94m████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;37m1.00M tokens, 3 sessions^[[0m
+implement   ^[[0;37m1.00M tokens, 1 session^[[0m
+=== yunta workflow usage fragua, with prices hidden · 80 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m1.00M tokens so far^[[0m
+0006M0  ^[[0;94m████████████████████████████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+0013PC  ^[[0;94m████████████████████████████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m1.00M tokens, 3 sessions^[[0m
+implement  ^[[0;94m████████████████████████████████████████^[[0m   ^[[0;37m1.00M tokens, 1 session^[[0m
+=== yunta workflow usage fragua, with prices hidden · 120 columns
+^[[0;1;37mWhat the last runs used^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mRuns^[[0m
+
+000A40  ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m1.00M tokens so far^[[0m
+0006M0  ^[[0;94m████████████████████████████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+0013PC  ^[[0;94m████████████████████████████████████████^[[0m         ^[[0;37m1.00M tokens^[[0m
+
+^[[0;1;37mEach session of a step^[[0m
+
+sort       ^[[0;94m████████████████████████████████████████^[[0m  ^[[0;37m1.00M tokens, 3 sessions^[[0m
+implement  ^[[0;94m████████████████████████████████████████^[[0m   ^[[0;37m1.00M tokens, 1 session^[[0m
+=== yunta run fragua --preflight · 45 columns
+^[[0;1;37mPreflight: fragua^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mstatus^[[0m  ^[[0;37mready for inputs^[[0m
+^[[0;2mbase^[[0m    ^[[0;37m4f1c2ab^[[0m
+
+^[[0;1;37mModels for this run^[[0m
+
+^[[0;2msort^[[0m  ^[[0;37mbuilder is not declared^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37m$25, set by the workflow · 40M tokens,^[[0m
+       ^[[0;37mset for this run^[[0m
+
+^[[0;2mwarning: Claude Code, Week, Fable: 84% used,^[[0m
+^[[0;2mstarts again 2027-01-01 18:00 UTC^[[0m
+
+^[[0;37myunta provider plans^[[0;2m says what is left of^[[0m
+^[[0;2meach plan.^[[0m
+=== yunta run fragua --preflight · 80 columns
+^[[0;1;37mPreflight: fragua^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mstatus^[[0m  ^[[0;37mready for inputs^[[0m
+^[[0;2mbase^[[0m    ^[[0;37m4f1c2ab^[[0m
+
+^[[0;1;37mModels for this run^[[0m
+
+^[[0;2msort^[[0m  ^[[0;37mbuilder is not declared^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37m$25, set by the workflow · 40M tokens, set for this run^[[0m
+
+^[[0;2mwarning: Claude Code, Week, Fable: 84% used, starts again 2027-01-01 18:00 UTC^[[0m
+
+^[[0;37myunta provider plans^[[0;2m says what is left of each plan.^[[0m
+=== yunta run fragua --preflight · 120 columns
+^[[0;1;37mPreflight: fragua^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mstatus^[[0m  ^[[0;37mready for inputs^[[0m
+^[[0;2mbase^[[0m    ^[[0;37m4f1c2ab^[[0m
+
+^[[0;1;37mModels for this run^[[0m
+
+^[[0;2msort^[[0m  ^[[0;37mbuilder is not declared^[[0m
+
+^[[0;2mlimit^[[0m  ^[[0;37m$25, set by the workflow · 40M tokens, set for this run^[[0m
+
+^[[0;2mwarning: Claude Code, Week, Fable: 84% used, starts again 2027-01-01 18:00 UTC^[[0m
+
+^[[0;37myunta provider plans^[[0;2m says what is left of each plan.^[[0m
+=== yunta metrics summary · 45 columns
+^[[0;1;37mFactory health metrics^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;1;37mEconomics^[[0m
+
+^[[0;2mcost^[[0m                   ^[[0;37m$1,244 + 2.10M tokens^[[0m
+^[[0;2mtokens^[[0m                 ^[[0;37m812M^[[0m
+^[[0;2mread from the cache^[[0m    ^[[0;37m96.2%^[[0m
+^[[0;2maverage cost of a run^[[0m  ^[[0;37m$7.41^[[0m
+=== yunta metrics summary · 80 columns
+^[[0;1;37mFactory health metrics^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mEconomics^[[0m
+
+^[[0;2mcost^[[0m                   ^[[0;37m$1,244 + 2.10M tokens^[[0m
+^[[0;2mtokens^[[0m                 ^[[0;37m812M^[[0m
+^[[0;2mread from the cache^[[0m    ^[[0;37m96.2%^[[0m
+^[[0;2maverage cost of a run^[[0m  ^[[0;37m$7.41^[[0m
+=== yunta metrics summary · 120 columns
+^[[0;1;37mFactory health metrics^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;1;37mEconomics^[[0m
+
+^[[0;2mcost^[[0m                   ^[[0;37m$1,244 + 2.10M tokens^[[0m
+^[[0;2mtokens^[[0m                 ^[[0;37m812M^[[0m
+^[[0;2mread from the cache^[[0m    ^[[0;37m96.2%^[[0m
+^[[0;2maverage cost of a run^[[0m  ^[[0;37m$7.41^[[0m
+=== yunta policy status · 45 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  $47.50^[[0;2m of $100^[[0m  ^[[0;94m███████▓^[[0;2m░░░░░░░░░^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m $1,244^[[0;2m of $1,500^[[0m
+=== yunta policy status · 80 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  $47.50^[[0;2m of $100^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░^[[0m  ^[[0;2m$52.50 left^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m $1,244^[[0;2m of $1,500^[[0m  ^[[0;33m██████████████████████████▓^[[0;2m░░░░░^[[0m  ^[[0;2m$256 left^[[0m
+=== yunta policy status · 120 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  $47.50^[[0;2m of $100^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░░^[[0m  ^[[0;2m$52.50 left^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m $1,244^[[0;2m of $1,500^[[0m  ^[[0;33m█████████████████████████████████^[[0;2m░░░░░░░^[[0m  ^[[0;2m$256 left^[[0m
+=== yunta policy status, with prices hidden · 45 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m─────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  47%^[[0;2m of its limit^[[0m  ^[[0;94m██████▓^[[0;2m░░░░░░░░^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m 82%^[[0;2m of its limit^[[0m
+=== yunta policy status, with prices hidden · 80 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  47%^[[0;2m of its limit^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░░^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m 82%^[[0;2m of its limit^[[0m  ^[[0;33m█████████████████████████████████^[[0;2m░░░░░░░^[[0m
+=== yunta policy status, with prices hidden · 120 columns
+^[[0;1;37mOrganization policy^[[0m
+^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+
+^[[0;2mactive^[[0m                 ^[[0;37myes^[[0m
+^[[0;2mgateway^[[0m                ^[[0;37mdisabled^[[0m
+^[[0;2mmetrics allowed^[[0m        ^[[0;37myes^[[0m
+^[[0;2mlearning allowed^[[0m       ^[[0;37myes^[[0m
+^[[0;2mno self approval^[[0m       ^[[0;37mno^[[0m
+^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
+^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+
+^[[0;2mYour organization hides prices.^[[0m
+
+^[[0;1;37mClosest to its limit^[[0m
+
+^[[0;2mshop today^[[0;37m  47%^[[0;2m of its limit^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░░^[[0m
+
+^[[0;2mshop this month^[[0;37m  ^[[0;33m!^[[0;37m 82%^[[0;2m of its limit^[[0m  ^[[0;33m█████████████████████████████████^[[0;2m░░░░░░░^[[0m

@@ -4,8 +4,10 @@
 use serde_json::Value;
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::config::{provider_name, Config, RunnerConfig};
 use yunta_domain::event::Event;
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
 use yunta_domain::relay::conversations;
 use yunta_protocol::methods::{
@@ -25,10 +27,13 @@ use crate::blocks::{
     kv_block, kv_code, note, problem_callout, prose, ribbon_doc, section, section_toned,
     table_block, titled_doc,
 };
+use crate::mark::{step_word, tone_of};
 use crate::plan::{applied_lines, goes_on_lines};
+use crate::run_window::record::step_says;
+use crate::usage::limit_says;
 use crate::views::{
-    by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
-    node_status_tone, render_run_status,
+    by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, decision_stands,
+    default_model_name, notes_after, render_run_status, visits_cell,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -113,7 +118,7 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
     headline_doc(
         Tone::Success,
         Some(IconKind::Check),
-        "Cap granted",
+        "Limit raised",
         res.run.id.short_id(),
     )
     .with(prose(&res.granted))
@@ -179,7 +184,7 @@ pub fn render_run_prune(res: &RunPruneResult) -> Document {
     } else {
         "Runs pruned"
     };
-    let summary = format!("{} runs", res.deleted_runs.len());
+    let summary = counted(res.deleted_runs.len(), "run", "runs");
     let mut doc =
         headline_doc(Tone::Success, Some(IconKind::Check), heading, summary).with(kv_block(vec![
             kv("runs", res.deleted_runs.len().to_string()),
@@ -334,7 +339,7 @@ pub fn render_run_events(events: &[Event]) -> Document {
 /// Renders a focused single-node inspection view (`yunta status <run> --node <node>`).
 #[must_use]
 pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
-    let tone = node_status_tone(node.status.as_str());
+    let mark = node.standing.mark();
     let mut doc = ribbon_doc(
         format!(
             "run {} ({}) / {}",
@@ -342,24 +347,21 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
             run.workflow,
             node.path.as_str()
         ),
-        &node.status,
-        tone,
-        format!("visit {}", node.visits),
+        step_word(run, &node.path, node.standing),
+        tone_of(mark),
+        counted(node.visits as usize, "visit", "visits"),
     );
 
     let mut rows = vec![
         kv_code("id", run.id.as_str()),
         kv_code("node", node.path.as_str()),
         kv("kind", &node.kind),
-        kv("status", &node.status),
+        kv("state", step_says(run, node)),
         kv("in walk", if node.in_walk { "yes" } else { "no" }),
-        kv("visits", node.visits.to_string()),
+        kv("visits", visits_cell(node)),
     ];
-    if let Some(reason) = &node.excluded_reason {
-        rows.push(kv("excluded", reason));
-    }
-    if let Some(parked) = &node.parked_by {
-        rows.push(kv_code("parked by", parked.as_str()));
+    if let Some(decision) = &node.parked_by {
+        rows.push(kv_code("waits on", decision.as_str()));
     }
     rows.extend(node.seats.iter().map(|seat| {
         let picked = if seat.picked {
@@ -378,13 +380,6 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
             .iter()
             .map(|conversation| {
                 let last = conversation.last();
-                let state = if last.parked {
-                    "parked"
-                } else if last.active {
-                    "active"
-                } else {
-                    "ended"
-                };
                 let runners = conversation.each_once(|s| s.runner.as_str());
                 let providers = conversation.each_once(|s| s.provider.as_str());
                 TableRow::new(vec![
@@ -392,7 +387,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
                     cell_plain(runners.join(", ")),
                     cell_plain(providers.join(", ")),
                     cell_plain(conversation.figure().to_string()),
-                    cell_plain(state),
+                    cell_plain(last.standing.word()),
                 ])
             })
             .collect();
@@ -418,21 +413,9 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
         let items = decisions
             .into_iter()
             .map(|d| {
-                let state = if d.open {
-                    "open".to_string()
-                } else {
-                    d.resolved_option
-                        .as_ref()
-                        .map(|o| format!("resolved ({})", o.as_str()))
-                        .unwrap_or_else(|| "resolved".to_string())
-                };
-                note(format!(
-                    "{} ({}, {}, {} notes)",
-                    d.id.as_str(),
-                    decision_kind_label(d.kind),
-                    state,
-                    d.note_count
-                ))
+                let kind = decision_kind_label(d.kind);
+                let notes = notes_after(d);
+                note(format!("{} ({kind}, {}{notes})", d.id, decision_stands(d)))
             })
             .collect();
         doc = doc.with(section_toned(Tone::Warning, "Decisions", items));
@@ -450,23 +433,12 @@ pub fn render_decision_list(items: &[DecisionSummaryView]) -> Document {
     let rows = items
         .iter()
         .map(|d| {
-            let (state, tone) = if d.open && d.can_resolve == Some(false) {
-                ("open (read only)".to_string(), Tone::Muted)
-            } else if d.open {
-                ("open".to_string(), Tone::Warning)
-            } else {
-                let opt = d
-                    .resolved_option
-                    .as_ref()
-                    .map(|o| format!("resolved ({})", o.as_str()))
-                    .unwrap_or_else(|| "resolved".to_string());
-                (opt, Tone::Success)
-            };
+            let mark = if d.open { d.kind.mark() } else { Mark::Done };
             TableRow::new(vec![
                 cell_strong(d.id.as_str()),
                 cell_plain(decision_kind_label(d.kind)),
                 cell_plain(d.node.as_str()),
-                cell_toned(tone, state),
+                cell_toned(tone_of(mark), decision_stands(d)),
                 cell_plain(d.note_count.to_string()),
             ])
         })
@@ -664,14 +636,8 @@ pub fn render_config_value(val: &Value) -> Document {
         kv("ask", ask_policy_label(cfg.run.default_ask)),
         kv("loads", cfg.run.default_loads.as_str()),
         kv("read mode", read_mode_label(cfg.host.read.mode)),
-        kv(
-            "run token cap",
-            cfg.run.limits.weighted_tokens_per_run.to_string(),
-        ),
-        kv(
-            "session token cap",
-            cfg.run.limits.weighted_tokens_per_session.to_string(),
-        ),
+        kv("each run", limit_says(&cfg.run.limits.run)),
+        kv("each session", limit_says(&cfg.run.limits.session)),
         kv("parallel runs", cfg.run.limits.parallel_runs.to_string()),
         kv(
             "parallel sessions",

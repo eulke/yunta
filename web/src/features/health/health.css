@@ -280,14 +280,20 @@
 }
 .health-grid dl > div {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 10px;
+  gap: 0 10px;
   padding: 7px 0;
   min-height: 37px;
   align-items: center;
 }
 .health-grid dt {
   color: var(--s-ink-muted);
+}
+/* A value that does not fit beside its name goes under it, whole. */
+.health-grid dd {
+  margin-inline-start: auto;
+  text-align: right;
 }
 .health-grid dl > div + div {
   border-top: 1px solid var(--s-border-subtle);
@@ -373,8 +379,16 @@
 .health-runs :where(li) a:hover {
   color: var(--s-tone-accent-fg);
 }
-.health-runs li span:first-child {
+.health-runs li a > span:first-child {
   flex: 1;
+}
+.health-run-usage {
+  flex: 0 0 136px;
+}
+/* As wide as the longest state, so the amounts line up. */
+.health-run-state {
+  min-width: 76px;
+  text-align: right;
 }
 .health-runs small {
   display: block;
@@ -434,6 +448,16 @@
   }
   .health-cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .health-runs li a {
+    flex-wrap: wrap;
+  }
+  .health-runs li a > span:first-child {
+    flex-basis: 60%;
+  }
+  .health-run-usage {
+    order: 1;
+    flex-basis: 100%;
   }
   .health-cards button {
     gap: 2px 7px;

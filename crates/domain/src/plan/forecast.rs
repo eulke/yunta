@@ -13,8 +13,9 @@
 use std::num::NonZeroUsize;
 
 use super::schedule::{Crew, Lived, Schedule};
-use super::{Amount, PlanDocument};
+use super::PlanDocument;
 use crate::id::{DurationSpec, SECS_PER_HOUR};
+use crate::spend::Usd;
 
 /// The fewest runs that say something: with two, one odd run is half of what is known.
 pub const ENOUGH: usize = 3;
@@ -30,6 +31,7 @@ pub struct Built {
     pub took: u64,
     /// Seconds the workflow went on working after the last step: its review, its fixes.
     pub after: u64,
+    /// Absent when a part of it has no price, which would read as a run that cost less.
     pub cost: Option<WorkCost>,
 }
 
@@ -47,9 +49,9 @@ pub struct Said {
 /// What the work of the agents costs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkCost {
-    pub steps: Amount,
+    pub steps: Usd,
     /// What the workflow does with the plan built.
-    pub after: Amount,
+    pub after: Usd,
 }
 
 /// How the plans of one workflow go.
@@ -69,8 +71,8 @@ struct Rate {
     /// How many earlier runs know it. The others have no price.
     runs: usize,
     /// For an hour of steps, as their authors count the hours.
-    an_hour: Amount,
-    after: Amount,
+    an_hour: Usd,
+    after: Usd,
 }
 
 /// The middle half of what happened: a quarter of the runs is under `low` and another over `high`.
@@ -124,9 +126,8 @@ impl Said {
 
 impl WorkCost {
     #[must_use]
-    pub const fn whole(&self) -> Amount {
-        let (steps, after) = (self.steps.hundredths(), self.after.hundredths());
-        Amount::from_hundredths(steps.saturating_add(after))
+    pub const fn whole(&self) -> Usd {
+        self.steps.saturating_add(self.after)
     }
 }
 
@@ -142,10 +143,9 @@ impl Forecast {
         }
         let pace = |run: &&Built| scaled(run.took, Pace::WHOLE, run.said.length);
         let costs = useful.iter().filter_map(|run| {
-            let cost = run.cost?;
-            let steps = u64::try_from(cost.steps.hundredths()).ok()?;
-            let after = u64::try_from(cost.after.hundredths()).ok()?;
-            Some((scaled(steps, SECS_PER_HOUR, run.said.work), after))
+            let WorkCost { steps, after } = run.cost?;
+            let an_hour = scaled(steps.micros(), SECS_PER_HOUR, run.said.work);
+            Some((an_hour, after.micros()))
         });
         let (steps, after): (Vec<u64>, Vec<u64>) = costs.unzip();
         Some(Self {
@@ -154,8 +154,8 @@ impl Forecast {
             after: Between::of(useful.iter().map(|run| run.after).collect()),
             cost: (steps.len() >= ENOUGH).then(|| Rate {
                 runs: steps.len(),
-                an_hour: cents(Between::of(steps).middle),
-                after: cents(Between::of(after).middle),
+                an_hour: Usd::from_micros(Between::of(steps).middle),
+                after: Usd::from_micros(Between::of(after).middle),
             }),
         })
     }
@@ -171,9 +171,9 @@ impl Forecast {
     #[must_use]
     pub fn cost(&self, said: Said) -> Option<WorkCost> {
         let rate = self.cost?;
-        let an_hour = u64::try_from(rate.an_hour.hundredths()).ok()?;
+        let steps = scaled(rate.an_hour.micros(), said.work, SECS_PER_HOUR);
         Some(WorkCost {
-            steps: cents(scaled(an_hour, said.work, SECS_PER_HOUR)),
+            steps: Usd::from_micros(steps),
             after: rate.after,
         })
     }
@@ -198,10 +198,6 @@ impl<T> Between<T> {
             high: to(self.high),
         }
     }
-}
-
-fn cents(count: u64) -> Amount {
-    Amount::from_hundredths(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 /// The value `quarters` of the way along `sorted`, between two of them when it falls there.

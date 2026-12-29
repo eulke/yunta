@@ -23,7 +23,7 @@ The first five tries land at the same moment as today.
 
 - **Time**: **27 min** (planned 25 to 35 min)
 - **Cost**: **$1.62** (planned about $1.60)
-- **Touches**: **5 files** (2 not in the plan)
+- **Touches**: **6 files** (2 not in the plan)
 - **Undo**: **All of it** (nothing has left the branch)
 
 ### Before and now
@@ -222,10 +222,10 @@ than 30 seconds. After it we try every 10 minutes.
 
 |  | File |  |
 | :--- | :--- | :--- |
-| changes | `src/retry.rs` | Takes the smaller of the doubled wait and a limit. The limit is 30 seconds in the first hour and 10 minutes after it. · step 1 |
-| new | `tests/retry.rs` | The test of this step · steps 1 and 2 |
-| changes | `src/attempt.rs` | Checks the doubling. When the number no longer fits, it uses the largest one, and the limit of step 1 applies. · step 2 |
-| changes | `docs/webhooks.md` | Tells customers how long the waits get and when the tries stop. · step 3 |
+| changed | `src/retry.rs` | Takes the smaller of the doubled wait and a limit. The limit is 30 seconds in the first hour and 10 minutes after it. · step 1 |
+| added | `tests/retry.rs` | The test of this step · steps 1 and 2 |
+| changed | `src/attempt.rs` | Checks the doubling. When the number no longer fits, it uses the largest one, and the limit of step 1 applies. · step 2 |
+| changed | `docs/webhooks.md` | Tells customers how long the waits get and when the tries stop. · step 3 |
 | changed, not in the plan | `tests/delivery.rs` | It checked the old wait. With the limit in place it could no longer pass. · step 1 |
 | changed, not in the plan | `docs/limits.md` | It repeated the old text. Nobody had listed it. · step 3 |
 

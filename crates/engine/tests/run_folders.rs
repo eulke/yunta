@@ -155,6 +155,7 @@ impl Drafted {
             model: None,
             answers: BTreeMap::new(),
             expected_revision: Some(run.revision),
+            outside_plan: None,
         };
         project.resolve_decision(&again, alice()).await.unwrap()
     }

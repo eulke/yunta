@@ -1,12 +1,15 @@
 //! The entry of a decision: what it asks, and what came of it.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{FindingSeverity, GateRecommendation, QuestionsDocument};
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionOption, DecisionResolutionHow, Failure, RunStatus,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, Timestamp};
+use yunta_domain::model::capital;
 use yunta_domain::outline::step_name;
+use yunta_domain::plan::card::NotInThePlan;
 use yunta_protocol::thread::{DecisionDeadline, DecisionState, ThreadEntryBody, ThreadNote};
 
 use super::plan::Written;
@@ -27,6 +30,11 @@ pub(super) struct Asked {
     pub(super) asker: Option<String>,
     pub(super) menu: Vec<DecisionOption>,
     pub(super) about: About,
+    /// What the question itself says to look at before the answer.
+    pub(super) caution: Option<String>,
+    /// What an answer came to, by its option, where the option's name leaves out what it was
+    /// about: `Allowed docs/limits.md`, for `Allow it`.
+    pub(super) once_answered: Vec<(&'static str, String)>,
     pub(super) recommender: Option<String>,
     pub(super) answer: Option<Answer>,
 }
@@ -42,6 +50,8 @@ pub(super) enum About {
         recommended: Option<GateRecommendation>,
         /// The findings still open among those it shows.
         findings: Vec<FindingSeverity>,
+        /// `Steps 7 and 8 were left out.`, when it shows a change without them.
+        left_out: Option<String>,
         /// `Includes the change of a run`, for one that started from it.
         includes: Option<String>,
         /// The forge answers it, and it takes no note.
@@ -55,7 +65,8 @@ pub(super) enum About {
     /// A step that failed.
     Failure {
         cause: Option<Failure>,
-        attempt: u32,
+        /// `It has failed 4 times.`, when it is not the first time.
+        again: Option<String>,
         nobody_left: Option<NobodyLeft>,
     },
     /// The run's own checks, by what they go by, which failed before the step started.
@@ -125,13 +136,14 @@ impl Asked {
         run: &RunState,
         plan: Option<&Written>,
         notes: &[ThreadNote],
-        takes: Option<&str>,
+        (takes, differs): (Option<&str>, Option<&NotInThePlan>),
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
         let state = match (&self.answer, run.open_decisions.get(&self.decision)) {
             (Some(answer), _) => self.answered(answer, notes, from, reads),
             (None, Some(open)) if !run.status.is_final() => DecisionState::Open {
+                on: self.kind,
                 deadline: open.expires_at.map(|at| DecisionDeadline {
                     at,
                     takes: takes.map(str::to_owned),
@@ -140,6 +152,7 @@ impl Asked {
             (None, _) => DecisionState::Closed,
         };
         let waits = matches!(state, DecisionState::Open { .. });
+        let differs = differs.filter(|_| waits && self.shows_changes());
         let caution = waits.then(|| self.caution(plan)).flatten();
         ThreadEntryBody::Decision {
             decision: self.decision.clone(),
@@ -148,6 +161,7 @@ impl Asked {
             question: from.clean(&self.question()),
             detail: from.clean(&self.detail(run, plan, waits, from, reads)),
             caution,
+            not_in_the_plan: differs.cloned(),
             state,
         }
     }
@@ -168,7 +182,10 @@ impl Asked {
             About::Questions(asked) => {
                 match asked.as_ref().map(|asked| asked.questions.as_slice()) {
                     Some([one]) => one.text.clone(),
-                    Some(many) => format!("{whom} asks {}", words::count(many.len(), "question")),
+                    Some(many) => format!(
+                        "{whom} asks {}",
+                        counted(many.len(), "question", "questions")
+                    ),
                     None => format!("{whom} has a question"),
                 }
             }
@@ -193,6 +210,7 @@ impl Asked {
             About::Gate {
                 recommended,
                 findings,
+                left_out,
                 includes,
                 ..
             } => {
@@ -211,7 +229,7 @@ impl Asked {
                 // While somebody decides, a grave finding is in the caution.
                 let findings = (!waits || !self.is_grave()).then(|| words::open_findings(findings));
                 let includes = includes.as_deref().map(words::sentence);
-                let said = [of_plan, recommended, findings, includes]
+                let said = [of_plan, left_out.clone(), recommended, findings, includes]
                     .into_iter()
                     .flatten();
                 let said: Vec<String> = said.filter(|part| !part.is_empty()).collect();
@@ -222,7 +240,7 @@ impl Asked {
             About::RedChecks(_) => self.way_on(run, waits, "the checks").unwrap_or_default(),
             About::Failure {
                 cause,
-                attempt,
+                again,
                 nobody_left,
             } => {
                 let mut said = Vec::new();
@@ -231,9 +249,10 @@ impl Asked {
                 } else if let Some(cause) = cause {
                     said.push(words::sentence(&words::failure(
                         cause,
-                        *attempt,
                         from.remote,
+                        from.prices,
                     )));
+                    said.extend(again.clone());
                     said.extend(words::fix(cause, from.remote));
                 }
                 said.extend(self.way_on(run, waits, "the same step"));
@@ -280,12 +299,18 @@ impl Asked {
         }
     }
 
+    /// Whether it asks about what the run changed.
+    pub(super) const fn shows_changes(&self) -> bool {
+        matches!(self.about, About::Gate { changes: true, .. })
+    }
+
     fn caution(&self, plan: Option<&Written>) -> Option<String> {
         let findings = self
             .is_grave()
             .then(|| words::open_findings(self.open_findings()));
         let unproven = plan.and_then(Written::unproven);
-        let look: Vec<String> = findings.into_iter().chain(unproven).collect();
+        let asked = self.caution.clone();
+        let look: Vec<String> = findings.into_iter().chain(unproven).chain(asked).collect();
         (!look.is_empty()).then(|| look.join(" "))
     }
 
@@ -302,10 +327,13 @@ impl Asked {
             (About::Questions(asked), Some(payload)) => answers::as_said(&payload, asked.as_ref()),
             (_, written) => (None, written),
         };
+        let mut told = self.once_answered.iter();
+        let told = told.find(|(id, _)| *id == answer.option.as_str());
         let label = label
             .or_else(|| answer.applied.clone())
+            .or_else(|| told.map(|(_, says)| says.clone()))
             .or_else(|| option.map(|option| words::option_name(self.kind, &option.label)))
-            .unwrap_or_else(|| words::capitalized(answer.option.as_str()));
+            .unwrap_or_else(|| capital(answer.option.as_str()));
         // A cap's text is the amount granted, which the answer already says.
         let text = text.filter(|_| self.kind != DecisionKind::Cap);
         DecisionState::Answered {

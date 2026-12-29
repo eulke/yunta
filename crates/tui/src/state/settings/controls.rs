@@ -58,15 +58,21 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let mut rows = Vec::new();
     for (at, field) in form.fields.iter().enumerate() {
         let path = field.path.join(".");
-        // Search only what the table of runners says, never command bodies or credentials.
-        let value = match runner_line(field) {
-            Some(RunnerLine::Runner(runner)) => fields.runners.said(&runner),
+        // Search only what the table of runners and the options of a control say, never command
+        // bodies or credentials.
+        let value = match (runner_line(field), &field.leeway) {
+            (Some(RunnerLine::Runner(runner)), _) => fields.runners.said(&runner),
+            (_, Some(leeway)) => {
+                let names = leeway.options.iter().map(|way| way.name.as_str());
+                names.collect::<Vec<_>>().join(" ")
+            }
             _ => String::new(),
         };
-        let text = format!("{} {} {path} {value}", field.section, field.label).to_lowercase();
+        let label = full_label(field);
+        let text = format!("{} {label} {path} {value}", field.section).to_lowercase();
         if terms.iter().all(|word| text.contains(word)) {
             rows.push(Row {
-                label: format!("{} · {path}", field.label),
+                label: format!("{label} · {path}"),
                 action: Selection::Focus(at),
             });
         }

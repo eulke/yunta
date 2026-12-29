@@ -1,0 +1,205 @@
+[
+  {
+    "case": "a later visit takes nothing of what somebody reads",
+    "before": [{ "id": "check 1" }, { "id": "fix 1", "state": "passed" }],
+    "now": [
+      {
+        "id": "check 2",
+        "state": "running",
+        "sign": 2,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1", "state": "passed" }]
+      }
+    ],
+    "keeps": ["check 1", "fix 1"],
+    "rows": [
+      { "id": "check 1" },
+      { "id": "fix 1", "state": "passed" },
+      { "id": "check 2", "state": "running", "sign": 2 }
+    ]
+  },
+  {
+    "case": "a visit that has its row keeps its sign when another comes",
+    "before": [{ "id": "check 1" }, { "id": "check 2", "sign": 2 }, { "id": "fix 2" }],
+    "now": [
+      {
+        "id": "check 3",
+        "sign": 3,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2" }, { "id": "fix 2" }]
+      }
+    ],
+    "keeps": ["check 1", "check 2", "fix 2"],
+    "rows": [
+      { "id": "check 1" },
+      { "id": "check 2", "sign": 2 },
+      { "id": "fix 2" },
+      { "id": "check 3", "sign": 3, "inside": [{ "id": "fix 1" }] }
+    ]
+  },
+  {
+    "case": "the sign of a visit that was not over says nothing of how it ended",
+    "before": [{ "id": "check 2", "state": "running", "sign": 2, "inside": [{ "id": "check 1" }] }],
+    "now": [{ "id": "check 3", "sign": 3, "inside": [{ "id": "check 1" }, { "id": "check 2" }] }],
+    "keeps": ["check 2"],
+    "rows": [
+      { "id": "check 2", "inside": [{ "id": "check 1" }] },
+      { "id": "check 3", "sign": 3 }
+    ]
+  },
+  {
+    "case": "a row that somebody keeps alone comes with what it had inside, and the others go in",
+    "before": [
+      { "id": "write 1" },
+      { "id": "check 2", "sign": 2, "inside": [{ "id": "check 1" }, { "id": "fix 1" }] },
+      { "id": "fix 2" }
+    ],
+    "now": [
+      { "id": "write 1" },
+      {
+        "id": "check 3",
+        "sign": 3,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2" }, { "id": "fix 2" }]
+      }
+    ],
+    "keeps": ["check 2"],
+    "rows": [
+      { "id": "write 1" },
+      { "id": "check 2", "sign": 2, "inside": [{ "id": "check 1" }, { "id": "fix 1" }] },
+      { "id": "check 3", "sign": 3, "inside": [{ "id": "fix 2" }] }
+    ]
+  },
+  {
+    "case": "a row that stands between two of them stays between them",
+    "before": [{ "id": "check 1" }, { "id": "plan 1" }, { "id": "fix 1" }],
+    "now": [
+      { "id": "plan 1" },
+      { "id": "check 2", "sign": 2, "inside": [{ "id": "check 1" }, { "id": "fix 1" }] }
+    ],
+    "keeps": ["check 1", "plan 1", "fix 1"],
+    "rows": [
+      { "id": "check 1" },
+      { "id": "plan 1" },
+      { "id": "fix 1" },
+      { "id": "check 2", "sign": 2 }
+    ]
+  },
+  {
+    "case": "a visit that a person had run again is not over for who reads it",
+    "before": [{ "id": "check 2", "state": "asking", "sign": 2, "inside": [{ "id": "check 1" }] }],
+    "now": [
+      { "id": "check 2", "over": true, "inside": [{ "id": "check 1" }] },
+      { "id": "retry" },
+      { "id": "check 3", "state": "running", "sign": 3 }
+    ],
+    "keeps": ["check 2"],
+    "rows": [
+      { "id": "check 2", "sign": 2, "inside": [{ "id": "check 1" }] },
+      { "id": "retry" },
+      { "id": "check 3", "state": "running", "sign": 3 }
+    ]
+  },
+  {
+    "case": "a row that no later visit reached goes on",
+    "before": [{ "id": "check 2", "state": "running", "sign": 2, "inside": [{ "id": "check 1" }] }],
+    "now": [
+      { "id": "check 2", "state": "failed", "sign": 7, "inside": [{ "id": "check 1" }] },
+      { "id": "fix 2", "state": "running" }
+    ],
+    "keeps": ["check 2"],
+    "rows": [
+      { "id": "check 2", "state": "failed", "sign": 7, "inside": [{ "id": "check 1" }] },
+      { "id": "fix 2", "state": "running" }
+    ]
+  },
+  {
+    "case": "a visit that ends stays open for who reads it, and one held open does not without them",
+    "before": [
+      { "id": "write 1", "state": "passed" },
+      { "id": "plan 1", "state": "passed" },
+      { "id": "check 1", "state": "running" }
+    ],
+    "held": ["write 1", "plan 1"],
+    "now": [
+      { "id": "write 1", "state": "passed" },
+      { "id": "plan 1", "state": "passed" },
+      { "id": "check 1", "state": "passed" }
+    ],
+    "keeps": ["plan 1", "check 1"],
+    "rows": [
+      { "id": "write 1", "state": "passed" },
+      { "id": "plan 1", "state": "passed" },
+      { "id": "check 1", "state": "passed" }
+    ],
+    "open": ["check 1", "plan 1"]
+  },
+  {
+    "case": "a run that did nothing since changes no row, whoever reads it",
+    "before": [
+      { "id": "check 1" },
+      { "id": "fix 1", "state": "passed" },
+      { "id": "check 2", "state": "running", "sign": 2 }
+    ],
+    "held": ["fix 1"],
+    "again": true,
+    "now": [
+      {
+        "id": "check 2",
+        "state": "running",
+        "sign": 2,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1", "state": "passed" }]
+      }
+    ],
+    "keeps": [],
+    "rows": [
+      { "id": "check 1" },
+      { "id": "fix 1", "state": "passed" },
+      { "id": "check 2", "state": "running", "sign": 2 }
+    ],
+    "open": ["fix 1"]
+  },
+  {
+    "case": "who reads none of them has the rows as the daemon words them",
+    "before": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2", "sign": 2 }],
+    "now": [
+      {
+        "id": "check 3",
+        "sign": 3,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2" }]
+      }
+    ],
+    "keeps": [],
+    "rows": [
+      {
+        "id": "check 3",
+        "sign": 3,
+        "inside": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2" }]
+      }
+    ]
+  },
+  {
+    "case": "a round of a plan that another one replaced stays open for who reads it",
+    "before": [{ "id": "round 1", "plan": "proposed" }],
+    "now": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "keeps": ["round 1"],
+    "rows": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "open": ["round 1"]
+  },
+  {
+    "case": "a round of a plan that another one replaced is a line for who does not read it",
+    "before": [{ "id": "round 1", "plan": "proposed" }],
+    "now": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "keeps": [],
+    "rows": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ]
+  }
+]

@@ -10,6 +10,7 @@
 //! goes by the row and not by what is painted, never misses one.
 
 use gpui::SharedString;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::Part;
 use yunta_domain::id::{Digest, Timestamp};
 use yunta_domain::plan::card::{
@@ -21,6 +22,7 @@ use yunta_domain::plan::card::{
 use yunta_domain::plan::PlanPlace;
 use yunta_render::run_window::{Action, NoteOn, Quoted, RunWindow};
 
+use super::paint::FILLED;
 use super::piece::Does;
 use super::text::Words;
 use crate::run_window::{CardPart, Evidence, PlanPage};
@@ -90,6 +92,9 @@ pub(super) struct Press {
     /// It is a note, and whether the box holds it.
     pub(super) note: Option<NoteOn>,
 }
+
+/// The name of the title of a card, in the row of its header.
+pub(super) const TITLE: &str = "title";
 
 /// The id of the control `name` in the row `key`. No row has a key like it.
 pub(super) fn control(key: &str, name: &str) -> SharedString {
@@ -289,6 +294,8 @@ pub(super) enum StepsLine {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Head {
     pub(super) title: SharedString,
+    /// How much of it is built, painted in the place of what the card says of that.
+    pub(super) built: Option<Breakdown>,
     pub(super) says: Option<SharedString>,
     /// The block each name goes to.
     pub(super) index: Vec<(SharedString, SharedString)>,
@@ -507,9 +514,12 @@ impl PlanRow {
 
     /// The ids of its controls, in the order Tab goes through them.
     pub(super) fn controls(&self, key: &str) -> Vec<SharedString> {
+        let is_counted = matches!(&self.says, PlanSays::Head(head) if head.built.is_some());
+        let count = is_counted.then(|| format!("{}/{FILLED}", control(key, TITLE)).into());
         let presses = self.presses.iter().map(|press| &*press.name);
         let acts = self.place.iter().map(|place| place.stop());
-        presses.chain(acts).map(|name| control(key, name)).collect()
+        let named = presses.chain(acts).map(|name| control(key, name));
+        count.into_iter().chain(named).collect()
     }
 
     pub(super) fn press(&self, name: &str) -> Option<&Press> {

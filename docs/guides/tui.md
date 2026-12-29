@@ -35,6 +35,22 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
+Each step, check and run starts with its sign. A step of a plan starts with its number, and its sign goes after it. The [states](web.md#what-each-sign-means) are the ones of the browser. A reversed sign waits for a person's answer. In a terminal without these signs, or with `--glyphs ascii`, the second one shows.
+
+| Sign | State |
+| --- | --- |
+| `?` reversed | It needs you. |
+| `✕` or `x` | It failed. Reversed while somebody must say how to go on. |
+| `●` or `*` | It is running. |
+| `■` or `#` | It stopped before its work was done. |
+| `·` or `.` | It has not started. A gate ahead shows `◆` or `<>`. |
+| `−` or `-` | It is not needed in this run. |
+| `✓` or `+` | It is done. |
+| `←` or `<` | An earlier visit, whose work a decision sent back. |
+| `?` or `q` | An earlier visit, whose agent asked something. |
+
+`↻ 4` beside a step says that [the run came back to it](web.md#when-a-run-comes-back-to-a-step). Without those signs it reads `4 visits`. Press `Enter` on the row of the step to read how its visits ended, and on that line to list them.
+
 - [When another model answers](web.md#when-another-model-answers), `⇄` starts the line where it came in and `┆` runs beside what it does. Press `Enter` on that line to read what happened, and `f` to choose who takes over the next time, which an administrator can. `Esc` comes back. A terminal without those signs shows `~`, `:` and `->`.
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
@@ -48,6 +64,7 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 | `m` | Write in the box |
 | `1` to `9` | Choose an option of the decision |
 | `d` | Go to the decision that waits |
+| `o` | While you approve a plan, say how far its steps go [outside it](web.md#when-a-step-needs-something-outside-the-plan) |
 | `a` | Ask in the side chat |
 | `r` | Open the record |
 | `t` | Open or fold the tools of the step |
@@ -77,7 +94,7 @@ An act that changes the run asks first. `a` and `r` work while it asks, and the 
 
 To test a commit with a fix, open the stopped run, write what should change and choose **Start over**. [Stop, resume and start over](web.md#stop-resume-and-start-over) says what each act keeps.
 
-On the list of runs, `Space g` raises the token budget of the selected run without a decision. The key list names the amount, such as `Grant the run 500,000 more tokens`. Resume a stopped run separately.
+On the list of runs, each run shows its cost and, when there is room, a bar with its limit. `Space g` raises the limit of the selected run without a decision. The key list names the amount, such as `Grant the run $7 more`. When the run has two limits, or none, a dialog asks which one. Resume a stopped run separately. [Other ways to raise a limit](costs-and-limits.md#raise-a-limit-before-a-run-reaches-it)
 
 ## Start a run
 
@@ -88,9 +105,10 @@ Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The t
 - The **workflow** comes first. Press `/` while the text is empty to go straight to the list, then type to find one. `Ctrl+O` edits the YAML of the workflow on the cursor. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - The **model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
+- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-An option shows when there is something to choose. The line under the box says what the run does and when it asks you, the steps show the same path, and **Details** lists the paths it writes. A line over the steps that starts with `!` is a warning and does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, the recent runs below offer their request and workflow.
+An option shows when there is something to choose. The line under the box says what the run does and when it asks you, the steps show the same path, and **Details** lists the paths it writes. A line over the steps that starts with `!` is a warning and does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. Until you write, the recent runs below offer their request and workflow.
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
@@ -98,7 +116,7 @@ An option shows when there is something to choose. The line under the box says w
 - The start checks the run once more and can warn of something New run had not shown, such as a model its provider does not list. The run says it over the box: `Claude Code does not list claude-opus-6-0. Yunta passes it as you wrote it.`
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
-In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm. Each provider shows its models by family, the one it runs by default and when its list was checked. Press `r` to look for new models.
+In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm. Each provider shows its models by family, the one it runs by default and when its list was checked. Press `r` to look for new models. The screen also shows how much of each plan is used and [what each model costs](costs-and-limits.md#where-the-price-comes-from).
 
 ### Choose the models of a run
 
@@ -119,8 +137,10 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 - Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
 - Press `→` on a runner and `Enter` to choose who takes over, in order, when its provider refuses the account or a request is flagged. `Enter` adds the runner you are on. On **Another model** it opens the models of every provider: `/` searches them, `Enter` adds one and `Esc` closes them. A [model in the list](../reference/language.md#fallbacks-and-picks) shows its name and level, with its provider at the right. `x` removes a row and, from two on, `←` and `→` move it. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
+- Press `Enter` on **When a step needs something outside the plan** to see [its options](web.md#when-a-step-needs-something-outside-the-plan). Move with `↑` and `↓`, and pick one with `Enter`. `e` writes the places where a step asks or goes on, `x` removes one, and `r` goes back to what the other layers say.
 - Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.
 - Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.
+- Each limit of cost and tokens is one line with two amounts, such as `$25` and `40M`. An empty amount is no limit.
 - Enter an exact integer for a count. For time or size, type the amount and press `Tab` to cycle units. You can also type a complete value such as `1h 30m` or `16MiB`.
 - Outside the editor, `x` removes a local override. On a command's command line, confirm removal of the whole entry with `Enter`.
 - Use `y` to inspect Advanced YAML and `e` for the external editor. Invalid YAML opens in the source view for repair. An Admin saves the current draft with `w`. Yunta checks the source and the file revision before writing.

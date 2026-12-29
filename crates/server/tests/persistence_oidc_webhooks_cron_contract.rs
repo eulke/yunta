@@ -37,10 +37,11 @@ use tokio::sync::mpsc;
 use yunta_client::credentials::{load_credential, save_credential, StoredCredential};
 use yunta_client::http::HttpClient;
 use yunta_client::oidc::{run_oidc_login, OidcLoginOptions};
-use yunta_domain::event::{Actor, RunStatus, Surface};
+use yunta_domain::event::{Actor, CapKind, RunStatus, Surface};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
 use yunta_engine::engine::{verify_sqlite_database_file, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -61,6 +62,22 @@ use yunta_server::outbox::{sign_webhook_payload, WebhookWorkerConfig};
 use yunta_store::traits::BlobStore;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_testkit::parity::until;
+
+/// `dollars` or `tokens`, whichever is reached first.
+fn limit(dollars: f64, tokens: u64) -> SpendLimit {
+    SpendLimit {
+        cost: Usd::from_dollars(dollars),
+        tokens: Some(tokens),
+    }
+}
+
+fn used(dollars: f64, tokens: u64) -> Used {
+    Used {
+        cost: Usd::from_dollars(dollars).unwrap(),
+        tokens,
+        unpriced_tokens: 0,
+    }
+}
 
 const GATE_WORKFLOW: &str = r#"version: 1
 description: Gate workflow for persistence tests
@@ -336,11 +353,11 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
         )
         .await;
 
-        // 3. Save signed org policy with no_self_approval + spend ceilings.
+        // 3. Save signed org policy with no_self_approval + the limits of each project.
         let policy = OrgPolicy {
             no_self_approval: true,
-            daily_spend_ceiling_cents: Some(500),
-            monthly_spend_ceiling_cents: Some(1_000),
+            per_day: limit(5.0, 5_000_000),
+            per_month: limit(10.0, 10_000_000),
             ..Default::default()
         };
         let _: PolicyStatusView = rpc_ok(
@@ -373,6 +390,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             }),
         )
         .await;
@@ -410,13 +428,11 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
         )
         .await;
 
-        // 6. Record UTC spend on 2026-04-15 (day 1) for project `default`.
+        // 6. Count what project `default` used on 2026-04-15 (day 1).
         let day1_ms = 1_776_211_200_000i64; // 2026-04-15T00:00:00Z
-        let (d, m) = disp
-            .policy()
-            .record_spend_cents_for_project("default", 450, day1_ms)
+        disp.policy()
+            .record_spend("default", &used(4.50, 4_500_000), day1_ms)
             .unwrap();
-        assert_eq!((d, m), (450, 450));
     }
 
     // --- Simulate full daemon restart with a brand new Engine + Dispatcher ---
@@ -517,6 +533,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -536,38 +553,36 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
     .run;
     assert_eq!(resolved.status, RunStatus::Finished);
 
-    // Spend persisted across restart AND rolls over cleanly across UTC midnight and month boundary!
+    // What it used outlives the restart AND rolls over across UTC midnight and month boundary!
     let day1_ms = 1_776_211_200_000i64; // 2026-04-15T00:00:00Z
     let day2_ms = day1_ms + 86_400_000; // 2026-04-16T00:00:00Z
     let next_month_ms = 1_777_593_600_000i64; // 2026-05-01T00:00:00Z
-    assert_eq!(
-        restarted
+    let counted = |at_ms| {
+        let closest = restarted
             .policy()
-            .spend_cents_for_project("default", day1_ms)
-            .unwrap(),
-        (450, 450)
+            .closest_to_a_limit(BTreeMap::new(), |_| true, at_ms)
+            .unwrap();
+        closest.map(|usage| usage.map(|of| (of.project, of.meter.spent)))
+    };
+    // `billing` is the folder the daemon started in, so what `default` used is its own.
+    let of_day_one = Some(("billing".to_string(), used(4.50, 4_500_000)));
+    assert_eq!(counted(day1_ms), [of_day_one.clone(), of_day_one.clone()]);
+    assert_eq!(
+        counted(day2_ms),
+        [None, of_day_one],
+        "the day must roll over at UTC midnight while the month keeps its total"
     );
     assert_eq!(
-        restarted
-            .policy()
-            .spend_cents_for_project("default", day2_ms)
-            .unwrap(),
-        (0, 450),
-        "daily bucket must roll over at UTC midnight while preserving monthly total"
-    );
-    assert_eq!(
-        restarted
-            .policy()
-            .spend_cents_for_project("default", next_month_ms)
-            .unwrap(),
-        (0, 0),
-        "monthly bucket must roll over on UTC month change"
+        counted(next_month_ms),
+        [None, None],
+        "the month must roll over on UTC month change"
     );
 }
 
@@ -610,14 +625,14 @@ nodes:
     let admin = AuthContext::local_admin("alice".to_string());
 
     // Save org policy enforcing network ceiling, host deny, path deny, required guard,
-    // ask floor, max_tokens_per_run, redaction pattern, and pack publisher allowlist.
+    // ask floor, limit of a run, redaction pattern, and pack publisher allowlist.
     let policy = OrgPolicy {
         network_ceiling: NetworkCeiling::Allowlist,
         network_hosts_deny: vec!["evil.example.com".into()],
         permissions_paths_deny: vec!["secrets/**".into()],
         guards_required: vec!["lint".into()],
         ask_floor: vec!["approve".into()],
-        max_tokens_per_run: Some(123_456),
+        per_run: limit(12.5, 123_456),
         redaction_patterns: vec!["CORP-[0-9]{4}".into()],
         packs_publishers_allow: vec!["trusted-org".into()],
         ..Default::default()
@@ -633,14 +648,14 @@ nodes:
     )
     .await;
 
-    // 1. Config clamping reflects permissions_paths_deny and max_tokens_per_run.
+    // 1. Config clamping reflects permissions_paths_deny and the limit of a run.
     let effective_cfg = disp.engine().load_config();
     assert!(effective_cfg
         .run
         .permissions
         .paths_deny
         .contains(&"secrets/**".to_string()));
-    assert_eq!(effective_cfg.run.limits.weighted_tokens_per_run, 123_456);
+    assert_eq!(effective_cfg.run.limits.run, limit(12.5, 123_456));
 
     // 2. Redaction patterns apply to daemon logs / redactor.
     disp.append_log("leaked token CORP-9876 in stdout");
@@ -673,6 +688,7 @@ nodes:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -707,6 +723,7 @@ nodes:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -734,6 +751,7 @@ nodes:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -766,6 +784,7 @@ nodes:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -832,6 +851,7 @@ nodes:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -872,6 +892,7 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -1695,6 +1716,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -1769,7 +1791,10 @@ runners:
     let pol = OrgPolicy {
         providers_allow: vec!["claude".into()],
         redaction_patterns: vec!["SECRET-[0-9]+".into()],
-        daily_spend_ceiling_cents: Some(5),
+        per_day: SpendLimit {
+            cost: Usd::from_dollars(0.05),
+            tokens: None,
+        },
         ..OrgPolicy::default()
     };
     let saved_pol: PolicyStatusView = rpc_ok(
@@ -1814,6 +1839,7 @@ runners:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -1838,6 +1864,7 @@ runners:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -1889,7 +1916,7 @@ runners:
     );
 
     // 3. `run.resume` enforces `providers_allow` on `runner_override`, for a run whose step failed
-    //    and is there to take, and `policy_spend_ceiling`.
+    //    and is there to take, and `project_limit`.
     disp.engine()
         .set_provider_factory(ProtocolTestProvider::factory(
             ProtocolTestMode::AlwaysQuotaExhausted,
@@ -1910,7 +1937,7 @@ runners:
             run_id: failed.id,
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             model: None,
-            grant_tokens: None,
+            grant: None,
         }),
     )
     .await;
@@ -1921,7 +1948,7 @@ runners:
     );
 
     disp.policy()
-        .record_spend_cents_for_project("default", 10, now_ms())
+        .record_spend("default", &used(0.10, 40_000), now_ms())
         .unwrap();
     let spend_resume = rpc_err(
         &disp,
@@ -1931,12 +1958,12 @@ runners:
             run_id: gated.id.clone(),
             runner_override: None,
             model: None,
-            grant_tokens: None,
+            grant: None,
         }),
     )
     .await;
     assert_eq!(spend_resume.code, ErrorCode::Refused);
-    assert_eq!(spend_resume.rule.as_deref(), Some("policy_spend_ceiling"));
+    assert_eq!(spend_resume.rule.as_deref(), Some("project_limit"));
 
     // 4. Webhook delivery redacts `policy.redaction_patterns` AND persisted webhook secrets,
     //    and merge-queue public events atomically enqueue outbox deliveries.
@@ -2463,7 +2490,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
 }
 
 #[tokio::test]
-async fn policy_zero_cap_project_spend_isolation_and_oidc_issuer_tls_contract() {
+async fn policy_run_limit_project_spend_isolation_and_oidc_issuer_tls_contract() {
     use yunta_domain::policy::{verify_policy_bundle, PolicyVerifyError};
     use yunta_protocol::methods::{RunGrantParams, RunResumeParams};
 
@@ -2484,19 +2511,19 @@ nodes:
 "#;
     init_project_dir(&project, &[("trailing-dot.yaml", trailing_dot_wf)]);
 
-    // Repo config explicitly sets `weighted_tokens_per_run: 0` (unbounded) to attempt bypassing org cap.
+    // The repo lets a run use more than the organization does, to attempt bypassing its limit.
     std::fs::write(
         project.join(".yunta/config.yaml"),
         r#"commands:
   build: "true"
 limits:
-  weighted_tokens_per_run: 0
+  tokens_per_run: 90M
 "#,
     )
     .unwrap();
     for args in [
         &["add", ".yunta/config.yaml"][..],
-        &["commit", "-m", "zero token limit"][..],
+        &["commit", "-m", "a high token limit"][..],
     ] {
         let status = std::process::Command::new("git")
             .current_dir(&project)
@@ -2509,13 +2536,16 @@ limits:
     let disp = open_dispatcher(&project, &person, &data, &sock, "alice");
     let admin = AuthContext::local_admin("alice".to_string());
 
-    // 1. Organization `max_tokens_per_run` must clamp `weighted_tokens_per_run: 0` to `50_000`
-    //    and reject `run.grant` that would raise the run above the ceiling.
+    // 1. The organization's limit of a run must hold over a higher `tokens_per_run` and where the
+    //    repo sets none, and reject a `run.grant` that would raise the run above it.
     let pol = OrgPolicy {
-        max_tokens_per_run: Some(50_000),
+        per_run: limit(2.0, 50_000),
         network_ceiling: NetworkCeiling::Open,
         network_hosts_deny: vec!["evil.example.com".into()],
-        daily_spend_ceiling_cents: Some(5),
+        per_day: SpendLimit {
+            cost: None,
+            tokens: Some(5_000),
+        },
         ..OrgPolicy::default()
     };
     let _: PolicyStatusView = rpc_ok(
@@ -2529,13 +2559,9 @@ limits:
     )
     .await;
     assert_eq!(
-        disp.engine()
-            .load_config()
-            .run
-            .limits
-            .weighted_tokens_per_run,
-        50_000,
-        "policy.max_tokens_per_run must clamp weighted_tokens_per_run: 0"
+        disp.engine().load_config().run.limits.run,
+        limit(2.0, 50_000),
+        "the organization's limit of a run must hold over the repo's"
     );
 
     // 2. Signed bundle with `issued_at_ms >= expires_at_ms` must be rejected by `verify_policy_bundle`.
@@ -2564,6 +2590,7 @@ limits:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -2574,12 +2601,14 @@ limits:
     );
 
     // 4. Project-scoped token (`proj-acme`) records its spend project durably in `run_starters`,
-    //    enforces `run.grant` against `max_tokens_per_run`, and isolates spend buckets per project.
+    //    enforces `run.grant` against the limit of a run, and isolates spend buckets per project.
+    let acme = tmp.path().join("acme");
+    init_project_dir(&acme, &[]);
     let _: Value = rpc_ok(
         &disp,
         &admin,
         "project.add",
-        json!({ "name": "proj-acme", "path": disp.engine().project_root().display().to_string() }),
+        json!({ "name": "proj-acme", "path": acme.display().to_string() }),
     )
     .await;
     let acme_auth = AuthContext::remote_principal(
@@ -2605,6 +2634,7 @@ limits:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -2618,20 +2648,25 @@ limits:
         "project-scoped run must persist its spend project in run_starters"
     );
 
-    let grant_err = rpc_err(
-        &disp,
-        &acme_auth,
-        "run.grant",
-        json!(RunGrantParams {
-            run_id: acme_run.id.clone(),
-            cap: yunta_domain::event::CapKind::Tokens,
-            amount: "10000".into(),
-            node: None,
-        }),
-    )
-    .await;
-    assert_eq!(grant_err.code, ErrorCode::Refused);
-    assert_eq!(grant_err.rule.as_deref(), Some("policy_max_tokens_per_run"));
+    for (cap, amount, rule) in [
+        (CapKind::Tokens, "10000", "policy_max_tokens_per_run"),
+        (CapKind::Cost, "$0.01", "policy_max_cost_per_run"),
+    ] {
+        let grant_err = rpc_err(
+            &disp,
+            &acme_auth,
+            "run.grant",
+            json!(RunGrantParams {
+                run_id: acme_run.id.clone(),
+                cap,
+                amount: amount.into(),
+                node: None,
+            }),
+        )
+        .await;
+        assert_eq!(grant_err.code, ErrorCode::Refused);
+        assert_eq!(grant_err.rule.as_deref(), Some(rule));
+    }
 
     let _: RunView = rpc_ok(
         &disp,
@@ -2641,9 +2676,9 @@ limits:
     )
     .await;
 
-    // Exceed spend ceiling strictly on `proj-acme`.
+    // Go over the limit of a day on `proj-acme` alone.
     disp.policy()
-        .record_spend_cents_for_project("proj-acme", 10, now_ms())
+        .record_spend("proj-acme", &used(0.10, 10_000), now_ms())
         .unwrap();
     let acme_start_err = rpc_err(
         &disp,
@@ -2663,11 +2698,12 @@ limits:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
     assert!(
-        refused_by(&acme_start_err, "policy_spend_ceiling"),
+        refused_by(&acme_start_err, "project_limit"),
         "{acme_start_err:?}"
     );
 
@@ -2679,14 +2715,11 @@ limits:
             run_id: acme_run.id.clone(),
             runner_override: None,
             model: None,
-            grant_tokens: None,
+            grant: None,
         }),
     )
     .await;
-    assert_eq!(
-        acme_resume_err.rule.as_deref(),
-        Some("policy_spend_ceiling")
-    );
+    assert_eq!(acme_resume_err.rule.as_deref(), Some("project_limit"));
 
     // Unrelated `default` project remains unaffected by `proj-acme` spend!
     let default_run: RunView = rpc_ok(
@@ -2707,6 +2740,7 @@ limits:
             models: Vec::new(),
             idempotency_key: None,
             project: None,
+            limit: Default::default(),
         }),
     )
     .await;
@@ -2763,80 +2797,66 @@ fn persisted_policy_bundle_rehydrates_across_schema_evolution_formats() {
         ..OrgPolicy::default()
     };
 
-    // Case 1: Persisted bundle omitting `learning_writable_allow` and `signed_payload_json`.
-    let mut pol_no_learning = serde_json::to_value(&policy).unwrap();
-    pol_no_learning
-        .as_object_mut()
-        .unwrap()
-        .remove("learning_writable_allow");
-    let env1 = json!({
-        "domain": "yunta-policy-bundle",
-        "key_id": kp.key_id(),
-        "issued_at_ms": 1_000,
-        "expires_at_ms": 9_999_999_999_999i64,
-        "policy": pol_no_learning,
-    });
-    let sig1 = kp.sign_hex(&to_canonical_json_bytes(&env1));
-    let raw_bundle_1 = serde_json::to_string(&json!({
-        "policy": pol_no_learning,
-        "issued_at_ms": 1_000,
-        "expires_at_ms": 9_999_999_999_999i64,
-        "key_id": kp.key_id(),
-        "signature_hex": sig1,
-    }))
-    .unwrap();
-    store.save_policy_bundle_json(&raw_bundle_1, 1_000).unwrap();
-    let reloaded1 = open_dispatcher(&project, &person, &data, &sock, "admin");
-    assert_eq!(
-        reloaded1.policy().active_policy().unwrap().models_allow,
-        vec!["claude-sonnet-4-6"]
-    );
+    // Case 1: Bundles stored before the text that was signed was kept beside them, with the keys a
+    // policy had then.
+    let of_its_day = |key: &str, value: serde_json::Value| {
+        let mut policy = serde_json::to_value(&policy).unwrap();
+        policy[key] = value;
+        policy
+    };
+    let fifty_dollars = SpendLimit::only(Measure::Cost, 50_000_000);
+    let stored = [
+        (serde_json::to_value(&policy).unwrap(), SpendLimit::NONE),
+        (
+            of_its_day("learning_writable_allow", json!([])),
+            SpendLimit::NONE,
+        ),
+        (
+            of_its_day("daily_spend_ceiling_cents", json!(5_000)),
+            fifty_dollars,
+        ),
+    ];
+    for (issued_at_ms, (policy, per_day)) in (1_000..).zip(stored) {
+        let envelope = json!({
+            "domain": "yunta-policy-bundle",
+            "key_id": kp.key_id(),
+            "issued_at_ms": issued_at_ms,
+            "expires_at_ms": 9_999_999_999_999i64,
+            "policy": policy,
+        });
+        let bundle = json!({
+            "policy": policy,
+            "issued_at_ms": issued_at_ms,
+            "expires_at_ms": 9_999_999_999_999i64,
+            "key_id": kp.key_id(),
+            "signature_hex": kp.sign_hex(&to_canonical_json_bytes(&envelope)),
+        });
+        store
+            .save_policy_bundle_json(&bundle.to_string(), issued_at_ms)
+            .unwrap();
+        let restarted = open_dispatcher(&project, &person, &data, &sock, "admin");
+        let holds = restarted.policy().active_policy().unwrap();
+        assert_eq!(holds.models_allow, ["claude-sonnet-4-6"]);
+        assert_eq!(holds.per_day, per_day);
+    }
 
-    // Case 2: Persisted bundle explicitly including `"learning_writable_allow":[]` without `signed_payload_json`.
-    let mut pol_with_empty = serde_json::to_value(&policy).unwrap();
-    pol_with_empty
-        .as_object_mut()
-        .unwrap()
-        .insert("learning_writable_allow".into(), json!([]));
-    let env2 = json!({
-        "domain": "yunta-policy-bundle",
-        "key_id": kp.key_id(),
-        "issued_at_ms": 1_000,
-        "expires_at_ms": 9_999_999_999_999i64,
-        "policy": pol_with_empty,
-    });
-    let sig2 = kp.sign_hex(&to_canonical_json_bytes(&env2));
-    let raw_bundle_2 = serde_json::to_string(&json!({
-        "policy": pol_with_empty,
-        "issued_at_ms": 1_000,
-        "expires_at_ms": 9_999_999_999_999i64,
-        "key_id": kp.key_id(),
-        "signature_hex": sig2,
-    }))
-    .unwrap();
-    store.save_policy_bundle_json(&raw_bundle_2, 1_001).unwrap();
-    let reloaded2 = open_dispatcher(&project, &person, &data, &sock, "admin");
-    assert_eq!(
-        reloaded2.policy().active_policy().unwrap().models_allow,
-        vec!["claude-sonnet-4-6"]
-    );
-
-    // Case 3: Newly saved bundle stores `signed_payload_json` and reloads cleanly.
-    reloaded2
+    // Case 2: Newly saved bundle stores `signed_payload_json` and reloads cleanly.
+    let reloaded = open_dispatcher(&project, &person, &data, &sock, "admin");
+    reloaded
         .policy()
         .save_policy(policy, 2_000, Some(60_000), false)
         .unwrap();
     let saved_raw = store.load_policy_bundle_json().unwrap().unwrap();
     assert!(saved_raw.contains("signed_payload_json"));
-    let reloaded3 = open_dispatcher(&project, &person, &data, &sock, "admin");
+    let reloaded = open_dispatcher(&project, &person, &data, &sock, "admin");
     assert_eq!(
-        reloaded3.policy().active_policy().unwrap().models_allow,
+        reloaded.policy().active_policy().unwrap().models_allow,
         vec!["claude-sonnet-4-6"]
     );
 }
 
 #[tokio::test]
-async fn run_resume_grant_tokens_cannot_exceed_org_policy_max_tokens_per_run() {
+async fn a_grant_carried_by_a_resume_cannot_exceed_the_organizations_limit_of_a_run() {
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -2847,10 +2867,10 @@ async fn run_resume_grant_tokens_cannot_exceed_org_policy_max_tokens_per_run() {
     let disp = open_dispatcher(&project, &person, &data, &sock, "alice");
     let admin = AuthContext::local_admin("alice".to_string());
 
-    // Set org ceiling `max_tokens_per_run = 5_000`.
+    // The organization lets a run use a dollar or 5,000 tokens.
     let now_ms = jiff::Timestamp::now().as_millisecond();
     let org_policy = OrgPolicy {
-        max_tokens_per_run: Some(5_000),
+        per_run: limit(1.0, 5_000),
         ..Default::default()
     };
     disp.policy()
@@ -2859,7 +2879,7 @@ async fn run_resume_grant_tokens_cannot_exceed_org_policy_max_tokens_per_run() {
     disp.engine()
         .set_active_policy(disp.policy().active_policy());
 
-    // Start a gated run so it waits in `Waiting` status, then try to resume with a grant > ceiling.
+    // Start a gated run so it waits in `Waiting` status, then try to resume with a grant above it.
     let run: RunView = rpc_ok(
         &disp,
         &admin,
@@ -2867,16 +2887,13 @@ async fn run_resume_grant_tokens_cannot_exceed_org_policy_max_tokens_per_run() {
         json!({ "workflow": "gate-flow" }),
     )
     .await;
-    let err = rpc_err(
-        &disp,
-        &admin,
-        "run.resume",
-        json!({
-            "run_id": run.id,
-            "grant_tokens": 10_000,
-        }),
-    )
-    .await;
-    assert_eq!(err.code, ErrorCode::Refused);
-    assert_eq!(err.rule.as_deref(), Some("policy_max_tokens_per_run"));
+    for (cap, amount, rule) in [
+        ("tokens", "10,000", "policy_max_tokens_per_run"),
+        ("cost", "$2", "policy_max_cost_per_run"),
+    ] {
+        let grant = json!({"run_id": run.id, "grant": {"cap": cap, "amount": amount}});
+        let err = rpc_err(&disp, &admin, "run.resume", grant).await;
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.rule.as_deref(), Some(rule));
+    }
 }

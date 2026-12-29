@@ -158,6 +158,27 @@ fn a_restored_text_shows_where_it_goes_on(cx: &mut TestAppContext) {
     assert_eq!(caret(&field, cx), Some((4., 3.)));
 }
 
+#[gpui::test]
+fn a_text_selected_as_the_focus_comes_is_written_over(cx: &mut TestAppContext) {
+    let (field, cx) = page(cx);
+    // Only the window in front hears that the focus comes.
+    cx.update(|window, _| window.activate_window());
+    let focus = field.read_with(cx, |field, _| field.focus.clone());
+    let writes_after_the_focus_comes = |cx: &mut VisualTestContext| {
+        write(&field, "$25", cx);
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        cx.simulate_input("40");
+        field.read_with(cx, |field, _| field.text().to_string())
+    };
+    assert_eq!(writes_after_the_focus_comes(cx), "$2540");
+
+    field.update(cx, |field, _| field.selects_on_focus = true);
+    assert_eq!(writes_after_the_focus_comes(cx), "40");
+}
+
 #[test]
 fn prev_word_boundary_respects_multibyte_unicode_whitespace() {
     // Non-breaking space (2 bytes) and ideographic space (3 bytes).

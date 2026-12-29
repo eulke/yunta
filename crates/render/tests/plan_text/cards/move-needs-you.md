@@ -1,4 +1,4 @@
-## Plan in progress · 4 of 8 steps done
+## Plan in progress · 4 of 8 steps done, 1 needs you
 
 **Invoices get their own database, and customers can pay the whole time**
 
@@ -22,7 +22,7 @@ Invoices fill 71% of the main database, and its nightly backup takes 5 h 40 min.
 
 ◆ **You** start reading from the new one · after 24 hours with no difference
 
-5. **Read from the new one, 5% of customers first** · `config/flags.toml` · days 3 to 5 · after 3 and 4 · waits for you
+5. **Read from the new one, 5% of customers first** · `config/flags.toml`, `src/invoices/read.rs` · days 3 to 5 · after 3 and 4 · needs you
 6. **Move the monthly report** · `src/reports/monthly.rs` · days 5 to 6 · after 5
 
 **Clean up**
@@ -69,8 +69,8 @@ New                     writes · copies   writes · reads    writes · reads
 ```
 
 - **Time**: **Day 3** (of about 10 days)
-- **Cost**: **$11** (then $64 more a month)
-- **Touches**: **2 databases** (and 7 files)
+- **Cost**: **$11** (then $64 more a month, $4.10 for the agents)
+- **Touches**: **2 databases** (and 8 files)
 - **Undo**: **Until step 7** (one switch, in a minute)
 
 ### Today and after

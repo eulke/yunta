@@ -85,6 +85,15 @@ export interface Clis {
   standIn?: string;
   /** The plan every session of Claude Code hands in, for a workflow that plans and no more. */
   plan?: unknown;
+  /**
+   * What the sessions of Claude Code's own model do, one after the other. Each one works in a tree
+   * where the `until` of the ones before it, a command, already passes.
+   */
+  builds?: { until: string; turn: unknown[] }[];
+  /** The tokens each session of Claude Code uses, which says that a million of them cost $10. */
+  uses?: number;
+  /** How much of its week the plan of Claude Code has used, in percent. It says nothing when absent. */
+  weekUsed?: number;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
   /**
@@ -120,20 +129,30 @@ export function plantClis(homeDir: string, clis: Clis = {}): string {
 
 function plantClaude(
   dir: string,
-  { spent, flagged, standIn = "claude-haiku-5-5", plan }: Clis,
+  { spent, flagged, standIn = "claude-haiku-5-5", plan, builds = [], uses, weekUsed }: Clis,
 ): void {
+  const quota = weekUsed === undefined ? [] : [{ lasts: "week", used_percent: weekUsed }];
   const sessionOf = (id: string | undefined): Session | unknown[] => {
     if (plan) return [handsIn("tasks", plan)];
     if (id && id === spent) return "out of quota";
-    return id && id === flagged ? goesOnWith(standIn) : "hands in";
+    if (id && id === flagged) return goesOnWith(standIn);
+    return uses ? [{ action: "usage", input: uses, output: 0, cached: 0 }, HANDS_IN] : "hands in";
   };
+  const of = (id: string | null, session: Session | unknown[]) => ({
+    models: CLAUDE_MODELS,
+    resolved_model: id,
+    quota,
+    session,
+  });
   for (const model of [null, ...CLAUDE_MODELS]) {
-    writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {
-      models: CLAUDE_MODELS,
-      resolved_model: model?.id ?? null,
-      session: sessionOf(model?.id),
-    });
+    const name = model ? `claude.${model.id}` : "claude";
+    writeScript(path.join(dir, `${name}.json`), of(model?.id ?? null, sessionOf(model?.id)));
   }
+  builds.forEach(({ until, turn }, i) => {
+    const own = path.join(dir, `claude.claude-opus-5-6.${i + 1}`);
+    fs.writeFileSync(`${own}.sh`, until);
+    writeScript(`${own}.json`, of("claude-opus-5-6", turn));
+  });
   plant(
     path.join(dir, "claude"),
     `[ "$1 $2" = "auth status" ] && echo '{"loggedIn":true,"authMethod":"claude.ai"}' && exit 0
@@ -142,6 +161,10 @@ script='${dir}/claude.json'
 for each in "$@"; do
   [ "$before" = --model ] && [ -f "${dir}/claude.$each.json" ] && script="${dir}/claude.$each.json"
   before=$each
+done
+for until in "\${script%.json}".[0-9].sh; do
+  [ -f "$until" ] || break
+  sh "$until" || { script="\${until%.sh}.json"; break; }
 done
 exec '${dir}/fake-claude' --script "$script" "$@"`,
   );
@@ -187,6 +210,7 @@ exec '${dir}/fake-codex' --script "$script" "$@"`,
     path.join(yuntaHome, "config.yaml"),
     `secrets: { KEY: { exec: [echo, sk-double] } }
 providers: { codex: { cli: codex, secrets: [{ OPENAI_API_KEY: KEY }] } }
+prices: { source: off }
 `,
   );
 }
@@ -196,7 +220,13 @@ function writeScript(
   {
     session,
     ...script
-  }: { models: DoubleModel[]; resolved_model: string | null; session: Session | unknown[] },
+  }: {
+    models: DoubleModel[];
+    resolved_model: string | null;
+    /** `DoubleWindow` of `crates/testkit/src/quota.rs`. */
+    quota?: { lasts: string; used_percent: number }[];
+    session: Session | unknown[];
+  },
 ): void {
   const turn = Array.isArray(session) ? session : TURNS[session];
   fs.writeFileSync(file, JSON.stringify({ session_id: "double", ...script, turns: [turn] }));

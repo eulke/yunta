@@ -6,13 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::num::NonZeroUsize;
 
-use jiff::civil::{date, Date};
+use jiff::civil::Date;
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use yunta_domain::document::TaskCriterion;
+use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DurationSpec, TaskId};
+use yunta_domain::mark::Answerer;
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::outline::TaskProof;
 use yunta_domain::plan::card::{
     Anchor, LaneBar, LaneMark, Painted, PlanBlockBody, PlanCard, PlanPanes, PlanStepState,
@@ -25,143 +27,12 @@ use yunta_domain::plan::telling::{
     Ahead, Approval, Around, Asks, Before, Did, LeftOutBy, Progress, Review, Stands, StepProgress,
     Telling, TestChange, Unplanned, Worked,
 };
-use yunta_domain::plan::{
-    Amount, AskFirst, Checked, KeyDate, Outcome, PlanDocument, PlanStep, PlannedChange, Undo,
-};
+use yunta_domain::plan::{PlanDocument, PlanStep};
+use yunta_domain::spend::{Usd, Used};
 
-const MINUTE: u64 = 60;
-/// The most steps a plan made here has: enough for every way two of them can wait for each other.
-const STEPS: usize = 7;
+use any_plan::{agents, plans, STEPS};
 
-fn id(at: usize) -> TaskId {
-    TaskId::parse(format!("step-{}", at + 1)).unwrap()
-}
-
-/// What makes one step, as numbers that any plan can read its own way.
-type Seed = (u64, u8, u8, u8, u8, u16);
-
-fn seeds() -> impl Strategy<Value = Vec<Seed>> {
-    let seed = (
-        1..600_u64,
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u16>(),
-    );
-    prop::collection::vec(seed, 1..=STEPS)
-}
-
-/// A step that waits for some of the ones before it, and may ask, cost or have no way back.
-fn step(at: usize, seed: Seed, dated: bool) -> PlanStep {
-    let (length, waits, undo, asks, who, day) = seed;
-    let depends_on = (0..at).filter(|before| waits >> before & 1 == 1).map(id);
-    let somebody = who % 5 == 0;
-    let starts = first_day();
-    let day = starts
-        .checked_add(jiff::Span::new().days(i64::from(day % 40)))
-        .unwrap();
-    let ask_first = (asks % 3 == 0 || undo % 7 == 0).then(|| AskFirst {
-        what: "Let go of it".to_owned(),
-        when: (asks % 2 == 0).then(|| "after some time with no difference".to_owned()),
-        wait: (asks % 5 == 0).then_some(DurationSpec(length * MINUTE * 3)),
-        on: (dated && asks % 4 == 0).then_some(day),
-    });
-    let path = format!("src/part_{}.rs", at % 3);
-    let unit = if dated || length % 11 == 0 {
-        24 * 60
-    } else {
-        1
-    };
-    PlanStep {
-        id: id(at),
-        title: format!("Do part {}", at + 1),
-        does: "It does one part.".to_owned(),
-        takes: DurationSpec(length % 30 * MINUTE * unit + MINUTE),
-        depends_on: depends_on.collect(),
-        scope: if somebody {
-            Vec::new()
-        } else {
-            vec![path.clone()]
-        },
-        criteria: if somebody {
-            Vec::new()
-        } else {
-            vec![TaskCriterion::Cmd {
-                cmd: "cargo test part".to_owned(),
-                proves: "The part is there".to_owned(),
-                proof: vec!["tests/part.rs".to_owned()],
-                guard: who % 4 == 1,
-                environment: None,
-            }]
-        },
-        changes: if somebody || who % 3 == 0 {
-            Vec::new()
-        } else {
-            vec![PlannedChange {
-                at: path,
-                what: "The part".to_owned(),
-                code: None,
-            }]
-        },
-        not_before: (dated && who % 6 == 0).then_some(day),
-        who: somebody.then(|| "The notary".to_owned()),
-        leaves: somebody.then(|| "The deed, signed".to_owned()),
-        phase: (at > 0).then(|| if at < 3 { "Prepare" } else { "Switch" }.to_owned()),
-        ask_first,
-        undo: match undo % 7 {
-            0 => Undo::Never("The old one is gone".to_owned()),
-            1 => Undo::Costs("the hotel keeps $558".to_owned()),
-            _ => Undo::Free,
-        },
-        ..PlanStep::example()
-    }
-}
-
-fn first_day() -> Date {
-    date(2027, 1, 4)
-}
-
-/// Any plan the engine takes, of minutes, of days or of dates.
-fn plans() -> impl Strategy<Value = PlanDocument> {
-    let whole = (any::<bool>(), any::<bool>(), 0..60_i64, any::<bool>());
-    (seeds(), whole).prop_filter_map("it has a fault", |(seeds, whole)| {
-        let (dated, about_a_day, day, said) = whole;
-        let steps = seeds.into_iter().enumerate();
-        let steps: Vec<PlanStep> = steps.map(|(at, seed)| step(at, seed, dated)).collect();
-        let outcomes = steps.iter().map(|step| Outcome {
-            what: format!("What {} brings", step.id),
-            today: None,
-            after: "there".to_owned(),
-            checked: Checked::By {
-                step: step.id.clone(),
-                how: None,
-            },
-            worse: false,
-        });
-        let on = first_day()
-            .checked_add(jiff::Span::new().days(day))
-            .unwrap();
-        let example = PlanDocument::example();
-        let plan = PlanDocument {
-            outcomes: outcomes.collect(),
-            steps,
-            starts: dated.then(first_day),
-            date: (dated && about_a_day).then(|| KeyDate {
-                name: "Opens".to_owned(),
-                on,
-                until: None,
-            }),
-            picture: None,
-            look_first: Vec::new(),
-            choices: Vec::new(),
-            risks: Vec::new(),
-            work_cost: said.then_some(Amount::from_hundredths(140)),
-            ..example
-        };
-        faults(&plan).is_empty().then_some(plan)
-    })
-}
+mod any_plan;
 
 /// A run that built part of `plan`, with `agents` at once: the ones that began, each for as long
 /// as `ends` says, and the first of the others asked about, failed or left out.
@@ -212,6 +83,8 @@ fn progress(
             review: Review::NotYet,
         };
         let also = Unplanned {
+            was: None,
+            several: None,
             path: "tests/there.rs".to_owned(),
             did: Did::Changed((dice % 3 == 0).then_some(test)),
             answered_by: (dice % 7 == 0).then(|| "you".to_owned()),
@@ -219,13 +92,16 @@ fn progress(
         };
         let state = match (ended, dice % 3) {
             (Some(_), _) => PlanStepState::Done,
-            (None, 0) => PlanStepState::NeedsYou,
-            (None, _) => PlanStepState::Working,
+            (None, 0) => PlanStepState::Waiting {
+                on: DecisionKind::OutsidePlan,
+            },
+            (None, _) => PlanStepState::Running,
         };
         steps.insert(
             slot.step.clone(),
             StepProgress {
                 state,
+                answerer: Answerer::Reader,
                 worked: Worked::At(Began {
                     failed: tried.into_iter().collect(),
                     at,
@@ -249,9 +125,15 @@ fn progress(
         steps,
         left_out,
         over,
-        spent: dice[0]
-            .is_multiple_of(2)
-            .then_some(Amount::from_hundredths(62)),
+        spent: Meter::read(Metered {
+            spent: Used {
+                cost: Usd::CENT,
+                tokens: 1_000,
+                unpriced_tokens: [0, 400, 1_000][dice[0] as usize % 3],
+            },
+            ..Metered::default()
+        })
+        .filter(|_| dice[0].is_multiple_of(2)),
         files: over.then_some(3),
         ..Progress::default()
     }
@@ -266,8 +148,8 @@ fn earlier_runs() -> Forecast {
         took,
         after: 240,
         cost: Some(WorkCost {
-            steps: Amount::from_hundredths(120),
-            after: Amount::from_hundredths(35),
+            steps: Usd::from_micros(1_200_000),
+            after: Usd::from_micros(350_000),
         }),
     });
     Forecast::of(&runs).unwrap()
@@ -372,6 +254,18 @@ fn holds_together(plan: &PlanDocument, card: &PlanCard) {
     for bar in &bars {
         assert!(bar.from <= bar.to && bar.to <= Share::WHOLE, "{bar:?}");
     }
+    // What went by has room before the present, however short it was, and nothing crosses over.
+    if let Some(now) = steps.now.filter(|now| *now > Share(0)) {
+        assert!(now >= Share(500), "{now:?}");
+        for bar in &bars {
+            let is_right = match bar.mark {
+                LaneMark::Done | LaneMark::Failed | LaneMark::Stopped => bar.to <= now,
+                LaneMark::Left => bar.from >= now,
+                _ => true,
+            };
+            assert!(is_right, "{bar:?} beside {now:?}");
+        }
+    }
     let marks: BTreeSet<String> = bars.iter().map(|bar| format!("{:?}", bar.mark)).collect();
     let key: BTreeSet<String> = steps
         .key
@@ -407,10 +301,6 @@ fn links(body: &PlanBlockBody) -> Vec<&PlanTarget> {
         }
         _ => Vec::new(),
     }
-}
-
-fn agents() -> impl Strategy<Value = Option<NonZeroUsize>> {
-    (0..5_usize).prop_map(NonZeroUsize::new)
 }
 
 fn dice() -> impl Strategy<Value = Vec<u16>> {

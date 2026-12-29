@@ -75,7 +75,7 @@ async fn a_run_is_followed_on_its_issue() {
     assert_eq!(question["properties"][0]["key"], "yunta.bridge");
     let text = text_of(&question["body"]);
     assert!(
-        text.contains("Yunta gate waiting at untrusted-entry"),
+        text.contains("Yunta waits for an answer at untrusted-entry"),
         "{text}"
     );
     // Jira would show a hidden mark of the text to everybody.
@@ -100,7 +100,7 @@ async fn a_run_is_followed_on_its_issue() {
         })
     };
     let before = all_told();
-    let receipt = format!("https://review.example/runs/{run}?tab=receipt");
+    let receipt = format!("https://review.example/runs/{run}?record=receipt");
     let receipts = (before.0.iter()).filter(|told| told["body"].to_string().contains(&receipt));
     assert_eq!(receipts.count(), 1, "{before:?}");
     assert!(!json!(before.0).to_string().contains("temporary"));

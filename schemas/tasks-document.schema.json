@@ -1,5 +1,9 @@
 {
   "$defs": {
+    "Address": {
+      "description": "A part of the plan, or some items of one that is a list: `choice:dead-address`, `2@risks`.",
+      "type": "string"
+    },
     "Amount": {
       "multipleOf": 0.01,
       "type": "number"
@@ -36,25 +40,33 @@
       "description": "What a person decides before a step starts.",
       "properties": {
         "on": {
-          "description": "The day it is asked. What it waits for is done by then.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Day"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The day it is asked. What it waits for is done by then."
         },
         "wait": {
-          "description": "How long passes between the steps before it and the question.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Length"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long passes between the steps before it and the question."
         },
         "what": {
-          "description": "What the person does, as an order: `Let go of the old table`.",
+          "description": "What whoever answers the run does, as an order that reads after `You`: `Let go of the old\ntable`. It asks nothing and names nobody.",
           "type": "string"
         },
         "when": {
-          "description": "What has to be so for it to be asked: `after 4 days with no difference`.",
+          "description": "What has to be so for it to be asked, as the end of a sentence: `after 4 days with no\ndifference`.",
           "type": [
             "string",
             "null"
@@ -171,6 +183,7 @@
     "Checked": {
       "anyOf": [
         {
+          "additionalProperties": false,
           "description": "A step brings it. Its criteria prove it, unless `how` says how it is known once the step is\nover: `Measured the first night after step 8`.",
           "properties": {
             "how": {
@@ -197,6 +210,10 @@
     },
     "CommandName": {
       "description": "Identifier of a configured project command.",
+      "type": "string"
+    },
+    "Day": {
+      "description": "A day: `2027-01-04`.",
       "type": "string"
     },
     "Degrees": {
@@ -353,6 +370,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "The steps over their dates.",
           "properties": {
             "kind": {
@@ -651,14 +669,18 @@
           "type": "string"
         },
         "on": {
-          "type": "string"
+          "$ref": "#/$defs/Day"
         },
         "until": {
-          "description": "The last day, when it lasts more than one.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Day"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The last day, when it lasts more than one."
         }
       },
       "required": [
@@ -782,6 +804,10 @@
         "why"
       ],
       "type": "object"
+    },
+    "Length": {
+      "description": "A length of time: `9m`, `2h 30m`, `5d`.",
+      "type": "string"
     },
     "Limits": {
       "additionalProperties": false,
@@ -1144,11 +1170,15 @@
           ]
         },
         "not_before": {
-          "description": "The first day it can start, when something outside the plan sets it.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Day"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first day it can start, when something outside the plan sets it."
         },
         "notes": {
           "type": [
@@ -1171,8 +1201,8 @@
           "type": "array"
         },
         "takes": {
-          "description": "How long it takes by its author's guess: `9m`, `2h`, `5d`.",
-          "type": "string"
+          "$ref": "#/$defs/Length",
+          "description": "How long it takes by its author's guess: `9m`, `2h`, `5d`."
         },
         "title": {
           "type": "string"
@@ -1664,7 +1694,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Going back costs something, which it says: `the hotel keeps $558`.",
+          "description": "Going back costs something. A sentence says who loses what: `the hotel keeps $558`.",
           "properties": {
             "costs": {
               "type": "string"
@@ -1695,11 +1725,15 @@
       "description": "Something to look at before saying yes.",
       "properties": {
         "about": {
-          "description": "The part of the plan that says more: `choice:dead-address`, `step:switch`, `2@risks`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Address"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The part of the plan that says more: `choice:dead-address`, `step:switch`, `2@risks`."
         },
         "add": {
           "description": "What the person can add to the plan with one press: `Keep a copy for 90 days`.",
@@ -1727,7 +1761,7 @@
       "description": "Why it is worth doing now.",
       "properties": {
         "from": {
-          "description": "Where the reason comes from: a file with its line, a ticket, a message.",
+          "description": "Where the reason comes from: a file with its line, a work item, a message.",
           "items": {
             "type": "string"
           },
@@ -1865,11 +1899,15 @@
       "$ref": "#/$defs/PlanSources"
     },
     "starts": {
-      "description": "The day the first step can start. Only a plan that happens on dates has one.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Day"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The day the first step can start. Only a plan that happens on dates has one."
     },
     "steps": {
       "items": {

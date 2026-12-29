@@ -16,9 +16,12 @@ use super::super::figures::{
 };
 use super::super::schedule::{moment, Slot, Stretch};
 use super::super::{AskFirst, PlanPlace, PlanStep, Undo};
+use super::asking::order;
 use super::{enumeration, retitled, small, Ahead, Asks, StepProgress, Teller, Worked};
 use crate::document::Part;
+use crate::event::DecisionKind;
 use crate::id::{TaskId, SECS_PER_DAY};
+use crate::mark::Answerer;
 
 impl Teller<'_> {
     pub(super) fn steps(&self) -> StepsView {
@@ -48,6 +51,7 @@ impl Teller<'_> {
             match &step.undo {
                 Undo::Costs(why) if !costs && !never => {
                     costs = true;
+                    let why = self.clause(why);
                     rows.push(StepRow::Line {
                         says: format!("From here, {why}"),
                         undo: UndoLook::Until,
@@ -97,13 +101,14 @@ impl Teller<'_> {
             false => 0,
         };
         let has_room = to_spare(spare, self.line.scale);
+        let word = || Some(self.answerer(&step.id).word_of(&state).to_owned());
         let stands = match state {
-            PlanStepState::Working => Some("working now".to_owned()),
-            PlanStepState::NeedsYou => Some("waits for you".to_owned()),
-            PlanStepState::Failed => Some("failed".to_owned()),
-            PlanStepState::Stopped => Some("not finished".to_owned()),
-            PlanStepState::Waiting if self.stopped() => Some("not started".to_owned()),
-            PlanStepState::Proposed | PlanStepState::Waiting | PlanStepState::Done => None,
+            PlanStepState::Proposed | PlanStepState::Done => None,
+            PlanStepState::Pending => word().filter(|_| self.stopped()),
+            PlanStepState::Running
+            | PlanStepState::Waiting { .. }
+            | PlanStepState::Stopped
+            | PlanStepState::Failed => word(),
             PlanStepState::LeftOut => self.left_out_says(&step.id),
         };
         let after = match state {
@@ -120,7 +125,7 @@ impl Teller<'_> {
             .steps
             .get(&step.id)
             .filter(|_| self.is_a_proposal());
-        let files = self.files_of(step);
+        let files = self.of.files_of(step);
         StepLine {
             step: self.step_ref(&step.id).unwrap_or_else(|| no_number(step)),
             place: PlanPlace::from(Part::Step {
@@ -139,8 +144,14 @@ impl Teller<'_> {
         }
     }
 
+    /// Who must answer what a step waits for.
+    fn answerer(&self, step: &TaskId) -> Answerer {
+        let progress = self.progress_of(step);
+        progress.map_or(Answerer::Unknown, |step| step.answerer)
+    }
+
     /// How a step goes. What a run that ended was still at was cut, so no step of it is at work.
-    fn state_of(&self, step: &TaskId) -> PlanStepState {
+    pub(super) fn state_of(&self, step: &TaskId) -> PlanStepState {
         let Some(progress) = self.progress() else {
             return PlanStepState::Proposed;
         };
@@ -148,13 +159,13 @@ impl Teller<'_> {
             return PlanStepState::LeftOut;
         }
         let state = progress.steps.get(step).map(|step| step.state);
-        match state.unwrap_or(PlanStepState::Waiting) {
-            PlanStepState::Working | PlanStepState::NeedsYou if progress.over => {
-                match progress.has_begun(step) {
-                    true => PlanStepState::Stopped,
-                    false => PlanStepState::Waiting,
-                }
-            }
+        match state.unwrap_or(PlanStepState::Pending) {
+            state if progress.over && state.is_under_way() => match progress.has_begun(step) {
+                true => PlanStepState::Stopped,
+                false => PlanStepState::Pending,
+            },
+            // Nobody is asked by a run that is over.
+            PlanStepState::Waiting { .. } if progress.over => PlanStepState::Failed,
             state => state,
         }
     }
@@ -194,7 +205,7 @@ impl Teller<'_> {
     /// `None` for one that is over at a moment nobody knows, and for one nobody does.
     pub(super) fn when(&self, step: &PlanStep, slot: Option<&Slot>) -> Option<String> {
         let progress = self.progress_of(&step.id);
-        let over = progress.filter(|step| step.state != PlanStepState::Working);
+        let over = progress.filter(|step| step.state != PlanStepState::Running);
         let unseen = over.is_some_and(|step| step.worked == Worked::Unseen);
         (!unseen && !self.nobody_does(&step.id)).then(|| self.expected(step, slot))
     }
@@ -246,9 +257,13 @@ impl Teller<'_> {
                 ],
             },
             PlanStepState::Stopped => vec![bar(from, to, LaneMark::Stopped)],
-            PlanStepState::Waiting => vec![bar(from, to, LaneMark::Left)],
-            PlanStepState::Working => vec![bar(from, to, LaneMark::Working)],
-            PlanStepState::NeedsYou => {
+            PlanStepState::Pending => vec![bar(from, to, LaneMark::Left)],
+            PlanStepState::Running => vec![bar(from, to, LaneMark::Working)],
+            PlanStepState::Failed
+            | PlanStepState::Waiting {
+                on: DecisionKind::Failure,
+            } => vec![bar(from, to, LaneMark::Failed)],
+            PlanStepState::Waiting { .. } => {
                 let until = now.clamp(from, to.max(from));
                 vec![
                     bar(from, until, LaneMark::Held),
@@ -256,7 +271,6 @@ impl Teller<'_> {
                 ]
             }
             PlanStepState::Done => vec![bar(from, to, LaneMark::Done)],
-            PlanStepState::Failed => vec![bar(from, to, LaneMark::Failed)],
             PlanStepState::LeftOut => Vec::new(),
         };
         // One that has not worked at all yet, or has nothing left, draws no such stretch.
@@ -313,7 +327,9 @@ impl Teller<'_> {
             Scale::Week => weekday(on),
             _ => weekday_and_day(on, year.unwrap_or(on.year())),
         });
-        let when = match (on, ask.when.clone()) {
+        let when = ask.when.as_ref();
+        let when = when.map(|when| self.clause(when));
+        let when = match (on, when) {
             // `Monday at 10`, `Friday 5 March, after six free days`.
             (Some(on), Some(when)) if when.starts_with("at ") => Some(format!("{on} {when}")),
             (Some(on), Some(when)) => Some(format!("{on}, {when}")),
@@ -325,7 +341,7 @@ impl Teller<'_> {
         };
         StepRow::Person {
             who: "You".to_owned(),
-            what: small(&ask.what),
+            what: small(order(&ask.what)),
             when,
             until: progress.and_then(|step| step.until).filter(|_| !past),
             past,
@@ -396,8 +412,8 @@ impl Teller<'_> {
             (LaneMark::Loose, "has time to spare"),
             (LaneMark::Done, "done"),
             (LaneMark::Working, "working now"),
-            (LaneMark::Held, "waits for you"),
-            (LaneMark::Stopped, "not finished"),
+            (LaneMark::Held, "waiting for an answer"),
+            (LaneMark::Stopped, "stopped"),
             (LaneMark::Failed, "failed"),
             (LaneMark::Left, "still to do"),
             (LaneMark::Wait, "a wait"),
@@ -420,7 +436,7 @@ impl Teller<'_> {
 }
 
 /// A step that is not in its own plan, which no plan has.
-fn no_number(step: &PlanStep) -> super::StepRef {
+pub(super) fn no_number(step: &PlanStep) -> super::StepRef {
     super::StepRef {
         id: step.id.clone(),
         number: 0,

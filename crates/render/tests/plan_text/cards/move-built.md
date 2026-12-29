@@ -34,8 +34,8 @@ New                     writes · copies   writes · reads    writes · reads
 ```
 
 - **Time**: **6 days** (planned about 10 days)
-- **Cost**: **$11** (then $64 more a month)
-- **Touches**: **2 databases** (and 14 files, 4 not in the plan)
+- **Cost**: **$11** (then $64 more a month, $7.65 for the agents)
+- **Touches**: **2 databases** (and 16 files, 4 not in the plan)
 - **Undo**: **All of it** (one switch, in a minute)
 
 ### Before and now
@@ -77,7 +77,7 @@ New                     writes · copies   writes · reads    writes · reads
 
 ✓ **You** start reading from the new one · after 24 hours with no difference
 
-5. ✓ **Read from the new one, 5% of customers first** · `config/flags.toml` · days 3 to 5 · after 3 and 4
+5. ✓ **Read from the new one, 5% of customers first** · `config/flags.toml`, `src/invoices/read.rs` · days 3 to 5 · after 3 and 4
 6. ✓ **Move the monthly report** · `src/reports/monthly.rs` · days 5 to 6 · after 5
 
 **Clean up**

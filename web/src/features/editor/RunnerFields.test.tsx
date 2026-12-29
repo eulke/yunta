@@ -63,6 +63,8 @@ async function inspect(
           edges={[]}
           rootProperties={root}
           runners={runners}
+          ways={null}
+          past={null}
           faults={[]}
           readOnly={readOnly}
           draft={{ rename: null, edit: null }}

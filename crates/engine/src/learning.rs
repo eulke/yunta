@@ -4,6 +4,7 @@
 //! Draft-PR-only proposals via `ForgePort`.
 
 use sha2::{Digest as Sha2Digest, Sha256};
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::{PublicEvent, RunOutcome};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::RunId;
@@ -259,7 +260,10 @@ pub fn trigger_learning_proposals(
     if recent_runs_24h >= max_per_day {
         return Err(ProtocolError::refused(
             "learning_daily_limit_reached",
-            format!("learning proposer reached daily cap of {max_per_day} proposals"),
+            format!(
+                "learning proposer reached daily cap of {}",
+                counted(max_per_day, "proposal", "proposals")
+            ),
         ));
     }
 
@@ -350,8 +354,8 @@ pub fn trigger_learning_proposals(
             cluster.failure_kind, cluster.area
         );
         let body = format!(
-            "Draft proposal generated from {} recurring signals ({}% incidence).\n\nTarget: `{}`\nRequires human judge review: {}",
-            cluster.signal_count,
+            "Draft proposal generated from {} ({}% incidence).\n\nTarget: `{}`\nRequires human judge review: {}",
+            counted(cluster.signal_count, "recurring signal", "recurring signals"),
             cluster.incidence_pct,
             target_path,
             verdict.requires_human_judge_review

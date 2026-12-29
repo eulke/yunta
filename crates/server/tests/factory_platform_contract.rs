@@ -232,6 +232,13 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
         metrics_body.contains("yunta_factory_runs_total 10000"),
         "GET /metrics body missing factory run counter:\n{metrics_body}"
     );
+    for reason in ["after_failure", "sent_back"] {
+        let counter = format!("yunta_factory_repeat_visits_total{{reason=\"{reason}\"}} 0");
+        assert!(
+            metrics_body.contains(&counter),
+            "GET /metrics body missing `{counter}`:\n{metrics_body}"
+        );
+    }
     assert!(
         metrics_body.trim_end().ends_with("# EOF"),
         "GET /metrics body must end with OpenMetrics # EOF sentinel:\n{metrics_body}"

@@ -147,7 +147,8 @@ fn from_the_plan(
         };
         tell.say("unproven", above, Voice::Body, why.clone());
     }
-    let about: Vec<FindingView> = (findings_of(tell.screen.entries()).into_iter())
+    let found = tell.screen.window.thread().map(findings_of);
+    let about: Vec<FindingView> = (found.into_iter().flatten())
         .filter(|finding| !finding.settled && finding_is_about(finding, planned))
         .cloned()
         .collect();

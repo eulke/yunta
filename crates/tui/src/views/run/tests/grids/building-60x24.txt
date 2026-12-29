@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                            Connected
  Cap webhook retry backoff at 30 seconds and cover the att…
- Running  Nothing for you until ship  r Record  a Side chat
- ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ──
+ Running  Nothing for you until ship                  $0.16
+ ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ● implement ──
  Steps  How  Choices  Risks  Limits ─────── 69 more above ──
    Jitter between customers. Nobody asked for it
 

@@ -1,4 +1,4 @@
-import { focusStep } from "../runs/runView";
+import { focusStep, runStands, stepStands } from "../runs/runView";
 import { encodeSavePlace, workflowId, workflowScope } from "./workflowCatalog";
 import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
@@ -18,6 +18,8 @@ import {
 import { Popover, Tabs } from "radix-ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { Stands } from "../../components/count/Sign";
+import { Visits } from "../../components/count/Visits";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import {
@@ -29,6 +31,7 @@ import {
 } from "../../lib/domainWasm";
 import { shortRunId } from "../../lib/format";
 import { parseProjectEntry, useActiveProject, useProjectSwitchGuard } from "../../lib/project";
+import { counted } from "../../lib/words";
 import { extractConflictRevision, hasMinimumRole, yuntaClient } from "../../protocol/client";
 import type {
   Config,
@@ -44,11 +47,13 @@ import {
   queryKeys,
   useConfig,
   useMaintenanceState,
+  useOutsidePlanWays,
   useProjects,
   useRun,
   useRuns,
   useWorkflowMutations,
   useWorkflowSource,
+  useWorkflowUsage,
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
@@ -218,6 +223,13 @@ export function WorkflowStudioPage({
       ? effectiveConfigQuery.data
       : null;
   const runnersHere = useProjectRunners(checkProject, effectiveConfig);
+  const waysQuery = useOutsidePlanWays(checkProject, workspaceReady);
+
+  const usageQuery = useWorkflowUsage(
+    workflowName,
+    checkProject,
+    workspaceReady && sourceQuery.isSuccess,
+  );
 
   const checkKey = `${checkProject ?? "default"}:${yamlText}`;
   const [daemonCheck, setDaemonCheck] = useState<{
@@ -1309,7 +1321,7 @@ export function WorkflowStudioPage({
           onChange={(e) => selectNode(e.target.value || null)}
           className="min-w-0 grow max-w-[18rem] rounded-sm border border-border-default bg-surface-base p-1.5 font-mono text-code text-ink-primary"
         >
-          <option value="">Workflow · {allNodeIds.length} nodes</option>
+          <option value="">Workflow · {counted(allNodeIds.length, "node", "nodes")}</option>
           {allNodeIds.map((id) => (
             <option key={id} value={id}>
               {id}
@@ -1691,6 +1703,8 @@ export function WorkflowStudioPage({
                 edges={checkResult?.graph?.edges ?? []}
                 rootProperties={checkResult?.graph?.properties ?? []}
                 runners={runnersHere}
+                ways={waysQuery.data ?? null}
+                past={usageQuery.data ?? null}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
                 readOnly={editingLocked || !checkResult?.graph}
                 draft={draft}
@@ -1777,7 +1791,7 @@ export function WorkflowStudioPage({
                     <option value="">Overlay run…</option>
                     {matchingRuns.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {shortRunId(r.id)} ({r.status})
+                        {shortRunId(r.id)} ({runStands(r).word})
                       </option>
                     ))}
                   </select>
@@ -1812,20 +1826,22 @@ export function WorkflowStudioPage({
                           key={rn.path}
                           className="flex items-center justify-between gap-2 py-2 font-mono text-code"
                         >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              selectNode(rn.path);
-                            }}
-                            disabled={!allNodeIds.includes(rn.path)}
-                            className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer disabled:cursor-default disabled:text-ink-muted"
-                          >
-                            {rn.path}
-                          </button>
-                          <div className="flex items-center gap-2 text-caption text-ink-muted">
-                            <span>{rn.status}</span>
-                            <span>×{rn.visits}</span>
-                          </div>
+                          <span className="flex min-w-0 items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                selectNode(rn.path);
+                              }}
+                              disabled={!allNodeIds.includes(rn.path)}
+                              className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer disabled:cursor-default disabled:text-ink-muted"
+                            >
+                              {rn.path}
+                            </button>
+                            <Visits sign={rn.sign} />
+                          </span>
+                          <span className="shrink-0 text-caption text-ink-muted">
+                            <Stands of={stepStands(overlay, rn.path, rn.standing)} />
+                          </span>
                         </li>
                       ))}
                     </ul>

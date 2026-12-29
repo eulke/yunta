@@ -11,17 +11,22 @@
 //! `crate::relay`'s. A row can have several sessions of one conversation, as when a step begins
 //! again, so [`RunWindow::talk`] reads each of them among the others of its row.
 
+use yunta_domain::breakdown::Breakdown;
+use yunta_domain::mark::Marked;
 use yunta_domain::session_model::StandInView;
 use yunta_protocol::views::{Page, ToolCallView, VoiceMessage};
 
 use super::evidence::PRINTED_NOTHING;
 use super::*;
 use crate::relay::{self, conversation_of, Along, Entry, Relay, Shown, Writer};
-use crate::voice::{duration, preview, CallStatus, Group};
+use crate::voice::{duration, preview, CallStatus};
 
 /// A session that works and says nothing for five seconds may be talking to another daemon of
 /// the same server, whose live frames never come here.
 pub const SILENT_AFTER_MS: i64 = 5_000;
+
+/// What a group of calls counts, one and many.
+pub const TOOLS: (&str, &str) = ("tool", "tools");
 
 /// Up to this many calls, a group shows them all: folding two saves nobody a line.
 const SHOWN_WHOLE: usize = 2;
@@ -261,11 +266,7 @@ impl ToolRow {
     /// The end of its row: how it stands, unless it finished, and how long it took.
     #[must_use]
     pub fn says(&self) -> String {
-        let stands = match self.status {
-            CallStatus::Finished => None,
-            CallStatus::Incomplete => Some("no final status"),
-            status @ (CallStatus::Running | CallStatus::Failed) => Some(status.words()),
-        };
+        let stands = (self.status != CallStatus::Finished).then(|| self.status.word());
         let says = [stands, self.took.as_deref()];
         says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
@@ -280,6 +281,7 @@ impl ToolRow {
             CallStatus::Incomplete => "No final status received.",
             CallStatus::Finished | CallStatus::Failed => PRINTED_NOTHING,
         });
+        // by hand: the name of what it gave back
         let ended = match self.status {
             CallStatus::Failed => "Error",
             CallStatus::Running | CallStatus::Finished | CallStatus::Incomplete => "Result",
@@ -308,14 +310,12 @@ impl ToolGroup {
         self.calls.last()?.cursor.stand_in()
     }
 
-    /// `7 tools · 1 failed · 6 finished`, or `None` for a call alone.
+    /// Its calls by how they stand, for the line over them: `7 tools · 1 failed`. `None` for a call
+    /// alone, which says it itself.
     #[must_use]
-    pub fn summary(&self) -> Option<String> {
-        let mut group = Group::default();
-        for call in &self.calls {
-            group.add(call.status);
-        }
-        (group.count > 1).then(|| group.summary())
+    pub fn count(&self) -> Option<Breakdown> {
+        let calls = Breakdown::of(self.calls.iter().map(|call| call.status));
+        (calls.total() > 1).then_some(calls)
     }
 
     /// Whether it rests folded until a person opens it. A call that failed or still runs always
@@ -594,6 +594,7 @@ fn doing(call: &ToolCallView, status: CallStatus) -> String {
         (false, true) => call.name.clone(),
         (false, false) => format!("{} {about}", call.name),
     };
+    // by hand: what the agent does with it, as a verb
     match status {
         CallStatus::Failed => format!("Failed: {what}"),
         _ if !is_command => what,

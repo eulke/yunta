@@ -16,16 +16,19 @@ use std::time::{Duration, Instant};
 use gpui::AnyWindowHandle;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use yunta_domain::breakdown::counted;
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::spend::Prices;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
-    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
+    KnowledgeSearchHit, MergeQueueStatusView, Method, PolicyStatusView, ProjectUsageView, Role,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
@@ -35,6 +38,8 @@ use yunta_protocol::views::{
 };
 use yunta_render::model_picker::ModelLists;
 use yunta_render::project_runners::ProjectRunners;
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::views::{run_mark, run_word};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
@@ -43,6 +48,7 @@ use crate::geometry::{
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
 };
 use crate::new_run::{NewRuns, StartAccess};
+use crate::plans_and_prices::PlansAndPrices;
 use crate::preview::build_preview_dataset;
 use crate::run_window::{run_of, RunWindows};
 use crate::theme::DesktopTheme;
@@ -137,7 +143,7 @@ impl FactorySection {
             Self::Workspaces => {
                 "Organizations, teams, workspaces, project access, operations, and rules"
             }
-            Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
+            Self::Health => "How work flows, its quality, the harness, and what the runs use",
             Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
             Self::Migrations => "Storage schema, projections, and configuration migrations",
@@ -483,6 +489,32 @@ impl WorkflowEditorState {
     }
 }
 
+/// The project closest to what its organization lets each one use, in the day and in the month under
+/// way. Absent while no project used any of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClosestProjects {
+    pub today: Option<ProjectUsageView>,
+    pub this_month: Option<ProjectUsageView>,
+}
+
+impl ClosestProjects {
+    /// Takes the projects out of what `policy.status` answered, which leaves the policy alone as
+    /// the source a person reads.
+    fn taken_from(view: &mut ConfigSourceView) -> Self {
+        let Ok(mut status) = serde_json::from_str::<PolicyStatusView>(&view.source) else {
+            return Self::default();
+        };
+        let closest = Self {
+            today: status.today.take(),
+            this_month: status.this_month.take(),
+        };
+        if let Ok(source) = serde_json::to_string_pretty(&status) {
+            view.source = source;
+        }
+        closest
+    }
+}
+
 /// Interactive state for one configuration scope inside the `Settings` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigScopeEditorState {
@@ -494,6 +526,8 @@ pub struct ConfigScopeEditorState {
     pub conflict_notice: Option<String>,
     pub conflict_found_revision: Option<Option<String>>,
     pub show_diff_preview: bool,
+    /// What the limits of an organization are measured against. Empty for any other layer.
+    pub(crate) closest: ClosestProjects,
     pub(crate) saving: bool,
     pub(crate) fields: Result<yunta_domain::settings::ConfigForm, String>,
     pub(crate) preview_error: Option<String>,
@@ -510,26 +544,54 @@ impl ConfigScope {
             Self::Project => Scope::Project,
             Self::Person => Scope::Person,
             Self::Organization => {
-                return serde_json::from_str(source)
-                    .map(|values| yunta_domain::settings::ConfigForm {
-                        source: source.into(),
-                        values,
-                        fields: Vec::new(),
-                        catalog: None,
-                    })
-                    .map_err(|e| e.to_string());
+                let values: serde_json::Value =
+                    serde_json::from_str(source).map_err(|error| error.to_string())?;
+                return Ok(yunta_domain::settings::ConfigForm {
+                    source: source.into(),
+                    fields: limits_of_policy(&values),
+                    values,
+                    catalog: None,
+                });
             }
         };
         yunta_domain::settings::form(source, layer, edits, None)
     }
 }
 
+/// The key of the policy in what `policy.status` answers.
+const POLICY: &str = "policy";
+/// The key that says there that the daemon left the limits in dollars out.
+const PRICES_HIDDEN: &str = "prices_hidden";
+
+/// The limits of the policy in `status`, each at its place there.
+fn limits_of_policy(status: &serde_json::Value) -> Vec<yunta_domain::settings::ConfigField> {
+    let policy = status.get(POLICY).cloned().unwrap_or_default();
+    let policy = serde_json::from_value::<yunta_domain::policy::OrgPolicy>(policy);
+    let is_hidden = status.get(PRICES_HIDDEN).and_then(|it| it.as_bool()) == Some(true);
+    let prices = if is_hidden {
+        Prices::Hidden
+    } else {
+        Prices::Shown
+    };
+    let fields = policy.map(|policy| yunta_domain::settings::policy_fields(&policy, prices));
+    let mut fields = fields.unwrap_or_default();
+    for field in &mut fields {
+        field.path.insert(0, POLICY.to_string());
+    }
+    fields
+}
+
 impl ConfigScopeEditorState {
     /// Creates an editor state from a loaded [`ConfigSourceView`].
     #[must_use]
-    pub fn from_source_view(scope: ConfigScope, view: ConfigSourceView) -> Self {
+    pub fn from_source_view(scope: ConfigScope, mut view: ConfigSourceView) -> Self {
+        let closest = match scope {
+            ConfigScope::Organization => ClosestProjects::taken_from(&mut view),
+            ConfigScope::Person | ConfigScope::Project => ClosestProjects::default(),
+        };
         Self {
             scope,
+            closest,
             saving: false,
             fields: scope.form(&view.source, &[]),
             preview_error: None,
@@ -1125,6 +1187,8 @@ pub struct PaletteItem {
     pub group: PaletteGroup,
     pub title: String,
     pub subtitle: String,
+    /// How the run or the decision stands. Nothing else has a state.
+    pub mark: Option<Mark>,
     pub accessory: String,
     pub match_indices: Vec<u32>,
     pub preview_title: String,
@@ -1235,6 +1299,7 @@ pub struct DesktopStore {
     pub providers: Vec<ProviderStatusView>,
     /// The models the Providers page shows, and which question about them is on its way.
     pub provider_models: ModelLists,
+    pub(crate) plans_and_prices: PlansAndPrices,
     /// The runners of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
     pub(crate) project_runners: Option<ProjectRunners>,
@@ -1252,16 +1317,6 @@ pub(crate) enum SettingsAt {
     Runners,
     /// The list of who takes over from this runner, open.
     FallbacksOf(String),
-}
-
-/// Where the probe of one provider stands in the Providers view.
-///
-/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderProbe {
-    Running,
-    Answered(Box<ProviderProbeResult>),
-    Failed(String),
 }
 
 impl DesktopStore {
@@ -1377,6 +1432,7 @@ impl DesktopStore {
             global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: ModelLists::default(),
+            plans_and_prices: PlansAndPrices::default(),
             project_runners: None,
             settings_at: None,
             provider_probes: BTreeMap::new(),
@@ -1465,6 +1521,11 @@ impl DesktopStore {
             .into_iter()
             .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
             .collect();
+        for (scope, editor) in &mut self.config_editors {
+            if let Ok(form) = &mut editor.fields {
+                crate::preview::leeway::under_the_organization(*scope, form);
+            }
+        }
         self.config_project = Some(crate::preview::new_run::PROJECT.to_owned());
         for scope in [
             ConfigScope::Person,
@@ -1554,7 +1615,10 @@ impl DesktopStore {
     pub fn edit_config_draft(&mut self, scope: ConfigScope, text: String) -> bool {
         let updated = if let Some(ed) = self.config_editors.get_mut(&scope) {
             if !ed.read_only {
-                ed.fields = scope.form(&text, &[]);
+                let was = std::mem::replace(&mut ed.fields, scope.form(&text, &[]));
+                if let (Ok(was), Ok(now)) = (&was, &mut ed.fields) {
+                    now.keep_the_other_layers(was);
+                }
                 ed.preview_error = None;
                 ed.draft_source = text;
                 true
@@ -2730,6 +2794,7 @@ impl DesktopStore {
         self.global_packs.clear();
         self.providers.clear();
         self.provider_models = ModelLists::default();
+        self.plans_and_prices = PlansAndPrices::default();
         self.project_runners = None;
         self.provider_probes.clear();
         self.work_status_filter = None;
@@ -3170,7 +3235,7 @@ impl DesktopStore {
                 .request
                 .clone()
                 .unwrap_or_else(|| format!("{} run r/{short}", run.workflow));
-            let state_text = format_run_status(run.status);
+            let state_text = run_word(run);
             let mut preview_lines = Vec::new();
             preview_lines.push(format!("Workflow: {} | State: {state_text}", run.workflow));
             if let Some(ref br) = run.branch {
@@ -3191,6 +3256,7 @@ impl DesktopStore {
                 group: PaletteGroup::Sessions,
                 title,
                 subtitle: format!("r/{short} - {}", run.workflow),
+                mark: Some(run_mark(run)),
                 accessory: state_text.to_string(),
                 match_indices: Vec::new(),
                 preview_title: format!("Run r/{short}"),
@@ -3217,7 +3283,8 @@ impl DesktopStore {
                 group: PaletteGroup::Decisions,
                 title: question,
                 subtitle: format!("r/{} - {}", run_id.short_id(), dec.node),
-                accessory: "Waiting".to_string(),
+                mark: Some(dec.kind.mark()),
+                accessory: Answerer::of(dec.can_resolve).word_of(&dec.kind).to_string(),
                 match_indices: Vec::new(),
                 preview_title: format!("Decision {}", dec.node),
                 preview_lines,
@@ -3247,9 +3314,8 @@ impl DesktopStore {
                     preview_lines.push(format!("Maintenance: {reason}"));
                 }
                 if let Some(ref plan) = self.migration_plan {
-                    let count = plan.items.len();
-                    let noun = if count == 1 { "item" } else { "items" };
-                    preview_lines.push(format!("Pending migrations: {count} {noun}"));
+                    let items = counted(plan.items.len(), "item", "items");
+                    preview_lines.push(format!("Pending migrations: {items}"));
                 }
             } else {
                 preview_lines.push(
@@ -3263,6 +3329,7 @@ impl DesktopStore {
                 group: PaletteGroup::Views,
                 title: section.label().to_string(),
                 subtitle: section.subtitle().to_string(),
+                mark: None,
                 accessory: shortcut,
                 match_indices: Vec::new(),
                 preview_title: format!("{} View", section.label()),
@@ -3299,6 +3366,7 @@ impl DesktopStore {
                     group: PaletteGroup::Files,
                     title: f.path.clone(),
                     subtitle: format!("+{} -{}", f.additions, f.deletions),
+                    mark: None,
                     accessory: f.status.letter().to_string(),
                     match_indices: Vec::new(),
                     preview_title: f.path.clone(),
@@ -3314,7 +3382,8 @@ impl DesktopStore {
                 group: PaletteGroup::Workflows,
                 title: format!("{}.yaml", wf.name),
                 subtitle: wf.description.clone(),
-                accessory: format!("{} nodes", wf.node_count),
+                mark: None,
+                accessory: counted(wf.node_count, "node", "nodes"),
                 match_indices: Vec::new(),
                 preview_title: format!("Workflow {}", wf.name),
                 preview_lines: vec![wf.description.clone(), format!("Nodes: {}", wf.node_count)],
@@ -3413,6 +3482,7 @@ impl DesktopStore {
                     group: PaletteGroup::Commands,
                     title: title.clone(),
                     subtitle: "Open a run in this state".to_string(),
+                    mark: None,
                     accessory: "preview".to_string(),
                     match_indices: Vec::new(),
                     preview_title: title,
@@ -3431,6 +3501,7 @@ impl DesktopStore {
                 group: PaletteGroup::Commands,
                 title: title.to_string(),
                 subtitle: subtitle.to_string(),
+                mark: None,
                 accessory: shortcut.clone(),
                 match_indices: Vec::new(),
                 preview_title: title.to_string(),
@@ -3472,48 +3543,6 @@ pub fn short_decision_id(id: &DecisionId) -> &str {
     let s = id.as_str();
     let skip = s.len().saturating_sub(6);
     s.get(skip..).unwrap_or(s)
-}
-
-/// Show report coverage beside spending, including after a partial review.
-pub(crate) fn format_run_progress(run: &RunView) -> String {
-    let (done, required) = run.review_progress();
-    let reviews = if required > 0 {
-        format!("Reviews {done}/{required} | ")
-    } else {
-        String::new()
-    };
-    let (live, reserved) = run.pending_tokens();
-    let available = run
-        .available_tokens()
-        .map_or_else(|| "unlimited".into(), |n| n.to_string());
-    format!(
-        "{reviews}{} weighted tokens | {live} live | {reserved} reserved | {available} available",
-        run.usage.weighted_tokens
-    )
-}
-
-/// Returns a concise English status string for a protocol [`RunStatus`].
-#[must_use]
-pub const fn format_run_status(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Running => "Running",
-        RunStatus::Waiting => "Waiting",
-        RunStatus::Stopped => "Stopped",
-        RunStatus::Finished => "Finished",
-        RunStatus::Closed => "Closed",
-    }
-}
-
-/// Semantic state glyph shared across sessions, titlebar tabs, and popovers.
-#[must_use]
-pub const fn run_status_glyph(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Waiting => "◆",
-        RunStatus::Running => "●",
-        RunStatus::Stopped => "■",
-        RunStatus::Finished => "✓",
-        RunStatus::Closed => "×",
-    }
 }
 
 fn read_worktree_file_preview(worktree: Option<&Path>, rel_path: &str) -> Option<String> {

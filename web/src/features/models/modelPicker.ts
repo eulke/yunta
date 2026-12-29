@@ -23,15 +23,16 @@
 // while they move between models that have it and models that do not, so passing over one that
 // lacks it loses nothing.
 
+import { counted } from "../../lib/words";
 import type {
   Distinct,
   ExactModel,
   KnownCli,
   LaunchIssueView,
   Model,
-  ModelRefresh,
   ProviderModelsView,
   ProviderStatusView,
+  Refresh,
 } from "../../protocol/generated";
 import {
   ADAPTIVE,
@@ -43,7 +44,7 @@ import {
   providerName,
   takesLevel,
 } from "./model";
-import { counted, HOUR_MS, sentence, timeAgo } from "./words";
+import { HOUR_MS, sentence, timeAgo } from "./words";
 
 /** What the search of a picker reads while it is empty. */
 export const SEARCH_MODELS = "Search models";
@@ -226,16 +227,16 @@ export function shownRows<P>(section: Section<P>): ReadonlyArray<Row<P>> {
 /**
  * The lists of models a screen picks from, and which question about them is on its way.
  *
- * Every method that gives a `ModelRefresh` gives the `provider.models` to send now. Its answer goes
+ * Every method that gives a `Refresh` gives the `provider.models` to send now. Its answer goes
  * to `listed` and its error to `unanswered`, with the question it answers.
  */
 export class ModelLists {
   /** `null` until the daemon says which providers there are. */
   private lists: ReadonlyArray<ProviderModelsView> | null = null;
-  private asked: ModelRefresh | null = null;
+  private asked: Refresh | null = null;
 
   /** A person comes to a place that shows models. */
-  opened(): ModelRefresh | null {
+  opened(): Refresh | null {
     if (this.asked !== null) {
       return null;
     }
@@ -244,7 +245,7 @@ export class ModelLists {
   }
 
   /** A person looks for new models. Nothing to send while that is already on its way. */
-  lookForNew(): ModelRefresh | null {
+  lookForNew(): Refresh | null {
     if (this.asked === "now") {
       return null;
     }
@@ -257,7 +258,7 @@ export class ModelLists {
    * are asked for next. One that lands after a later question was answered is older than what is
    * here, and changes nothing.
    */
-  listed(asked: ModelRefresh, lists: ReadonlyArray<ProviderModelsView>): ModelRefresh | null {
+  listed(asked: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     const waited = this.asked;
     if (waited === null) {
       return null;
@@ -271,7 +272,7 @@ export class ModelLists {
   }
 
   /** `asked` got no answer. What the lists said stays, and coming back asks again. */
-  unanswered(asked: ModelRefresh): void {
+  unanswered(asked: Refresh): void {
     if (this.asked === asked) {
       this.asked = null;
     }
@@ -425,20 +426,23 @@ export interface OtherReviewer {
   readonly mustDifferIn: Distinct;
 }
 
+/** The name of a launch issue that has one. */
+const NAME_OF_STOP: Partial<Record<string, string>> = {
+  provider_binary_not_found: "Not installed",
+  provider_login_missing: "Not signed in",
+  policy_provider_denied: NOT_ALLOWED,
+  [FALLBACK_CANNOT_LAUNCH]: "Fallback not available",
+};
+
 /** What a launch issue says in two or three words, or its own message. */
-export function wordsOfStop(issue: LaunchIssueView): string {
-  switch (issue.code) {
-    case "provider_binary_not_found":
-      return "Not installed";
-    case "provider_login_missing":
-      return "Not signed in";
-    case "policy_provider_denied":
-      return NOT_ALLOWED;
-    case FALLBACK_CANNOT_LAUNCH:
-      return "Fallback not available";
-    default:
-      return sentence(issue.message);
-  }
+export const wordsOfStop = ({ code, message }: LaunchIssueView): string =>
+  NAME_OF_STOP[code] ?? sentence(message);
+
+/** Whether a provider can be used, beside its name in a list of them. An issue with no name of its
+ *  own is `Not ready`, because whoever lists the provider tells its issues in full. */
+export function wordsOfProvider({ issues }: ProviderStatusView): string {
+  const [issue] = issues ?? [];
+  return issue ? (NAME_OF_STOP[issue.code] ?? "Not ready") : "Available";
 }
 
 /** Why no session starts on each provider `provider.status` says has something to fix. */

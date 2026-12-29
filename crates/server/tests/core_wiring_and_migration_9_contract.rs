@@ -35,7 +35,7 @@ use tempfile::TempDir;
 use yunta_client::credentials::{
     clear_credential, load_credential, save_credential, StoredCredential,
 };
-use yunta_domain::config::{parse_config, resolve_layers, ConfigScope, PricingConfig};
+use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::document::{PacksLock, Part};
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
@@ -44,18 +44,20 @@ use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
 use yunta_domain::naming::NamingContext;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+use yunta_domain::spend::{Cost, Measure, ModelSpend, Spend, SpendLimit, TokenTotals, Usd};
 use yunta_domain::workflow::parse_workflow;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     BoxRunParams, ConfigSaveParams, DecisionListParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, MergeQueueEnqueueParams,
-    MetricsSummaryParams, PackParams, ProjectParams, Role, RunListParams, RunPruneResult,
-    RunRequest, RunResumeParams, ScheduleCatchup, ScheduleEntry, ScheduleListParams,
-    ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose, WorkerClaimParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, GrantAmount,
+    MergeQueueEnqueueParams, MetricsSummaryParams, PackParams, ProjectParams, Role, RunListParams,
+    RunPruneResult, RunRequest, RunResumeParams, ScheduleCatchup, ScheduleEntry,
+    ScheduleListParams, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
+    WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
@@ -148,14 +150,20 @@ async fn repaired_by_the_next_round(engine: &Arc<Engine>, item: &str) -> MergeQu
         .expect("the item it repaired")
 }
 
+/// The answer to one call, made on a task of its own as a connection of the daemon makes it: these
+/// tests are long functions, and the stack of a debug build has no room for one of them under the
+/// dispatcher.
 async fn rpc_call(
-    disp: &Dispatcher,
+    disp: &Arc<Dispatcher>,
     auth: &AuthContext,
     method: &str,
     params: Value,
 ) -> Result<Value, yunta_protocol::error::ProtocolError> {
     let req = RpcRequest::new(RpcId::Number(1), method, params);
-    let resp = disp.handle_with_auth(req, Surface::Cli, auth).await;
+    let (disp, auth) = (disp.clone(), auth.clone());
+    let resp = tokio::spawn(async move { disp.handle_with_auth(req, Surface::Cli, &auth).await })
+        .await
+        .unwrap();
     if let Some(err) = resp.error {
         Err(err.data)
     } else {
@@ -164,7 +172,7 @@ async fn rpc_call(
 }
 
 async fn rpc_ok<T: serde::de::DeserializeOwned>(
-    disp: &Dispatcher,
+    disp: &Arc<Dispatcher>,
     auth: &AuthContext,
     method: &str,
     params: Value,
@@ -2099,7 +2107,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
     // Rate-limit windows persist in the attached SQLite control store across restarts.
     let fresh_policy = PolicyManager::from_keypair(disp.policy().keypair().clone());
     fresh_policy
-        .attach_store(disp.engine().store_arc())
+        .attach_store(disp.engine().store_arc(), disp.engine().project_root())
         .unwrap();
     let persisted_rl = fresh_policy.check_rate_limit(
         "rate-limited-viewer",
@@ -2146,20 +2154,25 @@ async fn core_wiring_merge_repair_gates_limits_and_packs_contract() {
     )
     .unwrap();
 
-    // Organization layer config at `<data_dir>/org-config.yaml` with wildcard network host ceiling & pricing.
+    // Organization layer config at `<data_dir>/org-config.yaml` with wildcard network host ceiling & prices.
     std::fs::write(
         data.join("org-config.yaml"),
-        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\npricing:\n  weighted_tokens_per_cent: 500\n  models:\n    claude-opus: 2500\n    claude-opus-4-6: 4000\nmerge_queue:\n  max_repairs: 2\n",
+        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\nprices:\n  models:\n    claude-opus: { input: 25, output: 125 }\n    claude-opus-4-6: { input: 40, output: 200 }\nmerge_queue:\n  max_repairs: 2\n",
     )
     .unwrap();
 
-    // Project scope must reject `pricing:` fail-closed so repos cannot spoof spend budgets.
-    let proj_pricing_err = parse_config(
-        "version: 1\npricing:\n  weighted_tokens_per_cent: 999999\n",
+    // Project scope must reject `prices:` fail-closed so a repo cannot make its own runs cheap.
+    let project_prices = parse_config(
+        "version: 1\nprices:\n  models:\n    claude-opus: { input: 0, output: 0 }\n",
         ConfigScope::Project,
     )
-    .expect_err("project config must reject pricing overrides");
-    assert_eq!(proj_pricing_err.rule, "config_project_pricing");
+    .expect_err("project config must reject prices");
+    assert_eq!(project_prices.rule, "config_project_prices");
+    // A file with the key prices had before says what to write in its place.
+    let old_key = parse_config("version: 1\npricing: {}\n", ConfigScope::Organization)
+        .expect_err("`pricing` has another name");
+    assert_eq!(old_key.rule, "renamed-key");
+    assert!(old_key.message.contains("`prices: { models:"), "{old_key}");
 
     let cfg_yaml = r#"version: 1
 commands:
@@ -2623,6 +2636,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -2657,6 +2671,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -2671,10 +2686,10 @@ nodes:
         visit_events.iter().any(|e| matches!(
             &e.body,
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Cap {
+                failure: yunta_domain::event::Failure::Cap(yunta_domain::event::LimitStop {
                     cap: yunta_domain::event::CapKind::Visits,
                     ..
-                },
+                }),
                 ..
             }
         )),
@@ -2809,6 +2824,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -2956,33 +2972,26 @@ nodes:
     .expect_err("box.run must enforce permissions.commands.deny");
     assert_eq!(box_err.code, ErrorCode::Refused);
 
-    // 8. `OrgPolicy`: `pricing` (cents per 1M weighted tokens + longest prefix match),
-    //    `no_self_approval` on `run.grant` AND `run.resume --grant-tokens`,
+    // 8. `OrgPolicy`: the organization's `prices.models` (dollars per 1M tokens + longest prefix
+    //    match), `no_self_approval` on `run.grant` AND on a `run.resume` that carries a grant,
     //    `learning_raw_comments_allowed` redaction, and `clamp_lower` argument direction.
-    let custom_pricing = PricingConfig {
-        weighted_tokens_per_cent: Some(500),
-        models: BTreeMap::from([
-            ("claude-opus".to_string(), 2_500),
-            ("claude-opus-4-6".to_string(), 4_000),
-        ]),
+    let prices = engine.load_config().host.prices;
+    let of_ten_thousand_tokens = |model: &str| {
+        let sent = TokenTotals {
+            uncached_input: 10_000,
+            ..TokenTotals::default()
+        };
+        prices.rate_of(model).map(|rate| rate.cost(&sent))
     };
     assert_eq!(
-        PolicyManager::estimate_spend_cents_with_pricing(
-            10_000,
-            Some("claude-opus-4-6-20260101"),
-            &custom_pricing,
-        ),
-        40,
-        "longest-prefix per-model pricing (4,000 cents / 1M weighted tokens) must yield 40 cents for 10,000 tokens"
+        of_ten_thousand_tokens("claude-opus-4-6-20260101"),
+        Usd::from_dollars(0.40),
+        "the longest start of the ID sets its rate: $40 for 1M tokens"
     );
     assert_eq!(
-        PolicyManager::estimate_spend_cents_with_pricing(
-            10_000,
-            Some("claude-opus-standard"),
-            &custom_pricing,
-        ),
-        25,
-        "shorter-prefix per-model pricing (2,500 cents / 1M weighted tokens) must yield 25 cents for 10,000 tokens"
+        of_ten_thousand_tokens("claude-opus-standard"),
+        Usd::from_dollars(0.25),
+        "a shorter start sets the rate of the rest: $25 for 1M tokens"
     );
 
     let upper_pol = OrgPolicy {
@@ -3021,7 +3030,7 @@ nodes:
     .expect_err("policy.no_self_approval must reject self-grant on run.grant");
     assert_eq!(self_grant_err.rule.as_deref(), Some("no_self_approval"));
 
-    // `run.resume` with `grant_tokens` enforces both `Role::Approver` and `policy.no_self_approval`.
+    // `run.resume` with a grant enforces both `Role::Approver` and `policy.no_self_approval`.
     let runner_auth = AuthContext::remote_principal("bob-runner".into(), Role::Runner, None);
     let runner_resume_grant_err = rpc_call(
         &disp,
@@ -3029,13 +3038,16 @@ nodes:
         "run.resume",
         json!(RunResumeParams {
             run_id: visits_run.id.clone(),
-            grant_tokens: Some(500),
+            grant: Some(GrantAmount {
+                cap: Measure::Tokens,
+                amount: "500".into(),
+            }),
             runner_override: None,
             model: None,
         }),
     )
     .await
-    .expect_err("Role::Runner must not be allowed to grant tokens via run.resume");
+    .expect_err("Role::Runner must not be allowed to grant via run.resume");
     assert_eq!(runner_resume_grant_err.rule.as_deref(), Some("role_denied"));
 
     let self_resume_grant_err = rpc_call(
@@ -3044,13 +3056,16 @@ nodes:
         "run.resume",
         json!(RunResumeParams {
             run_id: visits_run.id.clone(),
-            grant_tokens: Some(500),
+            grant: Some(GrantAmount {
+                cap: Measure::Tokens,
+                amount: "500".into(),
+            }),
             runner_override: None,
             model: None,
         }),
     )
     .await
-    .expect_err("policy.no_self_approval must reject self-grant via run.resume --grant-tokens");
+    .expect_err("policy.no_self_approval must reject self-grant via run.resume");
     assert_eq!(
         self_resume_grant_err.rule.as_deref(),
         Some("no_self_approval")
@@ -4130,16 +4145,23 @@ contents:
 
     // 7. `worker_append_events` invokes `SpendHook` for committed `EventBody::TurnFinished` events.
     let spend_pol = OrgPolicy {
-        daily_spend_ceiling_cents: Some(10_000),
+        per_day: SpendLimit {
+            cost: Usd::from_dollars(100.0),
+            tokens: None,
+        },
         ..OrgPolicy::default()
     };
     disp.policy()
         .save_policy(spend_pol, live_now, Some(3_600_000), false)
         .unwrap();
-    let (spend_before, _) = disp
-        .policy()
-        .spend_cents_for_project("default", live_now)
-        .unwrap();
+    let used_today = || {
+        let policy = disp.policy();
+        let [day, _] = policy
+            .closest_to_a_limit(BTreeMap::new(), |project| project == "default", live_now)
+            .unwrap();
+        day.map(|usage| usage.meter.spent).unwrap_or_default()
+    };
+    let before = used_today();
     let worker = yunta_domain::id::WorkerId::example();
     let lease = engine
         .worker_claim(&WorkerClaimParams {
@@ -4157,25 +4179,28 @@ contents:
             bodies: vec![EventBody::TurnFinished {
                 metrics: None,
                 session: SessionId::example(),
-                usage: yunta_domain::document::TokenTotals {
-                    uncached_input: 100_000,
-                    output: 50_000,
-                    cache_read: 0,
-                    cache_write: 0,
-                    weighted_tokens: 250_000,
-                },
+                spent: Spend::from_iter([ModelSpend {
+                    model: Some("claude-sonnet-5-6".into()),
+                    tokens: TokenTotals {
+                        uncached_input: 100_000,
+                        output: 50_000,
+                        ..TokenTotals::default()
+                    },
+                    cost: Cost::Reported {
+                        amount: Usd::from_dollars(1.05).unwrap(),
+                        rate: None,
+                    },
+                }]),
                 stop_reason: "end_turn".into(),
             }],
         })
         .unwrap();
     assert_eq!(appended, 1);
-    let (spend_after, _) = disp
-        .policy()
-        .spend_cents_for_project("default", live_now)
-        .unwrap();
-    assert!(
-        spend_after > spend_before,
-        "worker_append_events committing TurnFinished must record spend via SpendHook (before={spend_before}, after={spend_after})"
+    let of_the_turn = used_today().beyond(before);
+    assert_eq!(
+        (Some(of_the_turn.cost), of_the_turn.tokens),
+        (Usd::from_dollars(1.05), 150_000),
+        "worker_append_events committing TurnFinished must record what it used via SpendHook"
     );
 }
 
@@ -6963,7 +6988,7 @@ nodes:
         .resume_run(
             &RunResumeParams {
                 run_id: rogue_run.id.clone(),
-                grant_tokens: None,
+                grant: None,
                 runner_override: None,
                 model: None,
             },
@@ -8668,7 +8693,7 @@ nodes:
         .resume_run(
             &RunResumeParams {
                 run_id: rogue_waiting.id.clone(),
-                grant_tokens: None,
+                grant: None,
                 runner_override: None,
                 model: None,
             },
@@ -8714,6 +8739,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 }),
             ),
             Surface::Cli,
@@ -8752,7 +8778,7 @@ nodes:
         .resume_run(
             &RunResumeParams {
                 run_id: rogue_waiting.id.clone(),
-                grant_tokens: None,
+                grant: None,
                 runner_override: None,
                 model: None,
             },
@@ -8784,6 +8810,7 @@ nodes:
                 text: None,
                 checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         })
         .unwrap();
@@ -9044,6 +9071,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -9198,6 +9226,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -9389,7 +9418,7 @@ impl yunta_providers::port::ProviderRuntime for MidBatchPolicyTighteningDriver {
                         .send(yunta_providers::port::SessionEvent::TurnEnded {
                             turn_id: turn.id,
                             stop_reason: yunta_providers::port::StopReason::EndTurn,
-                            usage: Some(yunta_providers::port::Usage::default()),
+                            usage: Some(yunta_providers::port::TurnUsage::default()),
                             response_text: "step a done".to_string(),
                         })
                         .await;
@@ -9587,11 +9616,14 @@ nodes:
     );
     let admin = AuthContext::local_admin("admin".into());
 
+    // Each part below is an `async` block, so the stack of this test holds what one of them needs at
+    // a time. All five in one body leave a run too little of a thread’s 2 MiB in a debug build.
+
     // 1. Mid-batch policy tightening between two simultaneously ready sibling nodes:
     //    positive control runs both `a_first` and `b_second` to Finished; tightening policy
     //    during `a_first` MUST break out of the ready-step batch, run continuation validation,
     //    and refuse before `b_second` ever starts.
-    {
+    async {
         let eng_pos = Arc::clone(&engine);
         engine.set_provider_factory(Arc::new(move |_| {
             Box::new(MidBatchPolicyTighteningDriver {
@@ -9677,16 +9709,20 @@ nodes:
             .await
             .unwrap();
     }
+    .await;
 
     // 2. Cross-pod PolicyManager monotonic persistence & equal-revision conflict detection.
-    {
+    async {
         let shared_kp_a = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
         let shared_kp_b = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
         let shared_store = engine.store_arc();
         let pm_a = PolicyManager::from_keypair(shared_kp_a);
         let pm_b = PolicyManager::from_keypair(shared_kp_b);
-        pm_a.attach_store(Arc::clone(&shared_store)).unwrap();
-        pm_b.attach_store(Arc::clone(&shared_store)).unwrap();
+        for manager in [&pm_a, &pm_b] {
+            manager
+                .attach_store(Arc::clone(&shared_store), engine.project_root())
+                .unwrap();
+        }
 
         let _ = pm_a
             .save_policy(
@@ -9771,12 +9807,13 @@ nodes:
         );
         shared_store.clear_policy_bundle_json().unwrap();
     }
+    .await;
 
     // 3. Schedules hardening:
     //    3a. Transient `parallel_runs` refusal preserves durable queue + reserved `run_id`.
     //    3b. Deleting/recreating or reassigning a schedule clears orphaned `starting` firings.
     //    3c. `record_schedule_firing_run` never regresses terminal `'started'` back to `'queued'`.
-    {
+    async {
         // Occupy the single `limits.parallel_runs: 1` slot with an active `Running` run.
         let occupying = engine
             .start_run(
@@ -9826,6 +9863,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         };
         let occ_events = engine.events_for_run(&occupying.id).unwrap();
         let occ_next_seq = occ_events.last().unwrap().seq.next();
@@ -9842,6 +9880,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: yunta_domain::event::DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             })
             .unwrap();
@@ -10228,6 +10267,7 @@ nodes:
         )
         .await;
     }
+    .await;
 
     // 4. Merge-queue hardening:
     //    4a. Stale PR head before sync-conflict repair updates `pr_head_sha` and requeues cleanly
@@ -10238,7 +10278,7 @@ nodes:
     //        resetting `clean_pr_streak` when the PR moved after re-enqueue.
     //    4d. Direct store `enqueue_merge_queue_item_with_parent_binding_atomic` enforces unique
     //        parent-run PR binding atomically without engine prechecks.
-    {
+    async {
         let main_sha = String::from_utf8(
             std::process::Command::new("git")
                 .current_dir(&project)
@@ -10766,6 +10806,7 @@ nodes:
             .unwrap();
         }
     }
+    .await;
 
     // 5. Worker hardening:
     //    5a. Interrupted non-repeatable checkpoint -> atomic stale-lease reap -> atomic
@@ -10773,7 +10814,7 @@ nodes:
     //        `retry_authorization` -> real `yunta_worker::executor::execute_claimed_run` refuses
     //        when `retry_authorization` is missing/wrong-epoch and SUCCEEDS with authentic token!
     //    5b. `rollback_worker_claim_atomic` deactivates the lease AND restores `worker_queue`.
-    {
+    async {
         disp.set_remote_mode(true);
         let remote_srv = RemoteServer::bind(
             "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -10969,6 +11010,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -11145,6 +11187,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
         let saved: String = db
@@ -11377,6 +11420,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -11699,6 +11743,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 }),
             )
             .await;
@@ -12049,6 +12094,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -12063,7 +12109,7 @@ nodes:
             .resume_run(
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
-                    grant_tokens: None,
+                    grant: None,
                     runner_override: None,
                     model: None,
                 },
@@ -12110,7 +12156,7 @@ nodes:
             .resume_run(
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
-                    grant_tokens: None,
+                    grant: None,
                     runner_override: None,
                     model: None,
                 },
@@ -12129,6 +12175,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
         let before_stop = engine.events_for_run(&parked_run.id).unwrap();
@@ -12149,7 +12196,7 @@ nodes:
             .resume_run(
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
-                    grant_tokens: None,
+                    grant: None,
                     runner_override: None,
                     model: None,
                 },
@@ -12181,6 +12228,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -12680,4 +12728,5 @@ nodes:
             .iter()
             .any(|ev| matches!(ev.body, EventBody::WorkerInterruptionRecorded { .. })));
     }
+    .await;
 }

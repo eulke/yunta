@@ -2,7 +2,7 @@
 //!
 //! The session is none of the run's. It has no tool server, no row among the run's sessions and
 //! no turn in its log, so nothing the run does can wait for it. It ends when the turn does, when
-//! the person stops it, when it spends more than it reserved, when the time for an answer is
+//! the person stops it, when it reaches what their day allows, when the time for an answer is
 //! over, or when the exchange is no longer open in the store. The last one is how a stop reaches
 //! a session that runs in another daemon.
 
@@ -15,15 +15,15 @@ use yunta_domain::id::RunId;
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::model::ExactModel;
 use yunta_domain::session_model::{RelayCause, SessionModel};
+use yunta_domain::spend::Used;
 use yunta_providers::launch::{derive_launch, write_launch_files, LaunchSite, RunToken};
 use yunta_providers::port::{
     DefaultPolicyBroker, ModelReport, PolicyBroker, ProviderError, Session, SessionEnd,
     SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
-    Usage, WhenFlagged,
+    WhenFlagged,
 };
 use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::ProcessMark;
-use yunta_store::side_chat::SideChatCharge;
 
 use super::answerer::{project_of, Answerer};
 use super::brief::{shortened, Brief, DeskFile};
@@ -33,15 +33,17 @@ use super::places::Places;
 use super::prompt::ANSWERING;
 use super::references::Answer;
 use super::scratch::{BoxNeeds, Scratch, STEP};
-use super::spending;
 use super::{Person, LOST_AFTER_MS};
 use crate::engine::{Engine, GatewayTokenRequest};
 use crate::exec_loop::confinement::{bind_provider_network, resolve_provider_secrets};
 use crate::exec_loop::gateway::resolve_keeping_gateway_source;
 use crate::exec_loop::session_policy::SessionPolicy;
 use crate::model_views::{asked_model, UNSAID};
+use crate::prices::Pricing;
+use crate::quotas::Payer;
 use crate::refusal::LaunchFailure;
 use crate::tools::SessionGate;
+use crate::turn_spend::TurnSpend;
 
 /// 300 ms between two writes of a growing answer: it reads as typing, and a long one is a few
 /// dozen writes.
@@ -63,7 +65,8 @@ pub(super) struct Ask {
     pub(super) places: Places,
     /// The id Yunta's gateway counts this question under.
     pub(super) ledger: RunId,
-    pub(super) reserved: u64,
+    /// The most tokens its credential for Yunta's gateway may use: what the person's day has left.
+    pub(super) tokens_left: Option<u64>,
     /// Whom the gateway names as the one who spends.
     pub(super) person: Person,
     pub(super) remote: bool,
@@ -74,14 +77,17 @@ pub(super) struct Ask {
 pub(super) trait Listener: Send {
     /// Returns whether anybody still waits for the rest.
     fn hears(&mut self, said: &Answer, reading: Option<&str>) -> bool;
+
+    /// Charges the question what it used so far. Returns why it may use no more.
+    fn charges(&mut self, used: &Used) -> Option<Failure>;
 }
 
 pub(super) struct Told {
     /// `None` when whoever closed the exchange already wrote its end.
     pub(super) end: Option<End>,
     pub(super) said: Answer,
-    /// `None` when nobody knows, which leaves the reservation charged.
-    pub(super) charge: Option<SideChatCharge>,
+    /// What its CLI said it used. Nothing when it said nothing.
+    pub(super) used: Used,
 }
 
 impl Told {
@@ -89,7 +95,7 @@ impl Told {
         Self {
             end: Some(End::Failed(failure)),
             said: Answer::default(),
-            charge: Some(SideChatCharge::default()),
+            used: Used::default(),
         }
     }
 
@@ -98,7 +104,7 @@ impl Told {
         Self {
             end: None,
             said: Answer::default(),
-            charge: Some(SideChatCharge::default()),
+            used: Used::default(),
         }
     }
 }
@@ -128,9 +134,16 @@ impl Engine {
             tree,
             redactor,
             author,
+            payer,
         } = opened;
         let words = Words::new(ask, &scratch, tree, redactor, author);
-        let told = converse(ask, &mut session, words, stop, listener).await;
+        let bill = Bill {
+            engine: self,
+            pricing: self.pricing(),
+            payer,
+            turn: TurnSpend::default(),
+        };
+        let told = converse(ask, &mut session, words, bill, stop, listener).await;
         // best-effort: the CLI goes with its box, closed or killed.
         let _ = tokio::time::timeout(WINDS_DOWN, session.control.close()).await;
         network.close().await;
@@ -191,7 +204,7 @@ impl Engine {
                     cli: runner.declaration.builtin,
                     project: project_of(&state),
                     actor: ask.person.name(),
-                    max_tokens: spending::gateway_limit(ask.reserved),
+                    max_tokens: ask.tokens_left,
                     ttl_ms: LOST_AFTER_MS,
                 })
             })
@@ -282,7 +295,6 @@ impl Engine {
         // The second barrier: it lets no edit and no command through, keeps the CLI's login from
         // the model that asks to read it, and asks nobody.
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
-            .map_err(|_| broken("Its sandbox"))?
             .with_reads_only_in(std::iter::once(desk.clone()).chain(tree.clone()));
         let asked = asked_model(
             &runner.provider_id,
@@ -303,6 +315,7 @@ impl Engine {
             self.runtime_handle().active_policy,
             when_flagged,
         ));
+        let payer = self.payer_of(&config.host, &resolved);
         let session = (self.provider_factory())(runner.kind)
             .open(SessionSpec {
                 when_flagged,
@@ -320,6 +333,7 @@ impl Engine {
                 skills: Vec::new(),
                 reading_tools: files_to_read.tools(),
                 resume_handle: None,
+                already_counted: Vec::new(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: redactor.clone(),
             })
@@ -338,6 +352,7 @@ impl Engine {
             tree,
             redactor,
             author: Author::asked(asked, policy),
+            payer,
         })
     }
 }
@@ -351,6 +366,35 @@ struct Opened {
     tree: Option<PathBuf>,
     redactor: SecretRedactor,
     author: Author,
+    payer: Payer,
+}
+
+/// What the turn used so far, by what its CLI says.
+struct Bill<'a> {
+    engine: &'a Engine,
+    pricing: Pricing,
+    payer: Payer,
+    turn: TurnSpend,
+}
+
+impl Bill<'_> {
+    /// Adds what `event` says was used. `runs` is the model that writes.
+    fn hears(&mut self, event: &SessionEvent, runs: Option<&str>) {
+        self.payer.hears(self.engine, event);
+        if let SessionEvent::Usage(request) = event {
+            self.turn.hears(request.clone(), runs, &self.pricing);
+        }
+        if let SessionEvent::TurnEnded {
+            usage: Some(usage), ..
+        } = event
+        {
+            self.turn.ends(usage.clone(), runs, &self.pricing);
+        }
+    }
+
+    fn used(&self) -> Used {
+        self.turn.spent().used()
+    }
 }
 
 /// The model that writes the answer.
@@ -365,6 +409,12 @@ impl Author {
             model: SessionModel::asked(asked),
             policy,
         }
+    }
+
+    /// The ID of the model that writes, for what its CLI counts and gives to no model.
+    fn runs(&self) -> Option<&str> {
+        let id = self.model.now().id.as_str();
+        (id != UNSAID).then_some(id)
     }
 
     /// Takes what the CLI said of its model. Returns whether another one writes from here on, or
@@ -392,6 +442,7 @@ async fn converse(
     ask: &Ask,
     session: &mut Session,
     mut words: Words<'_>,
+    mut bill: Bill<'_>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     listener: &mut dyn Listener,
 ) -> Told {
@@ -406,24 +457,16 @@ async fn converse(
             return Told::unsent(cli_failed(&words.clean(&why), ask.remote));
         }
         Ok(Err(err)) => {
-            return Told {
-                charge: None,
-                ..Told::unsent(cli_failed(&words.clean(&err.to_string()), ask.remote))
-            };
+            return Told::unsent(cli_failed(&words.clean(&err.to_string()), ask.remote));
         }
-        Err(_) => {
-            return Told {
-                charge: None,
-                ..Told::unsent(too_slow())
-            }
-        }
+        Err(_) => return Told::unsent(too_slow()),
     }
 
-    let mut spent = Spent::default();
     let mut looked = Instant::now();
     let mut told = None;
+    let mut has_no_room = false;
     // How the turn ends when nothing else says so: `None` for an exchange somebody else closed.
-    let end: Option<End> = loop {
+    let mut end: Option<End> = loop {
         let due = if words.fresh {
             GROWS_EVERY
         } else {
@@ -442,31 +485,25 @@ async fn converse(
             }
             () = tokio::time::sleep_until(ask.until) => break Some(End::Failed(too_slow())),
         };
+        if let Some(event) = &event {
+            bill.hears(event, words.author.runs());
+        }
+        // What it used is of the model that wrote until here.
+        if let Some(Err(failure)) = event.as_ref().map(|event| words.takes(event)) {
+            break Some(End::Failed(failure));
+        }
         match event {
-            Some(SessionEvent::Voice { delta }) => words.hears(&delta),
-            Some(SessionEvent::Model { report, .. }) => {
-                if let Err(failure) = words.moves_to(report) {
+            Some(SessionEvent::Usage(_)) => {
+                if let Some(failure) = listener.charges(&bill.used()) {
+                    has_no_room = true;
                     break Some(End::Failed(failure));
-                }
-            }
-            Some(SessionEvent::ToolActivity {
-                phase: ToolPhase::Started,
-                details,
-                ..
-            }) => words.reads(&details),
-            Some(SessionEvent::Usage(usage)) => {
-                spent.adds(usage);
-                if spent.weighted() > ask.reserved {
-                    break Some(End::Failed(too_much()));
                 }
             }
             Some(SessionEvent::TurnEnded {
                 stop_reason,
-                usage,
                 response_text,
                 ..
             }) => {
-                spent.ends(usage);
                 told = Some(response_text);
                 break Some(match stop_reason {
                     StopReason::EndTurn => End::Answered,
@@ -476,15 +513,11 @@ async fn converse(
                     )),
                     StopReason::MaxTokens => End::Failed(too_much()),
                     StopReason::Failed(cause) => {
-                        spent.fails(&cause);
                         End::Failed(failed_with(&cause, &words, ask.remote))
                     }
                 });
             }
             Some(SessionEvent::Ended(ended)) => {
-                if let SessionEnd::Failed(cause) = &ended {
-                    spent.fails(cause);
-                }
                 break Some(End::Failed(ended_early(&ended, &words, ask.remote)));
             }
             Some(_) => {}
@@ -498,7 +531,12 @@ async fn converse(
         }
     };
     if told.is_none() {
-        spent.winds_down(session).await;
+        let whole = winds_down(session, &mut bill, &mut words).await;
+        // The last request of an answer is often the one that leaves the day with no room.
+        if let Some(response) = whole.filter(|_| has_no_room) {
+            told = Some(response);
+            end = Some(End::Answered);
+        }
     }
     let said = match (&end, told) {
         (Some(End::Answered), Some(response)) => words.whole(&response),
@@ -507,72 +545,38 @@ async fn converse(
     Told {
         end,
         said,
-        charge: spent.charge(ask.reserved),
+        used: bill.used(),
     }
 }
 
-#[derive(Default)]
-struct Spent {
-    so_far: Usage,
-    whole: Option<Usage>,
-}
-
-impl Spent {
-    fn adds(&mut self, usage: Usage) {
-        self.so_far.saturating_add_assign(usage);
-    }
-
-    fn ends(&mut self, usage: Option<Usage>) {
-        self.whole = usage
-            .filter(|usage| !usage.is_zero())
-            .or_else(|| (!self.so_far.is_zero()).then_some(self.so_far));
-    }
-
-    /// A provider that refuses the account or the model runs nothing, so a turn it counted
-    /// nothing for cost nothing, as in a run.
-    fn fails(&mut self, cause: &SessionFailureCause) {
-        if cause.is_refusal() && self.so_far.is_zero() {
-            self.whole.get_or_insert_default();
-        }
-    }
-
-    fn weighted(&self) -> u64 {
-        self.so_far.weighted_tokens
-    }
-
-    async fn winds_down(&mut self, session: &mut Session) {
-        // best-effort: a CLI that does not take it is closed right after.
-        let _ = tokio::time::timeout(WINDS_DOWN, session.control.interrupt()).await;
-        let last_words = async {
-            while let Some(event) = session.events.recv().await {
-                match event {
-                    SessionEvent::Usage(usage) => self.adds(usage),
-                    SessionEvent::TurnEnded { usage, .. } => {
-                        self.whole = usage.filter(|usage| !usage.is_zero());
-                        return;
-                    }
-                    SessionEvent::Ended(_) => return,
-                    _ => {}
-                }
+/// Interrupts the turn, and hears what it used and said until then. Returns the text of a turn
+/// that had ended by itself.
+async fn winds_down(
+    session: &mut Session,
+    bill: &mut Bill<'_>,
+    words: &mut Words<'_>,
+) -> Option<String> {
+    // best-effort: a CLI that does not take it is closed right after.
+    let _ = tokio::time::timeout(WINDS_DOWN, session.control.interrupt()).await;
+    let last_words = async {
+        while let Some(event) = session.events.recv().await {
+            bill.hears(&event, words.author.runs());
+            words.takes(&event).ok()?;
+            match event {
+                SessionEvent::TurnEnded {
+                    stop_reason: StopReason::EndTurn,
+                    response_text,
+                    ..
+                } => return Some(response_text),
+                SessionEvent::TurnEnded { .. } | SessionEvent::Ended(_) => return None,
+                _ => {}
             }
-        };
-        // best-effort: a turn that never says it leaves its reservation charged.
-        let _ = tokio::time::timeout(WINDS_DOWN, last_words).await;
-    }
-
-    /// The whole cost of the turn. Without it, what the CLI had said is only part of the cost,
-    /// so the reservation stays, or more when the part alone is more.
-    fn charge(&self, reserved: u64) -> Option<SideChatCharge> {
-        let usage = match self.whole {
-            Some(whole) => whole,
-            None if self.so_far.weighted_tokens > reserved => self.so_far,
-            None => return None,
-        };
-        Some(SideChatCharge {
-            weighted_tokens: usage.weighted_tokens,
-            cost_usd: usage.cost_usd.filter(|cost| *cost > 0.0),
-        })
-    }
+        }
+        None
+    };
+    // A turn that never says it is charged for what it said before.
+    let ended = tokio::time::timeout(WINDS_DOWN, last_words).await;
+    ended.ok().flatten()
 }
 
 /// What the CLI says, read as an answer. Words before its last look at a file tell what it is
@@ -621,6 +625,21 @@ impl<'a> Words<'a> {
             places,
             author,
         }
+    }
+
+    /// Takes what `event` says of the answer, or why its model may not write it.
+    fn takes(&mut self, event: &SessionEvent) -> Result<(), Failure> {
+        match event {
+            SessionEvent::Voice { delta } => self.hears(delta),
+            SessionEvent::Model { report, .. } => self.moves_to(report.clone())?,
+            SessionEvent::ToolActivity {
+                phase: ToolPhase::Started,
+                details,
+                ..
+            } => self.reads(details),
+            _ => {}
+        }
+        Ok(())
     }
 
     fn hears(&mut self, delta: &str) {
@@ -781,7 +800,7 @@ fn ended_early(end: &SessionEnd, words: &Words<'_>, remote: bool) -> Failure {
 
 fn failed_with(cause: &SessionFailureCause, words: &Words<'_>, remote: bool) -> Failure {
     let why = match cause {
-        SessionFailureCause::CapExceeded { .. } => return too_slow(),
+        SessionFailureCause::CapExceeded(_) => return too_slow(),
         SessionFailureCause::FlaggedRequest { .. } => return flagged(),
         SessionFailureCause::Died { stderr_tail, .. } => {
             format!("it exited before it answered. {stderr_tail}")

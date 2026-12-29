@@ -10,7 +10,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 | `yunta-provider-catalog` | Static CLI profiles (`wasm32`) | nothing in workspace |
 | `yunta-domain` | IDs, docs, plans, YAML edits, expr, shell, policy, launch, drift, grants, naming, knowledge, metrics, learning, RAG, envs, queue, cluster, initiatives (`wasm32`) | `provider-catalog` |
 | `yunta-domain-wasm` | WebAssembly bindings: workflow check, YAML edits, naming previews, code folds (`wasm32`) | `domain` |
-| `yunta-contract` | Session rules, refusals, per-node run tools, plan guide, contract compiler, and schema publisher | `domain` |
+| `yunta-contract` | What a session is told: tools, rules, refusals, document shapes, plan guide | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore`, `ControlStore`/`BlobBackend`, SQLite & Postgres (`LISTEN`), SigV4 S3 blobs, projections, kept words, side chats, backups | `blocking`, `domain` |
 | `yunta-sandbox` | `Confinement`, Seatbelt & `bwrap`, `HostPaths`, `CaBundle`, probe, hardlink audit, egress proxy, redactor, process sweep | `blocking`, `domain` |
 | `yunta-environments` | Service containers of a run, over Docker/Podman | `domain`, `sandbox` |
@@ -18,8 +18,8 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 | `yunta-workspace` | Hermetic git, worktree leases, run/task/judgment trees, `--with-changes`, `gc` | `blocking`, `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase judging, prompt compilation | `domain`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | `ForgePort`, `GitHubForge` (HTTP/ETag), `UnconfiguredForge`, `InMemoryForge` double | `blocking` |
-| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
-| `yunta-engine` | Run engine, run thread, kept words, side chat, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `blocking`, `domain`, `contract`, `store`, `sandbox`, `environments`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
+| `yunta-protocol` | JSON-RPC 2.0, `ErrorCode`/`ProtocolError`, methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
+| `yunta-engine` | Run engine, run thread, kept words, side chat, `PriceFeed`, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `blocking`, `domain`, `contract`, `store`, `sandbox`, `environments`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP/WebSocket API, gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `blocking`, `domain`, `store`, `sandbox`, `environments`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Unix worker fenced by `lease_epoch`, presigned checkpoints, no DB/forge/engine links | `domain`, `sandbox`, `workspace`, `exec`, `protocol`, `client` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`), Unix (`socket`), HTTP/WSS (`https`) | `protocol` |
@@ -32,7 +32,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 | `yunta-bridge-jira` | Jira comments (ADF) and transitions | `bridge` |
 | `yunta-bridge-slack` | Slack commands, threads and Block Kit | `bridge` |
 | `yunta-testkit` | Compiled doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `DriverContract` | `domain`, `protocol`, `sandbox`, `providers` |
-| `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, bridge install, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `tui`, `mcp` |
+| `yunta` | CLI, TUI/MCP launch, daemon start/restore, bridge install, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `tui`, `mcp` |
 | `xtask` | Repository automation | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries

@@ -446,6 +446,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
                                         about_the_checks: false,
+                                        limit_reached: None,
                                         resolved_option: None,
                                         note_count: 0,
                                         expires_at: None,
@@ -758,7 +759,9 @@ async fn gpui_canvas_and_every_factory_view_render_and_enforce_contracts(cx: &mu
 
     // 4. Verify NoopNotificationService succeeds cleanly without side effects.
     assert!(yunta_desktop::NoopNotificationService
-        .notify_case(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
+        .notify_case(&store.read_with(&main_cx, |s, _| {
+            s.alert(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
+        }))
         .is_ok());
 }
 
@@ -856,6 +859,7 @@ async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
                 kind: DecisionKind::Questions,
                 open: answer.is_none(),
                 about_the_checks: false,
+                limit_reached: None,
                 resolved_option: answer.map(|answer| OptionId::parse(answer).unwrap()),
                 note_count: 0,
                 expires_at: None,
@@ -2781,6 +2785,7 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                     })
                     .unwrap()),
                     Method::PolicyStatus => Ok(serde_json::to_value(PolicyStatusView {
+                        prices_hidden: false,
                         active: true,
                         policy: yunta_domain::policy::OrgPolicy::default(),
                         key_id: Some("org-key-1".to_string()),
@@ -2788,6 +2793,8 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                         expires_at_ms: None,
                         bundle: None,
                         gateway_enabled: false,
+                        today: None,
+                        this_month: None,
                     })
                     .unwrap()),
                     Method::RunList | Method::WorkflowList | Method::ProjectList => {
@@ -5949,10 +5956,11 @@ fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
 /// Reached by: `crates/desktop/src/inbox.rs`
 #[test]
 fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
-    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_desktop::inbox::Inbox;
     use yunta_domain::event::RunStatus;
     use yunta_domain::id::{Digest, RunId};
     use yunta_protocol::views::VerifyReport;
+    use yunta_render::run_window::record::ReceiptStanding;
 
     let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
     let digest = Digest::of_bytes(b"receipt");
@@ -5961,8 +5969,8 @@ fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
     inbox.begin_check(run.id.clone(), digest.clone());
     inbox.finish_check(&run.id, &digest, Err("Disconnected".into()));
     assert_eq!(
-        inbox.check(&run),
-        Some(&ReceiptCheck::Unavailable("Disconnected".into()))
+        inbox.receipt_of(&run),
+        (ReceiptStanding::Unavailable, Some("Disconnected"))
     );
 
     inbox.begin_check(run.id.clone(), digest.clone());
@@ -5975,17 +5983,18 @@ fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
     };
     inbox.finish_check(&run.id, &digest, Ok(report));
     assert_eq!(
-        inbox.check(&run),
-        Some(&ReceiptCheck::Failed("Log digest mismatch".into()))
+        inbox.receipt_of(&run),
+        (ReceiptStanding::Failed, Some("Log digest mismatch"))
     );
 }
 
 #[test]
 fn receipt_verification_cannot_move_to_another_delivery() {
-    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_desktop::inbox::Inbox;
     use yunta_domain::event::RunStatus;
     use yunta_domain::id::{Digest, RunId};
     use yunta_protocol::views::VerifyReport;
+    use yunta_render::run_window::record::ReceiptStanding;
     let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
     let original = Digest::of_bytes(b"one");
     let next = Digest::of_bytes(b"two");
@@ -5998,20 +6007,18 @@ fn receipt_verification_cannot_move_to_another_delivery() {
         reasons: vec![],
         receipt: None,
     };
+    let stands = |inbox: &Inbox, run: &_| inbox.receipt_of(run).0;
     inbox.begin_check(run.id.clone(), original.clone());
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Checking);
     inbox.finish_check(&run.id, &original, Ok(report.clone()));
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Verified));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Verified);
     run.receipt = Some(next.clone());
-    assert_eq!(inbox.check(&run), None);
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::NotVerified);
     inbox.begin_check(run.id.clone(), next.clone());
     inbox.finish_check(&run.id, &original, Ok(report.clone()));
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Checking);
     inbox.finish_check(&run.id, &next, Ok(report));
-    assert!(matches!(
-        inbox.check(&run),
-        Some(ReceiptCheck::Unavailable(_))
-    ));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Unavailable);
 }
 
 /// A new workflow appears among runnable definitions on save. A trip to Runs keeps the active delivery tab.
@@ -6190,7 +6197,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     click(&mut ui, "settings-reset-defaults.ask");
     assert!(!editor(&ui).draft_source.contains("always"));
     click(&mut ui, "settings-section-Limits");
-    click(&mut ui, "settings-edit-limits.weighted_tokens_per_run");
+    click(&mut ui, "settings-edit-limits.cost_per_run");
     ui.simulate_input("invalid");
     ui.run_until_parked();
     click(&mut ui, "settings-apply");
@@ -6372,6 +6379,54 @@ fn inbox_uses_one_order_for_open_decisions_progress_and_history() {
     s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
     assert_eq!(s.inbox_targets().len(), 4);
     assert_eq!(s.pending_decision_count(), 0);
+}
+
+/// One total says how many cases need the person, and its parts say how each one stands. A run
+/// that a person stopped is not one of them, and a run that broke is, until the reader can only
+/// look.
+/// Reached by: `crates/domain/src/breakdown.rs`, `crates/domain/src/mark.rs`
+#[test]
+fn what_needs_the_person_is_one_total_with_its_parts() {
+    use yunta_desktop::inbox::cases_in_words;
+    use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+    use yunta_domain::id::{DecisionId, RunId};
+    let preview = DaemonTarget::OfflinePreview.to_option();
+    let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    s.apply_runs_snapshot(vec![waiting.clone()]);
+    assert_eq!(
+        cases_in_words(&s.needs_you()),
+        "1 case needs you: 1 waits for your answer"
+    );
+
+    let mut questions = waiting.decisions[0].clone();
+    questions.kind = DecisionKind::Questions;
+    questions.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    let mut failure = questions.clone();
+    failure.kind = DecisionKind::Failure;
+    failure.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FEZ").unwrap();
+    waiting.decisions.extend([questions, failure]);
+    let stopped = |id, reason| {
+        let id = RunId::parse(id).unwrap();
+        let mut run = make_test_run(id, RunStatus::Stopped, "check");
+        run.decisions.clear();
+        run.stop_reason = Some(reason);
+        run
+    };
+    let broke = StopReason::EngineFault {
+        fault_id: "f1".into(),
+    };
+    s.apply_runs_snapshot(vec![
+        waiting,
+        stopped("01ARZ3NDEKTSV4RRFFQ69G5FBW", broke),
+        stopped("01ARZ3NDEKTSV4RRFFQ69G5FCW", StopReason::Person),
+    ]);
+    assert_eq!(
+        cases_in_words(&s.needs_you()),
+        "4 cases need you: 1 failed, 2 wait for your answer, 1 stopped"
+    );
+    s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+    assert_eq!(s.needs_you().total(), 0);
 }
 
 /// The keys go from the text of one run to the Inbox and back, and find it as it was left.
@@ -6604,10 +6659,11 @@ fn native_studio_preserves_properties_and_treats_an_option_as_one_edit() {
 fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &mut TestAppContext) {
     use std::sync::Mutex;
     use surco_tokens::Tone;
-    use yunta_desktop::views::factory_views::provider_probe_rows;
-    use yunta_desktop::workspace::{FactorySection, ProviderProbe};
+    use yunta_desktop::views::factory_views::{provider_probe_rows, ProbeLine};
+    use yunta_desktop::workspace::FactorySection;
     use yunta_domain::config::LoadsPolicy;
     use yunta_domain::launch::LaunchPart;
+    use yunta_domain::mark::Mark;
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
         ProbeCli, ProbePlan, ProbePlanLine, ProbeStep, ProbeStepKind, ProbeStepState,
@@ -6616,6 +6672,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
     use yunta_protocol::views::{
         DaemonStatusView, LaunchIssueView, MigrationPlanView, ProviderStatusView,
     };
+    use yunta_render::provider_probe::ProviderProbe;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6865,24 +6922,34 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
         ],
         "the probe sends no turn and no loads override"
     );
+    let words = |lead: &str, tone| ProbeLine {
+        lead: lead.to_string(),
+        step: None,
+        tone,
+    };
+    let step = |lead: &str, mark, says: &str, tone| ProbeLine {
+        step: Some((mark, says.to_string())),
+        ..words(lead, tone)
+    };
     assert_eq!(
         provider_probe_rows(&answer),
         vec![
-            ("claude  2.1.352  /usr/local/bin/claude".to_string(), Tone::Strong),
-            ("Plan (loads: run)".to_string(), Tone::Strong),
-            ("  home        built for the conversation".to_string(), Tone::Default),
-            (
-                "  route       \u{2715} http://127.0.0.1:18787 is not declared".to_string(),
+            words("claude  2.1.352  /usr/local/bin/claude", Tone::Strong),
+            words("Plan (loads: run)", Tone::Strong),
+            words("  home        built for the conversation", Tone::Default),
+            step(
+                "  route       ",
+                Mark::Failed,
+                "http://127.0.0.1:18787 is not declared",
                 Tone::Danger
             ),
-            (
-                "              fix: providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }"
-                    .to_string(),
+            words(
+                "              fix: providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }",
                 Tone::Muted
             ),
-            ("Proof".to_string(), Tone::Strong),
-            ("  \u{2713} starts inside the sandbox".to_string(), Tone::Success),
-            ("Not ready: 1 problem.".to_string(), Tone::Danger),
+            words("Proof", Tone::Strong),
+            step("  ", Mark::Done, "starts inside the sandbox", Tone::Success),
+            words("Not ready: 1 problem.", Tone::Danger),
         ]
     );
     // A full layout and paint with the answer, the failure and the issue on the cards.
@@ -7342,13 +7409,13 @@ mod new_run_script {
     use yunta_domain::event::{DecisionKind, RunStatus, RunTarget};
     use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
-    use yunta_domain::outline::RouteStopMark;
+    use yunta_domain::outline::{SessionStanding, StepStanding};
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
-        DecisionResolveParams, DecisionSubmission, ModelRefresh, PreflightMode,
-        ProviderModelsParams, Role, RunPreflightParams, RunRequest, RunResumeParams,
-        RunStartParams, RunStartResult, SessionMessageParams,
+        DecisionResolveParams, DecisionSubmission, PreflightMode, ProviderModelsParams, Refresh,
+        Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams, RunStartResult,
+        SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
@@ -7357,8 +7424,9 @@ mod new_run_script {
     };
     use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
-        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownModelPill, ShownModels, ShownPill,
-        ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, REQUEST_FIELD,
+        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownModelPill, ShownModels, ShownOnLine,
+        ShownPastRuns, ShownPill, ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step,
+        Verdict, COST_LIMIT_FIELD, REQUEST_FIELD, TOKEN_LIMIT_FIELD,
     };
 
     use super::*;
@@ -7366,6 +7434,7 @@ mod new_run_script {
     mod model_picker_script;
     mod picker;
     mod providers;
+    mod settings_layers;
     mod studio;
 
     /// The daemon a fresh desk connects to.
@@ -7431,9 +7500,9 @@ mod new_run_script {
         lists: Lists,
         /// Whether a step answers each `provider.models`.
         lists_by_step: bool,
-        listings: Mutex<Asked<ModelRefresh>>,
+        listings: Mutex<Asked<Refresh>>,
         /// The `provider.models` no step took yet, oldest first, when steps answer them.
-        models_asked: Mutex<VecDeque<ModelRefresh>>,
+        models_asked: Mutex<VecDeque<Refresh>>,
         /// What `provider.status` answers.
         statuses: Mutex<Vec<ProviderStatusView>>,
         /// What `decision.get` answers, in place of a gate.
@@ -7760,6 +7829,14 @@ mod new_run_script {
                         drop(self.listing.lock().await);
                         listed(json!(self.script.summaries()))
                     }
+                    Method::WorkflowUsage => {
+                        let asked = params["workflow"].as_str().unwrap_or_default();
+                        let used = self.script.workflow(asked);
+                        let used = used.and_then(|workflow| workflow.usage.as_ref());
+                        used.map(|usage| json!(usage)).ok_or_else(|| {
+                            ProtocolError::new(ErrorCode::NotFound, None, "nobody can say it")
+                        })
+                    }
                     Method::WorkspaceList => Ok(json!(WorkspaceListResult {
                         items: self.workspaces.lock().unwrap().clone(),
                         can_manage: true,
@@ -7865,7 +7942,7 @@ mod new_run_script {
             stand_in: None,
             earlier_stand_ins: Vec::new(),
             active: true,
-            parked: false,
+            standing: SessionStanding::Running,
             backend: SandboxBackend::Seatbelt,
         }
     }
@@ -7899,6 +7976,7 @@ mod new_run_script {
             "outlook": { "text": "Nothing for you yet" },
             "moment": "Planning",
             "entries": [],
+            "visits": [],
             "addressees": [{ "to": to, "label": label, "prompt": "Message the agent…" }],
         })
     }
@@ -7910,6 +7988,17 @@ mod new_run_script {
 
     fn same<T: PartialEq + Debug>(seen: &T, stated: &T, what: &str) {
         assert_eq!(seen, stated, "{what}");
+    }
+
+    const LIMIT: &str = "new-run-pill-limit";
+
+    /// The control of an amount of the limit and what its text is called, when `field` is one.
+    fn of_the_limit(field: &str) -> Option<(&'static str, &'static str)> {
+        match field {
+            COST_LIMIT_FIELD => Some(("new-run-limit-cost", "Cost")),
+            TOKEN_LIMIT_FIELD => Some(("new-run-limit-tokens", "Tokens")),
+            _ => None,
+        }
     }
 
     impl Desk {
@@ -8178,9 +8267,11 @@ mod new_run_script {
             inputs.find(|input| input.name == name && !input.is_request)
         }
 
-        /// Opens the picker that holds `field`, when it is an option.
+        /// Opens the picker that holds `field`, when it is an option or an amount of the limit.
         fn reach(&mut self, field: &str) {
-            if (self.input(field)).is_some_and(|input| !input.needs_value()) {
+            if of_the_limit(field).is_some() {
+                self.open_picker(LIMIT);
+            } else if (self.input(field)).is_some_and(|input| !input.needs_value()) {
                 self.open_picker("new-run-pill-options");
             }
         }
@@ -8188,6 +8279,11 @@ mod new_run_script {
         /// The control that holds `field`.
         fn field(&mut self, field: &str) -> Painted {
             self.reach(field);
+            if let Some((_, label)) = of_the_limit(field) {
+                let mut painted = self.painted().into_iter();
+                let amount = painted.find(|at| at.is_text() && at.label == label);
+                return amount.unwrap_or_else(|| panic!("`{field}` is not painted"));
+            }
             let id = format!("new-run-field-{field}");
             let inputs = self.workflow().listed.inputs;
             let declared = |label: &str| {
@@ -8213,16 +8309,22 @@ mod new_run_script {
 
         fn write(&mut self, field: &str, text: &str) {
             let held = ScriptDaemon::awaits(&self.daemon.starts);
+            let opens = of_the_limit(field).is_some() && !self.at(LIMIT).open;
             self.reach(field);
             if field == REQUEST_FIELD && self.bounds("new-run-offer").is_some() {
                 self.click("new-run-offer");
             }
-            self.click(&match field {
-                REQUEST_FIELD => "new-run-text".to_string(),
-                field => format!("new-run-field-{field}"),
-            });
-            self.press(&primary("a"));
-            self.press("backspace");
+            // A limit that opens on an amount has it selected, so the first key takes its place.
+            let writes_over = opens && !text.is_empty() && self.field(field).focused;
+            if !writes_over {
+                self.click(&match (field, of_the_limit(field)) {
+                    (REQUEST_FIELD, _) => "new-run-text".to_string(),
+                    (_, Some((control, _))) => control.to_string(),
+                    (field, None) => format!("new-run-field-{field}"),
+                });
+                self.press(&primary("a"));
+                self.press("backspace");
+            }
             if !text.is_empty() {
                 self.cx.simulate_input(text);
                 self.settle();
@@ -8387,6 +8489,34 @@ mod new_run_script {
             self.numbered("new-run-way-")
         }
 
+        /// The last runs of the workflow on their line: what it reads, and each run and the limit
+        /// at a place in proportion to its amount.
+        fn past_runs_show(&mut self, past: &ShownPastRuns) {
+            same(&self.at("past-runs").label, &past.reader, "the past runs");
+            let line = self.bounds("past-runs").expect("the line has a place");
+            let runs = past.runs.iter().enumerate();
+            let runs = runs.map(|(nth, run)| (format!("past-run-{nth}"), run));
+            let limit = past.limit.iter().map(|at| ("past-limit".to_string(), at));
+            let placed = runs.chain(limit).map(|(selector, amount)| {
+                let mark = self.bounds(&selector);
+                let mark = mark.unwrap_or_else(|| panic!("`{selector}` is not on the line"));
+                (f32::from(mark.center().x - line.left()), amount)
+            });
+            let placed: Vec<(f32, &ShownOnLine)> = placed.collect();
+            let last = placed.iter().max_by_key(|(_, amount)| amount.at);
+            let (end, largest) = last.expect("a run is on the line");
+            same(&largest.at, &past.of, "what the line stands for");
+            assert!(*end <= f32::from(line.size.width), "it fits in the line");
+            for (place, amount) in &placed {
+                let off = place - end * amount.at as f32 / largest.at as f32;
+                assert!(off.abs() <= 1., "`{}` is {off} pixels off", amount.says);
+            }
+            let more = format!("past-run-{}", past.runs.len());
+            assert!(self.bounds(&more).is_none(), "a run nobody stated");
+            let limit = self.bounds("past-limit").is_some();
+            same(&limit, &past.limit.is_some(), "the mark of the limit");
+        }
+
         // What the daemon does.
 
         /// Answers the `run.preflight` sent `back` before the newest one with `verdict`.
@@ -8411,7 +8541,7 @@ mod new_run_script {
         }
 
         /// The oldest `provider.models` no step took yet asks with `refresh`.
-        fn models_were_asked(&self, refresh: ModelRefresh) {
+        fn models_were_asked(&self, refresh: Refresh) {
             let asked = self.daemon.models_asked.lock().unwrap().pop_front();
             same(&asked, &Some(refresh), "the next provider.models");
         }
@@ -8608,6 +8738,9 @@ mod new_run_script {
                     self.click(row);
                     assert!(self.at(row).on, "the pick shows at once");
                 }
+                Step::OpenLimit {} => {
+                    self.open_picker(LIMIT);
+                }
                 Step::StartFrom { branch } => {
                     if self.open_picker("new-run-from") {
                         self.click(&format!("new-run-branch-{branch}"));
@@ -8691,11 +8824,12 @@ mod new_run_script {
                 }
                 Step::FieldSays { field, words } => {
                     self.reach(field);
-                    let at = match field.as_str() {
-                        REQUEST_FIELD => "text",
-                        field => field,
+                    let at = match (field.as_str(), of_the_limit(field)) {
+                        (REQUEST_FIELD, _) => "new-run-words-text".to_string(),
+                        (_, Some((control, _))) => format!("{control}-words"),
+                        (field, None) => format!("new-run-words-{field}"),
                     };
-                    let said = self.find(&format!("new-run-words-{at}"));
+                    let said = self.find(&at);
                     let said = said.map(|at| at.says().to_string());
                     let words = words.as_deref().map(painted_words);
                     same(&said, &words, "the words at the field");
@@ -8728,9 +8862,12 @@ mod new_run_script {
                     let shown = shown.filter(|at| !at.id.ends_with("-reads"));
                     let shown: Vec<ShownPill> = shown
                         .map(|pill| {
-                            let (name, label) = pill.label.split_once(": ").unwrap();
+                            let named = pill.label.split_once(": ");
+                            // A limit that is not known yet reads as what it is and no more.
+                            let (name, label) = named.unwrap_or((&pill.label, &pill.label));
                             let label = match pill.id.as_str() {
                                 "new-run-pill-model" => self.model_pill().label,
+                                LIMIT => self.at("new-run-pill-limit-reads").says().to_string(),
                                 _ => label.to_string(),
                             };
                             ShownPill {
@@ -8744,6 +8881,34 @@ mod new_run_script {
                 }
                 Step::ModelPillShows(pill) => {
                     same(&self.model_pill(), pill, "the model pill");
+                }
+                Step::LimitReads { spoken } => {
+                    same(&self.at(LIMIT).label, spoken, "the pill of the limit");
+                }
+                Step::LimitSetBy { cost, tokens } => {
+                    let said = [COST_LIMIT_FIELD, TOKEN_LIMIT_FIELD];
+                    let said = said.map(|field| {
+                        Some(self.field(field).description).filter(|says| !says.is_empty())
+                    });
+                    same(&said, &[cost.clone(), tokens.clone()], "who set it");
+                }
+                Step::PastRunsShow { past: None } => {
+                    same(&self.bounds("past-runs"), &None, "the past runs");
+                }
+                Step::PastRunsShow { past: Some(past) } => self.past_runs_show(past),
+                Step::LowPlansShow { plans, text } => {
+                    let shown = self.numbered("new-run-low-plan-");
+                    same(&shown.len(), &plans.len(), "the plans nearly used");
+                    for (at, plan) in shown.iter().zip(plans) {
+                        let when = at.says().strip_prefix(&plan.says);
+                        let when = when.unwrap_or_else(|| panic!("the plan says {at:?}"));
+                        let resets = plan.resets_at.is_some();
+                        same(&when.starts_with(" It resets "), &resets, "when it resets");
+                        assert!(resets || when.is_empty(), "{when}");
+                    }
+                    let means = self.find("new-run-low-plans-mean");
+                    let means = means.map(|at| at.says().to_string());
+                    same(&means, text, "what it means for the run");
                 }
                 Step::ModelsAsked { refresh } => self.models_were_asked(*refresh),
                 Step::ModelsOpen { open } => {
@@ -8770,8 +8935,14 @@ mod new_run_script {
                     same(&summary, words, "the summary");
                 }
                 Step::StopsShow { stops } => {
+                    // After its name, a stop tells who does not see its icon that it will ask.
+                    let name = |says: &str| says.split(", ").next().unwrap_or_default().to_string();
                     let shown = self.numbered("new-run-stop-").into_iter();
-                    same(&shown.map(|stop| stop.label).collect(), stops, "the route");
+                    same(
+                        &shown.map(|stop| name(&stop.label)).collect(),
+                        stops,
+                        "the route",
+                    );
                 }
                 Step::WarningsShow { words } => {
                     let shown = self.numbered("new-run-warning-").into_iter();
@@ -9429,7 +9600,7 @@ mod new_run_script {
         desk.press("shift-tab");
         assert_eq!(desk.focused().id, "new-run-project");
         let mut order = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..11 {
             desk.press("tab");
             order.push(desk.focused().id);
         }
@@ -9441,6 +9612,7 @@ mod new_run_script {
                 "new-run-pill-workflow",
                 "new-run-pill-model",
                 "new-run-pill-decisions",
+                "new-run-pill-limit",
                 "new-run-start",
                 "new-run-recent-0",
                 "new-run-recent-1",
@@ -10047,7 +10219,7 @@ mod new_run_script {
 
         run.revision += 1;
         run.sessions.push(agent("plan", "builder", 1));
-        run.route.stops[0].mark = RouteStopMark::Running;
+        run.route.stops[0].standing = StepStanding::Running;
         desk.daemon.holds(&run);
         desk.push_run(run);
         let text = desk.run_box();
@@ -10068,7 +10240,9 @@ mod new_run_script {
         desk.take(json!([step("open"), asked("acme/build"), picked("check")]));
         let mut run = started("check", None);
         run.status = RunStatus::Waiting;
-        run.route.stops[1].mark = RouteStopMark::Waiting;
+        run.route.stops[1].standing = StepStanding::Waiting {
+            on: DecisionKind::Gate,
+        };
         run.decisions.push(DecisionSummaryView {
             can_resolve: Some(true),
             id: DecisionId::example(),
@@ -10076,6 +10250,7 @@ mod new_run_script {
             node: NodePath::parse("review").unwrap(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 0,
             resolved_option: None,
             expires_at: None,

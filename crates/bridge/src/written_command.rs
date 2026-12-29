@@ -10,8 +10,10 @@
 //! the runs some other way gives them to [`Person::choose_among`]. Either way it is the bridge that
 //! sends the command and gives the question.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, RunRef, RunRefMatch};
+use yunta_domain::mark::Answerer;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
@@ -156,10 +158,8 @@ impl WrittenCommand {
             [] => RunChoice::Run(newest.id.clone()),
             [only] => RunChoice::Run(only.id.clone()),
             several => {
-                let opening = format!(
-                    "{} runs can take this command, so nothing was sent.",
-                    several.len()
-                );
+                let fit = counted(several.len(), "run", "runs");
+                let opening = format!("{fit} can take this command, so nothing was sent.");
                 RunChoice::Ask(RunQuestion {
                     reason: "several_runs",
                     text: self.question(&opening, several),
@@ -177,13 +177,14 @@ impl WrittenCommand {
                     None => held.open,
                 })
             }
-            BridgeCommand::Stop => matches!(run.status, RunStatus::Running | RunStatus::Waiting),
+            BridgeCommand::Stop => run.status.is_live(),
             BridgeCommand::Resume { .. } => run.status == RunStatus::Stopped,
             // Words sent to the wrong run make an agent do the wrong thing, so `say` counts every
             // run that is not over, also those with no agent at work.
-            BridgeCommand::Say { .. } | BridgeCommand::Close | BridgeCommand::Grant { .. } => {
-                !run.status.is_final()
-            }
+            BridgeCommand::Say { .. }
+            | BridgeCommand::Status
+            | BridgeCommand::Close
+            | BridgeCommand::Grant { .. } => !run.status.is_final(),
             BridgeCommand::Run(_) => false,
         }
     }
@@ -191,9 +192,12 @@ impl WrittenCommand {
     fn question(&self, opening: &str, runs: &[&RunView]) -> String {
         let offered: Vec<_> = runs
             .iter()
-            .map(|run| Offered {
-                name: format!("{} is {}", run_name(run), run.status.as_str()),
-                flag: format!("{RUN_FLAG} {}", run.id.short_id()),
+            .map(|run| {
+                let state = Answerer::Unknown.word_of(&run.status);
+                Offered {
+                    name: format!("{} is {state}", run_name(run)),
+                    flag: format!("{RUN_FLAG} {}", run.id.short_id()),
+                }
             })
             .collect();
         once_for_each(opening, "run", "/yunta", self.line.as_deref(), &offered)
@@ -300,8 +304,9 @@ pub(crate) fn code(text: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
-    use yunta_domain::document::TokenTotals;
     use yunta_domain::id::DecisionId;
+    use yunta_domain::visits::RepeatVisits;
+    use yunta_protocol::usage::UsageView;
 
     /// A run of an item: its project, its status and its decisions, each with whether it is open.
     pub(crate) type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
@@ -311,14 +316,11 @@ pub(crate) mod tests {
         let run = |(place, (project, status, decisions)): (usize, &Of)| {
             let decision = |(id, open): &(&DecisionId, bool)| json!({"id": id, "kind": "gate", "node": "approve", "open": open, "note_count": 0});
             let decisions: Vec<_> = decisions.iter().map(decision).collect();
-            let usage = json!({
-                "tokens": TokenTotals::default(), "weighted_tokens": 0, "cap": 0,
-                "cache_hit_rate": 0.0,
-            });
             serde_json::from_value(json!({
                 "id": id(place), "revision": 1, "workflow": "yunta/fix", "status": status,
                 "base_sha": "", "head_commit": "", "route": {"nodes": []}, "tasks": [],
-                "decisions": decisions, "findings": [], "sessions": [], "usage": usage, "trees": [],
+                "decisions": decisions, "findings": [], "sessions": [], "trees": [],
+                "usage": UsageView::default(), "repeat_visits": RepeatVisits::default(),
                 "delivery": [], "project": project,
             }))
             .unwrap()
@@ -382,7 +384,7 @@ pub(crate) mod tests {
     /// several fit and goes to the newest when none does.
     #[test]
     fn a_command_goes_by_what_the_runs_of_the_item_are_doing() {
-        use RunStatus::{Closed, Finished, Running, Stopped, Waiting};
+        use RunStatus::{Closed, Finished, Held, Running, Stopped, Waiting};
         let (first, second) = (
             DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
             DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap(),
@@ -406,6 +408,7 @@ pub(crate) mod tests {
             ("/yunta resume", vec![id(2)]),
             ("/yunta stop", shop_and_mobile),
             ("/yunta say hold on", not_over.clone()),
+            ("/yunta status", not_over.clone()),
             ("/yunta close", not_over.clone()),
             ("/yunta grant 50000", not_over),
         ] {
@@ -423,6 +426,10 @@ pub(crate) mod tests {
             let expected: Vec<_> = expected.iter().map(goes_to).collect();
             assert_eq!(answers, expected, "{line}");
         }
+
+        let until_a_day = runs(&[("shop", Held, &[]), ("mobile", Finished, &[])]);
+        let stop = read("/yunta stop");
+        assert_eq!(stop.choose_run(&until_a_day), goes_to(&id(0)));
 
         // A run that holds an answered decision still gets the command that names it.
         let answered = runs(&[
@@ -503,7 +510,7 @@ pub(crate) mod tests {
             question.text,
             "2 runs can take this command, so nothing was sent. \
              Send it again for the run you mean:\n\
-             \n- `QA0001` (`mobile`, `yunta/fix`) is waiting: `/yunta --run QA0001 stop`\
+             \n- `QA0001` (`mobile`, `yunta/fix`) is waiting for an answer: `/yunta --run QA0001 stop`\
              \n- `QA0000` (`shop`, `yunta/fix`) is running: `/yunta --run QA0000 stop`"
         );
         assert_eq!(written_command(&question.text), None);
@@ -560,8 +567,10 @@ pub(crate) mod tests {
             ("mobile", RunStatus::Running, &[]),
         ]);
         for written in [
+            "status",
             "stop",
             "close",
+            "grant $7",
             "grant '1h 30m' --cap wall-time --node build",
             "say hold on",
             "say --interrupt",

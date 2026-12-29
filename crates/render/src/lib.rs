@@ -8,32 +8,38 @@
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
 //! - `columns`: Styled text set in a number of columns, and a document that a terminal prints whole.
+//! - `mark`: The tone of each state, for the screens that take their words from here.
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
 //! - `plan`: A decision and a plan as a page, the card of a plan as text with its drawings in characters, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `provider_probe`: Where the probe of one provider stands, for the screens that ask for one and wait.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
+//! - `usage`: What every screen says of what was used: the meter and its parts, who pays, each model, each step, and the plans behind them.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
-//! - `words`: Counts, lists, sentences and how long ago something was, written one way.
+//! - `words`: Lists, sentences and how long ago something was, written one way.
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
 pub(crate) mod blocks;
 pub mod columns;
+pub mod mark;
 pub mod method_views;
 pub mod model_picker;
 pub mod new_run;
 pub mod next_model;
 pub mod plan;
 pub mod project_runners;
+pub mod provider_probe;
 pub mod relay;
 pub mod run_window;
 pub mod runner_settings;
 pub mod stories;
+pub mod usage;
 pub mod views;
 pub mod voice;
 pub mod words;
@@ -42,10 +48,10 @@ pub mod words;
 mod tests {
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
-    use yunta_domain::document::Passage;
+    use yunta_domain::document::{Passage, TaskCriterion};
     use yunta_domain::id::Timestamp;
     use yunta_domain::outline::BaseStatus;
-    use yunta_protocol::views::DecisionView;
+    use yunta_protocol::views::{BaseCriterionView, DecisionView};
 
     use crate::plan::card::Reading;
     use crate::plan::render_decision;
@@ -91,9 +97,10 @@ mod tests {
     #[test]
     fn the_live_change_fixture_reads_in_the_engines_words_on_the_decision_page() {
         use yunta_domain::config::ConfigScope;
-        use yunta_domain::event::CapKind;
+        use yunta_domain::event::{CapKind, LimitStop};
         use yunta_domain::grant::{cap_stop, granted, GrantProposal};
         use yunta_domain::id::NodePath;
+        use yunta_domain::spend::Prices;
         use yunta_protocol::methods::Method;
         use yunta_protocol::views::GrantProposalView;
 
@@ -142,14 +149,14 @@ mod tests {
 
         let (cap, cap_lines) = case("cap");
         let sort = NodePath::parse("sort").unwrap();
-        let (used, allowed) = (1_800_400, 1_800_000);
+        let stop = LimitStop::at(CapKind::WallTime, 1_800_400, 1_800_000);
+        assert_eq!(cap.question, cap_stop(&sort, &stop, Prices::Shown, None));
+        let proposal = GrantProposal::for_cap(&stop, &sort);
+        assert_eq!(cap.menu[0].label, proposal.label(Prices::Shown));
         assert_eq!(
-            cap.question,
-            cap_stop(&sort, CapKind::WallTime, used, allowed)
+            cap.menu[0].grant,
+            Some(GrantProposalView::of(&proposal, None, None))
         );
-        let proposal = GrantProposal::for_cap(CapKind::WallTime, used, allowed, &sort);
-        assert_eq!(cap.menu[0].label, proposal.label());
-        assert_eq!(cap.menu[0].grant, Some(GrantProposalView::from(&proposal)));
         let after_grant: Vec<String> =
             serde_json::from_value(fixture["cap"]["after_grant"].clone()).unwrap();
         assert_eq!(
@@ -157,7 +164,8 @@ mod tests {
             [granted(
                 proposal.cap,
                 proposal.amount,
-                proposal.node.as_ref()
+                proposal.node.as_ref(),
+                Prices::Shown
             )]
         );
 
@@ -165,7 +173,8 @@ mod tests {
             "id": failure.run, "revision": 5, "workflow": "build", "status": "running",
             "base_sha": "abc1234", "head_commit": "abc1234", "route": { "nodes": [] },
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
-            "delivery": [], "usage": yunta_protocol::views::UsageView::default(),
+            "delivery": [], "usage": yunta_protocol::usage::UsageView::default(),
+            "repeat_visits": yunta_protocol::views::RepeatVisits::default(),
         });
         for (result, after) in [
             (
@@ -246,7 +255,8 @@ mod tests {
                 "status": "running", "base_sha": "abc1234", "head_commit": "abc1234",
                 "route": { "nodes": [] }, "tasks": [], "decisions": [], "findings": [],
                 "sessions": [], "trees": [], "delivery": [], "follows": follows,
-                "usage": yunta_protocol::views::UsageView::default(),
+                "usage": yunta_protocol::usage::UsageView::default(),
+                "repeat_visits": yunta_protocol::views::RepeatVisits::default(),
             });
             let report = serde_json::json!({
                 "mode": "launch", "ok": true, "workflow": "ship", "base_sha": "abc1234",
@@ -281,6 +291,34 @@ mod tests {
         assert!(output.contains("spec:global-flag:t1"));
     }
 
+    /// Whoever approves reads what the plan is before the commands that prove it, and each of these
+    /// once: the plan says its own under the step it is about.
+    #[test]
+    fn a_decision_shows_its_plan_before_the_checks_the_plan_does_not_say() {
+        let mut view = sample_plan_review_decision();
+        let step = &mut view.plan.as_mut().unwrap().steps[0];
+        step.criteria = vec![TaskCriterion::Cmd {
+            cmd: "sh tests/flag.sh".into(),
+            proves: "The flag is read".into(),
+            proof: Vec::new(),
+            guard: false,
+            environment: None,
+        }];
+        let ahead = |command: &str| BaseCriterionView {
+            criterion_id: format!("spec:{command}"),
+            command: command.into(),
+            base_status: BaseStatus::Pending,
+            ..view.base_criteria[0].clone()
+        };
+        view.base_criteria = vec![ahead("sh tests/flag.sh"), ahead("sh tests/two_homes.sh")];
+        let doc = render_decision(&view, Reading::at(Timestamp::example()));
+        let page = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
+        assert_eq!(page.matches("sh tests/flag.sh").count(), 1, "{page}");
+        let plan = page.find("Support global pack flag").unwrap();
+        let loose = page.find("Proposed check spec:sh tests/two_homes.sh");
+        assert!(plan < loose.unwrap(), "{page}");
+    }
+
     #[test]
     fn a_check_that_has_not_run_on_the_base_is_not_counted_as_passing_there() {
         let page = |view: &DecisionView| {
@@ -292,8 +330,11 @@ mod tests {
         assert!(judged.contains("red on base"), "{judged}");
         assert!(!judged.contains("not run on the base"), "{judged}");
 
-        for check in &mut view.base_criteria {
-            check.base_status = BaseStatus::Pending;
+        for (nth, check) in view.base_criteria.iter_mut().enumerate() {
+            check.base_status = match nth {
+                0 => BaseStatus::Skipped,
+                _ => BaseStatus::Pending,
+            };
         }
         let ahead = page(&view);
         let count = view.base_criteria.len();
@@ -302,6 +343,18 @@ mod tests {
             "{ahead}"
         );
         assert!(!ahead.contains("0 red on base"), "{ahead}");
+
+        // A test written for a step repeats a command of its plan.
+        let checks = view.base_criteria.clone().into_iter();
+        view.base_criteria.extend(checks.map(|mut check| {
+            check.criterion_id = format!("spec:{}", check.criterion_id);
+            check
+        }));
+        let repeated = page(&view);
+        assert!(
+            repeated.contains(&format!("{count} not run on the base")),
+            "{repeated}"
+        );
     }
 
     #[test]

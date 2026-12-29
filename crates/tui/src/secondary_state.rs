@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
-use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::metrics::{EconomicsMetrics, FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::spend::{tokens_reading, TokenTotals, Usd, Used};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::KnowledgeSearchHit;
 use yunta_protocol::views::{
@@ -26,6 +28,9 @@ const BPS_PER_PERCENT: f64 = 100.0;
 /// Milliseconds per second for formatting median duration telemetry.
 const MS_PER_SECOND: f64 = 1_000.0;
 
+/// The unit of [`Usd`] in a dollar, to draw amounts as lengths.
+const MICROS_PER_DOLLAR: f64 = 1_000_000.0;
+
 /// One row in the four-quadrant Health telemetry table backed by ONE numeric bucket array.
 #[derive(Debug, Clone)]
 pub struct HealthMetricRow {
@@ -34,6 +39,8 @@ pub struct HealthMetricRow {
     pub unit: &'static str,
     pub now_label: String,
     pub p95_label: String,
+    /// What the count is made of, for whoever opens the row.
+    pub parts: Option<String>,
     pub scale_label: String,
     pub min_val: f64,
     pub max_val: f64,
@@ -68,7 +75,7 @@ impl Default for HealthState {
 }
 
 impl HealthState {
-    /// Builds the eight four-quadrant metric rows from the live daemon summary and runs,
+    /// Builds the metric rows of the four quadrants from the live daemon summary and runs,
     /// keeping missing buckets as `None` (never fabricating values when `n = 0` or policy-denied).
     #[must_use]
     pub fn build_rows(&self, runs: &[RunView]) -> Vec<HealthMetricRow> {
@@ -83,8 +90,9 @@ impl HealthState {
             rework_findings: rework_buckets,
             harness_confined: harness_buckets,
             harness_faults: fault_buckets,
-            tokens: token_buckets,
+            cost: cost_buckets,
             cache: cache_buckets,
+            unpriced: unpriced_buckets,
         } = derive_run_buckets(runs);
 
         let flow = summary.and_then(|s| s.flow.as_ref());
@@ -108,11 +116,7 @@ impl HealthState {
             |f| f.waiting_runs,
         );
         let running_now = flow.map_or_else(
-            || {
-                runs.iter()
-                    .filter(|r| r.status == RunStatus::Running)
-                    .count() as u64
-            },
+            || runs.iter().filter(|r| r.status.goes_on_by_itself()).count() as u64,
             |f| f.running_runs,
         );
         let med_sec = flow.map_or(0.0, |f| (f.median_duration_ms as f64) / MS_PER_SECOND);
@@ -132,29 +136,44 @@ impl HealthState {
         let clean_pct = quality.map_or(0.0, |q| {
             f64::from(q.clean_delivery_rate_bps) / BPS_PER_PERCENT
         });
-        let reroutes = quality.map_or(0, |q| q.total_reroutes);
+        let repeats = quality.map_or(0, |q| u64::from(q.repeat_visits.total()));
         let open_findings = quality.map_or(0, |q| q.open_findings);
 
         let confined = harness.map_or(0, |h| h.confined_runs);
         let refusals = harness.map_or(0, |h| h.policy_refusals);
         let faults = harness.map_or(0, |h| h.engine_faults);
 
-        let avg_tokens = econ.map_or(0, |e| e.avg_weighted_tokens_per_run);
-        let total_tokens = econ.map_or(0, |e| e.total_weighted_tokens);
-        let cache_pct = econ.map_or(0.0, |e| {
-            if e.total_weighted_tokens == 0 {
-                0.0
-            } else {
-                ((e.total_cache_read_tokens as f64) / (e.total_weighted_tokens as f64) * 100.0)
-                    .clamp(0.0, 100.0)
-            }
-        });
-        let max_tok = token_buckets
+        let cost_per_run = econ.map_or(Usd::ZERO, |e| e.avg_cost_per_run);
+        let cache_pct = econ.map_or(0.0, |e| percent(e.cache_read_tokens, e.input_tokens));
+        let max_cost = cost_buckets
             .iter()
             .copied()
             .flatten()
-            .fold(avg_tokens as f64, f64::max)
+            .fold(dollars(cost_per_run), f64::max)
+            .max(1.0);
+        let unpriced = econ.map_or(0, |e| e.unpriced_tokens);
+        let max_unpriced = unpriced_buckets
+            .iter()
+            .copied()
+            .flatten()
+            .fold(unpriced as f64, f64::max)
             .max(10_000.0);
+        let or_denied = |label: String| {
+            if econ_denied {
+                "denied".to_string()
+            } else {
+                label
+            }
+        };
+        let of_the_total =
+            |total: fn(&EconomicsMetrics) -> String| econ.map_or_else(|| "-".to_string(), total);
+        let econ_buckets = |buckets: Vec<Option<f64>>| {
+            if econ_denied {
+                vec![None; HEALTH_BUCKET_COUNT]
+            } else {
+                buckets
+            }
+        };
 
         let quality_buckets = if quality_denied {
             vec![None; HEALTH_BUCKET_COUNT]
@@ -186,7 +205,7 @@ impl HealthState {
             .fold((refusals + faults) as f64, f64::max)
             .max(4.0);
 
-        vec![
+        let mut rows = vec![
             HealthMetricRow {
                 quadrant: "Flow",
                 name: "active runs".to_string(),
@@ -201,6 +220,7 @@ impl HealthState {
                 } else {
                     format!("{:.1}s", med_sec)
                 },
+                parts: None,
                 scale_label: format!("0-{max_active:.0}"),
                 min_val: 0.0,
                 max_val: max_active,
@@ -213,7 +233,7 @@ impl HealthState {
             },
             HealthMetricRow {
                 quadrant: "Flow",
-                name: "waiting gates".to_string(),
+                name: "waiting for an answer".to_string(),
                 unit: "runs",
                 now_label: if flow_denied {
                     "denied".to_string()
@@ -225,6 +245,7 @@ impl HealthState {
                 } else {
                     flow.map_or_else(|| "0".to_string(), |f| f.delivered_runs.to_string())
                 },
+                parts: None,
                 scale_label: format!("0-{max_wait:.0}"),
                 min_val: 0.0,
                 max_val: max_wait,
@@ -254,6 +275,7 @@ impl HealthState {
                         self.flaky.iter().filter(|f| f.quarantined).count()
                     )
                 },
+                parts: None,
                 scale_label: "0-100%".to_string(),
                 min_val: 0.0,
                 max_val: 100.0,
@@ -262,21 +284,24 @@ impl HealthState {
             },
             HealthMetricRow {
                 quadrant: "Quality",
-                name: "rework & findings".to_string(),
+                name: "repeats & findings".to_string(),
                 unit: "count",
                 now_label: if quality_denied {
                     "denied".to_string()
                 } else {
-                    format!("{reroutes}/{open_findings}")
+                    format!("{repeats}/{open_findings}")
                 },
                 p95_label: if quality_denied {
                     "-".to_string()
                 } else {
                     format!("{} open", open_findings)
                 },
-                scale_label: format!("0-{}", (reroutes + open_findings).max(5)),
+                parts: quality
+                    .filter(|q| q.repeat_visits.total() > 0)
+                    .map(|q| format!("repeat visits  {}", q.repeat_visits.said())),
+                scale_label: format!("0-{}", (repeats + open_findings).max(5)),
                 min_val: 0.0,
-                max_val: ((reroutes + open_findings).max(5)) as f64,
+                max_val: ((repeats + open_findings).max(5)) as f64,
                 buckets: rework_buckets,
                 policy_denied: quality_denied,
             },
@@ -297,6 +322,7 @@ impl HealthState {
                         |h| format!("{} gated", h.untrusted_gated_runs),
                     )
                 },
+                parts: None,
                 scale_label: format!("0-{}", confined.max(4)),
                 min_val: 0.0,
                 max_val: (confined.max(4)) as f64,
@@ -315,8 +341,9 @@ impl HealthState {
                 p95_label: if harness_denied {
                     "-".to_string()
                 } else {
-                    format!("{faults} faults")
+                    counted(faults as usize, "fault", "faults")
                 },
+                parts: None,
                 scale_label: format!("0-{max_faults:.0}"),
                 min_val: 0.0,
                 max_val: max_faults,
@@ -325,56 +352,48 @@ impl HealthState {
             },
             HealthMetricRow {
                 quadrant: "Usage",
-                name: "avg tokens/run".to_string(),
-                unit: "tok",
-                now_label: if econ_denied {
-                    "denied".to_string()
-                } else {
-                    format_compact_count(avg_tokens)
-                },
-                p95_label: if econ_denied {
-                    "-".to_string()
-                } else {
-                    format_compact_count(total_tokens)
-                },
-                scale_label: format!("0-{}", format_compact_count(max_tok as u64)),
+                name: "cost per run".to_string(),
+                unit: "$",
+                now_label: or_denied(cost_per_run.reading()),
+                p95_label: of_the_total(|e| e.cost.reading()),
+                parts: None,
+                scale_label: format!("0-${max_cost:.2}"),
                 min_val: 0.0,
-                max_val: max_tok,
-                buckets: if econ_denied {
-                    vec![None; HEALTH_BUCKET_COUNT]
-                } else {
-                    token_buckets
-                },
+                max_val: max_cost,
+                buckets: econ_buckets(cost_buckets),
                 policy_denied: econ_denied,
             },
             HealthMetricRow {
                 quadrant: "Usage",
-                name: "cache hit rate".to_string(),
-                unit: "%",
-                now_label: if econ_denied {
-                    "denied".to_string()
-                } else {
-                    format!("{cache_pct:.1}%")
-                },
-                p95_label: if econ_denied {
-                    "-".to_string()
-                } else {
-                    econ.map_or_else(
-                        || "-".to_string(),
-                        |e| format!("${:.2}", (e.estimated_cost_cents as f64) / 100.0),
-                    )
-                },
+                name: "cache reads".to_string(),
+                unit: "% of what models were sent",
+                now_label: or_denied(format!("{cache_pct:.1}%")),
+                p95_label: of_the_total(|e| tokens_reading(e.input_tokens)),
+                parts: None,
                 scale_label: "0-100%".to_string(),
                 min_val: 0.0,
                 max_val: 100.0,
-                buckets: if econ_denied {
-                    vec![None; HEALTH_BUCKET_COUNT]
-                } else {
-                    cache_buckets
-                },
+                buckets: econ_buckets(cache_buckets),
                 policy_denied: econ_denied,
             },
-        ]
+        ];
+        // The cost leaves these out, so they are said whenever there are some.
+        if unpriced > 0 {
+            rows.push(HealthMetricRow {
+                quadrant: "Usage",
+                name: "no price".to_string(),
+                unit: "tokens",
+                now_label: tokens_reading(unpriced),
+                p95_label: of_the_total(|e| tokens_reading(e.tokens)),
+                parts: None,
+                scale_label: format!("0-{}", tokens_reading(max_unpriced as u64)),
+                min_val: 0.0,
+                max_val: max_unpriced,
+                buckets: unpriced_buckets,
+                policy_denied: false,
+            });
+        }
+        rows
     }
 }
 
@@ -385,8 +404,10 @@ struct RunBuckets {
     rework_findings: Vec<Option<f64>>,
     harness_confined: Vec<Option<f64>>,
     harness_faults: Vec<Option<f64>>,
-    tokens: Vec<Option<f64>>,
+    /// In dollars, of the runs of the bucket on average.
+    cost: Vec<Option<f64>>,
     cache: Vec<Option<f64>>,
+    unpriced: Vec<Option<f64>>,
 }
 
 fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
@@ -397,8 +418,9 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
     let mut rework_findings = vec![None; HEALTH_BUCKET_COUNT];
     let mut harness_confined = vec![None; HEALTH_BUCKET_COUNT];
     let mut harness_faults = vec![None; HEALTH_BUCKET_COUNT];
-    let mut token_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
-    let mut token_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
+    let mut cost_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
+    let mut cost_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
+    let mut unpriced = vec![None; HEALTH_BUCKET_COUNT];
     let mut cache_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
     let mut cache_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
 
@@ -410,8 +432,9 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             rework_findings,
             harness_confined,
             harness_faults,
-            tokens: vec![None; HEALTH_BUCKET_COUNT],
+            cost: vec![None; HEALTH_BUCKET_COUNT],
             cache: vec![None; HEALTH_BUCKET_COUNT],
+            unpriced,
         };
     }
 
@@ -429,11 +452,7 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
         .min(HEALTH_BUCKET_COUNT - 1);
 
         if let Some(slot) = active.get_mut(bucket) {
-            let add = if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
-                1.0
-            } else {
-                0.0
-            };
+            let add = if run.status.is_live() { 1.0 } else { 0.0 };
             *slot = Some(slot.unwrap_or(0.0) + add);
         }
         if let Some(slot) = waiting.get_mut(bucket) {
@@ -456,14 +475,9 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             }
         }
         let open_findings = run.findings.iter().filter(|f| !f.settled).count() as f64;
-        let reroutes = run
-            .route
-            .nodes
-            .iter()
-            .map(|node| f64::from(node.visits.saturating_sub(1)))
-            .sum::<f64>();
+        let repeats = f64::from(run.repeat_visits.total());
         if let Some(slot) = rework_findings.get_mut(bucket) {
-            *slot = Some(slot.unwrap_or(0.0) + open_findings + reroutes);
+            *slot = Some(slot.unwrap_or(0.0) + open_findings + repeats);
         }
         if !run.sessions.is_empty() {
             // A run is confined while every session it opened launched inside the OS sandbox,
@@ -490,12 +504,19 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             );
             *slot = Some(slot.unwrap_or(0.0) + if is_fault { 1.0 } else { 0.0 });
         }
-        if let (Some(sum), Some(cnt)) = (token_sum.get_mut(bucket), token_cnt.get_mut(bucket)) {
-            *sum += run.usage.weighted_tokens as f64;
+        let meter = run.usage.meter.as_ref();
+        let used = meter.map_or_else(Used::default, |meter| meter.spent.plus(meter.in_progress));
+        if let (Some(sum), Some(cnt)) = (cost_sum.get_mut(bucket), cost_cnt.get_mut(bucket)) {
+            *sum += dollars(used.cost);
             *cnt += 1;
         }
-        if run.usage.weighted_tokens > 0 || run.usage.cache_hit_rate > 0.0 {
-            let pct = (run.usage.cache_hit_rate * 100.0).clamp(0.0, 100.0);
+        if let Some(slot) = unpriced.get_mut(bucket) {
+            *slot = Some(slot.unwrap_or(0.0) + used.unpriced_tokens as f64);
+        }
+        let of_models = run.usage.models.iter().map(|model| model.tokens);
+        let tokens = of_models.fold(TokenTotals::default(), TokenTotals::plus);
+        if tokens.input() > 0 {
+            let pct = percent(tokens.cache_read, tokens.input());
             if let (Some(sum), Some(cnt)) = (cache_sum.get_mut(bucket), cache_cnt.get_mut(bucket)) {
                 *sum += pct;
                 *cnt += 1;
@@ -508,9 +529,9 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
         .zip(quality_cnt)
         .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
         .collect();
-    let tokens: Vec<Option<f64>> = token_sum
+    let cost: Vec<Option<f64>> = cost_sum
         .into_iter()
-        .zip(token_cnt)
+        .zip(cost_cnt)
         .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
         .collect();
     let cache: Vec<Option<f64>> = cache_sum
@@ -526,19 +547,19 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
         rework_findings,
         harness_confined,
         harness_faults,
-        tokens,
+        cost,
         cache,
+        unpriced,
     }
 }
 
-fn format_compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", (n as f64) / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", (n as f64) / 1_000.0)
-    } else {
-        n.to_string()
-    }
+fn dollars(amount: Usd) -> f64 {
+    amount.micros() as f64 / MICROS_PER_DOLLAR
+}
+
+/// `part` of `whole` in hundredths: nothing of nothing is none of it.
+fn percent(part: u64, whole: u64) -> f64 {
+    (part as f64 / whole.max(1) as f64 * 100.0).clamp(0.0, 100.0)
 }
 
 /// Active sub-tab inside `ScreenId::Knowledge`.

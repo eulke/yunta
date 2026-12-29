@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Needs you  Nothing is written until you answer                               r Record  a Side chat
-      ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
+      Needs you  Nothing is written until you answer                       $0.12   r Record  a Side chat
+      ✓ plan ↻ 2 ── ✓ spec ── ? approve-plan ── implement ── review ── tests ── ◆ ship ── pr
 ───────────────────────────────────────────────────────────────────────────────────────────── 14 more above ──
       Plan  round 2
       What changes  How  Steps  Choices  Risks  Limits
@@ -23,12 +23,12 @@
       and MAX_RETRY_DELAY_MS. Attempt::factor shifts with a check.
 
       Steps
-      █ when it happens   ◆ needs you
-                                                                        0            5            10 min
-      32 more below · G goes to the end
-     ┌ ◆ Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐
+      34 more below · G goes to the end
+     ┌ ? Changes 3 files on a branch. ──────────────────────────────────────────────────────────────────┐
+     │   It asks you before it goes outside the plan ▾, before it ships, and if it gets stuck.          │
+     │   Approve the plan and its proofs before anyone writes code?                                     │
      │   Round 2. One step changed with your notes.                                                     │
      │ What should change in the plan?                                                                  │
      │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-  1 2 Answer  m Write  Tab Next  [ ] Parts  a Side chat  r Record  Esc Back  ? Keys
+  1 2 Answer  o Change it for this plan  m Write  Tab Next  [ ] Parts  a Side chat  r Record  Esc Back  ? Keys

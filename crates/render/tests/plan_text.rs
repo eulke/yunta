@@ -21,6 +21,7 @@ use surco_tokens::Theme;
 use yunta_domain::document::FindingSeverity;
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::Timestamp;
+use yunta_domain::mark::Marked;
 use yunta_domain::plan::card::{
     LaneKey, LaneMark, OutcomeStands, Painted, PlanBlockBody, PlanCard, PlanPanes, PlanStepState,
     StepRow, StepsView,
@@ -160,16 +161,58 @@ fn every_drawing_reads_as_it_is_on_file() {
     }
 }
 
-#[test]
-fn no_line_of_a_drawing_passes_its_columns() {
-    for (kind, drawing) in drawings() {
-        for width in WIDTHS {
-            for line in drawing::painted(&drawing, width) {
-                let says = text(&line);
-                assert!(display_width(&says) <= width, "{kind} at {width}: {says}");
-            }
+/// Longer than the narrowest terminal, with a word that is longer too.
+const LONG: &str = "Everything the stream of the main bills carries, as in \
+                    src/bills/streams/of_every_customer_there_is.rs";
+
+/// Where the texts of `value` are.
+fn texts_in(value: &Value, at: &str) -> Vec<String> {
+    let under = |(key, held): (String, &Value)| texts_in(held, &format!("{at}/{key}"));
+    match value {
+        Value::String(_) => vec![at.to_owned()],
+        Value::Array(held) => {
+            let held = held.iter().enumerate();
+            held.map(|(nth, held)| (nth.to_string(), held))
+                .flat_map(under)
+                .collect()
+        }
+        Value::Object(held) => {
+            let held = held.iter();
+            held.map(|(key, held)| (key.clone(), held))
+                .flat_map(under)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `drawing` with [`LONG`] for each of its texts. A word of a closed set, as the look of a part, is
+/// no text: with another one there nothing reads the drawing.
+fn with_long_texts(drawing: &Painted) -> Painted {
+    let mut written = serde_json::to_value(drawing).unwrap();
+    for at in texts_in(&written, "") {
+        let was = std::mem::replace(written.pointer_mut(&at).unwrap(), json!(LONG));
+        if serde_json::from_value::<Painted>(written.clone()).is_err() {
+            *written.pointer_mut(&at).unwrap() = was;
         }
     }
+    serde_json::from_value(written).unwrap()
+}
+
+#[test]
+fn no_line_of_a_drawing_passes_its_columns() {
+    let mut wide = Vec::new();
+    for (kind, drawing) in drawings() {
+        let long = with_long_texts(&drawing);
+        assert_ne!(long, drawing, "{kind} has a text");
+        for width in WIDTHS {
+            let lines = [&drawing, &long].map(|drawing| drawing::painted(drawing, width));
+            let mut lines = lines.iter().flatten().map(text);
+            let first = lines.find(|line| display_width(line) > width);
+            wide.extend(first.map(|line| format!("{kind} at {width}: {line}")));
+        }
+    }
+    assert!(wide.is_empty(), "{wide:#?}");
 }
 
 /// Reached by: `crates/testkit/data/plan_cards.json`, `crates/domain/src/plan/telling.rs`
@@ -184,7 +227,7 @@ fn every_card_reads_as_it_is_on_file() {
                 "note": "What the drawing leaves out.",
             },
         });
-        let card = json!({ "title": "Plan", "blocks": [block] });
+        let card = json!({ "title": "Plan", "standing": "proposed", "blocks": [block] });
         (
             format!("drawings/{kind}"),
             serde_json::from_value(card).unwrap(),
@@ -373,12 +416,12 @@ fn a_text_without_colour_says_how_each_thing_goes() {
                         let line = line_of(&format!("{}. ", step.step.number), &step.title.text);
                         let says = match step.state {
                             PlanStepState::Done => "✓",
-                            PlanStepState::Working => "working now",
-                            PlanStepState::NeedsYou => "waits for you",
-                            PlanStepState::Failed => "failed",
-                            PlanStepState::Stopped => "not finished",
-                            PlanStepState::LeftOut => "left out",
-                            PlanStepState::Proposed | PlanStepState::Waiting => continue,
+                            PlanStepState::Failed => "✕",
+                            PlanStepState::Proposed | PlanStepState::Pending => continue,
+                            PlanStepState::Running
+                            | PlanStepState::Waiting { .. }
+                            | PlanStepState::Stopped
+                            | PlanStepState::LeftOut => step.state.word(),
                         };
                         assert!(line.contains(says), "{name}: {says:?} in {line}");
                         seen += 1;
@@ -549,6 +592,38 @@ fn what_was_said_of_a_part_is_read_beside_it() {
     let left_out = page.find("A note on 1 of left_out").unwrap();
     let item = page.find("`1@left_out`").unwrap();
     assert!(item < left_out, "{page}");
+}
+
+/// Whoever reads a gate as text reads what a yes starts and how far the run goes then right over
+/// the answers, and under them each way to go on, with the value to type for it or why nobody can
+/// pick it. A decision that is about no plan says none of it.
+///
+/// Reached by: `crates/domain/src/plan/telling/approval.rs`, `crates/render/src/stories.rs`
+#[test]
+fn a_gate_says_how_far_a_yes_goes_and_what_else_can_be_picked() {
+    let why = "Your organization picked “Always ask first”. Here you can only be stricter.";
+    let page = gate(|view| {
+        let approval = view.approval.as_mut().unwrap();
+        approval.options[1].blocked = Some(why.to_owned());
+    });
+    let page = page.replace('\\', "");
+    let at = |line: &str| {
+        page.find(line)
+            .unwrap_or_else(|| panic!("{line:?} is not in\n{page}"))
+    };
+    let lines = [
+        "Changes 1 file on a branch.",
+        "It works on its own. It asks you again before it ships, or if it gets stuck.",
+        "1. Approve plan (approve)",
+        "Only for this plan",
+        "Go on and say so (go_on) (now) - You see it on the step, and again before it ships.",
+        &format!("Always ask first (ask) [unavailable: {why}]"),
+        "Stay inside the plan (never) - The step does without it and says so.",
+    ];
+    assert!(lines.map(at).is_sorted(), "{page}");
+
+    let page = gate(|view| view.approval = None);
+    assert!(!page.contains("on its own") && !page.contains("Only for this plan"));
 }
 
 /// Reached by: `crates/protocol/src/views.rs`

@@ -12,22 +12,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{Part, SpecDocument, TaskCriterion};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
-use yunta_domain::metrics::cents_of;
+use yunta_domain::mark::Answerer;
 use yunta_domain::outline::PlansWritten;
+use yunta_domain::plan::existing_tests::ExistingTests;
 use yunta_domain::plan::forecast::Forecast;
 use yunta_domain::plan::telling::{
-    Ahead, Approval, Before, Pick, Progress, Stands, StepProgress, Telling,
+    Ahead, Approval, Before, LeftOutBy, Pick, Progress, Stands, StepProgress, Telling,
 };
-use yunta_domain::plan::{Amount, PlanDocument, PlanStep};
+use yunta_domain::plan::{PlanDocument, PlanStep};
+use yunta_domain::spend::{Prices, SpendLimit};
 use yunta_protocol::thread::{TaskProof, ThreadEntryBody};
+use yunta_protocol::usage::sessions_meter;
 
-use super::building::{Building, TaskWork};
-use super::words::{self, Reads};
+use super::beside::OfAnEntry;
+use super::building::Building;
+use super::words::Reads;
 use super::Place;
+use crate::exec_loop::budget::LiveSpends;
 use crate::model_views::Worker;
+use crate::tasks_at_work::TaskWork;
 use crate::working_time::{Clock, Moment};
 
 /// What a note says when it asks for an option of a choice: the text the card offers for it.
@@ -57,6 +64,8 @@ pub(super) struct Written {
     pub(super) changed: Option<BTreeSet<TaskId>>,
     /// What people wrote about the round before that its author followed.
     pub(super) notes: Vec<Followed>,
+    /// The tests from before the run that it changes. `None` when nobody can say.
+    pub(super) existing_tests: Option<ExistingTests>,
 }
 
 /// A note an agent says it followed.
@@ -78,6 +87,8 @@ pub(super) struct PlanEntry {
     pub(super) ahead: Option<Ahead>,
     /// Who said yes to it.
     pub(super) approved_by: Option<String>,
+    /// What the work did with files the plan does not name.
+    pub(super) beside: OfAnEntry,
 }
 
 /// Where a plan stands, before anybody reads it.
@@ -95,8 +106,8 @@ pub(super) struct Outcome {
     pub(super) asked: Option<(Moment, bool)>,
     /// The run ended before every step was done.
     pub(super) over: bool,
-    /// The weighted tokens it took. Absent when no provider said any.
-    pub(super) spent: Option<u64>,
+    /// The ones whose use it counts: those of its steps, and every other since it began.
+    pub(super) sessions: Vec<SessionId>,
     pub(super) files: Option<usize>,
     pub(super) pull_request: Option<u64>,
 }
@@ -106,9 +117,15 @@ pub(super) struct Seen<'a> {
     pub(super) reads: Reads<'a>,
     /// Every name the acts of the reader carry in the log.
     pub(super) names: &'a BTreeSet<String>,
+    /// The open decisions they may answer.
+    pub(super) answers: &'a BTreeSet<DecisionId>,
     pub(super) now: Moment,
     pub(super) zone: &'a TimeZone,
-    pub(super) prices: bool,
+    pub(super) prices: Prices,
+    /// What the turns under way used so far.
+    pub(super) live: &'a LiveSpends,
+    /// The most the run may use.
+    pub(super) limit: SpendLimit,
     pub(super) forecast: Option<&'a Forecast>,
     pub(super) run: &'a RunState,
 }
@@ -121,7 +138,7 @@ impl Written {
         run: &'a RunState,
     ) -> impl Iterator<Item = (NodePath, PlansWritten)> + 'a {
         std::iter::successors(Some(self.node.clone()), NodePath::parent).map(move |step| {
-            let now = run.nodes.get(&step).filter(|now| now.in_flight);
+            let now = run.nodes.get(&step).filter(|now| now.work.is_open());
             let started = now.and_then(|now| now.last_started_seq);
             let written = PlansWritten {
                 rounds: self.round,
@@ -163,7 +180,9 @@ impl Written {
         seen: &Seen<'_>,
     ) -> ThreadEntryBody {
         let building = self.building(entry);
-        let worked = building.into_iter().flat_map(|building| &building.tasks);
+        let worked = building
+            .into_iter()
+            .flat_map(|building| building.tasks.iter());
         let worked = worked.filter(|(_, work)| !work.sessions.is_empty());
         ThreadEntryBody::Plan {
             node: building
@@ -198,7 +217,7 @@ impl Written {
         });
         let progress = match (&entry.stands, self.building(entry)) {
             (Standing::Building(outcome) | Standing::Built(outcome), Some(building)) => {
-                self.progress(building, outcome, seen)
+                self.progress(building, outcome, &entry.beside, seen)
             }
             _ => Progress::default(),
         };
@@ -220,38 +239,61 @@ impl Written {
             },
             ahead: entry.ahead.as_ref(),
             forecast: seen.forecast,
+            limit: seen.limit,
             prices: seen.prices,
             approved,
+            existing_tests: self.existing_tests.as_ref(),
             ..Telling::alone(&self.document)
         })
     }
 
-    fn progress(&self, building: &Building, outcome: &Outcome, seen: &Seen<'_>) -> Progress {
+    fn progress(
+        &self,
+        building: &Building,
+        outcome: &Outcome,
+        beside: &OfAnEntry,
+        seen: &Seen<'_>,
+    ) -> Progress {
         let began = building.began().unwrap_or(seen.now);
         let clock = Clock::of(&self.document, began, seen.zone);
-        let steps = self.document.steps.iter().filter_map(|step| {
-            let work = building.tasks.get(&step.id)?;
+        let now = (!outcome.over).then_some(seen.now);
+        let steps = self.document.steps.iter().map(|step| {
+            let asked = building.asked_about(&step.id, seen.run);
             let progress = StepProgress {
-                state: work.stands(seen.run),
-                worked: work.worked(building.by_its_author, clock),
-                until: None,
-                proof: proof(&self.proofs_of(step), Some(work)),
-                also: Vec::new(),
+                state: building.state(&step.id, seen.run),
+                answerer: match asked {
+                    None => Answerer::Unknown,
+                    Some(open) if seen.answers.contains(&open.decision) => Answerer::Reader,
+                    Some(_) => Answerer::Approver,
+                },
+                worked: building.worked(&step.id, clock, now),
+                until: building.held_until(&step.id),
+                proof: proof(&self.proofs_of(step), building.tasks.get(&step.id)),
+                also: beside.of_step(&step.id, seen.reads),
             };
-            Some((step.id.clone(), progress))
+            (step.id.clone(), progress)
+        });
+        let left_out = building.left_out.iter().map(|(step, left_out)| {
+            let by = LeftOutBy {
+                who: seen.reads.opens(&left_out.by),
+                words: left_out.words.clone(),
+            };
+            (step.clone(), by)
         });
         Progress {
             now: clock.second(seen.now),
             steps: steps.collect(),
+            left_out: left_out.collect(),
+            others: beside.of_others(seen.reads),
             asked: outcome.asked.map(|(at, _)| clock.second(at)),
             answered: outcome.asked.is_some_and(|(_, answered)| answered),
             over: outcome.over,
-            spent: outcome.spent.map(price),
+            spent: sessions_meter(seen.run, &outcome.sessions, seen.live),
             files: outcome.files,
+            named: beside.named.clone(),
             delivered: outcome
                 .pull_request
                 .map(|number| format!("pull request #{number}")),
-            ..Progress::default()
         }
     }
 
@@ -269,12 +311,19 @@ impl Written {
         self.notes.iter().map(|note| note.author.as_str())
     }
 
+    /// Everybody its entry names.
+    pub(super) fn named(&self) -> impl Iterator<Item = &str> {
+        let left_out = self.buildings.iter().flat_map(|it| it.left_out.values());
+        self.people().chain(left_out.map(|it| it.by.id.as_str()))
+    }
+
     /// Whose words it answers: `your note`, `Ana's notes`, `the notes` when several people wrote.
     fn noted_by(&self, reads: Reads<'_>) -> Option<String> {
         let authors: BTreeSet<&str> = self.people().collect();
         Some(match authors.into_iter().collect::<Vec<_>>().as_slice() {
             [] => return None,
             [one] if self.notes.len() == 1 => format!("{} note", reads.whose(one)),
+            // by hand: whose they are, and not how many
             [one] => format!("{} notes", reads.whose(one)),
             _ => "the notes".to_owned(),
         })
@@ -319,19 +368,19 @@ impl Written {
     /// `Round 2. One step changed with your note.`
     pub(super) fn at_the_gate(&self, reads: Reads<'_>) -> String {
         let Some(changed) = &self.changed else {
-            let steps = words::count(self.document.steps.len(), "step");
+            let steps = counted(self.document.steps.len(), "step", "steps");
             return match self.document.choices.len() {
                 0 => format!("{steps}."),
-                n => format!(
-                    "{steps}, and {} it made for you.",
-                    words::count(n, "choice")
-                ),
+                n => {
+                    let choices = counted(n, "choice", "choices");
+                    format!("{steps}, and {choices} it made for you.")
+                }
             };
         };
         let what = match changed.len() {
             0 => "No step changed".to_owned(),
             1 => "One step changed".to_owned(),
-            n => format!("{n} steps changed"),
+            n => format!("{} changed", counted(n, "step", "steps")),
         };
         let notes = self.noted_by(reads).filter(|_| !changed.is_empty());
         let with = notes.map_or_else(String::new, |notes| format!(" with {notes}"));
@@ -343,7 +392,7 @@ impl Written {
         match bare(&self.document, self.proofs.as_ref()) {
             0 => None,
             1 => Some("1 step has no proof.".to_owned()),
-            n => Some(format!("{n} steps have no proof.")),
+            n => Some(format!("{} have no proof.", counted(n, "step", "steps"))),
         }
     }
 
@@ -357,11 +406,6 @@ impl Written {
         }));
         proofs
     }
-}
-
-/// What `tokens` cost, as a plan writes an amount.
-pub(super) fn price(tokens: u64) -> Amount {
-    Amount::from_hundredths(i64::try_from(cents_of(tokens)).unwrap_or(i64::MAX))
 }
 
 /// The names of the checks of a task that fail until its work is done. A guard passes before
@@ -379,17 +423,22 @@ fn own_proofs(task: &PlanStep) -> BTreeSet<String> {
 }
 
 /// How many tasks nothing proves: no check of their own fails until their work is done, and
-/// nobody wrote them a test.
+/// nobody wrote them a test. A step somebody else does owes none: that person says it is done.
 fn bare(plan: &PlanDocument, spec: Option<&SpecDocument>) -> usize {
     let tested = |task: &PlanStep| spec.is_some_and(|spec| spec.tasks.contains_key(&task.id));
     let bare = |task: &&PlanStep| own_proofs(task).is_empty() && !tested(task);
-    plan.steps.iter().filter(bare).count()
+    let built = plan.steps.iter().filter(|task| task.is_built());
+    built.filter(bare).count()
 }
 
-/// `3 steps, each with a proof`, `3 steps, 1 without a proof`.
+/// `3 steps, each with a proof`, `3 steps, 1 without a proof`, and `3 steps, 2 with a proof` when
+/// somebody else does the other one.
 pub(super) fn proofs(plan: &PlanDocument, spec: Option<&SpecDocument>) -> String {
-    let steps = words::count(plan.steps.len(), "step");
+    let steps = counted(plan.steps.len(), "step", "steps");
+    let built = plan.steps.iter().filter(|task| task.is_built()).count();
     match (bare(plan, spec), plan.steps.len()) {
+        (0, _) if built == 0 => steps,
+        (0, all) if built < all => format!("{steps}, {built} with a proof"),
         (0, 1) => format!("{steps}, with a proof"),
         (0, _) => format!("{steps}, each with a proof"),
         (1, 1) => format!("{steps}, without a proof"),
@@ -403,5 +452,13 @@ fn proof(proofs: &BTreeSet<String>, work: Option<&TaskWork>) -> TaskProof {
     if proofs.is_empty() {
         return TaskProof::Missing;
     }
-    work.map_or(TaskProof::Unjudged, |work| work.proof(proofs))
+    let Some(work) = work else {
+        return TaskProof::Unjudged;
+    };
+    match (work.is_over(), work.passes_all(proofs)) {
+        (true, Some(true)) => TaskProof::Passes,
+        (true, Some(false)) => TaskProof::Fails,
+        (false, _) if work.failed_on_base(proofs) => TaskProof::FailsToday,
+        _ => TaskProof::Unjudged,
+    }
 }

@@ -25,6 +25,7 @@ mod unix_live_subscriptions {
     use yunta::SocketRpcTransport;
     use yunta_domain::event::{CapKind, EventBody, RunStatus, Surface};
     use yunta_domain::id::Timestamp;
+    use yunta_domain::spend::WrittenLimit;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
@@ -256,10 +257,20 @@ nodes:
     }
 
     async fn starts(daemon: &LocalDaemon, workflow: &str, request: &str) -> RunView {
+        starts_within(daemon, workflow, request, WrittenLimit::default()).await
+    }
+
+    async fn starts_within(
+        daemon: &LocalDaemon,
+        workflow: &str,
+        request: &str,
+        limit: WrittenLimit,
+    ) -> RunView {
         let cli = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
         let asked = RunRequest {
             workflow: workflow.into(),
             request: Some(request.into()),
+            limit,
             ..Default::default()
         };
         let started = cli
@@ -457,22 +468,24 @@ nodes:
     async fn the_acts_of_a_run_reach_the_daemon() {
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
-        let run = starts(&daemon, "demo/gated", "Act on it").await;
+        let limit = WrittenLimit {
+            tokens: Some("2M".into()),
+            ..WrittenLimit::default()
+        };
+        let run = starts_within(&daemon, "demo/gated", "Act on it", limit).await;
         let mut person = Person::opens(daemon.socket_path(), InitialView::Run(run.id.clone()));
         person.reads(&["Act on it", "Needs you"]).await;
         let status = || engine.get_run(&run.id).unwrap().status;
 
         person.takes_key('g', "Raise a limit").await;
         person
-            .reads(&["Raise a limit", "Say how much to add."])
+            .reads(&["This run has used 0 of 2M tokens.", "New limit 2.5M"])
             .await;
-        person.types("10000");
+        person.presses(KeyCode::Up);
+        person.reads(&["New limit 3M"]).await;
         person.presses(KeyCode::Enter);
-        person.reads(&["Enter Raise limit"]).await;
-        person.presses(KeyCode::Enter);
-        person
-            .reads(&["You granted the run 10,000 more tokens"])
-            .await;
+        person.signs("Grant the run 1M more tokens").await;
+        person.reads(&["You granted the run 1M more tokens"]).await;
         let raised = |event: &yunta_domain::event::Event| {
             matches!(
                 event.body,

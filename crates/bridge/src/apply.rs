@@ -20,6 +20,7 @@ use yunta_render::plan::Applied;
 
 use crate::command::BridgeCommand;
 use crate::connection::Person;
+use crate::refusal::status_is_private;
 
 impl Person {
     /// Applies `command` of theirs to `run`, and uses up the delivery that brought it. The answer is
@@ -40,6 +41,7 @@ impl Person {
                 "run_command_requires_ingestion",
                 "`/yunta run` starts a run of its own, so it is not for one that is there already",
             )),
+            BridgeCommand::Status => Err(status_is_private()),
             BridgeCommand::Decide {
                 option,
                 text,
@@ -55,6 +57,7 @@ impl Person {
                     notes: Vec::new(),
                     model,
                     expected_revision: None,
+                    outside_plan: None,
                 };
                 self.decide(answer).await
             }
@@ -97,7 +100,7 @@ impl Person {
                 let resume = ResumeSubmission {
                     resume: RunResumeParams {
                         run_id,
-                        grant_tokens: None,
+                        grant: None,
                         runner_override: runner,
                         model,
                     },

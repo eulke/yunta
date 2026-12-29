@@ -5,8 +5,11 @@
 //! - [`reading`]: what stays under the eyes of a person while the run goes on.
 //! - [`answering`]: what a person has to have seen before a key signs.
 //! - [`keys`]: that the row of keys and `?` say what each key does.
+//! - [`leeway`]: how far the run goes by itself, where a person says yes to its plan.
 //! - [`models`]: the model a stopped run goes on with, and the picker it is chosen in.
 //! - [`relay`]: another model in the row of a step.
+//! - [`usage_pictures`]: what the run used and what limits it, as a terminal paints it.
+//! - [`visits`]: a step the run came back to, with its earlier visits inside.
 //!
 //! [`Seen`] is the grid in the parts a person tells apart. It is read by the lines and the frames
 //! that divide them, so a part that is not where it should be is not found. A [`Terminal`] is
@@ -34,6 +37,7 @@ use crate::views::tests::painted::{Grid, PaintedPicker, PaintedPopup};
 
 mod answering;
 mod keys;
+mod leeway;
 mod models;
 mod plans;
 mod reading;
@@ -41,6 +45,8 @@ mod recorded;
 mod relay;
 mod script;
 mod states;
+mod usage_pictures;
+mod visits;
 
 /// The grid most people have.
 const WIDE: (u16, u16) = (110, 34);
@@ -312,7 +318,9 @@ impl Terminal {
             let Ok(screen) = other.screen() else {
                 break;
             };
-            let beside = screen.evidence.is_some() || screen.window.side_chat_is_open();
+            let beside = screen.evidence.is_some()
+                || screen.window.side_chat_is_open()
+                || screen.usage_card().is_some();
             if !beside {
                 break;
             }

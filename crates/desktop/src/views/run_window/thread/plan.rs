@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 
 use gpui::SharedString;
 use yunta_domain::plan::card::{
-    ChoiceView, LimitGroup, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanTarget,
-    ScreenCaseView, StepRow, StepsView,
+    ChoiceView, LimitGroup, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence,
+    PlanStanding, PlanTarget, ScreenCaseView, StepRow, StepsView,
 };
 use yunta_domain::plan::PlanPlace;
 use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
+use yunta_render::views::built_so_far;
 
 use super::ENTRY;
 use crate::run_window::plan::read_where_it_stands;
@@ -32,8 +33,8 @@ pub(super) fn plan(tell: &mut Telling, entry: &ThreadEntry, cases: &Cases) {
         entry: entry.id.clone().into(),
         document: document.clone(),
     };
-    let folds = card.replaced_by.is_some();
-    let is_open = !folds || tell.is_open(&on.entry, false);
+    let folds = card.standing == PlanStanding::Replaced;
+    let is_open = tell.screen.is_entry_open(entry);
     let head = head(card, &on, folds.then_some(is_open), tell);
     if !is_open {
         let row = tell.plan_row("", head);
@@ -89,6 +90,7 @@ fn head(card: &PlanCard, on: &OnPlan, open: Option<bool>, tell: &Telling) -> Pla
         presses: presses.all(),
         says: PlanSays::Head(Box::new(Head {
             title: text(&card.title),
+            built: built_so_far(tell.screen.window.run(), card),
             says: card.says.as_ref().map(text),
             index,
             folds: open,

@@ -45,7 +45,7 @@ export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models })
               <ChevronLeft aria-hidden />
             </button>
           ) : null}
-          <h3>{title}</h3>
+          <h2>{title}</h2>
           {byStep ? (
             <button
               type="button"
@@ -96,7 +96,7 @@ function Steps({
   const enter = ({ sessions }: StepRow) => act({ kind: "enter", sessions });
   return (
     <>
-      <h3>{MODELS}</h3>
+      <h2>{MODELS}</h2>
       <PickerList data-slide={left === null ? undefined : "out"}>
         <div ref={list}>
           {all ? (

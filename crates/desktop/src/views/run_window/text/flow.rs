@@ -7,13 +7,17 @@
 //!
 //! The room is no letter of the text: nobody hears it, selects it or copies it. [`Room`] turns the
 //! places of what is painted into places of the words.
+//!
+//! Words that are a control of their own stay words of the text, which breaks among them. A thing
+//! breaks nowhere, so they are not one: [`Flow::pressed`] lays the control over what the text gave
+//! them of each line, see [`Stretch`].
 
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    combine_highlights, div, point, prelude::*, px, AnyElement, App, AvailableSpace, Bounds,
+    combine_highlights, div, point, prelude::*, px, size, AnyElement, App, AvailableSpace, Bounds,
     Context, Div, Element, ElementId, GlobalElementId, HighlightStyle, InspectorElementId,
     LayoutId, Pixels, Point, Role, SharedString, Size, StyledText, TextLayout, Window,
 };
@@ -49,7 +53,26 @@ struct Thing {
     at: usize,
     /// The air before it, besides the space between two words.
     gap: Pixels,
+    /// It goes with the word before it, with no space between both and on the same line.
+    is_glued: bool,
     element: AnyElement,
+}
+
+/// What words take of one line of their text, on the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::views::run_window) struct Stretch {
+    pub(in crate::views::run_window) words: Bounds<Pixels>,
+    /// With the thing glued to the last of them.
+    pub(in crate::views::run_window) whole: Bounds<Pixels>,
+}
+
+type LayControl = Box<dyn FnOnce(&[Stretch], &mut Window, &mut App) -> AnyElement>;
+
+/// Words of the text that are a control.
+struct Pressed {
+    words: Range<usize>,
+    lay: Option<LayControl>,
+    control: Option<AnyElement>,
 }
 
 #[derive(Default)]
@@ -60,6 +83,7 @@ pub(in crate::views::run_window) struct Flow {
     looks: Vec<(Range<usize>, HighlightStyle)>,
     code: Vec<Range<usize>>,
     things: Vec<Thing>,
+    pressed: Option<Pressed>,
 }
 
 impl Flow {
@@ -97,7 +121,41 @@ impl Flow {
         self.things.push(Thing {
             at: self.words.len(),
             gap,
+            is_glued: false,
             element: element.into_any_element(),
+        });
+        self
+    }
+
+    /// `text` right after what there is, with the spaces it brings and no code in it.
+    pub(in crate::views::run_window) fn on(mut self, text: &str) -> Self {
+        self.words.push_str(text);
+        self
+    }
+
+    /// The same, as a control with `sign` glued to its last word. `lay` makes what is laid over
+    /// them, from the corner of the first of its stretches to the opposite one of them all.
+    pub(in crate::views::run_window) fn pressed(
+        mut self,
+        text: &str,
+        look: HighlightStyle,
+        sign: impl IntoElement,
+        lay: impl FnOnce(&[Stretch], &mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        let from = self.words.len();
+        self = self.on(text);
+        let words = from..self.words.len();
+        self.looks.push((words.clone(), look));
+        self.things.push(Thing {
+            at: words.end,
+            gap: px(0.),
+            is_glued: true,
+            element: sign.into_any_element(),
+        });
+        self.pressed = Some(Pressed {
+            words,
+            lay: Some(Box::new(lay)),
+            control: None,
         });
         self
     }
@@ -262,7 +320,8 @@ impl Element for Flowing {
             let wide = thing.gap + thing.element.layout_as_root(FREE, window, cx).width;
             let own = ((wide / self.room).ceil() as usize).min(MOST_ROOM);
             let before = self.flow.words.get(..thing.at).unwrap_or_default();
-            let space = usize::from(!before.is_empty() && !before.ends_with(' '));
+            let stands_apart = !thing.is_glued && !before.is_empty() && !before.ends_with(' ');
+            let space = usize::from(stands_apart);
             rooms.push(Room {
                 at: thing.at,
                 space,
@@ -313,6 +372,19 @@ impl Element for Flowing {
             let origin = point(from + gap, place.y + (line - tall) / 2.);
             thing.element.prepaint_at(origin, window, cx);
         }
+        let Some(pressed) = &mut self.flow.pressed else {
+            return;
+        };
+        let words = self.flow.words.get(pressed.words.clone());
+        let stretches = stretches(layout, words.unwrap_or_default(), &pressed.words, rooms);
+        let around = (stretches.iter().map(|stretch| stretch.whole)).reduce(|a, b| a.union(&b));
+        if let Some((around, lay)) = around.zip(pressed.lay.take()) {
+            let mut control = lay(&stretches, window, cx);
+            let room = around.size.map(AvailableSpace::Definite);
+            control.layout_as_root(room, window, cx);
+            control.prepaint_at(around.origin, window, cx);
+            pressed.control = Some(control);
+        }
     }
 
     fn paint(
@@ -329,7 +401,55 @@ impl Element for Flowing {
         for thing in &mut self.flow.things {
             thing.element.paint(window, cx);
         }
+        let pressed = self.flow.pressed.as_mut();
+        if let Some(control) = pressed.and_then(|pressed| pressed.control.as_mut()) {
+            control.paint(window, cx);
+        }
     }
+}
+
+/// What `words`, which are at `range` of the text, take of each line.
+fn stretches(
+    layout: &TextLayout,
+    words: &str,
+    range: &Range<usize>,
+    rooms: &[Room],
+) -> Vec<Stretch> {
+    let painted = painted_as(range, rooms).start;
+    let mut lines: Vec<Bounds<Pixels>> = Vec::new();
+    // Where the letter before ends.
+    let mut from = layout.position_for_index(painted);
+    for (at, letter) in words.char_indices() {
+        // The end of a letter, since its start can be the end of the line above.
+        let Some(end) = layout.position_for_index(painted + at + letter.len_utf8()) else {
+            continue;
+        };
+        // The space a line breaks at shows on neither of them.
+        if !letter.is_whitespace() {
+            match lines.last_mut().filter(|line| line.top() == end.y) {
+                Some(line) => line.size.width = end.x - line.left(),
+                None => {
+                    let starts = from.filter(|from| from.y == end.y);
+                    let starts = starts.map_or(layout.bounds().left(), |from| from.x);
+                    let room = size(end.x - starts, layout.line_height());
+                    lines.push(Bounds::new(point(starts, end.y), room));
+                }
+            }
+        }
+        from = Some(end);
+    }
+    let last = lines.len().saturating_sub(1);
+    let sign = rooms.iter().find(|room| room.at == range.end);
+    let sign = sign.map_or(0, |room| room.long);
+    let ends = layout.position_for_index(painted + words.len() + sign);
+    let lines = lines.into_iter().enumerate().map(|(at, words)| {
+        let mut whole = words;
+        if let Some(ends) = ends.filter(|_| at == last) {
+            whole.size.width = ends.x - whole.left();
+        }
+        Stretch { words, whole }
+    });
+    lines.collect()
 }
 
 impl RunWindowView {

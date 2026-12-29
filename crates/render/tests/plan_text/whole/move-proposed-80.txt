@@ -26,7 +26,7 @@ New                     writes · copies   writes · reads    writes · reads
 
 Time     about 10 days (estimated, and it asks you twice)
 Cost     $11 (then $64 more a month)
-Touches  2 databases (and 7 files)
+Touches  2 databases (and 8 files)
 Undo     Until step 7 (one switch, in a minute)
 
 ┃ ▲ Look at these first
@@ -85,8 +85,8 @@ Switch
 
 ◆ You start reading from the new one · after 24 hours with no difference
 
-5. Read from the new one, 5% of customers first · config/flags.toml · days 3 to
-   5 · after 3 and 4 · step:read-new
+5. Read from the new one, 5% of customers first · config/flags.toml,
+   src/invoices/read.rs · days 3 to 5 · after 3 and 4 · step:read-new
 6. Move the monthly report · src/reports/monthly.rs · days 5 to 6 · after 5 ·
    step:report
 
@@ -420,45 +420,47 @@ Its proof · proof:delete-old
 
 What it touches
 
-         File
+            File
 ────────────────────────────────────────────────────────────────────────────────
-changes  migrations/0081_invoices.sql       Creates the database with the same
-                                            columns, plus one index the monthly
-                                            report needs. · step 1
+new         migrations/0081_invoices.sql       Creates the database with the
+                                               same columns, plus one index the
+                                               monthly report needs. · step 1
 
-new      tests/schema.rs                    The test of this step · step 1
+new         tests/schema.rs                    The test of this step · step 1
 
-changes  src/invoices/store.rs              Writes to the old one first. If the
-                                            second write fails, the payment
-                                            stands and step 3 reports it. ·
-                                            steps 2 and 7
+changes     src/invoices/store.rs              Writes to the old one first. If
+                                               the second write fails, the
+                                               payment stands and step 3 reports
+                                               it. · steps 2 and 7
 
-new      tests/invoices.rs                  The test of this step · step 2
+new         tests/invoices.rs                  The test of this step · step 2
 
-new      src/invoices/compare.rs            Counts and sums the invoices of the
-                                            last hour in both, and lists the
-                                            ones that differ. · step 3
+new         src/invoices/compare.rs            Counts and sums the invoices of
+                                               the last hour in both, and lists
+                                               the ones that differ. · step 3
 
-new      tests/compare.rs                   The test of this step · step 3
+new         tests/compare.rs                   The test of this step · step 3
 
-changes  jobs/copy_invoices.rs              Runs at night in groups of 5,000 and
-                                            pauses when the site slows down. ·
-                                            step 4
+new         jobs/copy_invoices.rs              Runs at night in groups of 5,000
+                                               and pauses when the site slows
+                                               down. · step 4
 
-changes  config/flags.toml                  One switch decides who reads from
-                                            where. All customers move after a
-                                            day without errors. · step 5
+changes     config/flags.toml                  One switch decides who reads from
+                                               where. All customers move after a
+                                               day without errors. · step 5
 
-new      tests/read.rs                      The test of this step · step 5
+new         tests/read.rs                      The test of this step · step 5
 
-changes  src/reports/monthly.rs             The report asks the new database.
-                                            December is built from both and
-                                            compared line by line. · step 6
+changes     src/reports/monthly.rs             The report asks the new database.
+                                               December is built from both and
+                                               compared line by line. · step 6
 
-new      tests/reports.rs                   The test of this step · step 6
+new         tests/reports.rs                   The test of this step · step 6
 
-changes  migrations/0084_drop_invoices.sql  Frees 433 GB of the main database. ·
-                                            step 8
+new         migrations/0084_drop_invoices.sql  Frees 433 GB of the main
+                                               database. · step 8
+
+may change  src/invoices/read.rs               where it may write · step 5
 
          Outside
 ────────────────────────────────────────────────────────────────────────────────

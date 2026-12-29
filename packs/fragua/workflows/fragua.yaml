@@ -9,7 +9,7 @@ nodes:
   sort:
     kind: agent
     runner: triage
-    max_weighted_tokens: 80000
+    max_cost: $0.50
     prompt: { file: prompts/sort.md }
     outputs: { recommendation: recommendation, files: int }
   kind:
@@ -48,7 +48,6 @@ nodes:
   approve-plan:
     kind: gate
     when: 'gates.depth == "thorough"'
-    message: Approve the plan and pre-written proofs before implementation.
     shows: [nodes.plan.tasks, nodes.spec.spec]
     options:
       - { id: approve, label: Approve plan }

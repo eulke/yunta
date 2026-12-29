@@ -177,7 +177,8 @@ it("paints the parts that changed and leaves every other one as it was", async (
     app.daemon.card = ended(app.daemon.card);
   });
   watch.disconnect();
-  expect([...painted]).toEqual([blockId(PLAN_ENTRY, "steps")]);
+  // How many steps are done is in the header.
+  expect([...painted]).toEqual(["the header", blockId(PLAN_ENTRY, "steps")]);
 });
 
 it("leaves a replaced round open while a person reads it, and folds it into a line after", async () => {

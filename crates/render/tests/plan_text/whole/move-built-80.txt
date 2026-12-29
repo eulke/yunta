@@ -37,8 +37,8 @@ New                     writes · copies   writes · reads    writes · reads
 1  a step of the plan
 
 Time     6 days (planned about 10 days)
-Cost     $11 (then $64 more a month)
-Touches  2 databases (and 14 files, 4 not in the plan)
+Cost     $11 (then $64 more a month, $7.65 for the agents)
+Touches  2 databases (and 16 files, 4 not in the plan)
 Undo     All of it (one switch, in a minute)
 
 Before and now
@@ -93,8 +93,8 @@ Switch
 
 ✓ You start reading from the new one · after 24 hours with no difference
 
-5. ✓ Read from the new one, 5% of customers first · config/flags.toml · days 3
-   to 5 · after 3 and 4 · step:read-new
+5. ✓ Read from the new one, 5% of customers first · config/flags.toml,
+   src/invoices/read.rs · days 3 to 5 · after 3 and 4 · step:read-new
 6. ✓ Move the monthly report · src/reports/monthly.rs · days 5 to 6 · after 5 ·
    step:report
 
@@ -437,54 +437,56 @@ What it touches
 
                         File
 ────────────────────────────────────────────────────────────────────────────────
-changes                 migrations/0081_invoices.sql  Creates the database with
+added                   migrations/0081_invoices.sql  Creates the database with
                                                       the same columns, plus
                                                       one index the monthly
                                                       report needs. · step 1
 
-new                     tests/schema.rs               The test of this step ·
+added                   tests/schema.rs               The test of this step ·
                                                       step 1
 
-changes                 src/invoices/store.rs         Writes to the old one
+changed                 src/invoices/store.rs         Writes to the old one
                                                       first. If the second
                                                       write fails, the payment
                                                       stands and step 3 reports
                                                       it. · step 2
 
-new                     tests/invoices.rs             The test of this step ·
+added                   tests/invoices.rs             The test of this step ·
                                                       step 2
 
-new                     src/invoices/compare.rs       Counts and sums the
+added                   src/invoices/compare.rs       Counts and sums the
                                                       invoices of the last hour
                                                       in both, and lists the
                                                       ones that differ. · step
                                                       3
 
-new                     tests/compare.rs              The test of this step ·
+added                   tests/compare.rs              The test of this step ·
                                                       step 3
 
-changes                 jobs/copy_invoices.rs         Runs at night in groups
+added                   jobs/copy_invoices.rs         Runs at night in groups
                                                       of 5,000 and pauses when
                                                       the site slows down. ·
                                                       step 4
 
-changes                 config/flags.toml             One switch decides who
+changed                 config/flags.toml             One switch decides who
                                                       reads from where. All
                                                       customers move after a
                                                       day without errors. ·
                                                       step 5
 
-new                     tests/read.rs                 The test of this step ·
+added                   tests/read.rs                 The test of this step ·
                                                       step 5
 
-changes                 src/reports/monthly.rs        The report asks the new
+changed                 src/reports/monthly.rs        The report asks the new
                                                       database. December is
                                                       built from both and
                                                       compared line by line. ·
                                                       step 6
 
-new                     tests/reports.rs              The test of this step ·
+added                   tests/reports.rs              The test of this step ·
                                                       step 6
+
+changed                 src/invoices/read.rs          step 5
 
 added, not in the plan  migrations/0043_report.sql    Without it the monthly
                                                       report took 40 seconds. ·
@@ -511,6 +513,8 @@ The agents’ work, eight steps: $7
 A bigger machine for the night of the copy: $4 · step 4
 
 Then $64 more a month.
+
+Besides, $7.65 for the agents.
 
 Where this plan comes from
 

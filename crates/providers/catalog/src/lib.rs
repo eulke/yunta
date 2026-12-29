@@ -275,11 +275,14 @@ pub struct CliProfile {
     pub model_prefix: &'static str,
     /// Whether the CLI takes a family's name, as `opus`, and runs its newest version.
     pub takes_families: bool,
+    /// Whether it says what a turn cost as the turn ends.
+    pub says_its_cost: bool,
     /// The levels its models take, weakest first: what a model nobody listed is read with. A
     /// listed model says its own.
     pub efforts: &'static [&'static str],
     pub hosts: &'static [&'static str],
-    /// What it reaches besides `hosts` when it is asked for its models. No session gets them.
+    /// What it reaches besides `hosts` when it is asked something without a turn: its models, or
+    /// what is left of a plan. No session gets them.
     pub list_hosts: &'static [&'static str],
     /// Literal paths the CLI writes; no entry is a pattern.
     pub state: &'static [&'static str],
@@ -322,6 +325,9 @@ pub struct CliProfile {
     /// offered to the session. The first one carries a bearer token: a run token for Yunta's
     /// built-in gateway lands there.
     pub credential_env: &'static [&'static str],
+    /// The one of `credential_env` that carries the token of a person's plan. The others carry a
+    /// key, which pays for what it uses.
+    pub plan_token_env: Option<&'static str>,
     /// How the CLI is told not to load the person's own configuration under `loads: run`.
     pub switch: PersonalSwitch,
     /// How the CLI holds a conversation it keeps no copy of; `None` when it always keeps one

@@ -1,6 +1,16 @@
-import { Bot, Check, Diamond, type LucideIcon, Minus, X } from "lucide-react";
+import { Bot, Diamond } from "lucide-react";
 import { Fragment, type ReactNode, useContext } from "react";
-import type { PlanStepState, Share, StepRow, StepsView, Tick } from "../../../protocol/generated";
+import { Sign } from "../../../components/count/Sign";
+import { markOf } from "../../../lib/marks";
+import {
+  ENDED_MARKS,
+  MARK_WORDS,
+  type Mark,
+  type Share,
+  type StepRow,
+  type StepsView,
+  type Tick,
+} from "../../../protocol/generated";
 import { isOf } from "../evidence/evidence";
 import { PlainText } from "../PlainText";
 import { ShownEvidence } from "../runScreen";
@@ -98,11 +108,12 @@ function Step({ step: row, line }: { step: CardStep; line: Line }) {
   const shown = useContext(ShownEvidence);
   const { document } = useCardOnScreen();
   const isOpen = shown?.kind === "step" && shown.step === step.id && isOf(shown, document);
+  const mark = markOf("PlanStepState", state);
   return (
     <li
       value={step.number}
       className="plan-step"
-      data-state={state}
+      data-mark={mark}
       data-place={placeKey(place)}
       data-steps={step.id}
     >
@@ -112,14 +123,14 @@ function Step({ step: row, line }: { step: CardStep; line: Line }) {
         onClick={() => follow({ kind: "evidence", evidence: { kind: "step", step: step.id } })}
       >
         <span className="plan-sign">
-          <StepSign state={state} number={step.number} />
+          <StepSign mark={mark} number={step.number} />
         </span>
         <span className="plan-step-says">
           <strong>
             <Worded worded={title} />
           </strong>{" "}
           <small>
-            <Beside row={row} />
+            <Beside row={row} mark={mark} />
           </small>
           {also.map((line) => (
             <Fragment key={line}>
@@ -136,22 +147,27 @@ function Step({ step: row, line }: { step: CardStep; line: Line }) {
   );
 }
 
-/** The sign of each way a step ends, the same the thread has for it. */
-const ENDED: { readonly [state in PlanStepState]?: LucideIcon } = {
-  done: Check,
-  failed: X,
-  stopped: Minus,
-};
-
-/** The number of a step, or the sign of how it ended in its place. */
-function StepSign({ state, number }: { state: PlanStepState; number: number }) {
-  const Sign = ENDED[state];
-  if (!Sign) return <span className="plan-number">{number}</span>;
+/**
+ * The number of a step, and in its place how it went once it ended. While somebody works on it the
+ * sign of that goes around the number, and a number that needs an answer is solid as its sign is.
+ */
+function StepSign({ mark, number }: { mark: Mark; number: number }) {
+  if (ENDED_MARKS.has(mark)) {
+    return (
+      <>
+        <Sign of={mark} />
+        {/* What stands under the title says every other end. */}
+        <span className="sr-only">
+          {mark === "done" ? `${number} ${MARK_WORDS[mark]}` : number}
+        </span>
+      </>
+    );
+  }
   return (
     <span className="plan-number">
-      <Sign aria-hidden />
-      {/* What stands under the title says every other end. */}
-      <span className="sr-only">{state === "done" ? `${number} done` : number}</span>
+      {/* by hand: the only sign with room for a number inside */}
+      {mark === "running" ? <Sign of={mark} /> : null}
+      {number}
     </span>
   );
 }
@@ -162,18 +178,30 @@ interface Part {
   readonly inLanes?: boolean;
 }
 
-/** The states whose word is the last thing a step says, and stands out. */
-const STANDS_OUT: ReadonlySet<PlanStepState> = new Set(["working", "needs_you", "failed"]);
+/** The marks whose word is the last thing a step says, and stands out in their color. */
+const STANDS_OUT: ReadonlySet<Mark> = new Set([
+  "failed_needs_you",
+  "failed",
+  "needs_you",
+  "running",
+]);
 
 /**
  * What stands under the title of a step: its files, or who does it, then when it happens. The lanes
  * already draw that last one, so it is there to be read where they are not.
  */
-function Beside({ row: { state, says, when, files } }: { row: CardStep }) {
-  const last = STANDS_OUT.has(state) ? says.length - 1 : -1;
+function Beside({ row: { says, when, files }, mark }: { row: CardStep; mark: Mark }) {
+  const last = STANDS_OUT.has(mark) ? says.length - 1 : -1;
   const parts: Part[] = says.map((text, at) => ({
     key: text,
-    is: at === last ? <em>{text}</em> : <PlainText text={text} />,
+    is:
+      at === last ? (
+        <em data-toned data-mark={mark}>
+          <PlainText text={text} />
+        </em>
+      ) : (
+        <PlainText text={text} />
+      ),
   }));
   const [first, ...rest] = parts;
   const time: Part[] = when ? [{ key: "when", is: when, inLanes: files.length > 0 }] : [];
@@ -209,7 +237,7 @@ function PersonRow({
   return (
     <li className="plan-between" data-kind="person" data-past={past}>
       <span className="plan-sign">
-        {past ? <Check aria-hidden /> : <Diamond aria-hidden />}
+        {past ? <Sign of="done" /> : <Diamond aria-hidden />}
         {past ? <span className="sr-only">done</span> : null}
       </span>
       <p>

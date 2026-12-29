@@ -4,10 +4,10 @@
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::model::{adapts, effort_name, ADAPTIVE};
-use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm};
+use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm, LeewaySetting};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, ModelRefresh,
+    ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, Refresh,
 };
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
 use yunta_tui::geometry::sanitize_terminal_text as clean;
@@ -90,7 +90,7 @@ async fn preview(
         let original = local_form(&layer.source, layer_scope, &[], None).ok();
         let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
         let lists = if yunta_mcp::touches_runners(&form, before) {
-            models::lists(ctx, ModelRefresh::Never).await
+            models::lists(ctx, Refresh::Never).await
         } else {
             Vec::new()
         };
@@ -316,6 +316,33 @@ fn of_the_model(
     };
 }
 
+/// Every way to go on outside a plan this layer can pick, as a value to type with its name and what
+/// it does. The hint says whom the layer is for, what stays closed, who is stricter and where the
+/// one that holds comes from.
+fn ways_outside_the_plan(leeway: &LeewaySetting) -> Choices {
+    let mut choices = Choices::default();
+    for way in leeway.options.iter().filter(|way| way.blocked.is_none()) {
+        // One that means nothing without a case is written with the place its list shows.
+        let bare = || {
+            let places = way.places.as_ref();
+            places.map(|list| format!("{{ {}: [{}] }}", list.key, list.example))
+        };
+        let Some(value) = way.value.as_ref().map(ToString::to_string).or_else(bare) else {
+            continue;
+        };
+        let tag = way.tag.iter().map(|tag| format!(" ({tag})"));
+        let now = if way.picked { " (now)" } else { "" };
+        let name: String = std::iter::once(way.name.clone()).chain(tag).collect();
+        let detail = format!("{name}{now} · {}", way.says);
+        choices.details.insert(value.clone(), detail);
+        choices.values.push(value);
+    }
+    let about = [&leeway.whom, &leeway.locked].into_iter();
+    let about = about.chain(&leeway.note).chain([&leeway.status]);
+    choices.hint = about.cloned().collect::<Vec<_>>().join("\n");
+    choices
+}
+
 async fn options(
     ctx: &CommandCtx<'_>,
     field: &ConfigKey,
@@ -325,7 +352,7 @@ async fn options(
     let of_a_model = matches!(path, [group, _, key]
         if group == "runners" && matches!(key.as_str(), "model" | "effort" | "fallback"));
     let lists = if of_a_model {
-        models::lists(ctx, ModelRefresh::WhenOld).await
+        models::lists(ctx, Refresh::WhenOld).await
     } else {
         Vec::new()
     };
@@ -342,6 +369,10 @@ async fn options(
         }
     }
     let metadata = form.fields.iter().find(|f| f.path == path);
+    let leeway = metadata.and_then(|f| f.leeway.as_ref());
+    if let Some(leeway) = leeway {
+        choices = ways_outside_the_plan(leeway);
+    }
     let rules = metadata.and_then(|f| f.rules.as_ref());
     if let Some(rules) = rules {
         choices.values.retain(|v| !rules.blocked.contains_key(v));
@@ -389,6 +420,9 @@ async fn options(
     }
     if let Some(rules) = rules {
         for (value, reason) in &rules.blocked {
+            let mut ways = leeway.iter().flat_map(|leeway| &leeway.options);
+            let way = ways.find(|way| way.key == *value);
+            let value = way.map_or(value, |way| &way.name);
             out.push_str(&format!(
                 "  {} · Blocked · {}\n",
                 value.escape_debug(),

@@ -15,6 +15,7 @@ full = [
     "dep:oci-spec",
     "dep:quick-xml",
     "dep:regex",
+    "dep:roxmltree",
     "dep:slug",
     "regex/perf",
     "regex/unicode",
@@ -37,6 +38,7 @@ oci-spec = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 regex-lite = { workspace = true, optional = true }
+roxmltree = { workspace = true, optional = true }
 saphyr-parser.workspace = true
 schemars.workspace = true
 serde.workspace = true

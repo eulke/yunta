@@ -5,21 +5,28 @@ use std::collections::BTreeMap;
 
 use surco_core::Document;
 use yunta_domain::config::ConfigScope;
-use yunta_domain::document::{FindingSeverity, Part, Passage, TaskCriterion, TokenTotals};
-use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::document::{FindingSeverity, Part, Passage, TaskCriterion};
+use yunta_domain::event::{CapKind, DecisionKind, Failure, FailureKind, LimitStop, RunStatus};
+use yunta_domain::grant::{at_cap, cap_question, GrantProposal};
 use yunta_domain::id::{
-    CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, TaskId, Timestamp,
+    CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, Seq, TaskId, Timestamp,
 };
+use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::outside_plan::Leeway;
+use yunta_domain::plan::telling::{Asks, Telling};
 use yunta_domain::plan::{
     How, LeftOut, Limits, PlanChoice, PlanDocument, PlanOption, PlanSources, PlanStep,
     PlannedChange, Risk, Why,
 };
+use yunta_domain::spend::{CostSource, Measure, Prices, SpendLimit, TokenTotals, Usd, Used};
+use yunta_domain::visits::{LogPoint, StepOutcome, StepVisit, VisitEnd, VisitTarget, VisitsSign};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::usage::{ModelUsageView, StatsView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DaemonStatusView, DecisionMenuEntry, DecisionView,
-    DocumentDelivererView, FindingView, GraphEdgeView, GraphNodeView, NodeRouteView,
-    NoteDestination, NoteState, NoteView, RouteView, RunView, RunnerChangeView, StatsView,
-    UsageView, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
+    DocumentDelivererView, FindingView, GrantProposalView, GraphEdgeView, GraphNodeView,
+    NodeFailureView, NodeRouteView, NoteDestination, NoteState, NoteView, RouteView, RunView,
+    RunnerChangeView, StepStanding, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
 };
 
 use crate::plan::card::Reading;
@@ -64,6 +71,7 @@ pub fn sample_rebind_decision() -> DecisionView {
         recommended: false,
         label: label.to_string(),
         grant: None,
+        leaves_undone: None,
     };
     let mut view = sample_plan_review_decision();
     view.kind = DecisionKind::Failure;
@@ -79,6 +87,7 @@ pub fn sample_rebind_decision() -> DecisionView {
     ];
     view.recommendation = None;
     view.plan = None;
+    view.approval = None;
     view.document_deliverers = BTreeMap::new();
     view.base_criteria = Vec::new();
     view.proof_files = BTreeMap::new();
@@ -96,11 +105,75 @@ pub fn sample_rebind_decision() -> DecisionView {
     view
 }
 
+/// The decision of a run that used $26.45 of its limit of $25, with the amounts a person can grant.
+#[must_use]
+pub fn sample_limit_decision() -> DecisionView {
+    let now = Metered {
+        spent: Used {
+            cost: Usd::from_micros(26_445_347),
+            tokens: 27_122_000,
+            unpriced_tokens: 0,
+        },
+        limit: SpendLimit::only(Measure::Cost, 25_000_000),
+        ..Metered::default()
+    };
+    let stop = LimitStop::at(CapKind::Cost, now.spent.cost.micros(), 25_000_000);
+    let mut view = sample_rebind_decision();
+    view.kind = DecisionKind::Cap;
+    view.node = NodePath::parse("implement").unwrap_or_else(|_| NodePath::example());
+    let proposal = GrantProposal::for_cap(&stop, &view.node);
+    view.question = format!(
+        "{}\n{}.",
+        cap_question(stop.cap, view.node.as_str()),
+        at_cap(&stop, Prices::Shown),
+    );
+    view.config_drift = None;
+    view.menu.retain(|entry| entry.option.as_str() != "rebind");
+    if let Some(grant) = view.menu.first_mut() {
+        grant.option = OptionId::parse("grant").unwrap_or_else(|_| OptionId::example());
+        grant.label = proposal.label(Prices::Shown);
+        grant.grant = Some(GrantProposalView::of(&proposal, Some(&now), None));
+    }
+    view
+}
+
 /// One named visual story holding a complete Surco [`Document`].
 #[derive(Debug, Clone)]
 pub struct Story {
     pub name: &'static str,
     pub doc: Document,
+}
+
+/// What a run says once the command of `node` exited with 7 for the second time.
+#[must_use]
+pub fn sample_second_failure(node: &NodePath) -> NodeFailureView {
+    let point = LogPoint {
+        seq: Seq::FIRST,
+        at: Timestamp::from_millis(0),
+    };
+    let failed = |number| StepVisit {
+        number,
+        reason: None,
+        started: point,
+        end: Some(VisitEnd {
+            how: StepOutcome::Failed {
+                failure: Failure::Command {
+                    exit_code: Some(7),
+                    output: None,
+                },
+            },
+            at: point,
+        }),
+    };
+    let step = VisitTarget::Step { node: node.clone() };
+    NodeFailureView {
+        node: node.clone(),
+        visit: 2,
+        sign: VisitsSign::of(&step, &[failed(1), failed(2)]),
+        at: point.at,
+        kind: FailureKind::Command,
+        exit_code: Some(7),
+    }
 }
 
 /// Builds a rich plan-review [`DecisionView`] fixture covering tasks, choices,
@@ -227,6 +300,13 @@ fn verifies_total() {
 
     let task_id = TaskId::parse("global-flag").unwrap_or_else(|_| TaskId::example());
     let approve_opt = OptionId::parse("approve").unwrap_or_else(|_| OptionId::example());
+    let ship = Asks {
+        who: "You".into(),
+        why: "before opening a PR to main".into(),
+        ships: true,
+    };
+    let yes = vec![approve_opt.clone()];
+    let approval = Telling::alone(&plan).approval(&Leeway::default(), Some(&ship), yes);
     let adjust_opt = OptionId::parse("adjust").unwrap_or_else(|_| OptionId::example());
 
     DecisionView {
@@ -237,6 +317,7 @@ fn verifies_total() {
         node: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
         open: true,
         question: "Approve the plan before implementation starts?".into(),
+        detail: None,
         menu: vec![
             DecisionMenuEntry {
                 option: approve_opt.clone(),
@@ -263,6 +344,7 @@ fn verifies_total() {
                 recommended: true,
                 label: "Approve plan".into(),
                 grant: None,
+                leaves_undone: None,
             },
             DecisionMenuEntry {
                 option: adjust_opt,
@@ -278,6 +360,7 @@ fn verifies_total() {
                 recommended: false,
                 label: "Adjust plan".into(),
                 grant: None,
+                leaves_undone: None,
             },
         ],
         recommendation: Some(yunta_protocol::views::RecommendationView {
@@ -287,6 +370,7 @@ fn verifies_total() {
         }),
         plan: Some(plan),
         card: None,
+        approval: Some(approval),
         questions: None,
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
@@ -351,12 +435,81 @@ fn verifies_total() {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
+        may_not_fit: None,
     }
+}
+
+/// What `model_name` of `provider` used when its CLI says what it cost, all of it by turns that
+/// ended.
+fn sample_model(
+    (provider, provider_name): (&str, &str),
+    (model, model_name): (&str, &str),
+    tokens: TokenTotals,
+    cost: Usd,
+) -> ModelUsageView {
+    ModelUsageView {
+        provider: provider.into(),
+        provider_name: provider_name.into(),
+        cli: None,
+        model: Some(model.into()),
+        model_name: model_name.into(),
+        sessions: 2,
+        tokens,
+        used: Used {
+            cost,
+            tokens: tokens.total(),
+            unpriced_tokens: 0,
+        },
+        in_progress: Used::default(),
+        cost_by_kind: None,
+        sources: vec![CostSource::Reported],
+    }
+}
+
+/// Two models of two providers.
+fn sample_models() -> Vec<ModelUsageView> {
+    let tokens = TokenTotals {
+        uncached_input: 1_200,
+        cache_write: 40_000,
+        cache_write_1h: 0,
+        cache_read: 800_000,
+        output: 35_000,
+    };
+    let dollars = |cents: u64| Usd::from_micros(Usd::CENT.micros() * cents);
+    vec![
+        sample_model(
+            ("claude", "Claude Code"),
+            ("claude-fable-5-2", "Fable 5.2"),
+            tokens,
+            dollars(210),
+        ),
+        sample_model(
+            ("antigravity", "Antigravity"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            tokens,
+            dollars(95),
+        ),
+    ]
+}
+
+/// What `models` used, against `limit`.
+fn sample_meter(models: &[ModelUsageView], limit: SpendLimit) -> Option<Meter> {
+    let spent = models.iter().map(|model| model.used);
+    Meter::read(Metered {
+        spent: spent.fold(Used::default(), Used::plus),
+        limit,
+        ..Metered::default()
+    })
 }
 
 /// Returns the catalog of Yunta page stories rendered via `surco-core`.
 #[must_use]
 pub fn all_stories() -> Vec<Story> {
+    let models = sample_models();
+    let limit = SpendLimit {
+        cost: Usd::from_dollars(25.0),
+        tokens: None,
+    };
     let run = RunView {
         target: None,
         id: RunId::parse("R-001").unwrap_or_else(|_| RunId::example()),
@@ -364,8 +517,10 @@ pub fn all_stories() -> Vec<Story> {
         workflow: "fragua".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Waiting,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Add global flag for packs".into()),
         base_sha: "abc1234".into(),
@@ -381,8 +536,9 @@ pub fn all_stories() -> Vec<Story> {
                     kind: "agent".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".into(),
+                    standing: StepStanding::Done,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -392,29 +548,26 @@ pub fn all_stories() -> Vec<Story> {
                     kind: "gate".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "waiting".into(),
+                    standing: StepStanding::Waiting {
+                        on: DecisionKind::Gate,
+                    },
                     visits: 1,
+                    sign: None,
                     parked_by: Some(
                         DecisionId::parse("D-001").unwrap_or_else(|_| DecisionId::example()),
                     ),
                 },
             ],
         },
+        repeat_visits: Default::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: Vec::new(),
         usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 1200,
-                cache_write: 400,
-                cache_read: 8000,
-                output: 350,
-                weighted_tokens: 4100,
-            },
-            weighted_tokens: 4100,
-            cap: 2_000_000,
-            cache_hit_rate: 0.87,
+            meter: sample_meter(&models, limit),
+            models: models.clone(),
+            ..UsageView::default()
         },
         trees: Vec::new(),
         delivery: Vec::new(),
@@ -433,13 +586,17 @@ pub fn all_stories() -> Vec<Story> {
                 id: "plan".into(),
                 kind: "agent".into(),
                 standby: false,
-                status: Some("done".into()),
+                standing: Some(StepStanding::Done),
+                sign: None,
             },
             GraphNodeView {
                 id: "approve-plan".into(),
                 kind: "gate".into(),
                 standby: false,
-                status: Some("waiting".into()),
+                standing: Some(StepStanding::Waiting {
+                    on: DecisionKind::Gate,
+                }),
+                sign: None,
             },
         ],
         edges: vec![GraphEdgeView {
@@ -471,6 +628,10 @@ pub fn all_stories() -> Vec<Story> {
             doc: render_decision(&sample_rebind_decision(), Reading::at(Timestamp::example())),
         },
         Story {
+            name: "page/limit-decision",
+            doc: render_decision(&sample_limit_decision(), Reading::at(Timestamp::example())),
+        },
+        Story {
             name: "page/workflow-check",
             doc: render_workflow_check(&WorkflowCheckView {
                 ok: false,
@@ -493,16 +654,9 @@ pub fn all_stories() -> Vec<Story> {
             doc: render_stats(&StatsView {
                 runs: 2,
                 sessions: 4,
-                tokens: TokenTotals {
-                    uncached_input: 1000,
-                    cache_write: 500,
-                    cache_read: 9000,
-                    output: 600,
-                    weighted_tokens: 4925,
-                },
-                weighted_tokens: 4925,
-                cache_hit_rate: 0.9,
-                wall_ms: 1200,
+                wall_ms: 1_260_000,
+                meter: sample_meter(&models, SpendLimit::NONE),
+                models,
             }),
         },
         Story {

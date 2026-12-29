@@ -1,7 +1,16 @@
 import { ChevronDown } from "lucide-react";
 import { type RefObject, useMemo, useRef } from "react";
-import type { PlanBlock, PlanBlockBody, ThreadEntry } from "../../../protocol/generated";
+import { Filled } from "../../../components/count/Total";
+import { STEPS } from "../../../lib/breakdown";
+import type {
+  PlanBlock,
+  PlanBlockBody,
+  PlanCard as SaidOfThePlan,
+  ThreadEntry,
+} from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
+import { builtSoFar } from "../runView";
+import { useRun } from "../useLiveRun";
 import { Block } from "./Block";
 import { CardOnScreenContext, isReplaced, type PlanEntry } from "./card";
 import { PlanIndex } from "./PlanIndex";
@@ -55,7 +64,7 @@ export function PlanCard({
         ) : (
           <>
             <h2>{title}</h2>
-            {says ? <span>{says}</span> : null}
+            <HowItStands card={card} />
           </>
         )}
         {isLine ? null : <PlanIndex entry={entry.id} title={title} blocks={blocks} />}
@@ -74,6 +83,15 @@ export function PlanCard({
 }
 
 const ENDS_THE_OPENING: ReadonlySet<PlanBlockBody["kind"]> = new Set(["facts", "first"]);
+
+/** How much of the plan is built, and otherwise what its card says. Apart from the card, so that a
+ *  run that goes on paints none of its parts. */
+function HowItStands({ card }: { card: SaidOfThePlan }) {
+  const { live } = useRunScreen();
+  const built = builtSoFar(useRun(live), card);
+  if (built) return <Filled counts={built} noun={STEPS} />;
+  return card.says ? <span>{card.says}</span> : null;
+}
 
 /** Apart from the card, so that what the reader has in sight paints none of its parts. */
 function Reading({

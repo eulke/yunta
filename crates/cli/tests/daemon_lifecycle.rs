@@ -1,8 +1,8 @@
 //! End-to-end CLI tests for local daemon lifecycle: concurrent cold auto-starts
 //! converging on strictly 1 daemon, `SIGTERM` graceful exit + socket cleanup,
 //! `--idle-exit` parsing and enforcement, safe local upgrade handoff vs warning
-//! when busy/different-exe, `yunta daemon restart`, and a daemon that outlives `Ctrl+C` on the
-//! command that started it.
+//! when busy/different-exe, `yunta daemon restart`, a daemon that outlives `Ctrl+C` on the
+//! command that started it, and one whose machine reaches the network through a proxy.
 
 #![cfg(unix)]
 #![allow(
@@ -192,6 +192,7 @@ fn init_temp_repo_holding(
     let data = home.join(".yunta").join("data");
     std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
+    yunta_testkit::host::stay_offline(&home);
     std::fs::write(repo.join("README.md"), "demo\n").unwrap();
     if let Some(hold_command) = hold_command {
         std::fs::write(
@@ -454,6 +455,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -669,7 +671,7 @@ async fn ctrl_c_on_yunta_run_leaves_the_daemon_it_started_driving_the_run() {
 
         let deadline = std::time::Instant::now() + INTERRUPT_WAIT_BOUND;
         let mut seen = String::new();
-        while !(seen.contains("node=hold") && held_dir(&root).is_some()) {
+        while !(seen.contains("hold-gate  hold") && held_dir(&root).is_some()) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "`yunta run` did not show the run's progress while its node was held: {seen:?}"
@@ -973,6 +975,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1492,10 +1495,14 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     let workflow = "version: 1\ndefaults: { runner: builder, on_failure: { \"*\": ask } }\n\
                     nodes:\n  talk: { kind: agent, prompt: Talk, outputs: { said: text } }\n";
     std::fs::write(repo.join(".yunta/workflows/talks.yaml"), workflow).unwrap();
+    // One that listens is a server, which reads no personal configuration.
+    let organization = tmp.path().join("org-config.yaml");
+    std::fs::write(&organization, "prices: { source: off }\n").unwrap();
     let mut daemon = Command::new(yunta_bin())
         .current_dir(&repo)
         .env("HOME", &home)
         .env_remove("YUNTA_HOME")
+        .env("YUNTA_ORG_CONFIG", &organization)
         .env("YUNTA_LOG", "info")
         .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
         .args(["--listen", "127.0.0.1:0"])
@@ -1665,7 +1672,7 @@ async fn a_terminal_reaches_the_daemon_that_came_back_and_starts_none_itself() {
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
+    yunta_testkit::host::stay_offline(&home);
     let sock = tmp.path().join("back.sock");
     let _cleanup = DaemonCleanupGuard {
         socket: sock.clone(),
@@ -1707,12 +1714,65 @@ async fn a_terminal_reaches_the_daemon_that_came_back_and_starts_none_itself() {
     assert!(matches!(told, TransportEvent::Reconnected), "{told:?}");
 }
 
+/// The manual has whoever sits behind a proxy set `HTTPS_PROXY` where the daemon starts. What
+/// reads it is the library that makes the request, so a new version of that library can stop.
+///
+/// Reached by: `Cargo.toml`, `crates/engine/src/trust.rs`, `crates/engine/src/prices.rs`.
+#[tokio::test]
+async fn a_daemon_behind_a_proxy_asks_it_for_the_price_list() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".yunta")).unwrap();
+    // No name server knows this host, so the list comes through the proxy or not at all.
+    let config = "version: 1\nprices: { source: \"https://prices.invalid/list.json\" }\n";
+    std::fs::write(home.join(".yunta/config.yaml"), config).unwrap();
+    let sock = tmp.path().join("proxied.sock");
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", proxy.local_addr().unwrap());
+    let mut daemon = Command::new(yunta_bin())
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("HTTPS_PROXY", at)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start a daemon");
+    wait_for_daemon_ready(&sock, &mut daemon, "the daemon behind a proxy").await;
+
+    let first_line = async {
+        let (request, _) = proxy.accept().await.unwrap();
+        let mut lines = BufReader::new(request).lines();
+        lines.next_line().await.unwrap()
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), first_line).await;
+    let asked = asked.expect("the proxy was not asked");
+    assert_eq!(
+        asked.as_deref(),
+        Some("CONNECT prices.invalid:443 HTTP/1.1")
+    );
+
+    let here = SocketRpcTransport::new(sock.clone(), Surface::Cli, false).with_quiet_notices(true);
+    CliTransport::invoke(&here, Method::DaemonStop, json!({}))
+        .await
+        .expect("stop the daemon");
+    assert!(daemon.wait().unwrap().success());
+}
+
 #[tokio::test]
 async fn solo_local_daemon_start_defers_signing_key_on_disk() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let data = home.join(".yunta/data");
-    std::fs::create_dir_all(&home).unwrap();
+    yunta_testkit::host::stay_offline(&home);
     let sock = tmp.path().join("solo.sock");
     let _cleanup = DaemonCleanupGuard {
         socket: sock.clone(),

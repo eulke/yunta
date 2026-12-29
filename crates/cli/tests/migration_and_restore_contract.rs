@@ -215,7 +215,7 @@ fn migrate_offline_policy_bundle_recovery_and_zero_key_creation_on_check() {
     {
         let store = Arc::new(ControlStore::open_sqlite(&db_path).unwrap());
         let pm = PolicyManager::load_or_create(&data_dir).unwrap();
-        pm.attach_store(Arc::clone(&store)).unwrap();
+        pm.attach_store(Arc::clone(&store), tmp.path()).unwrap();
         pm.save_policy(OrgPolicy::default(), 1_760_000_000_000, None, false)
             .unwrap();
     }
@@ -357,7 +357,8 @@ fn daemon_start_names_an_invalid_ca_bundle_and_fails_fast_on_remote_drift() {
     );
     let person_config = home.join(".yunta/config.yaml");
     std::fs::create_dir_all(person_config.parent().unwrap()).unwrap();
-    std::fs::write(&person_config, &bad_bundle_layer).unwrap();
+    let person_layer = format!("{bad_bundle_layer}prices: {{ source: off }}\n");
+    std::fs::write(&person_config, person_layer).unwrap();
     let sock1 = tmp.path().join("d1.sock");
     let out1 = Command::new(yunta_bin())
         .current_dir(&repo)
@@ -923,6 +924,7 @@ async fn end_to_end_drifted_sqlite_offline_and_online_evolution_with_lossless_co
     let proj_b = tmp_b.path().join("proj-b");
     let sock_b = tmp_b.path().join("online.sock");
     std::fs::create_dir_all(&data_b).unwrap();
+    yunta_testkit::host::stay_offline(&home_b);
     setup_git_project(&proj_b);
 
     let commented_cfg = "\

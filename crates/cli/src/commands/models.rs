@@ -11,10 +11,11 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use yunta_domain::event::StopReason;
 use yunta_domain::id::ProviderId;
 use yunta_domain::model::{Model, ModelPick, ModelRule};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Method, ModelRefresh, ProviderModelsParams};
+use yunta_protocol::methods::{Method, ProviderModelsParams, Refresh};
 use yunta_protocol::views::{
     ExecutionFallback, PreflightReport, ProviderModelsView, ProviderStatusView, RunView,
     StoppedSessionView,
@@ -30,7 +31,7 @@ const SAY_WHO_IS_ASKED_AFTER_MS: u64 = 700;
 
 /// The lists of the providers, asked for again as `refresh` says. Empty when the daemon gives
 /// none: what reads them here does without.
-pub(super) async fn lists(ctx: &CommandCtx<'_>, refresh: ModelRefresh) -> Vec<ProviderModelsView> {
+pub(super) async fn lists(ctx: &CommandCtx<'_>, refresh: Refresh) -> Vec<ProviderModelsView> {
     let params = json!(ProviderModelsParams { refresh });
     let lists = ctx.invoke(Method::ProviderModels, params).await;
     lists
@@ -42,9 +43,9 @@ pub(super) async fn lists(ctx: &CommandCtx<'_>, refresh: ModelRefresh) -> Vec<Pr
 /// `yunta provider models`.
 pub(super) async fn handle_provider_models(ctx: &CommandCtx<'_>, look_for_new: bool) -> CliOutput {
     let (refresh, asked) = if look_for_new {
-        (ModelRefresh::Now, Asked::All)
+        (Refresh::Now, Asked::All)
     } else {
-        (ModelRefresh::WhenOld, Asked::Unlisted)
+        (Refresh::WhenOld, Asked::Unlisted)
     };
     let answer = saying_who_is_asked(
         ctx,
@@ -71,7 +72,7 @@ pub(super) async fn handle_provider_models(ctx: &CommandCtx<'_>, look_for_new: b
 }
 
 /// How the run `method` answered with goes on with another model, when it stopped on a session
-/// and this person may resume it.
+/// and this person may resume it. A limit of its project stops every model.
 pub(super) async fn way_on(ctx: &CommandCtx<'_>, method: Method, value: &Value) -> Option<String> {
     let shows_a_run = matches!(
         method,
@@ -84,7 +85,8 @@ pub(super) async fn way_on(ctx: &CommandCtx<'_>, method: Method, value: &Value) 
     let run: RunView = shows_a_run.then(|| run_from_result(method, value))??;
     let stopped = run.stopped_on.as_ref()?;
     let decides = run.decisions.iter().any(|decision| decision.open);
-    if decides || !ctx.can(Method::RunResume) {
+    let of_its_project = matches!(run.stop_reason, Some(StopReason::ProjectLimit(_)));
+    if decides || of_its_project || !ctx.can(Method::RunResume) {
         return None;
     }
     Some(goes_on_with_another(ctx, stopped, &format!("yunta resume {}", run.id)).await)
@@ -145,7 +147,7 @@ pub(super) async fn saying_who_is_asked(
     if !ctx.human_terminal() || asked.is_nobody() {
         return call.await;
     }
-    let lists = lists(ctx, ModelRefresh::Never).await;
+    let lists = lists(ctx, Refresh::Never).await;
     let installed = providers(ctx).await;
     let waits_for = lists.iter().filter(|list| {
         let is_installed =

@@ -21,10 +21,12 @@ mod unix_driver_contract {
     use yunta_domain::config::{
         Config, ConfigScope, KnownCli, LoadsPolicy, ProviderConfig, SecretSource,
     };
-    use yunta_domain::id::{ProviderId, SecretName};
+    use yunta_domain::id::{ProviderId, SecretName, Timestamp};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::model::{Model, ProviderModels};
+    use yunta_domain::quota::QuotaReading;
     use yunta_domain::session_model::RelayCause;
+    use yunta_domain::spend::{TokenTotals, Usd};
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::launch::{
@@ -33,9 +35,11 @@ mod unix_driver_contract {
     };
     use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
-        DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
-        SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, WhenFlagged,
+        DefaultPolicyBroker, ModelReport, ModelUsage, PermissionDecision, PolicyBroker, Session,
+        SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, TurnUsage,
+        WhenFlagged,
     };
+    use yunta_providers::quota::{read_quota, NoAnswer};
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
     use yunta_sandbox::ca_bundle::CaBundle;
     use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
@@ -45,6 +49,7 @@ mod unix_driver_contract {
     use yunta_sandbox::host_paths::HostPaths;
     use yunta_sandbox::process::{sample_marked_processes, ProcessMark};
     use yunta_testkit::models::DoubleModel;
+    use yunta_testkit::quota::{DoubleWindow, Lasts, RESETS_AT};
     use yunta_testkit::script::{list_refusal, DoubleScript, ModelListAnswer, TurnAction};
     use yunta_testkit::tool_server::TestToolServer;
 
@@ -90,6 +95,10 @@ mod unix_driver_contract {
     }
 
     struct Harness {
+        /// Whether Codex launches with a key of its own, and not with the login of its home. A
+        /// session refreshes that login, which `bwrap` cannot let it do, so then the box is the one
+        /// around Yunta.
+        gives_codex_a_key: bool,
         _root: TempDir,
         tree: PathBuf,
         sess_dir: PathBuf,
@@ -113,20 +122,18 @@ mod unix_driver_contract {
 
             let sock_path = sess_dir.join("yunta.sock");
             let server = TestToolServer::bind(&sock_path).await.unwrap();
-            let policy = Arc::new(
-                DefaultPolicyBroker::new(
-                    tree.clone(),
-                    &["src/**".to_string()],
-                    vec![tree.join(".yunta")],
-                    true,
-                )
-                .unwrap(),
-            );
+            let policy = Arc::new(DefaultPolicyBroker::new(
+                tree.clone(),
+                &["src/**".to_string()],
+                vec![tree.join(".yunta")],
+                true,
+            ));
             let host_paths = yunta_testkit::host::host_paths(root.path().join("home"));
             let data_dir = root.path().join("data");
             let conversation_dir = root.path().join("conversation");
             std::fs::create_dir_all(&data_dir).unwrap();
             Self {
+                gives_codex_a_key: true,
                 _root: root,
                 tree,
                 sess_dir,
@@ -140,9 +147,9 @@ mod unix_driver_contract {
 
         /// What a local session hands the driver for `kind` running `program` with `args`, as
         /// `providers.<id>.command` names them, in `conf`, the box the test built: the value
-        /// resolves the provider and derives the launch. Codex runs on a key Yunta hands it in
-        /// `OPENAI_API_KEY`, as a session with `providers.codex.secrets` does, so it needs no
-        /// login.
+        /// resolves the provider and derives the launch. With `gives_codex_a_key`, Codex runs on a
+        /// key Yunta hands it in `OPENAI_API_KEY`, as a session with `providers.codex.secrets`
+        /// does, so it needs no login.
         fn launch(
             &self,
             kind: ProviderKind,
@@ -166,7 +173,7 @@ mod unix_driver_contract {
                 source_scope: Some(ConfigScope::Person),
             };
             let mut config = Config::default();
-            if kind == ProviderKind::Codex {
+            if kind == ProviderKind::Codex && self.gives_codex_a_key {
                 let secret = SecretName::parse("DRIVER_CONTRACT_KEY").unwrap();
                 pcfg.secrets
                     .insert("OPENAI_API_KEY".to_string(), secret.clone());
@@ -355,7 +362,7 @@ mod unix_driver_contract {
                 cache_templates: None,
                 tools_home: None,
                 marker_dir: None,
-                external: false,
+                external: !self.gives_codex_a_key,
                 helper_binary: Some(yunta_bin),
             }
         }
@@ -394,10 +401,46 @@ mod unix_driver_contract {
                 }],
                 reading_tools: Vec::new(),
                 resume_handle,
+                already_counted: Vec::new(),
                 policy: Arc::clone(&self.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(secrets.iter().map(|s| (*s).to_string())),
             }
         }
+    }
+
+    /// Uncached input, written to the cache, read from it, and output.
+    fn tokens_of([uncached_input, cache_write, cache_read, output]: [u64; 4]) -> TokenTotals {
+        TokenTotals {
+            uncached_input,
+            cache_write,
+            cache_read,
+            output,
+            ..TokenTotals::default()
+        }
+    }
+
+    /// What the requests of a turn added up to while it ran.
+    fn tokens_while_it_ran(events: &[SessionEvent]) -> TokenTotals {
+        let requests = events.iter().filter_map(|event| match event {
+            SessionEvent::Usage(used) => Some(used.tokens),
+            _ => None,
+        });
+        requests.fold(TokenTotals::default(), TokenTotals::plus)
+    }
+
+    /// What the end of a turn says it used.
+    fn turn_usage(events: &[SessionEvent]) -> TurnUsage {
+        match events.last() {
+            Some(SessionEvent::TurnEnded {
+                usage: Some(usage), ..
+            }) => usage.clone(),
+            other => panic!("the turn says nothing of what it used: {other:?}"),
+        }
+    }
+
+    fn tokens_of_turn(turn: &TurnUsage) -> TokenTotals {
+        let models = turn.models.iter().map(|used| used.tokens);
+        models.fold(TokenTotals::default(), TokenTotals::plus)
     }
 
     async fn collect_until_turn_end(
@@ -537,38 +580,11 @@ mod unix_driver_contract {
                 "driver {} must emit Notice without closing",
                 kind.as_str()
             );
-            let total_usage =
-                ev1.iter()
-                    .fold(yunta_providers::port::Usage::default(), |mut acc, e| {
-                        if let SessionEvent::Usage(u) = e {
-                            acc.saturating_add_assign(*u);
-                        }
-                        acc
-                    });
-            assert_eq!(
-                total_usage.uncached_input,
-                120,
-                "driver {} must report exact uncached_input without double-counting",
-                kind.as_str()
-            );
-            assert_eq!(
-                total_usage.cache_read,
-                10,
-                "driver {} must report exact cache_read",
-                kind.as_str()
-            );
-            assert_eq!(
-                total_usage.output,
-                45,
-                "driver {} must report exact output without double-counting",
-                kind.as_str()
-            );
-            assert_eq!(
-                total_usage.weighted_tokens,
-                346,
-                "driver {} must compute exact weighted_tokens (120 + 1 + 225)",
-                kind.as_str()
-            );
+            let used = tokens_of([120, 0, 10, 45]);
+            assert_eq!(tokens_while_it_ran(&ev1), used, "driver {}", kind.as_str());
+            let turn = turn_usage(&ev1);
+            assert_eq!(tokens_of_turn(&turn), used, "driver {}", kind.as_str());
+            assert!(!turn.uncertain, "driver {}: {turn:?}", kind.as_str());
             assert_eq!(
                 h.server.calls().len(),
                 1,
@@ -675,6 +691,60 @@ mod unix_driver_contract {
         }
     }
 
+    /// Every CLI counts in its own way, one of them the whole conversation, and each turn is
+    /// told as what it used, by the model that answered.
+    ///
+    /// Reached by: `crates/providers/src/claude/usage.rs`, `crates/providers/src/codex/usage.rs`, `crates/providers/src/acp/usage.rs`
+    #[tokio::test]
+    async fn each_turn_says_what_it_used_and_nothing_of_the_ones_before() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let request = |input: u64, output: u64, cached: u64| TurnAction::Usage {
+                input,
+                output,
+                cached,
+            };
+            let script = DoubleScript {
+                resolved_model: Some("model-9".to_string()),
+                turns: vec![
+                    vec![request(100, 10, 0), request(20, 5, 100)],
+                    vec![request(30, 7, 120)],
+                ],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-use-{}-{}", kind.as_str(), std::process::id()),
+            );
+            let mut session = h.open_with_script(kind, &script, &mark, None, &[]).await;
+            for (turn, tokens, micros) in [
+                ("t1", tokens_of([120, 0, 100, 15]), 2350),
+                ("t2", tokens_of([30, 0, 120, 7]), 1570),
+            ] {
+                session
+                    .control
+                    .send(Turn {
+                        id: turn.into(),
+                        prompt: "work".into(),
+                    })
+                    .await
+                    .unwrap();
+                let (events, ..) = collect_until_turn_end(&mut session.events).await;
+                assert_eq!(tokens_while_it_ran(&events), tokens, "{kind:?} {turn}");
+                let used = ModelUsage {
+                    model: Some("model-9".to_string()),
+                    tokens,
+                    // Only Claude Code says what it costs.
+                    reported: (kind == ProviderKind::Claude).then(|| Usd::from_micros(micros)),
+                };
+                let said = turn_usage(&events);
+                assert_eq!(said.models, [used], "{kind:?} {turn}");
+                assert!(!said.uncertain, "{kind:?} {turn}");
+            }
+            session.control.close().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn interrupt_cancels_in_flight_turn_and_keeps_session_usable_across_all_drivers() {
         for kind in ALL_KINDS {
@@ -726,7 +796,7 @@ mod unix_driver_contract {
             let (ended, stop1, _) = collect_until_turn_end(&mut session.events).await;
             if kind == ProviderKind::Codex {
                 assert!(
-                    matches!(ended.last(), Some(SessionEvent::TurnEnded {usage: Some(u), ..}) if u.uncached_input == 35 && !u.uncertain),
+                    matches!(ended.last(), Some(SessionEvent::TurnEnded {usage: Some(u), ..}) if tokens_of_turn(u).uncached_input == 35 && !u.uncertain),
                     "{ended:?}"
                 );
             }
@@ -1063,7 +1133,7 @@ mod unix_driver_contract {
     #[tokio::test]
     async fn claude_private_bash_scratch_and_repeated_message_usage() {
         use std::os::unix::fs::PermissionsExt;
-        use yunta_providers::port::{ToolPhase, Usage};
+        use yunta_providers::port::ToolPhase;
 
         let h = Harness::new().await;
         let mut conf = h.session_box(
@@ -1118,18 +1188,9 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
             .unwrap();
         let (events, _, _) = collect_until_turn_end(&mut session.events).await;
         session.control.close().await.unwrap();
-        let mut total = Usage::default();
-        for event in &events {
-            if let SessionEvent::Usage(delta) = event {
-                total.saturating_add_assign(*delta);
-                assert!(total.weighted_tokens < 80_000, "{events:?}");
-            }
-        }
-        assert_eq!(
-            total,
-            Usage::from_counters(20_859, 8000, 40_000, 1000, None)
-        );
-        assert_eq!(total.weighted_tokens, 39_859);
+        let used = tokens_of([20_859, 8000, 40_000, 1000]);
+        assert_eq!(tokens_while_it_ran(&events), used, "{events:?}");
+        assert_eq!(tokens_of_turn(&turn_usage(&events)), used, "{events:?}");
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice {message, ..} if message == "private scratch writable")), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, details, .. } if details.result.as_deref() == Some("EPERM mkdir http://yunta:[REDACTED]@127.0.0.1"))), "{events:?}");
     }
@@ -1324,6 +1385,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 skills: Vec::new(),
                 reading_tools: Vec::new(),
                 resume_handle: None,
+                already_counted: Vec::new(),
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
             };
@@ -1445,6 +1507,7 @@ done
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: Some("old-acp-session".to_string()),
+            already_counted: Vec::new(),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
         };
@@ -1549,6 +1612,7 @@ done
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: Some("expired-thread-7".to_string()),
+            already_counted: Vec::new(),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
         };
@@ -1764,6 +1828,7 @@ done
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
         };
@@ -1863,7 +1928,7 @@ done
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let (provider, launch) = h.launch(
+        let (mut provider, launch) = h.launch(
             ProviderKind::Acp,
             acp_script.clone(),
             Vec::new(),
@@ -1892,6 +1957,8 @@ done
                 helper_binary: Some(yunta_bin.clone()),
             },
         );
+        // An agent Yunta knows nothing of counts its session, as the protocol says.
+        provider.declaration.builtin = None;
         let spec = SessionSpec {
             when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
@@ -1908,6 +1975,7 @@ done
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
         };
@@ -1931,31 +1999,23 @@ done
             "multi-location move with out-of-scope second path must select reject_once: {recorded}"
         );
 
-        // Both cost-only and token+cost spec-compliant `usage_update` frames must be emitted monotonically.
-        let usage_events: Vec<yunta_providers::port::Usage> = events
-            .iter()
-            .filter_map(|e| match e {
-                SessionEvent::Usage(u) => Some(*u),
-                _ => None,
-            })
-            .collect();
+        // The first update costs something and counts nothing, so only the second is a request.
+        let requests = events.iter().filter_map(|event| match event {
+            SessionEvent::Usage(used) => Some((used.tokens, used.context)),
+            _ => None,
+        });
         assert_eq!(
-            usage_events.len(),
-            2,
-            "expected both cost-only and token+cost Usage events, got {usage_events:?}"
+            requests.collect::<Vec<_>>(),
+            [(tokens_of([200, 0, 0, 50]), 250)]
         );
-        assert!(
-            (usage_events[0].cost_usd.unwrap_or(0.0) - 0.25).abs() < 1e-6,
-            "first usage event must carry 0.25 USD cost delta: {:?}",
-            usage_events[0]
-        );
-        assert_eq!(usage_events[1].uncached_input, 200);
-        assert_eq!(usage_events[1].output, 50);
-        assert!(
-            (usage_events[1].cost_usd.unwrap_or(0.0) - 0.15).abs() < 1e-6,
-            "second usage event must carry monotonic 0.15 USD cost delta: {:?}",
-            usage_events[1]
-        );
+        let turn = turn_usage(&events);
+        let used = ModelUsage {
+            model: None,
+            tokens: tokens_of([200, 0, 0, 50]),
+            reported: Some(Usd::from_micros(400_000)),
+        };
+        assert_eq!(turn.models, [used]);
+        assert!(turn.uncertain, "its answer counts nothing: {turn:?}");
     }
 
     #[tokio::test]
@@ -2040,6 +2100,7 @@ while IFS= read -r _; do :; done
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
         };
@@ -2194,6 +2255,7 @@ done
                 skills: Vec::new(),
                 reading_tools: Vec::new(),
                 resume_handle: None,
+                already_counted: Vec::new(),
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
             };
@@ -2362,6 +2424,7 @@ done
                 skills: Vec::new(),
                 reading_tools: Vec::new(),
                 resume_handle: None,
+                already_counted: Vec::new(),
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
             };
@@ -3282,19 +3345,17 @@ done
         }
     }
 
-    /// Asks the `cli` on `host_paths`'s `PATH` for its models within `bound`, as the daemon does:
+    /// The launch of a question to the `cli` on `host_paths`'s `PATH`, as the daemon derives it:
     /// the value resolves it read-only under `loads: run`, with `args` after the program, and the
     /// question runs through the launch derived into `conf`. Codex gets a key Yunta hands it, as
     /// `providers.codex.secrets` does.
-    async fn ask_for_models(
+    fn question_launch(
         cli: KnownCli,
         host_paths: &HostPaths,
         args: Vec<String>,
         mut conf: Confinement,
         root: &std::path::Path,
-        process_mark: &ProcessMark,
-        bound: std::time::Duration,
-    ) -> Result<ProviderModels, NoList> {
+    ) -> ProviderLaunch {
         let provider = ProviderId::parse(cli.profile().id).unwrap();
         let secret = SecretName::parse("LISTING_KEY").unwrap();
         let credential = cli.profile().credential_env.first();
@@ -3341,7 +3402,7 @@ done
             ca_bundle: CaBundle::default(),
         };
         let resolved = resolve_provider(&request, None).unwrap();
-        let launch = derive_launch(
+        derive_launch(
             &resolved,
             LaunchSite {
                 confinement: conf,
@@ -3349,22 +3410,20 @@ done
                 run_token: None,
             },
         )
-        .unwrap();
-        let redactor = SecretRedactor::default();
-        list_models(cli, &launch, process_mark, &redactor, bound).await
+        .unwrap()
     }
 
     /// Two minutes for a double that does answer. Not the bound a CLI gets: macOS assesses a
     /// program just compiled on its first start, which can take longer than that alone.
     const A_FIRST_START: std::time::Duration = std::time::Duration::from_secs(120);
 
-    /// Asks a double of `cli` that follows `script` for its models. A program of the CLI's name on
-    /// the account's `PATH` starts the double, because `agy models` drops a session's arguments.
-    async fn ask_double(
+    /// Has `ask` ask a double of `cli` that follows `script`. A program of the CLI's name on the
+    /// account's `PATH` starts the double, because `agy models` drops a session's arguments.
+    async fn ask_double<T>(
         cli: KnownCli,
         script: &DoubleScript,
-        bound: std::time::Duration,
-    ) -> Result<ProviderModels, NoList> {
+        ask: impl AsyncFnOnce(&ProviderLaunch, &ProcessMark, &SecretRedactor) -> T,
+    ) -> T {
         use std::os::unix::fs::PermissionsExt as _;
 
         let tmp = TempDir::new().unwrap();
@@ -3393,12 +3452,35 @@ done
         let mark = ProcessMark::new(tmp.path(), &format!("dc-list-{}", std::process::id()));
         let readable = vec![script_path, double];
         let conf = discovery_box(&host_paths, &dir, readable, Vec::new(), &mark);
-        let asked = ask_for_models(cli, &host_paths, Vec::new(), conf, &dir, &mark, bound).await;
+        let launch = question_launch(cli, &host_paths, Vec::new(), conf, &dir);
+        let asked = ask(&launch, &mark, &SecretRedactor::default()).await;
         assert!(
             sample_marked_processes(&mark).process_count == 0,
             "{cli:?} left a process behind"
         );
         asked
+    }
+
+    async fn ask_for_models(
+        cli: KnownCli,
+        script: &DoubleScript,
+        bound: std::time::Duration,
+    ) -> Result<ProviderModels, NoList> {
+        let ask = async |launch: &ProviderLaunch, mark: &ProcessMark, redactor: &SecretRedactor| {
+            list_models(cli, launch, mark, redactor, bound).await
+        };
+        ask_double(cli, script, ask).await
+    }
+
+    async fn ask_for_quota(
+        cli: KnownCli,
+        script: &DoubleScript,
+        bound: std::time::Duration,
+    ) -> Result<QuotaReading, NoAnswer> {
+        let ask = async |launch: &ProviderLaunch, mark: &ProcessMark, redactor: &SecretRedactor| {
+            read_quota(cli, launch, mark, redactor, bound).await
+        };
+        ask_double(cli, script, ask).await
     }
 
     /// Every CLI offers the same three models, and each answer reads as what a person picks from:
@@ -3425,7 +3507,7 @@ done
                 models,
                 ..DoubleScript::default()
             };
-            let offered = ask_double(cli, &script, A_FIRST_START).await;
+            let offered = ask_for_models(cli, &script, A_FIRST_START).await;
             let offered = offered.unwrap_or_else(|why| panic!("{cli:?} gave no list: {why}"));
 
             assert_eq!(offered.cli, Some(cli));
@@ -3464,20 +3546,127 @@ done
                 model_list,
                 ..DoubleScript::default()
             };
-            let refused = ask_double(cli, &answers(ModelListAnswer::Refuses), A_FIRST_START).await;
+            let refused =
+                ask_for_models(cli, &answers(ModelListAnswer::Refuses), A_FIRST_START).await;
             let Err(NoList::Failed(why)) = refused else {
                 panic!("{cli:?} must refuse: {refused:?}");
             };
             assert!(list_refusal().contains('@') && !why.contains('@'), "{why}");
             assert!(why.contains("log in again"), "{cli:?}: {why}");
 
-            let nothing = ask_double(cli, &answers(ModelListAnswer::Models), A_FIRST_START).await;
+            let nothing =
+                ask_for_models(cli, &answers(ModelListAnswer::Models), A_FIRST_START).await;
             assert_eq!(nothing, Err(NoList::Empty), "{cli:?}");
 
             // The bound is short because the double answers at no time, however long it is given.
             let bound = std::time::Duration::from_millis(300);
-            let hung = ask_double(cli, &answers(ModelListAnswer::Hangs), bound).await;
+            let hung = ask_for_models(cli, &answers(ModelListAnswer::Hangs), bound).await;
             assert_eq!(hung, Err(NoList::TooSlow), "{cli:?}");
+        }
+    }
+
+    /// Every CLI has the same two windows, and each says them in its own words.
+    #[tokio::test]
+    async fn each_cli_says_what_is_left_of_its_plan_in_the_box_of_a_session() {
+        for &cli in KnownCli::ALL {
+            let plan = DoubleScript {
+                quota: vec![
+                    DoubleWindow::new(Lasts::Week, 84),
+                    DoubleWindow::new(Lasts::FiveHours, 12),
+                ],
+                ..DoubleScript::default()
+            };
+            let reading = ask_for_quota(cli, &plan, A_FIRST_START).await;
+            let reading = reading.unwrap_or_else(|why| panic!("{cli:?} says nothing: {why}"));
+            assert!(reading.complete, "{cli:?}");
+            assert!(!format!("{reading:?}").contains('@'), "{reading:?}");
+            let read = reading.windows.iter();
+            let read = read.map(|it| (it.name.as_str(), it.used_percent, it.resets_at));
+            let (resets_at, _) = RESETS_AT;
+            let resets_at = Some(Timestamp::from_millis(resets_at * 1000));
+            let expected = match cli {
+                KnownCli::Claude | KnownCli::Codex => {
+                    [("5 hours", 12, resets_at), ("Week", 84, resets_at)]
+                }
+                KnownCli::Antigravity => [
+                    ("5 hours, Gemini", 12, resets_at),
+                    ("Week, Gemini", 84, resets_at),
+                ],
+            };
+            assert_eq!(read.collect::<Vec<_>>(), expected, "{cli:?}");
+
+            let no_plan = ask_for_quota(cli, &DoubleScript::default(), A_FIRST_START).await;
+            let nothing = QuotaReading {
+                windows: Vec::new(),
+                complete: true,
+            };
+            assert_eq!(no_plan, Ok(nothing.clone()), "{cli:?}");
+
+            // Codex would name the windows of a login beside the key.
+            let on_a_key = DoubleScript {
+                on_a_key: true,
+                ..plan
+            };
+            if cli == KnownCli::Codex {
+                let reading = ask_for_quota(cli, &on_a_key, A_FIRST_START).await;
+                assert_eq!(reading, Ok(nothing), "{cli:?}");
+            }
+        }
+    }
+
+    /// Claude Code says it as each turn begins and Codex when it is asked. Antigravity says it
+    /// nowhere.
+    #[tokio::test]
+    async fn a_session_says_that_a_key_pays_for_its_turns() {
+        for kind in ALL_KINDS {
+            for on_a_key in [true, false] {
+                let h = Harness {
+                    gives_codex_a_key: false,
+                    ..Harness::new().await
+                };
+                let script = DoubleScript {
+                    session_id: format!("payer-{}", kind.as_str()),
+                    supports_load_session: true,
+                    on_a_key,
+                    turns: vec![vec![TurnAction::Voice {
+                        text: "done".into(),
+                    }]],
+                    ..DoubleScript::default()
+                };
+                let mark = ProcessMark::new(&h.data_dir, "dc-payer");
+                let mut s = h.open_with_script(kind, &script, &mark, None, &[]).await;
+                let turn = Turn {
+                    id: "p".into(),
+                    prompt: "go".into(),
+                };
+                s.control.send(turn).await.unwrap();
+                let (events, ..) = collect_until_turn_end(&mut s.events).await;
+                let says = events.contains(&SessionEvent::PaysWithAKey);
+                let can_say = kind != ProviderKind::Acp;
+                assert_eq!(says, on_a_key && can_say, "{}", kind.as_str());
+                s.control.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_says_nothing_of_its_plan_says_why_and_names_no_account() {
+        for &cli in KnownCli::ALL {
+            let answers = |model_list: ModelListAnswer| DoubleScript {
+                model_list,
+                ..DoubleScript::default()
+            };
+            let refused =
+                ask_for_quota(cli, &answers(ModelListAnswer::Refuses), A_FIRST_START).await;
+            let Err(NoAnswer::Failed(why)) = refused else {
+                panic!("{cli:?} must refuse: {refused:?}");
+            };
+            assert!(!why.contains('@') && why.contains("log in again"), "{why}");
+
+            // The bound is short because the double answers at no time, however long it is given.
+            let bound = std::time::Duration::from_millis(300);
+            let hung = ask_for_quota(cli, &answers(ModelListAnswer::Hangs), bound).await;
+            assert_eq!(hung, Err(NoAnswer::TooSlow), "{cli:?}");
         }
     }
 
@@ -3534,7 +3723,7 @@ done
         let ok_dir = tmp.path().join("disc-ok");
         std::fs::create_dir_all(&ok_dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-ok-{}", std::process::id()));
-        let offered = ask_for_models(
+        let launch = question_launch(
             KnownCli::Codex,
             &host_paths,
             vec![
@@ -3549,9 +3738,9 @@ done
                 &mark,
             ),
             &ok_dir,
-            &mark,
-            A_FIRST_START,
-        )
+        );
+        let redactor = SecretRedactor::default();
+        let offered = list_models(KnownCli::Codex, &launch, &mark, &redactor, A_FIRST_START)
         .await
         .expect("Codex must start through the home toolchain's symlink and read its built home's config.toml");
         assert_eq!(offered.default_model.as_deref(), Some("gpt-5.4-codex"));
@@ -3630,7 +3819,7 @@ exec "$target" "$@"
         let dir = tmp.path().join("disc");
         std::fs::create_dir_all(&dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-volta-{}", std::process::id()));
-        let offered = ask_for_models(
+        let launch = question_launch(
             KnownCli::Codex,
             &host_paths,
             vec![
@@ -3645,9 +3834,9 @@ exec "$target" "$@"
                 &mark,
             ),
             &dir,
-            &mark,
-            A_FIRST_START,
-        )
+        );
+        let redactor = SecretRedactor::default();
+        let offered = list_models(KnownCli::Codex, &launch, &mark, &redactor, A_FIRST_START)
         .await
         .expect("authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox");
         assert_eq!(offered.default_model.as_deref(), Some("gpt-volta-auto"));
@@ -3732,7 +3921,7 @@ exec "$target" "$@"
         let dir = tmp.path().join("disc");
         std::fs::create_dir_all(&dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-mise-{}", std::process::id()));
-        let offered = ask_for_models(
+        let launch = question_launch(
             KnownCli::Codex,
             &host_paths,
             vec![
@@ -3747,9 +3936,9 @@ exec "$target" "$@"
                 &mark,
             ),
             &dir,
-            &mark,
-            A_FIRST_START,
-        )
+        );
+        let redactor = SecretRedactor::default();
+        let offered = list_models(KnownCli::Codex, &launch, &mark, &redactor, A_FIRST_START)
         .await
         .expect("mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox");
         assert_eq!(offered.default_model.as_deref(), Some("gpt-mise-auto"));

@@ -484,6 +484,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             actor.clone(),
         )
@@ -509,6 +510,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             actor.clone(),
         )
@@ -640,6 +642,7 @@ nodes:
         notes: Vec::new(),
         model: None,
         expected_revision: Some(run.revision),
+        outside_plan: None,
     };
     // The connection drops after commit, before the client receives its reply.
     engine
@@ -1061,6 +1064,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: Some(run.revision),
+            outside_plan: None,
         }
     }
 

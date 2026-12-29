@@ -13,6 +13,7 @@ use yunta_domain::plan::forecast::{Built, Forecast, Pace, Said, WorkCost};
 use yunta_domain::plan::rounds::{Moved, OutcomeMoved, StepMoved};
 use yunta_domain::plan::schedule::{Asked, Began, Crew, Lived, Schedule};
 use yunta_domain::plan::{Amount, PlanDocument};
+use yunta_domain::spend::Usd;
 
 const PLANS: [(&str, &str); 8] = [
     ("word", include_str!("../../testkit/data/plans/word.json")),
@@ -310,6 +311,29 @@ fn a_plan_names_only_what_it_has() {
     );
 }
 
+/// A day of a route and an arrow of a move say where they go by a name, so it is of one place.
+#[test]
+fn two_places_of_a_drawing_never_have_the_same_name() {
+    let names = |at: &str| one(PlanRule::Names, at);
+    assert_eq!(
+        wrong("trip", |p| {
+            let places = p["picture"]["draw"]["places"].as_array_mut().unwrap();
+            places.push(json!({ "name": "City", "lat": -33.0, "lon": -68.0 }));
+        }),
+        names("/picture/draw/places/4/name")
+    );
+    assert_eq!(
+        wrong("move", |p| p["picture"]["draw"]["places"] =
+            json!(["Main", "New", "Main"])),
+        names("/picture/draw/places/2")
+    );
+    assert_eq!(
+        wrong("move", |p| p["picture"]["draw"]["places"] =
+            json!(["Main", "New", "Your site"])),
+        names("/picture/draw/places/2")
+    );
+}
+
 #[test]
 fn the_money_adds_up_and_stays_under_its_limit() {
     assert_eq!(
@@ -324,6 +348,43 @@ fn the_money_adds_up_and_stays_under_its_limit() {
     assert_eq!(
         wrong("trip", |p| p["money"]["at_most"] = json!(3700)),
         one(PlanRule::Sums, "/money/at_most")
+    );
+}
+
+#[test]
+fn nothing_costs_less_than_nothing() {
+    let rows = |amounts: &[i64]| {
+        let rows = amounts
+            .iter()
+            .map(|amount| json!({ "what": format!("Row of {amount}"), "amount": amount }));
+        rows.collect::<Value>()
+    };
+    assert_eq!(
+        wrong("shop", |p| {
+            p["money"]["rows"] = rows(&[-100]);
+            p["money"]["total"] = json!(-100);
+        }),
+        one(PlanRule::Sums, "/money/total")
+    );
+    assert_eq!(
+        wrong("shop", |p| {
+            p["money"]["rows"] = rows(&[0]);
+            p["money"]["total"] = json!(0);
+            p["money"]["at_most"] = json!(-50);
+        }),
+        one(PlanRule::Sums, "/money/at_most")
+    );
+    assert_eq!(
+        wrong("fix", |p| p["work_cost"] = json!(-3)),
+        one(PlanRule::Sums, "/work_cost")
+    );
+    // Something that comes back is one of the amounts.
+    assert_eq!(
+        wrong("shop", |p| {
+            p["money"]["rows"] = rows(&[500, -100]);
+            p["money"]["total"] = json!(400);
+        }),
+        []
     );
 }
 
@@ -356,6 +417,46 @@ fn every_day_of_a_plan_is_after_it_starts() {
     assert_eq!(
         wrong("trip", |p| p["date"]["on"] = json!("2026-04-14")),
         early("/date/on")
+    );
+    assert_eq!(
+        wrong("shop", |p| p["steps"][3]["not_before"] =
+            json!("2027-01-03")),
+        early("/steps/3/not_before")
+    );
+}
+
+/// The author moves the question to the day this says.
+#[test]
+fn a_question_too_early_is_told_the_day_it_could_be() {
+    let day = |takes: &str| {
+        let mut fix = written("fix");
+        fix["starts"] = json!("2027-01-04");
+        fix["steps"][0]["takes"] = json!(takes);
+        fix["steps"][1]["ask_first"] = json!({ "what": "Try again", "on": "2027-01-04" });
+        let faults = faults(&read(fix)).into_iter();
+        faults.map(|fault| fault.says).collect::<Vec<_>>()
+    };
+    let told = |ready: &str| {
+        [format!(
+            "step `attempt` is asked on 2027-01-04, and what it waits for is done on {ready}"
+        )]
+    };
+    assert_eq!(day("9m"), [""; 0]);
+    assert_eq!(day("24h"), told("2027-01-05"));
+    assert_eq!(day("25h"), told("2027-01-05"));
+    assert_eq!(day("49h"), told("2027-01-06"));
+}
+
+#[test]
+fn a_plan_with_dates_ends_on_a_day_there_is() {
+    assert_eq!(
+        wrong("shop", |p| p["steps"][3]["takes"] = json!("15000000d")),
+        one(PlanRule::Order, "/steps/3/takes")
+    );
+    // Some works take centuries.
+    assert_eq!(
+        wrong("study", |p| p["steps"][3]["takes"] = json!("300000d")),
+        []
     );
 }
 
@@ -462,35 +563,106 @@ fn a_drawing_can_be_drawn() {
     );
 }
 
+/// What is wrong with a plan whose drawing is this image.
+fn drawn(svg: &str) -> Vec<(PlanRule, String)> {
+    let image = json!({ "kind": "image", "svg": svg, "says": "A square" });
+    wrong("fix", |p| p["picture"]["draw"] = image)
+}
+
+/// An image with `inside` in it.
+fn image_of(inside: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink" viewBox="0 0 9 9">{inside}</svg>"#
+    )
+}
+
 #[test]
 fn an_image_runs_nothing_and_asks_for_nothing_outside() {
-    let drawn = |svg: &str| {
-        let image = json!({ "kind": "image", "svg": svg, "says": "A square" });
-        wrong("fix", |p| p["picture"]["draw"] = image)
-    };
-    let refused = one(PlanRule::Picture, "/picture/draw/svg");
-    assert_eq!(
-        drawn(r##"<svg viewBox="0 0 9 9"><g fill="url(#a)"><rect width="9"/></g></svg>"##),
-        []
-    );
-    for svg in [
-        "",
-        "<p>hello</p>",
-        "<svg><script>alert(1)</script></svg>",
-        "<svg><foreignObject/></svg>",
-        r#"<svg><rect onclick="a()"/></svg>"#,
-        r#"<svg><image href="https://example.com/a.png"/></svg>"#,
-        r#"<svg><use href="https://example.com/a.svg#b"/></svg>"#,
-        r#"<svg><rect style="fill:url(https://example.com/a)"/></svg>"#,
-        r#"<!DOCTYPE svg [<!ENTITY a "b">]><svg/>"#,
-        "<svg><rect",
+    for inside in [
+        r##"<g fill="url(#a)"><rect width="9"/></g>"##,
+        r##"<use href="#b"/><s:rect style="fill: url( '#a' )"/>"##,
+        // What a text or a comment says points nowhere.
+        "<!-- a < b --><text>set href=a, call url(b)</text><text><![CDATA[<image/>]]></text>",
     ] {
-        assert_eq!(drawn(svg), refused, "{svg}");
+        assert_eq!(drawn(&image_of(inside)), [], "{inside}");
+    }
+    for inside in [
+        "<script>alert(1)</script>",
+        "<foreignObject/>",
+        "<style>@import 'https://example.com/a.css';</style>",
+        r#"<rect onclick="a()"/>"#,
+        r#"<image href="https://example.com/a.png"/>"#,
+        r#"<s:image href="/etc/hosts"/>"#,
+        r#"<use href="https://example.com/a.svg#b"/>"#,
+        r#"<use l:href="&#47;etc/hosts"/>"#,
+        r#"<rect style="fill:url(https://example.com/a)"/>"#,
+        r##"<rect style="fill:url(#a);mask:url(https://example.com/a)"/>"##,
+        r#"<rect fill="url&#40;https://example.com/a&#41;"/>"#,
+    ] {
+        let refused = one(PlanRule::Picture, "/picture/draw/svg");
+        assert_eq!(drawn(&image_of(inside)), refused, "{inside}");
     }
 }
 
+/// A browser shows a broken image, and a library draws none, for an SVG that is not whole.
+#[test]
+fn an_image_that_no_screen_can_draw_is_refused() {
+    let whole = image_of("<rect/>");
+    assert_eq!(drawn(&format!(r#"<?xml version="1.0"?>{whole}"#)), []);
+    let open = whole.replace("</svg>", "");
+    let twice = format!("{whole}{whole}");
+    let with_a_type = format!(r#"<!DOCTYPE svg [<!ENTITY a "b">]>{whole}"#);
+    let with_a_sheet = format!(r#"<?xml-stylesheet href="https://example.com/a.css"?>{whole}"#);
+    for svg in [
+        "",
+        "a plan of the garden",
+        "<p>hello</p>",
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"/>"#,
+        // Without its namespace it is no SVG.
+        "<svg><rect/></svg>",
+        "<svg><rect",
+        &open,
+        &twice,
+        &with_a_type,
+        &with_a_sheet,
+        &image_of("<text>Ana & Beto</text>"),
+        &image_of("<text>1&nbsp;000</text>"),
+        &image_of(r#"<text aria-label="a < b"/>"#),
+        &image_of("<g><rect></g>"),
+    ] {
+        assert_eq!(
+            drawn(svg),
+            one(PlanRule::Picture, "/picture/draw/svg"),
+            "{svg}"
+        );
+    }
+}
+
+#[test]
+fn a_text_of_a_plan_hides_nothing_from_who_reads_it() {
+    // What a person would read is not what the plan says: the first turns around what follows it,
+    // and the second paints over what a terminal shows.
+    for hidden in ['\u{202e}', '\u{2066}', '\u{1b}', '\u{8}', '\u{85}', '\r'] {
+        assert_eq!(
+            wrong("fix", |p| p["steps"][0]["does"] =
+                json!(format!("Caps {hidden}it."))),
+            one(PlanRule::Says, "/steps/0/does"),
+            "{hidden:?}"
+        );
+    }
+    assert_eq!(
+        wrong("fix", |p| p["steps"][0]["does"] =
+            json!("Caps it.\r\n\t\u{200f}שלום 👩‍🔧")),
+        []
+    );
+}
+
+fn cents(count: u64) -> Usd {
+    Usd::from_micros(count * Usd::CENT.micros())
+}
+
 /// A run whose plan said 1,000 seconds from start to end and 2,000 of work.
-fn built(took: u64, after: u64, (steps, review): (i64, i64)) -> Built {
+fn built(took: u64, after: u64, (steps, review): (u64, u64)) -> Built {
     Built {
         said: Said {
             length: 1_000,
@@ -499,8 +671,8 @@ fn built(took: u64, after: u64, (steps, review): (i64, i64)) -> Built {
         took,
         after,
         cost: Some(WorkCost {
-            steps: Amount::from_hundredths(steps),
-            after: Amount::from_hundredths(review),
+            steps: cents(steps),
+            after: cents(review),
         }),
     }
 }
@@ -531,8 +703,8 @@ fn earlier_runs_correct_what_the_author_says() {
         work: 1_000,
     };
     let cost = forecast.cost(half).unwrap();
-    assert_eq!(cost.steps, Amount::from_hundredths(100));
-    assert_eq!(cost.after, Amount::from_hundredths(40));
+    assert_eq!(cost.steps, cents(100));
+    assert_eq!(cost.after, cents(40));
 }
 
 #[test]

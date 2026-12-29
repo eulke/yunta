@@ -7,29 +7,37 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::{KnownCli, LoadsPolicy};
+use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy};
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TokenTotals,
+    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
 use yunta_domain::event::{
-    DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
+    CapKind, DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
 };
+use yunta_domain::grant::{GrantMoment, GrantProposal};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
-use yunta_domain::plan::card::PlanCard;
+use yunta_domain::plan::approval::PlanApproval;
+use yunta_domain::plan::card::{PlanCard, PlanStepState};
 use yunta_domain::plan::PlanDocument;
 use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
+use yunta_domain::spend::{LimitRefusal, Measure, Prices, SpendLimit, TokenTotals};
+use yunta_domain::visits::VisitsSign;
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
+use crate::usage::{LimitOrigin, LimitReachedView, LowQuotaView, PlanFitView, UsageView};
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 pub use yunta_domain::outline::{
-    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
+    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RunOutline, SessionStanding,
+    StepStanding,
 };
+pub use yunta_domain::visits::RepeatVisits;
 
 /// Paged list response carrying an opaque continuation cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -39,17 +47,18 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
-/// One recorded attempt. Only the command status is public, never its log or rule.
+/// A visit that failed. Only the command status is public, never its log or rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeFailureView {
     pub node: NodePath,
     pub visit: u32,
+    /// The visits of the step up to this one, once the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
     pub at: Timestamp,
     pub kind: FailureKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at: Option<Timestamp>,
 }
 
 /// Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.
@@ -63,6 +72,10 @@ pub struct RunView {
     pub status: RunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    /// The limit the run stopped at, its own or its project's. One a person has yet to answer is
+    /// in its decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<LimitReachedView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<RunOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,9 +85,11 @@ pub struct RunView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub route: RouteView,
+    /// How many times the run had to come back to a step or a delivery check.
+    pub repeat_visits: RepeatVisits,
     pub tasks: Vec<TaskView>,
     pub decisions: Vec<DecisionSummaryView>,
-    /// Attempts in event order, including steps that recover on retry.
+    /// In the order they happened, also those of a step that worked out later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<NodeFailureView>,
     /// The earlier run this one was started to follow, while it still exists.
@@ -102,6 +117,9 @@ pub struct RunView {
     /// step waits for its answer: a resume goes back to that question, which takes the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_on: Option<StoppedSessionView>,
+    /// When a held run goes on by itself: the first of the days its plan waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_at: Option<Timestamp>,
 }
 
 /// How far a run had come when a view of it was read. Of two views of one run, the one that saw it
@@ -138,19 +156,15 @@ impl RunView {
             .filter(|d| !self.head_commit.is_empty() && d.commit == self.head_commit)
     }
 
-    /// Usage already reported on open turns and the unspent part of their reservations.
-    pub fn pending_tokens(&self) -> (u64, u64) {
-        self.sessions
-            .iter()
-            .filter_map(|s| s.accounting.as_ref())
-            .fold((0u64, 0u64), |(live, reserved), a| {
-                (
-                    live.saturating_add(a.in_flight_weighted),
-                    reserved.saturating_add(a.reserved_weighted),
-                )
-            })
+    /// The open decision a list names for the run: of the ones its reader may answer, the first to
+    /// expire, and one that somebody else must answer when there is no other.
+    pub fn named_decision(&self) -> Option<&DecisionSummaryView> {
+        let open = self.decisions.iter().filter(|held| held.open);
+        open.min_by_key(|held| {
+            let somebody_else = held.can_resolve == Some(false);
+            (somebody_else, held.expires_at.is_none(), held.expires_at)
+        })
     }
-
     /// Counts reports on the current candidate separately from task completion.
     pub fn review_progress(&self) -> (usize, usize) {
         self.route
@@ -163,15 +177,22 @@ impl RunView {
             })
     }
 
-    pub fn available_tokens(&self) -> Option<u64> {
-        let (live, reserved) = self.pending_tokens();
-        (self.usage.cap > 0).then(|| {
-            self.usage
-                .cap
-                .saturating_sub(self.usage.weighted_tokens)
-                .saturating_sub(live)
-                .saturating_sub(reserved)
-        })
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        let sessions = self.sessions.into_iter().map(SessionView::without_prices);
+        let decisions = self
+            .decisions
+            .into_iter()
+            .map(DecisionSummaryView::without_prices);
+        Self {
+            stop_reason: self.stop_reason.map(StopReason::without_prices),
+            limit_reached: self.limit_reached.map(LimitReachedView::without_prices),
+            decisions: decisions.collect(),
+            sessions: sessions.collect(),
+            usage: self.usage.without_prices(),
+            ..self
+        }
     }
 }
 
@@ -194,14 +215,22 @@ pub struct RouteView {
 }
 
 impl RouteView {
+    /// The steps of the run. One that it may enter later, such as a repair, is none of them until
+    /// it does.
+    pub fn steps(&self) -> impl DoubleEndedIterator<Item = &NodeRouteView> {
+        self.nodes
+            .iter()
+            .filter(|node| node.in_walk || node.visits > 0)
+    }
+
     /// The stops as a run on its way shows them. Where the run is stands out, so a gate it has
     /// yet to reach reads like every other stop ahead.
     #[must_use]
     pub fn rail(&self) -> Vec<RouteStop> {
         let mut stops = self.stops.clone();
         for stop in &mut stops {
-            if matches!(stop.mark, RouteStopMark::Asks | RouteStopMark::Answered) {
-                stop.mark = RouteStopMark::Ahead;
+            if matches!(stop.standing, StepStanding::Asks | StepStanding::Answered) {
+                stop.standing = StepStanding::Ahead;
             }
         }
         stops
@@ -211,17 +240,18 @@ impl RouteView {
     /// runs may have its own.
     #[must_use]
     pub fn next_agent(&self) -> Option<&RouteStop> {
-        let at = |mark| {
+        let at = |standing| {
             let mut stops = self.stops.iter();
             stops.find(move |stop| {
-                stop.mark == mark && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
+                stop.standing == standing
+                    && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
             })
         };
-        at(RouteStopMark::Running).or_else(|| at(RouteStopMark::Ahead))
+        at(StepStanding::Running).or_else(|| at(StepStanding::Ahead))
     }
 }
 
-/// Status of one node in the run's route.
+/// One node in the run's route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeRouteView {
     /// Independent review roles and the sessions with evidence for this candidate.
@@ -233,10 +263,14 @@ pub struct NodeRouteView {
     pub path: NodePath,
     pub kind: String,
     pub in_walk: bool,
+    /// Why the run did not enter it. Absent for a node that ran, whatever the walk says of it now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_reason: Option<String>,
-    pub status: String,
+    pub standing: StepStanding,
     pub visits: u32,
+    /// Absent until the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<DecisionId>,
 }
@@ -263,7 +297,7 @@ pub struct SeatView {
 pub struct TaskView {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub state: PlanStepState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -282,11 +316,25 @@ pub struct DecisionSummaryView {
     /// [`DecisionView::about_the_checks`] says it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub about_the_checks: bool,
+    /// The limit it asks about, while it is open. Absent for any other decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<LimitReachedView>,
     pub note_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_option: Option<OptionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+}
+
+impl DecisionSummaryView {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            limit_reached: self.limit_reached.map(LimitReachedView::without_prices),
+            ..self
+        }
+    }
 }
 
 /// Full hydrated view of a decision returned by `decision.get`.
@@ -301,6 +349,11 @@ pub struct DecisionView {
     pub node: NodePath,
     pub open: bool,
     pub question: String,
+    /// What to know to answer. For a question about one step, what the plan says to look at: `After
+    /// 4 days with no difference.` For a gate that shows the change, what was left out of it:
+    /// `Steps 7 and 8 were left out.`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub menu: Vec<DecisionMenuEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<RecommendationView>,
@@ -311,6 +364,11 @@ pub struct DecisionView {
     /// plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<PlanCard>,
+    /// What a yes to `plan` starts, how far the run goes by itself from there, and the ways it can
+    /// go for this plan alone. Absent once it is answered, and where no step waits to go by the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PlanApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<QuestionsDocument>,
     #[serde(default)]
@@ -352,6 +410,10 @@ pub struct DecisionView {
     /// The session a failure decision is about, for a retry with another model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_on: Option<StoppedSessionView>,
+    /// Why the rest of `plan` may not fit in what the run has left. Absent when it does, when
+    /// nothing limits the run, and before a task of it starts, since only those tell what one uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_not_fit: Option<PlanFitView>,
 }
 
 /// The step a run cannot go on with, so a person can pick another model for it.
@@ -428,39 +490,207 @@ pub struct RunnerChangeView {
 }
 
 /// What a `grant` option proposes, so a screen can prefill the amount and a caller can read it
-/// without parsing words. Resolving `grant` with no amount applies it.
+/// without parsing words. Resolving `grant` with no amount applies it. `run.grant_preview` answers
+/// one for a limit that stopped nothing, which only an amount a person sends applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GrantProposalView {
-    pub cap: yunta_domain::event::CapKind,
-    /// The proposal in the notation the configuration takes for the cap's limit (`20000`,
-    /// `7m 30s`, `512MiB`): the text a screen prefills and sends back, which grants exactly
-    /// what was offered.
+    pub cap: CapKind,
+    /// The proposal in the notation the configuration takes for the cap's limit (`$7`, `7m 30s`,
+    /// `512MiB`): the text a screen prefills and sends back, which grants exactly what was
+    /// offered. Empty for who may not see prices, when it is one.
     pub amount: String,
     /// The node whose cap rises. Absent for a grant to the whole run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodePath>,
-    /// What the `text` of a `decision.get` would do as the amount. Absent without one.
+    /// What is used of the cap, in the unit `cap` is kept in: millionths of a dollar,
+    /// tokens, milliseconds, bytes or a count.
+    pub used: u64,
+    /// Its limit, in the same unit.
+    pub allowed: u64,
+    /// What is used of that limit alone, before any grant, whichever limit is the closest one.
+    /// Absent for a cap that counts neither dollars nor tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<Meter>,
+    /// The amounts a person can tap, the smallest first and the proposal among them. Empty for a
+    /// cap that counts neither dollars nor tokens, and for who may not see prices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<GrantChoice>,
+    /// What the `text` of the request would do as the amount. Absent without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<WrittenAmount>,
+}
+
+/// An amount a person can grant with one tap, and what it would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantChoice {
+    /// What a screen shows on it and sends back: `$7`, `10M`.
+    pub amount: String,
+    /// The name of the option with that amount: `Grant the run $7 more`.
+    pub label: String,
+    /// Where it leaves the limit: `New limit $32, $5.55 left`.
+    pub line: String,
+    /// The meter as the grant would leave it. Absent when nobody has one for what stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<Meter>,
 }
 
 /// What a text a person wrote would do as the amount of a grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WrittenAmount {
-    /// The name of the option with that amount: `Grant 7 more visits`.
-    Grants { label: String },
+    /// It would do what the [`GrantChoice`] of that amount does.
+    Grants {
+        /// The name of the option with that amount: `Grant the run 7 more visits`.
+        label: String,
+        /// Where it leaves the limit: `New limit $32, $5.55 left`.
+        line: String,
+        /// The meter as the grant would leave it. Absent when nobody has one for what stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then: Option<Box<Meter>>,
+    },
     /// Why nothing can be granted with it: it is no amount, or more than the run may have.
     Refused { reason: String },
 }
 
-impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
-    fn from(proposal: &yunta_domain::grant::GrantProposal) -> Self {
+impl GrantProposalView {
+    /// `proposal` as a person reads it. `now` is what the run or the session has used of the
+    /// limit, from [`run_metered`](crate::usage::run_metered) or
+    /// [`session_metered`](crate::usage::session_metered). A session that ended keeps its meter,
+    /// and the grant leaves none: the next one of its step has all of the new limit. `most` is what
+    /// an organization leaves to grant.
+    #[must_use]
+    pub fn of(proposal: &GrantProposal, now: Option<&Metered>, most: Option<u64>) -> Self {
+        let choices = proposal.choices(most).into_iter().map(|amount| {
+            let proposal = GrantProposal {
+                amount,
+                ..proposal.clone()
+            };
+            GrantChoice::of(&proposal, now)
+        });
+        let alone = proposal.cap.measure().zip(now);
+        let alone = alone.and_then(|(measure, now)| {
+            let limit = SpendLimit::only(measure, now.limit.of(measure)?);
+            Meter::read(Metered {
+                limit,
+                ended: false,
+                ..*now
+            })
+        });
         Self {
+            now: alone,
             cap: proposal.cap,
             amount: proposal.cap.notation().write(proposal.amount),
             node: proposal.node.clone(),
+            used: proposal.used,
+            allowed: proposal.allowed,
+            choices: choices.collect(),
             written: None,
+        }
+    }
+
+    /// The same for who may not see prices: a grant of dollars says nothing of how many.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        let cap = self.cap;
+        let written = self.written.map(|written| written.without_prices(cap));
+        let now = self.now.map(Meter::without_prices);
+        if !grants_dollars(cap) {
+            let choices = self.choices.into_iter().map(GrantChoice::without_prices);
+            return Self {
+                now,
+                choices: choices.collect(),
+                written,
+                ..self
+            };
+        }
+        Self {
+            now,
+            amount: String::new(),
+            used: 0,
+            allowed: 0,
+            choices: Vec::new(),
+            written,
+            ..self
+        }
+    }
+
+    /// The name of its option for who may not see prices, which says what share of the limit it
+    /// adds. `None` when the name has no dollars.
+    fn label_without_prices(&self) -> Option<String> {
+        if !grants_dollars(self.cap) {
+            return None;
+        }
+        let proposal = GrantProposal {
+            cap: self.cap,
+            amount: self.cap.notation().parse(&self.amount).ok()?,
+            node: self.node.clone(),
+            used: self.used,
+            allowed: self.allowed,
+            moment: GrantMoment::AtStop {
+                wanted: None,
+                kept: 0,
+            },
+        };
+        Some(proposal.label(Prices::Hidden))
+    }
+}
+
+fn grants_dollars(cap: CapKind) -> bool {
+    cap.measure() == Some(Measure::Cost)
+}
+
+impl GrantChoice {
+    /// What `proposal` does, whether or not it is the amount that is proposed.
+    fn of(proposal: &GrantProposal, now: Option<&Metered>) -> Self {
+        let goes_on = now.filter(|now| !now.ended);
+        let raised = proposal.cap.measure().zip(goes_on);
+        Self {
+            amount: proposal.cap.notation().write(proposal.amount),
+            label: proposal.label(Prices::Shown),
+            line: proposal.new_limit(now),
+            then: raised
+                .and_then(|(measure, now)| Meter::read(now.raised(measure, proposal.amount))),
+        }
+    }
+
+    fn without_prices(self) -> Self {
+        Self {
+            then: self.then.map(Meter::without_prices),
+            ..self
+        }
+    }
+}
+
+impl WrittenAmount {
+    /// What `proposal` would do, with the amount a person wrote. `now` is as in
+    /// [`GrantProposalView::of`].
+    #[must_use]
+    pub fn grants(proposal: &GrantProposal, now: Option<&Metered>) -> Self {
+        let GrantChoice {
+            label, line, then, ..
+        } = GrantChoice::of(proposal, now);
+        Self::Grants {
+            label,
+            line,
+            then: then.map(Box::new),
+        }
+    }
+
+    /// The same for who may not see prices. Whoever wrote the amount knows it, so its name stays,
+    /// and a limit in dollars is told as how much of it would be used.
+    fn without_prices(self, cap: CapKind) -> Self {
+        match self {
+            Self::Grants { label, line, then } => {
+                let then = then.map(|then| Box::new(then.without_prices()));
+                let line = if grants_dollars(cap) {
+                    then.as_ref()
+                        .map_or_else(String::new, |then| then.amount.clone())
+                } else {
+                    line
+                };
+                Self::Grants { label, line, then }
+            }
+            Self::Refused { reason } => Self::Refused { reason },
         }
     }
 }
@@ -561,9 +791,54 @@ pub struct DecisionMenuEntry {
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
+    /// The steps of the plan that nobody does once it is taken: `Steps 7 and 8 stay undone.`
+    /// Absent on every option but the one that leaves a step out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaves_undone: Option<String>,
+}
+
+impl DecisionView {
+    /// The same for who may not see prices. The engine words `question`, and the reasons an option
+    /// is not offered and an amount is refused, for their reader: this takes the dollars out of
+    /// what the options grant and of what was granted.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        // The text of a grant is its amount, and of dollars when nothing says of what.
+        let granted_dollars = self.kind == DecisionKind::Cap
+            && self.resolved_option.as_ref().is_some_and(|taken| {
+                let entry = self.menu.iter().find(|entry| entry.option == *taken);
+                let grant = entry.and_then(|entry| entry.grant.as_ref());
+                taken.as_str() == "grant" && grant.is_none_or(|grant| grants_dollars(grant.cap))
+            });
+        Self {
+            resolved_text: self.resolved_text.filter(|_| !granted_dollars),
+            menu: self
+                .menu
+                .into_iter()
+                .map(DecisionMenuEntry::without_prices)
+                .collect(),
+            may_not_fit: self.may_not_fit.map(PlanFitView::without_prices),
+            ..self
+        }
+    }
 }
 
 impl DecisionMenuEntry {
+    /// The same for who may not see prices: a grant of dollars says what share of the limit it
+    /// adds.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        let hidden = self
+            .grant
+            .as_ref()
+            .and_then(GrantProposalView::label_without_prices);
+        Self {
+            label: hidden.unwrap_or(self.label),
+            grant: self.grant.map(GrantProposalView::without_prices),
+            ..self
+        }
+    }
+
     /// How many more times it can send work back once it is taken. `None` when its workflow sets
     /// no limit, and when it sends nothing back.
     #[must_use]
@@ -668,7 +943,7 @@ pub struct FindingView {
     pub answer: Option<String>,
 }
 
-/// Per-session accounting from completed turns plus a separate live estimate.
+/// What one session did and used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionAccounting {
     /// The role credited for this session, even when a fallback executes it.
@@ -678,16 +953,15 @@ pub struct SessionAccounting {
     pub reviewed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncertain: bool,
-    #[serde(default)]
-    pub reconciled_turns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// By the turns that ended, by kind.
     pub tokens: TokenTotals,
+    /// What it used, the turn under way included, against its own limit when it has one. Absent
+    /// when it used nothing and has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter: Option<Meter>,
     pub turns: u64,
-    pub in_flight_weighted: u64,
-    /// Remaining commitment after accounting for any live estimate.
-    #[serde(default)]
-    pub reserved_weighted: u64,
     /// Bytes of supplied context by source. Includes no document content.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_parts: BTreeMap<String, u64>,
@@ -739,10 +1013,25 @@ pub struct SessionView {
     /// The others that its CLI put there and that answered part of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_stand_ins: Vec<StandInView>,
+    /// Whether its process lives. Not whether anybody waits for it, which `standing` says.
     pub active: bool,
-    pub parked: bool,
+    pub standing: SessionStanding,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
+}
+
+impl SessionView {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            accounting: self.accounting.map(|accounting| SessionAccounting {
+                meter: accounting.meter.map(Meter::without_prices),
+                ..accounting
+            }),
+            ..self
+        }
+    }
 }
 
 impl SessionRecord for SessionView {
@@ -764,15 +1053,6 @@ impl SessionRecord for SessionView {
             earlier_stand_ins: &self.earlier_stand_ins,
         }
     }
-}
-
-/// Token and cost usage summary including cost-weighted normalized total and KV hit rate.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct UsageView {
-    pub tokens: TokenTotals,
-    pub weighted_tokens: u64,
-    pub cap: u64,
-    pub cache_hit_rate: f64,
 }
 
 /// Active worktree lease summary.
@@ -826,6 +1106,17 @@ pub struct RunChange {
     pub run_id: RunId,
     pub revision: u64,
     pub snapshot: RunView,
+}
+
+impl RunChange {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            snapshot: self.snapshot.without_prices(),
+            ..self
+        }
+    }
 }
 
 /// A self-contained update for one tool in a live turn. A late subscriber can
@@ -1034,6 +1325,36 @@ impl SubscriptionEvent {
         }
     }
 
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        match self {
+            Self::RunChanged { topic, change } => Self::RunChanged {
+                topic,
+                change: Box::new(change.without_prices()),
+            },
+            Self::DecisionsChanged {
+                topic,
+                run_id,
+                revision,
+                decisions,
+            } => Self::DecisionsChanged {
+                topic,
+                run_id,
+                revision,
+                decisions: decisions
+                    .into_iter()
+                    .map(DecisionSummaryView::without_prices)
+                    .collect(),
+            },
+            other @ (Self::RunVoice { .. }
+            | Self::MergeQueueChanged { .. }
+            | Self::InitiativesChanged { .. }
+            | Self::RunDeleted { .. }
+            | Self::ResyncRequired { .. }) => other,
+        }
+    }
+
     /// Wraps this event in a canonical JSON-RPC 2.0 `subscription.event` notification.
     #[must_use]
     pub fn into_notification(self) -> crate::rpc::RpcNotification {
@@ -1127,6 +1448,20 @@ pub struct ConfigSourceView {
     pub revision: Option<String>,
 }
 
+impl ConfigSourceView {
+    /// The same with nothing in dollars. Its `revision` is still the one of the file.
+    fn without_prices(self) -> Self {
+        let scope = match self.scope.as_str() {
+            "person" => ConfigScope::Person,
+            _ => ConfigScope::Project,
+        };
+        Self {
+            source: yunta_domain::settings::without_prices(&self.source, scope),
+            ..self
+        }
+    }
+}
+
 /// Typed result of `config.get`: raw layer source when `scope` is passed, or the
 /// merged resolved [`yunta_domain::config::Config`] when unscoped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1134,6 +1469,17 @@ pub struct ConfigSourceView {
 pub enum ConfigGetResult {
     Source(ConfigSourceView),
     Resolved(Box<yunta_domain::config::Config>),
+}
+
+impl ConfigGetResult {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        match self {
+            Self::Source(source) => Self::Source(source.without_prices()),
+            Self::Resolved(config) => Self::Resolved(Box::new(config.without_prices())),
+        }
+    }
 }
 
 /// Static workflow check report returned by `workflow.check`.
@@ -1171,8 +1517,12 @@ pub struct GraphNodeView {
     pub id: String,
     pub kind: String,
     pub standby: bool,
+    /// Absent in a graph of a workflow that no run follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
+    pub standing: Option<StepStanding>,
+    /// Absent until the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
 }
 
 /// One directed edge in [`WorkflowGraphView`].
@@ -1596,6 +1946,12 @@ pub enum PreflightIssueKind {
     OverrideInvalid {
         rule: String,
     },
+    /// What the request writes as the run's limit of `measure` is no amount. The
+    /// [`PreflightIssue`]'s message and fix are the words of its
+    /// [`LimitRefusal`].
+    LimitInvalid {
+        measure: Measure,
+    },
     /// The organization's policy, or the adoption level in force, refuses the run: `rule` is the
     /// refusal's rule, or the code of a launch issue the policy states.
     PolicyDenied {
@@ -1620,7 +1976,8 @@ impl PreflightIssueKind {
             Self::WorkflowNotFound { .. }
             | Self::InputMissing { .. }
             | Self::InputInvalid { .. }
-            | Self::OverrideInvalid { .. } => true,
+            | Self::OverrideInvalid { .. }
+            | Self::LimitInvalid { .. } => true,
             Self::ProjectNotInitialized
             | Self::ConfigInvalid { .. }
             | Self::MissingRunners { .. }
@@ -1651,6 +2008,7 @@ impl PreflightIssueKind {
             Self::WorkflowNotFound { .. } => "workflow_not_found",
             Self::InputMissing { .. } => "input_missing",
             Self::InputInvalid { .. } => "input_invalid",
+            Self::LimitInvalid { .. } => "limit_invalid",
             Self::ParallelRunsCap { .. } => "parallel_runs_cap",
             Self::BaseRefInvalid => "base_ref_invalid",
             Self::GatewayUnavailable { .. } => "gateway_unavailable",
@@ -1666,6 +2024,19 @@ pub struct PreflightIssue {
     pub fix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<RemediationAction>,
+}
+
+impl From<LimitRefusal> for PreflightIssue {
+    fn from(refusal: LimitRefusal) -> Self {
+        Self {
+            kind: PreflightIssueKind::LimitInvalid {
+                measure: refusal.measure,
+            },
+            message: refusal.message,
+            fix: refusal.fix,
+            remediation: None,
+        }
+    }
 }
 
 /// Typed result of `project.init` (both preview `dry_run: true` and applied `dry_run: false`).
@@ -1799,11 +2170,48 @@ pub struct ExecutionPlan {
     /// The providers a person can pick a model of.
     pub providers: Vec<ExecutionProvider>,
     pub truncated: bool,
+    /// What the run may use, once every limit that holds for it is taken in. Empty when nothing
+    /// limits it.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub limit: SpendLimit,
+    /// Who set it, or took it away, in each measure. One nobody said anything of is not there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limit_from: BTreeMap<Measure, LimitOrigin>,
+    /// The plans that are nearly used and limit a model this run would use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_quotas: Vec<LowQuotaView>,
 }
 
 impl ExecutionPlan {
     fn is_empty(&self) -> bool {
         self.steps.is_empty() && !self.truncated
+    }
+
+    /// The provider and the model each session starts with, or no model while nobody knows which
+    /// one it is. What would take over from it is left out, since it may never run.
+    #[must_use]
+    pub fn starts_with(&self) -> Vec<(&ProviderId, Option<&ExactModel>)> {
+        let seats = self.steps.iter().flat_map(|step| &step.seats);
+        let started = seats.filter_map(|seat| match &seat.picked {
+            Some(picked) => Some((&picked.provider, Some(picked))),
+            None => {
+                let runner = self.runners.iter().find(|it| it.name == seat.runner)?;
+                Some((&runner.provider, runner.model.as_ref()))
+            }
+        });
+        started.collect()
+    }
+
+    /// The same for who may not see prices: what the run may use in tokens, and in dollars only
+    /// the amount they wrote themselves.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        if self.limit_from.get(&Measure::Cost) != Some(&LimitOrigin::Person) {
+            self.limit = self.limit.without_prices();
+            // Who set it would say that there is one.
+            self.limit_from.remove(&Measure::Cost);
+        }
+        self
     }
 }
 
@@ -2001,6 +2409,16 @@ impl From<PreflightReportJson> for PreflightReport {
 }
 
 impl PreflightReport {
+    /// The same for who may not see prices. The engine words `warnings` and `issues` for their
+    /// reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            execution: self.execution.without_prices(),
+            ..self
+        }
+    }
+
     /// The rule of the error a start is refused with, whose data is the report.
     pub const REFUSAL_RULE: &'static str = "preflight_blocked";
 
@@ -2082,20 +2500,22 @@ pub struct VerifyReport {
     pub receipt: Option<Receipt>,
 }
 
-/// Aggregated token, session, and wall-clock statistics returned by `run.stats`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct StatsView {
-    pub runs: usize,
-    pub sessions: usize,
-    pub tokens: TokenTotals,
-    pub weighted_tokens: u64,
-    pub cache_hit_rate: f64,
-    pub wall_ms: u64,
+impl VerifyReport {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            receipt: self.receipt.map(Receipt::without_prices),
+            ..self
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::event::LimitStop;
+    use yunta_domain::spend::{Usd, Used};
 
     #[test]
     fn config_get_result_discriminates_source_and_resolved() {
@@ -2413,6 +2833,281 @@ mod tests {
         }
     }
 
+    fn dollars(text: &str) -> u64 {
+        Usd::parse(text).unwrap().micros()
+    }
+
+    /// What a run used of a limit of 25 dollars.
+    fn used_of_25(cost: &str) -> Metered {
+        Metered {
+            spent: Used {
+                cost: Usd::parse(cost).unwrap(),
+                tokens: 1_000,
+                unpriced_tokens: 0,
+            },
+            limit: SpendLimit::only(Measure::Cost, dollars("25")),
+            ..Metered::default()
+        }
+    }
+
+    /// A stop at the run's limit, with the option that raises it.
+    fn stopped_at_25(now: &Metered) -> DecisionMenuEntry {
+        let stopped = GrantProposal::for_cap(
+            &LimitStop::at(CapKind::Cost, dollars("26.45"), dollars("25")),
+            &NodePath::parse("sort").unwrap(),
+        );
+        let mut entry: DecisionMenuEntry = serde_json::from_value(serde_json::json!({
+            "option": "grant", "offered": true, "recommended": false,
+            "label": stopped.label(Prices::Shown),
+        }))
+        .unwrap();
+        let written = GrantProposal {
+            amount: dollars("10"),
+            ..stopped.clone()
+        };
+        entry.grant = Some(GrantProposalView {
+            written: Some(WrittenAmount::grants(&written, Some(now))),
+            ..GrantProposalView::of(&stopped, Some(now), None)
+        });
+        entry
+    }
+
+    #[test]
+    fn a_grant_says_where_each_amount_leaves_the_limit() {
+        let now = used_of_25("26.45");
+        let grant = stopped_at_25(&now).grant.unwrap();
+        assert_eq!(grant.amount, "$7");
+        assert_eq!((grant.used, grant.allowed), (26_450_000, 25_000_000));
+        assert_eq!(grant.now.as_ref().unwrap().amount, "$26.45 of $25");
+        let choices: Vec<_> = grant
+            .choices
+            .iter()
+            .map(|choice| {
+                let then = choice.then.as_ref().unwrap();
+                (
+                    choice.amount.as_str(),
+                    choice.label.as_str(),
+                    choice.line.as_str(),
+                    then.amount.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                (
+                    "$5",
+                    "Grant the run $5 more",
+                    "New limit $30, $3.55 left",
+                    "$26.45 of $30"
+                ),
+                (
+                    "$7",
+                    "Grant the run $7 more",
+                    "New limit $32, $5.55 left",
+                    "$26.45 of $32"
+                ),
+                (
+                    "$10",
+                    "Grant the run $10 more",
+                    "New limit $35, $8.55 left",
+                    "$26.45 of $35"
+                ),
+                (
+                    "$25",
+                    "Grant the run $25 more",
+                    "New limit $50, $23.55 left",
+                    "$26.45 of $50"
+                ),
+            ]
+        );
+        let Some(WrittenAmount::Grants { label, line, then }) = grant.written else {
+            panic!("the text is an amount");
+        };
+        assert_eq!(label, choices[2].1);
+        assert_eq!(line, choices[2].2);
+        assert_eq!(then.as_deref(), grant.choices[2].then.as_ref());
+    }
+
+    #[test]
+    fn a_grant_ahead_of_a_stop_is_shown_as_one_after_it() {
+        let now = used_of_25("22.31");
+        let ahead = GrantProposal::ahead(CapKind::Cost, dollars("22.31"), dollars("25"), None);
+        let grant = GrantProposalView::of(&ahead, Some(&now), Some(dollars("7")));
+        let lines: Vec<_> = grant.choices.iter().map(|it| it.line.as_str()).collect();
+        assert_eq!(
+            lines,
+            ["New limit $30, $7.69 left", "New limit $32, $9.69 left"],
+            "the organization leaves no more"
+        );
+
+        // What is used of the limit a person raises, and not of the one that is closer.
+        let both = Metered {
+            limit: SpendLimit {
+                cost: Some(Usd::parse("25").unwrap()),
+                tokens: Some(1_000),
+            },
+            ..now
+        };
+        let grant = GrantProposalView::of(&ahead, Some(&both), None);
+        assert_eq!(grant.now.unwrap().amount, "$22.31 of $25");
+
+        let sort = NodePath::parse("sort").unwrap();
+        let wall = GrantProposal::ahead(CapKind::WallTime, 0, 1_800_000, Some(sort));
+        let grant = GrantProposalView::of(&wall, None, None);
+        assert_eq!(grant.amount, "7m 30s");
+        assert!(grant.choices.is_empty(), "nobody taps a time");
+        assert!(grant.now.is_none(), "a time is no dollars and no tokens");
+    }
+
+    #[test]
+    fn a_grant_without_prices_says_what_share_of_the_limit_it_adds() {
+        let entry = stopped_at_25(&used_of_25("26.45"));
+        let mut decision: DecisionView = serde_json::from_value(serde_json::json!({
+            "id": DecisionId::example(), "run": RunId::example(), "revision": 1, "kind": "cap",
+            "node": "sort", "open": false, "question": "How should it go on?", "menu": [entry],
+            "resolved_option": "grant", "resolved_text": "$10",
+        }))
+        .unwrap();
+        assert_eq!(decision.clone().without_prices().resolved_text, None);
+        decision.menu[0].grant = None;
+        assert_eq!(decision.clone().without_prices().resolved_text, None);
+        decision.resolved_option = Some(OptionId::parse("stop").unwrap());
+        let stopped = decision.clone().without_prices().resolved_text;
+        assert_eq!(stopped, decision.resolved_text, "nothing was granted");
+
+        let entry = entry.without_prices();
+        assert_eq!(entry.label, "Grant the run 28% more");
+        let grant = entry.grant.clone().unwrap();
+        assert_eq!(
+            (grant.amount.as_str(), grant.used, grant.allowed),
+            ("", 0, 0)
+        );
+        assert!(grant.choices.is_empty());
+        assert_eq!(grant.now.unwrap().amount, "105% of its limit");
+        let Some(WrittenAmount::Grants { label, line, .. }) = grant.written else {
+            panic!("the text is an amount");
+        };
+        assert_eq!(label, "Grant the run $10 more", "the reader wrote it");
+        assert_eq!(line, "75% of its limit");
+        assert_eq!(entry.clone().without_prices(), entry);
+
+        // A grant of tokens has no price in it but what the tokens cost.
+        let now = Metered {
+            limit: SpendLimit::only(Measure::Tokens, 1_000),
+            ..used_of_25("3.95")
+        };
+        let tokens = GrantProposal::ahead(CapKind::Tokens, 1_000, 1_000, None);
+        let grant = GrantProposalView::of(&tokens, Some(&now), None).without_prices();
+        assert_eq!(grant.choices[0].line, "New limit 1.1K, 100 left");
+        let wire = serde_json::to_string(&grant).unwrap();
+        assert!(!wire.contains('$'), "{wire}");
+    }
+
+    /// What a run says of itself, on every surface that shows it, has no dollars for who may not
+    /// see prices.
+    #[test]
+    fn a_run_without_prices_has_no_dollars_anywhere() {
+        let now = used_of_25("22.31");
+        let mut run: RunView = serde_json::from_value(serde_json::json!({
+            "id": RunId::example(), "revision": 1, "workflow": "ship", "status": "running",
+            "base_sha": "", "head_commit": "", "route": { "nodes": [] }, "tasks": [],
+            "decisions": [], "findings": [], "sessions": [], "trees": [], "delivery": [],
+            "usage": { "models": [], "steps": [] }, "repeat_visits": RepeatVisits::default(),
+        }))
+        .unwrap();
+        run.usage.meter = Meter::read(now);
+        run.sessions.push(SessionView {
+            accounting: Some(SessionAccounting {
+                meter: Meter::read(now),
+                ..SessionAccounting::default()
+            }),
+            id: SessionId::example(),
+            node: NodePath::parse("sort").unwrap(),
+            visit: 1,
+            runner: "builder".to_string(),
+            provider: "claude".to_string(),
+            cli: None,
+            model: "claude-opus-5-6".to_string(),
+            model_name: "Opus 5.6".to_string(),
+            effort: None,
+            distinct: None,
+            goes_on_from: None,
+            took_over: None,
+            stand_in: None,
+            earlier_stand_ins: Vec::new(),
+            active: true,
+            standing: SessionStanding::Running,
+            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
+        });
+        let shown = SubscriptionEvent::RunChanged {
+            topic: "runs".to_string(),
+            change: Box::new(RunChange {
+                run_id: run.id.clone(),
+                revision: 1,
+                snapshot: run,
+            }),
+        };
+        let wire = |event: &SubscriptionEvent| serde_json::to_string(event).unwrap();
+        assert_eq!(wire(&shown).matches("$22.31 of $25").count(), 4);
+        let hidden = wire(&shown.without_prices());
+        for dollars in ["$", "22.31", "\"25\""] {
+            assert!(!hidden.contains(dollars), "{dollars} in {hidden}");
+        }
+        assert_eq!(hidden.matches("89% of its limit").count(), 4);
+    }
+
+    #[test]
+    fn an_execution_plan_without_prices_keeps_its_limit_in_tokens() {
+        let limit = |cost: &str| SpendLimit {
+            tokens: Some(40),
+            ..SpendLimit::only(Measure::Cost, dollars(cost))
+        };
+        let plan = ExecutionPlan {
+            limit: limit("25"),
+            limit_from: BTreeMap::from([
+                (Measure::Cost, LimitOrigin::Workflow),
+                (Measure::Tokens, LimitOrigin::Person),
+            ]),
+            ..ExecutionPlan::default()
+        }
+        .without_prices();
+        assert_eq!(plan.limit, SpendLimit::only(Measure::Tokens, 40));
+        assert_eq!(
+            plan.limit_from,
+            BTreeMap::from([(Measure::Tokens, LimitOrigin::Person)])
+        );
+    }
+
+    /// Without it, the screen where they wrote the amount would say there is no limit.
+    #[test]
+    fn an_execution_plan_without_prices_keeps_the_cost_its_person_wrote() {
+        let plan = ExecutionPlan {
+            limit: SpendLimit::only(Measure::Cost, dollars("25")),
+            limit_from: BTreeMap::from([(Measure::Cost, LimitOrigin::Person)]),
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(plan.clone().without_prices(), plan);
+    }
+
+    #[test]
+    fn a_limit_nobody_can_read_blocks_the_start_in_its_own_words() {
+        let written = yunta_domain::spend::WrittenLimit {
+            cost: Some("0".to_string()),
+            tokens: None,
+        };
+        let refusal = written.read().unwrap_err().remove(0);
+        let issue = PreflightIssue::from(refusal);
+        assert_eq!(
+            serde_json::to_value(&issue).unwrap(),
+            serde_json::json!({
+                "kind": { "code": "limit_invalid", "measure": "cost" },
+                "message": "A cost limit of 0 lets a run use nothing.",
+                "fix": "Write it as $25 or 0.50, or `none` for no limit.",
+            })
+        );
+    }
+
     fn caller_kinds() -> Vec<PreflightIssueKind> {
         vec![
             PreflightIssueKind::WorkflowNotFound {
@@ -2427,6 +3122,9 @@ mod tests {
             },
             PreflightIssueKind::OverrideInvalid {
                 rule: "unknown_gate".into(),
+            },
+            PreflightIssueKind::LimitInvalid {
+                measure: Measure::Cost,
             },
         ]
     }

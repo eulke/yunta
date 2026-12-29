@@ -3,6 +3,7 @@
 //! Each view uses the connected actor’s permissions and operational state.
 
 mod initiatives;
+mod plans_and_prices;
 mod provider_models;
 mod settings;
 mod work_items;
@@ -17,39 +18,55 @@ use gpui::{
     KeyDownEvent, PathBuilder, Pixels, Render, SharedString, Window,
 };
 use surco_tokens::{RadiusStep, Space, Tone, TypeRole};
-use yunta_domain::event::RunStatus;
+use yunta_domain::breakdown::{counted, Breakdown};
+use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::BridgeName;
-use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
-use yunta_domain::learning::LearningProposalStatus;
-use yunta_domain::merge_queue::{MergeQueueItemState, MergeQueueMode};
+use yunta_domain::mark::{Answerer, Mark, Marked};
+use yunta_domain::merge_queue::MergeQueueMode;
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, QualityReworkMetrics,
 };
-use yunta_protocol::methods::{Method, ProbeRowTone, ProbeStepState, ProviderProbeResult};
+use yunta_domain::model::capital;
+use yunta_domain::spend::tokens_reading;
+use yunta_protocol::methods::{Method, ProbeRow, ProbeRowTone, ProviderProbeResult};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, PendingMigrationView,
+    RunView,
 };
-use yunta_render::model_picker::LOOK_FOR_NEW_MODELS;
-use yunta_render::views::checks_failed;
+use yunta_render::mark::tone_of;
+use yunta_render::model_picker::{words_of_provider, LOOK_FOR_NEW_MODELS};
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::views::{
+    checks_failed, decision_kind_label, grouped_runs, review_reports_of, run_mark, run_word,
+    what_it_does, RunGroup,
+};
 
 use crate::connection::DaemonConnection;
 use crate::run_window::RunAsk;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::{agent_mark, heading};
+use crate::views::components::{
+    agent_mark, current_step, failed_step, heading, run_identity, stage_name,
+};
 use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::project_setup;
+use crate::views::signs::{
+    beside_needs_you, exceptions, filled, ink_of, sign, state, REVIEW_REPORTS,
+};
 use crate::views::text_input::{TextInput, TextInputEvent};
+use crate::views::usage_meter::{beside_its_meter, share, ALL_OF_IT};
 use crate::workspace::{
-    format_migration_domain, format_migration_risk, format_run_status, ConfigScope, DesktopStore,
-    FactorySection, OperationalState, ProviderProbe, WindowOrigin, WorkSubtab,
-    CONFIRMATION_ARM_LOCK_MS,
+    format_migration_domain, format_migration_risk, ConfigScope, DesktopStore, FactorySection,
+    OperationalState, WindowOrigin, WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
 };
 use crate::workspaces_model::WorkspaceAdminTab;
 
 /// GPU bar-chart height in logical pixels inside Health quadrant cards (`64px`).
 const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
+
+/// Room for the state of a run and its two actions, so the meters before them line up.
+const RUN_ACTIONS_WIDTH: f32 = 230.;
 
 /// Maximum highlighted lines displayed in the Settings YAML preview (`300` lines).
 const MAX_SETTINGS_PREVIEW_LINES: usize = 300;
@@ -94,6 +111,8 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
     runners: Entity<settings::RunnersView>,
+    leeway: Entity<settings::LeewayView>,
+    price_form: plans_and_prices::PriceForm,
     last_settings_project: Option<String>,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
@@ -139,6 +158,11 @@ impl FactoryWorkspaceView {
             .detach();
         // Whether the draft can be saved depends on the runner being added.
         cx.observe(&runners, |_, _, cx| cx.notify()).detach();
+        let leeway = cx.new(|cx| settings::LeewayView::new(store.clone(), cx));
+        cx.subscribe(&leeway, |this, _, edit, cx| this.edit_leeway(edit, cx))
+            .detach();
+        // Whether the draft can be saved depends on an option being finished.
+        cx.observe(&leeway, |_, _, cx| cx.notify()).detach();
         let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
         let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
         cx.subscribe(&catalog_search, |this, _, event, cx| {
@@ -267,6 +291,8 @@ impl FactoryWorkspaceView {
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
                 this.runners.update(cx, |runners, cx| runners.forget(cx));
+                this.leeway.update(cx, |leeway, cx| leeway.forget(cx));
+                this.price_form = plans_and_prices::PriceForm::new(cx);
                 this.last_settings_project = None;
                 this.last_work_workflow.clear();
                 this.last_work_request.clear();
@@ -286,6 +312,7 @@ impl FactoryWorkspaceView {
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
+            this.price_form.set_theme(theme, cx);
             this.sync_settings_input(cx);
             this.sync_workspace_admin_inputs(cx);
             this.sync_work_inbox_inputs(cx);
@@ -311,6 +338,8 @@ impl FactoryWorkspaceView {
             settings_input,
             settings: settings::Panel::new(theme, cx),
             runners,
+            leeway,
+            price_form: plans_and_prices::PriceForm::new(cx),
             last_settings_project: None,
             work_workflow_input,
             work_request_input,
@@ -983,8 +1012,8 @@ impl FactoryWorkspaceView {
                                     .text_size(t.scaled(12.))
                                     .child(format!(
                                         "{scope} · {} · {}",
-                                        super::components::plural(workflow.node_count, "node"),
-                                        super::components::plural(count, "run")
+                                        counted(workflow.node_count, "node", "nodes"),
+                                        counted(count, "run", "runs")
                                     )),
                             ),
                     )
@@ -1020,14 +1049,20 @@ impl FactoryWorkspaceView {
         let s = self.store.read(cx);
         let status_filter = s.work_status_filter;
         let runs = &s.runs;
-        let filters: [(Option<RunStatus>, &str); 6] = [
-            (None, "All"),
-            (Some(RunStatus::Waiting), "Waiting"),
-            (Some(RunStatus::Running), "Running"),
-            (Some(RunStatus::Stopped), "Stopped"),
-            (Some(RunStatus::Finished), "Finished"),
-            (Some(RunStatus::Closed), "Closed"),
+        // Whoever filters asks by status, which does not say who must answer.
+        let of_status = |status: RunStatus| {
+            let word = Answerer::Unknown.word_of(&status);
+            (Some(status), capital(word))
+        };
+        let statuses = [
+            RunStatus::Waiting,
+            RunStatus::Running,
+            RunStatus::Stopped,
+            RunStatus::Finished,
+            RunStatus::Closed,
         ];
+        let filters = std::iter::once((None, "All".to_owned()));
+        let filters = filters.chain(statuses.map(of_status));
         let filter_bar = div()
             .flex_wrap()
             .flex()
@@ -1042,10 +1077,11 @@ impl FactoryWorkspaceView {
                     .flex_row()
                     .gap(theme.space(surco_tokens::Space::Sm))
                     .flex_wrap()
-                    .children(filters.into_iter().map(|(st_opt, lbl)| {
+                    .children(filters.map(|(st_opt, lbl)| {
                         let active = status_filter == st_opt;
+                        let of = st_opt.map_or("all", |status| status.as_str());
                         div()
-                            .id(SharedString::from(format!("work-filter-{lbl}")))
+                            .id(SharedString::from(format!("work-filter-{of}")))
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xxs))
@@ -1088,43 +1124,83 @@ impl FactoryWorkspaceView {
                 },
             );
 
-        let filtered: Vec<_> = runs
-            .iter()
-            .filter(|r| status_filter.is_none_or(|f| r.status == f))
-            .collect();
-
         let mut rows = div()
             .flex()
             .flex_col()
             .gap(theme.space(surco_tokens::Space::Sm))
             .child(filter_bar);
-        if filtered.is_empty() {
+        let mut is_empty = true;
+        for (group, held) in grouped_runs(runs) {
+            let is_on_show = |run: &&&RunView| match status_filter {
+                None => true,
+                // One that waits for a day needs nobody either.
+                Some(RunStatus::Running) => run.status.goes_on_by_itself(),
+                Some(of) => run.status == of,
+            };
+            let held: Vec<_> = held.iter().filter(is_on_show).copied().collect();
+            if held.is_empty() {
+                continue;
+            }
+            is_empty = false;
+            let standing = Breakdown::of(held.iter().map(|run| run_mark(run)));
+            // Every other run of a group stands as its title says.
+            let beside = match group {
+                RunGroup::NeedsYou | RunGroup::WaitingForApprover => {
+                    beside_needs_you(&standing, theme)
+                }
+                _ => Vec::new(),
+            };
             rows = rows.child(
                 div()
-                    .py(theme.space(surco_tokens::Space::Lg))
-                    .text_size(theme.scaled(12.5))
-                    .text_color(theme.ink_muted())
-                    .child("No runs match the active status filter."),
+                    .flex()
+                    .items_center()
+                    .gap(theme.scaled(10.))
+                    .pt(theme.space(Space::Sm))
+                    .text_size(theme.scaled(13.))
+                    .child(heading(
+                        format!("{} {}", group.says(), held.len()),
+                        15.,
+                        theme,
+                    ))
+                    .children(beside),
             );
-        } else {
-            for run in filtered {
+            for run in held {
                 let rid_open = run.id.as_str().to_string();
                 // Closing one is in its window and in the menu of its row, where there is room.
                 let mut asks = self.store.read(cx).asks_of(run);
                 asks.retain(|ask| ask.name != "close");
                 let store = self.store.clone();
                 let conn = self.connection.clone();
-                let decision = run.decisions.iter().find(|d| d.open);
-                let failure = run.failures.iter().rev().find(|f| {
+                let decision = run.named_decision();
+                let last_failure = run.failures.iter().rev().find(|f| {
                     decision.map_or(run.status == RunStatus::Stopped, |d| {
-                        d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
+                        d.kind == DecisionKind::Failure && f.node == d.node
                     })
                 });
-                let detail = decision
-                    .and_then(|d| checks_failed(&d.node, d.about_the_checks))
-                    .or_else(|| failure.map(crate::inbox::attempt_summary))
-                    .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
-                    .unwrap_or_else(|| crate::workspace::format_run_progress(run));
+                let limit = decision.and_then(|d| d.limit_reached.as_ref());
+                let detail = match (decision, last_failure) {
+                    _ if limit.is_some() => div().children(limit.map(|limit| limit.title.clone())),
+                    (Some(d), _) if d.about_the_checks => {
+                        div().children(checks_failed(&d.node, d.about_the_checks))
+                    }
+                    (_, Some(failure)) => {
+                        failed_step(&format!("work-run-{}", run.id), failure, theme)
+                    }
+                    (Some(d), None) => {
+                        let asks = decision_kind_label(d.kind);
+                        div().child(format!("{} · {asks}", d.node))
+                    }
+                    // Its word says how it ended.
+                    (None, None) if group == RunGroup::Over => div(),
+                    (None, None) => div().child(what_it_does(run)),
+                };
+                let reports = review_reports_of(run);
+                let reviews = (reports.total() > 0).then(|| {
+                    let id = format!("work-reviews-{}", run.id);
+                    let filled = filled(id, &reports, REVIEW_REPORTS, None, theme);
+                    let row = div().flex().items_center().gap(theme.scaled(6.));
+                    row.child("Reviews").child(filled)
+                });
                 let label = decision.map_or("Open", |d| {
                     if self.store.read(cx).can_answer_decision(&d.id)
                         && self.store.read(cx).online()
@@ -1137,26 +1213,17 @@ impl FactoryWorkspaceView {
                 let target = decision
                     .map(|d| crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone()));
                 let open_id = run.id.to_string();
-                use super::components::{
-                    badge, heading, plural, run_identity, run_status, stage_name,
-                };
-                let (icon, fg, bg) = run_status(run.status, theme);
+                let mark = run_mark(run);
                 let (key, title) = run_identity(run);
                 let mut meta = Vec::new();
                 meta.extend(run_destination(run));
                 meta.push(format!("r/{}", run.id.short_id()));
                 meta.push(run.workflow.clone());
                 if let Some(target) = &run.target {
-                    meta.push(plural(target.changed_paths.len(), "audited path"));
+                    let paths = target.changed_paths.len();
+                    meta.push(counted(paths, "audited path", "audited paths"));
                 }
-                if let Some(step) = run
-                    .route
-                    .nodes
-                    .iter()
-                    .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
-                {
-                    meta.push(stage_name(&step.path));
-                }
+                meta.extend(current_step(run).map(|step| stage_name(&step.path)));
                 if let Some(branch) = &run.branch {
                     meta.push(format!("Branch {branch}"));
                 }
@@ -1188,11 +1255,9 @@ impl FactoryWorkspaceView {
                             this.connection
                                 .update(cx, |c, cx| c.sync_active_session_data(cx));
                         }))
-                        .child(icon.draw(theme, 17., fg))
-                        .child(
+                        .child(sign(mark, 17., theme))
+                        .child(beside_its_meter(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(theme.scaled(4.))
@@ -1205,30 +1270,36 @@ impl FactoryWorkspaceView {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x(theme.scaled(14.))
                                         .text_size(theme.scaled(12.))
-                                        .text_color(if failure.is_some() {
-                                            theme.tone_danger_fg()
-                                        } else {
-                                            theme.ink_body()
-                                        })
-                                        .child(detail),
+                                        .text_color(theme.ink_body())
+                                        .child(detail)
+                                        .children(reviews),
                                 ),
-                        )
-                        .child(badge(
-                            if failure.is_some() && decision.is_some() {
-                                "Failed step"
-                            } else {
-                                format_run_status(run.status)
-                            },
-                            fg,
-                            bg,
+                            format!("usage-of-{}", run.id),
+                            run.usage.meter.as_ref(),
+                            theme.surface_base(),
                             theme,
                         ))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .min_w(theme.scaled(RUN_ACTIONS_WIDTH))
                                 .flex()
-                                .flex_row()
+                                .items_center()
+                                .justify_end()
                                 .gap(theme.space(surco_tokens::Space::Xs))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .mr(theme.scaled(8.))
+                                        .text_size(theme.scaled(12.))
+                                        .text_color(ink_of(mark, theme))
+                                        .child(run_word(run)),
+                                )
                                 .when(!is_stopped || decision.is_some(), |r| {
                                     r.child(primary_btn(
                                         &format!("open-run-{}", run.id),
@@ -1269,6 +1340,15 @@ impl FactoryWorkspaceView {
                         ),
                 );
             }
+        }
+        if is_empty {
+            rows = rows.child(
+                div()
+                    .py(theme.space(surco_tokens::Space::Lg))
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_muted())
+                    .child("No runs match the active status filter."),
+            );
         }
         div()
             .id("factory-runs-scroll")
@@ -1385,6 +1465,25 @@ impl FactoryWorkspaceView {
                                     ))),
                             ),
                     );
+                    if !mq.items.is_empty() {
+                        let queue = mq.to_merge();
+                        let mut beside = exceptions(&queue, None, theme);
+                        if !beside.is_empty() {
+                            beside.insert(0, div().child("·"));
+                        }
+                        mq_col = mq_col.child(
+                            div()
+                                .id("merge-queue-count")
+                                .debug_selector(|| "merge-queue-count".into())
+                                .flex()
+                                .items_center()
+                                .gap(theme.scaled(6.))
+                                .text_size(theme.scaled(12.5))
+                                .text_color(theme.ink_body())
+                                .child(format!("{} in the queue", queue.total()))
+                                .children(beside),
+                        );
+                    }
                     if mq.items.is_empty() {
                         mq_col = mq_col.child(
                             div()
@@ -1397,7 +1496,6 @@ impl FactoryWorkspaceView {
                         let id_pause = item.item_id.clone();
                         let id_resume = item.item_id.clone();
                         let id_evict = item.item_id.clone();
-                        let state_str = format_mq_state(item.state);
                         mq_col = mq_col.child(
                             div()
                                 .p(theme.space(surco_tokens::Space::Md))
@@ -1416,17 +1514,21 @@ impl FactoryWorkspaceView {
                                         .gap(theme.space(surco_tokens::Space::Xxs))
                                         .child(
                                             div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_x(theme.scaled(10.))
                                                 .font_family(mono_font_family())
                                                 .text_size(theme.scaled(12.0))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.ink_primary())
                                                 .child(SharedString::from(format!(
-                                                    "PR #{} | {} -> {} | {}",
+                                                    "PR #{} | {} -> {}",
                                                     item.pr_number,
                                                     item.branch_name,
-                                                    item.target_branch,
-                                                    state_str
-                                                ))),
+                                                    item.target_branch
+                                                )))
+                                                .child(state(&item.state, theme)),
                                         )
                                         .child(
                                             div()
@@ -1925,14 +2027,6 @@ impl FactoryWorkspaceView {
         }
         for prop in proposals {
             let pid = prop.proposal_id.clone();
-            let status_str = match prop.status {
-                LearningProposalStatus::DraftPrOpen => "draft PR open",
-                LearningProposalStatus::Merged => "merged",
-                LearningProposalStatus::Dismissed => "dismissed",
-                LearningProposalStatus::EvaluatedEffective => "effective",
-                LearningProposalStatus::EvaluatedConfounded => "confounded",
-                LearningProposalStatus::Reverted => "reverted",
-            };
             let pr_label = prop
                 .pr_number
                 .map(|n| format!(" | PR #{n}"))
@@ -1973,8 +2067,13 @@ impl FactoryWorkspaceView {
                                     .font_family(mono_font_family())
                                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x(theme.scaled(10.))
+                                    .child(state(&prop.status, theme))
                                     .child(SharedString::from(format!(
-                                        "{} :: {} | {status_str}{pr_label}{}",
+                                        "{} :: {}{pr_label}{}",
                                         prop.target_source_id,
                                         prop.target_path,
                                         if prop.requires_human_judge_review {
@@ -2020,7 +2119,12 @@ impl FactoryWorkspaceView {
         if needs_load {
             self.connection
                 .update(cx, |c, cx| c.load_config_scope(sc, cx));
-        } else if sc == ConfigScope::Project {
+            return;
+        }
+        // The other layers can have moved since this one was read beside them.
+        self.connection
+            .update(cx, |c, cx| c.preview_settings(sc, cx));
+        if sc == ConfigScope::Project {
             let should_preview = {
                 let s = self.store.read(cx);
                 s.is_admin()
@@ -2164,7 +2268,11 @@ impl FactoryWorkspaceView {
                         ));
                     }
                     let has_changes = self.runners.read(cx).can_save(ed.is_dirty(), cx);
+                    // The source of the layer says what it says, whatever a control lacks.
+                    let is_whole =
+                        self.settings.advanced || !self.leeway.read(cx).is_unfinished(cx);
                     let can_save = !ed.read_only
+                        && is_whole
                         && can_edit
                         && has_changes
                         && ed.fields.is_ok()
@@ -3206,7 +3314,12 @@ impl FactoryWorkspaceView {
         col.into_any_element()
     }
 
-    fn render_providers(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_providers(
+        &self,
+        width: f32,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let (providers, lists, probes, now) = {
             let s = self.store.read(cx);
             (
@@ -3224,16 +3337,15 @@ impl FactoryWorkspaceView {
             .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(theme.space(surco_tokens::Space::Md))
+            .gap(theme.space(surco_tokens::Space::Lg))
+            .child(self.plans(now, theme, cx))
+            .child(self.prices(width, now, theme, cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_label(
-                        &format!("CONFIGURED PROVIDERS ({})", providers.len()),
-                        theme,
-                    ))
+                    .child(heading("Agents", 15., theme))
                     .child(small_btn(
                         "providers-look-for-new",
                         LOOK_FOR_NEW_MODELS,
@@ -3319,23 +3431,19 @@ impl FactoryWorkspaceView {
                                 .px(theme.space(surco_tokens::Space::Sm))
                                 .py(theme.space(surco_tokens::Space::Xxs))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                .bg(if prov.available {
+                                .bg(if prov.issues.is_empty() {
                                     theme.tone_success_bg()
                                 } else {
                                     theme.tone_danger_bg()
                                 })
                                 .font_family(mono_font_family())
                                 .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(if prov.available {
+                                .text_color(if prov.issues.is_empty() {
                                     theme.tone_success_fg()
                                 } else {
                                     theme.tone_danger_fg()
                                 })
-                                .child(if prov.available {
-                                    "available"
-                                } else {
-                                    "missing"
-                                }),
+                                .child(words_of_provider(&prov)),
                         ),
                 );
             if let Some(ref gw) = prov.gateway {
@@ -3455,7 +3563,8 @@ impl FactoryWorkspaceView {
         theme: &DesktopTheme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let running = matches!(probe, Some(ProviderProbe::Running));
+        let mark = probe.map(ProviderProbe::mark);
+        let running = mark == Some(Mark::Running);
         let send = |turn: bool| {
             let id = provider.to_string();
             cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
@@ -3495,19 +3604,28 @@ impl FactoryWorkspaceView {
                 .child(format!("Send one test turn to {provider}? {paid}"))
                 .child(div().flex().gap(theme.space(Space::Xs)).children([yes, no]))
         });
+        let one = |words: String, tone| {
+            let row = ProbeLine {
+                lead: words,
+                step: None,
+                tone,
+            };
+            vec![row]
+        };
         let rows = match probe {
-            None => vec![(
+            None => one(
                 "A probe shows how this provider would launch on the daemon's machine and proves \
                  each step; no turn is sent."
                     .to_string(),
                 Tone::Muted,
-            )],
-            Some(ProviderProbe::Running) => vec![(
+            ),
+            Some(ProviderProbe::Running) => one(
                 "The CLI starts inside the sandbox.".to_string(),
                 Tone::Muted,
-            )],
+            ),
             Some(ProviderProbe::Failed(fix)) => {
-                vec![(format!("Probe failed: {fix}"), Tone::Danger)]
+                let failed = mark.map_or(Tone::Danger, tone_of);
+                one(format!("Probe failed: {fix}"), failed)
             }
             Some(ProviderProbe::Answered(result)) => provider_probe_rows(result),
         };
@@ -3538,10 +3656,7 @@ impl FactoryWorkspaceView {
                     )),
             )
             .children(confirm)
-            .children(
-                rows.into_iter()
-                    .map(|(text, tone)| toned_row(text, tone, theme)),
-            )
+            .children(rows.into_iter().map(|row| probe_row(row, theme)))
     }
 }
 
@@ -3550,15 +3665,7 @@ fn toned_row(text: String, tone: Tone, theme: &DesktopTheme) -> gpui::Div {
     div()
         .font_family(mono_font_family())
         .text_size(theme.type_px(TypeRole::Caption))
-        .text_color(match tone {
-            Tone::Success => theme.tone_success_fg(),
-            Tone::Danger => theme.tone_danger_fg(),
-            Tone::Warning => theme.tone_warning_fg(),
-            Tone::Info => theme.tone_info_fg(),
-            Tone::Muted => theme.ink_muted(),
-            Tone::Strong => theme.ink_primary(),
-            _ => theme.ink_body(),
-        })
+        .text_color(theme.tone_fg(tone))
         .when(tone == Tone::Strong, |row| {
             row.font_weight(gpui::FontWeight::SEMIBOLD)
         })
@@ -3585,30 +3692,59 @@ pub fn daemon_notice_rows(status: &DaemonStatusView) -> Vec<(String, Tone)> {
     rows
 }
 
+/// A row of one probe answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeLine {
+    /// Its words, or the ones before its sign.
+    pub lead: String,
+    /// How a step went, and the words after its sign.
+    pub step: Option<(Mark, String)>,
+    pub tone: Tone,
+}
+
 /// The rows of one probe answer, each with the tone it is painted in: the CLI, what the machine
 /// imposes, the plan part by part, the proof step by step and the verdict.
 #[must_use]
-pub fn provider_probe_rows(result: &ProviderProbeResult) -> Vec<(String, Tone)> {
-    result
-        .rows()
-        .into_iter()
-        .map(|row| {
-            let tone = match row.tone {
-                ProbeRowTone::Heading => Tone::Strong,
-                ProbeRowTone::Body => Tone::Default,
-                ProbeRowTone::Warning => Tone::Warning,
-                ProbeRowTone::Problem => Tone::Danger,
-                ProbeRowTone::Muted => Tone::Muted,
-                ProbeRowTone::Ready => Tone::Success,
-            };
-            let text = row.text(|state| match state {
-                ProbeStepState::Passed => "\u{2713}",
-                ProbeStepState::Failed => "\u{2715}",
-                ProbeStepState::NotRun => "\u{b7}",
-            });
-            (text, tone)
-        })
-        .collect()
+pub fn provider_probe_rows(result: &ProviderProbeResult) -> Vec<ProbeLine> {
+    /// Where the sign goes in the words of a row. No CLI prints one.
+    const HERE: char = '\0';
+    let line = |row: ProbeRow| {
+        let tone = match row.tone {
+            ProbeRowTone::Heading => Tone::Strong,
+            ProbeRowTone::Body => Tone::Default,
+            ProbeRowTone::Warning => Tone::Warning,
+            ProbeRowTone::Problem => Tone::Danger,
+            ProbeRowTone::Muted => Tone::Muted,
+            ProbeRowTone::Ready => Tone::Success,
+        };
+        let mut mark = None;
+        let words = row.text(|state| {
+            mark = Some(state.mark());
+            HERE
+        });
+        let (lead, rest) = words.split_once(HERE).unwrap_or((&words, ""));
+        ProbeLine {
+            lead: lead.to_owned(),
+            step: mark.map(|mark| (mark, rest.trim_start().to_owned())),
+            tone,
+        }
+    };
+    result.rows().into_iter().map(line).collect()
+}
+
+fn probe_row(row: ProbeLine, theme: &DesktopTheme) -> gpui::Div {
+    let ProbeLine { lead, step, tone } = row;
+    let words = toned_row(lead, tone, theme);
+    let Some((mark, says)) = step else {
+        return words;
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(theme.scaled(6.))
+        .child(words.flex_shrink_0())
+        .child(sign(mark, 12., theme))
+        .child(toned_row(says, tone, theme).flex_1().min_w_0())
 }
 
 impl Render for FactoryWorkspaceView {
@@ -3639,13 +3775,20 @@ impl Render for FactoryWorkspaceView {
             FactorySection::Settings => self.render_settings(&theme, cx),
             FactorySection::Migrations => self.render_migrations(&theme, cx),
             FactorySection::Packs => self.render_packs(&theme, cx),
-            FactorySection::Providers => self.render_providers(&theme, cx),
+            FactorySection::Providers => {
+                let width = super::components::pane_width(self.store.read(cx), self.origin, window);
+                self.render_providers(width, &theme, cx)
+            }
         };
 
+        let has_forms = matches!(
+            self.active_section,
+            FactorySection::Settings | FactorySection::Providers
+        );
         div()
             .id("factory-workspace-view-root")
             .track_focus(&self.focus)
-            .when(self.active_section == FactorySection::Settings, |root| {
+            .when(has_forms, |root| {
                 root.tab_group()
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
                         let stroke = &event.keystroke;
@@ -3738,6 +3881,11 @@ fn render_policy_hidden_card(title: &str, theme: &DesktopTheme) -> gpui::Div {
         )
 }
 
+/// [`counted`] for the wide counts of the metrics.
+fn metric(count: u64, one: &str, many: &str) -> String {
+    counted(usize::try_from(count).unwrap_or(usize::MAX), one, many)
+}
+
 fn render_flow_card(f: &FlowMetrics, theme: &DesktopTheme) -> gpui::Div {
     let bars = vec![
         (f.total_runs as f32, theme.tone_accent_fg()),
@@ -3749,11 +3897,12 @@ fn render_flow_card(f: &FlowMetrics, theme: &DesktopTheme) -> gpui::Div {
     quadrant_card(
         "FLOW",
         &format!(
-            "{} delivered / {} total runs",
-            f.delivered_runs, f.total_runs
+            "{} delivered / {}",
+            f.delivered_runs,
+            metric(f.total_runs, "total run", "total runs")
         ),
         &format!(
-            "running: {} | waiting: {} | median: {}s",
+            "running: {} | waiting for an answer: {} | median: {}s",
             f.running_runs, f.waiting_runs, median_s
         ),
         bars,
@@ -3765,7 +3914,10 @@ fn render_quality_card(q: &QualityReworkMetrics, theme: &DesktopTheme) -> gpui::
     let pct = (q.clean_delivery_rate_bps as f32) / 100.0;
     let bars = vec![
         (pct, theme.tone_success_fg()),
-        ((q.total_reroutes as f32) * 10.0, theme.tone_warning_fg()),
+        (
+            (q.repeat_visits.total() as f32) * 10.0,
+            theme.tone_warning_fg(),
+        ),
         ((q.open_findings as f32) * 10.0, theme.tone_danger_fg()),
         (
             (q.quarantined_flaky_tests as f32) * 10.0,
@@ -3776,8 +3928,10 @@ fn render_quality_card(q: &QualityReworkMetrics, theme: &DesktopTheme) -> gpui::
         "QUALITY & REWORK",
         &format!("{pct:.1}% clean delivery"),
         &format!(
-            "reroutes: {} | open findings: {} | flaky: {}",
-            q.total_reroutes, q.open_findings, q.quarantined_flaky_tests
+            "repeat visits: {} | open findings: {} | flaky: {}",
+            q.repeat_visits.total(),
+            q.open_findings,
+            q.quarantined_flaky_tests
         ),
         bars,
         theme,
@@ -3793,7 +3947,11 @@ fn render_harness_card(h: &HarnessHealthMetrics, theme: &DesktopTheme) -> gpui::
     ];
     quadrant_card(
         "HARNESS HEALTH",
-        &format!("{} confined | {} faults", h.confined_runs, h.engine_faults),
+        &format!(
+            "{} confined | {}",
+            h.confined_runs,
+            metric(h.engine_faults, "fault", "faults")
+        ),
         &format!(
             "untrusted gated: {} | policy refusals: {}",
             h.untrusted_gated_runs, h.policy_refusals
@@ -3804,27 +3962,53 @@ fn render_harness_card(h: &HarnessHealthMetrics, theme: &DesktopTheme) -> gpui::
 }
 
 fn render_economics_card(e: &EconomicsMetrics, theme: &DesktopTheme) -> gpui::Div {
-    let cache_ratio = if e.total_weighted_tokens > 0 {
-        (e.total_cache_read_tokens as f32) / (e.total_weighted_tokens as f32) * 100.0
-    } else {
-        0.0
-    };
     let bars = vec![
-        (e.total_weighted_tokens as f32, theme.tone_accent_fg()),
-        (e.total_cache_read_tokens as f32, theme.tone_success_fg()),
-        (e.avg_weighted_tokens_per_run as f32, theme.tone_info_fg()),
+        (e.tokens as f32, theme.tone_accent_fg()),
+        (e.cache_read_tokens as f32, theme.tone_success_fg()),
     ];
-    let dollars = (e.estimated_cost_cents as f32) / 100.0;
-    quadrant_card(
+    let cached = format!("{} from the cache", tokens_reading(e.cache_read_tokens));
+    let cached = with_its_share_of_the_input(cached, e);
+    let card = quadrant_card(
         "ECONOMICS",
-        &format!("${dollars:.2} est. | {cache_ratio:.0}% cache read"),
-        &format!(
-            "total: {} tok | avg/run: {} tok",
-            e.total_weighted_tokens, e.avg_weighted_tokens_per_run
-        ),
+        &format!("{}, {} per run", cost_of(e), e.avg_cost_per_run.reading()),
+        &format!("{} tokens, {cached}", tokens_reading(e.tokens)),
         bars,
         theme,
-    )
+    );
+    card.children(left_out_of_the_cost(e).map(|note| {
+        div()
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+            .text_color(theme.ink_muted())
+            .child(note)
+    }))
+}
+
+/// `$318.40`, or `at least $318.40` when some of the tokens have no price.
+fn cost_of(e: &EconomicsMetrics) -> String {
+    let cost = e.cost.reading();
+    if e.unpriced_tokens > 0 {
+        format!("at least {cost}")
+    } else {
+        cost
+    }
+}
+
+/// What was `read` from the cache, and how much of what the models were sent it is:
+/// `171M, 83% of input`.
+fn with_its_share_of_the_input(read: String, e: &EconomicsMetrics) -> String {
+    if e.input_tokens == 0 {
+        return read;
+    }
+    let percent = share(e.cache_read_tokens, e.input_tokens) * ALL_OF_IT as f32;
+    format!("{read}, {percent:.0}% of input")
+}
+
+/// Why the cost says less than the tokens beside it.
+fn left_out_of_the_cost(e: &EconomicsMetrics) -> Option<String> {
+    (e.unpriced_tokens > 0).then(|| {
+        let unpriced = tokens_reading(e.unpriced_tokens);
+        format!("{unpriced} tokens have no price, so the cost leaves them out.")
+    })
 }
 
 fn quadrant_card(
@@ -3930,7 +4114,7 @@ fn render_health_table(
         rows.push(("Flow", "Delivered runs", f.delivered_runs.to_string()));
         rows.push((
             "Flow",
-            "Running / Waiting",
+            "Running / Waiting for an answer",
             format!("{} / {}", f.running_runs, f.waiting_runs),
         ));
         rows.push((
@@ -3947,7 +4131,7 @@ fn render_health_table(
             "Clean delivery rate",
             format!("{:.1}%", (q.clean_delivery_rate_bps as f32) / 100.0),
         ));
-        rows.push(("Quality", "Total reroutes", q.total_reroutes.to_string()));
+        rows.push(("Quality", "Repeat visits", q.repeat_visits.said()));
         rows.push(("Quality", "Open findings", q.open_findings.to_string()));
         rows.push((
             "Quality",
@@ -3970,26 +4154,19 @@ fn render_health_table(
         rows.push(("Harness", "Status", "Hidden by policy".to_string()));
     }
     if let Some(ref e) = summary.economics {
+        rows.push(("Economics", "Cost", cost_of(e)));
         rows.push((
             "Economics",
-            "Total weighted tokens",
-            e.total_weighted_tokens.to_string(),
+            "Average cost per run",
+            e.avg_cost_per_run.reading(),
         ));
-        rows.push((
-            "Economics",
-            "Cache read tokens",
-            e.total_cache_read_tokens.to_string(),
-        ));
-        rows.push((
-            "Economics",
-            "Avg weighted tokens/run",
-            e.avg_weighted_tokens_per_run.to_string(),
-        ));
-        rows.push((
-            "Economics",
-            "Estimated cost",
-            format!("${:.2}", (e.estimated_cost_cents as f32) / 100.0),
-        ));
+        rows.push(("Economics", "Tokens", tokens_reading(e.tokens)));
+        if e.unpriced_tokens > 0 {
+            let unpriced = tokens_reading(e.unpriced_tokens);
+            rows.push(("Economics", "Tokens with no price", unpriced));
+        }
+        let cached = with_its_share_of_the_input(tokens_reading(e.cache_read_tokens), e);
+        rows.push(("Economics", "Read from the cache", cached));
     } else {
         rows.push(("Economics", "Status", "Hidden by policy".to_string()));
     }
@@ -4031,43 +4208,6 @@ fn render_health_table(
         );
     }
     table
-}
-
-fn format_mq_state(state: MergeQueueItemState) -> &'static str {
-    match state {
-        MergeQueueItemState::Queued => "queued",
-        MergeQueueItemState::Syncing => "syncing",
-        MergeQueueItemState::Rejudging => "rejudging",
-        MergeQueueItemState::AwaitingReapproval => "awaiting human reapproval",
-        MergeQueueItemState::Repairing => "repairing",
-        MergeQueueItemState::ReadyToMerge => "ready to merge",
-        MergeQueueItemState::Merged => "merged",
-        MergeQueueItemState::Evicted => "evicted",
-        MergeQueueItemState::Paused => "paused",
-    }
-}
-
-fn format_initiative_state(state: InitiativeState) -> &'static str {
-    match state {
-        InitiativeState::Defined => "defined",
-        InitiativeState::Running => "running",
-        InitiativeState::Paused => "paused",
-        InitiativeState::Completed => "completed",
-        InitiativeState::Aborted => "aborted",
-        InitiativeState::Failed => "failed",
-    }
-}
-
-fn format_stage_status(status: InitiativeStageStatus) -> &'static str {
-    match status {
-        InitiativeStageStatus::Pending => "pending",
-        InitiativeStageStatus::Running => "running",
-        InitiativeStageStatus::Succeeded => "succeeded",
-        InitiativeStageStatus::NoChanges => "no changes",
-        InitiativeStageStatus::Skipped => "skipped",
-        InitiativeStageStatus::Failed => "failed",
-        InitiativeStageStatus::MergedNeedsCompensation => "needs compensation",
-    }
 }
 
 fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {

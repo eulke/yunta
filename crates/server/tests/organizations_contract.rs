@@ -22,6 +22,7 @@ use yunta_client::http::HttpClient;
 use yunta_domain::event::Surface;
 use yunta_domain::id::{OptionId, Timestamp};
 use yunta_domain::policy::{verify_policy_bundle, ExecutionMode, OrgPolicy};
+use yunta_domain::spend::{SpendLimit, Usd, Used};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -233,6 +234,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         models: Vec::new(),
         idempotency_key: Some("org-1".into()),
         project: None,
+        limit: Default::default(),
     };
     let denied = alice
         .call::<_, RunView>("run.start", &req)
@@ -251,7 +253,10 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                     execution: ExecutionMode::RemoteOnly,
                     no_self_approval: true,
                     redaction_patterns: vec![r"CORP_SECRET_[0-9]{6}".to_string()],
-                    daily_spend_ceiling_cents: Some(1_000),
+                    per_day: SpendLimit {
+                        cost: Usd::from_dollars(10.0),
+                        tokens: None,
+                    },
                     ..OrgPolicy::default()
                 },
                 ttl_ms: Some(60_000),
@@ -313,6 +318,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -333,6 +339,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -366,6 +373,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -402,8 +410,15 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .iter()
         .any(|line| line.contains("[REDACTED]")));
 
-    // 5. Spend ceiling blocks new runs once reached.
-    disp.policy().record_spend_cents(1_000);
+    // 5. The project's limit of a day refuses new runs once reached.
+    let used = Used {
+        cost: Usd::from_dollars(10.0).unwrap(),
+        tokens: 4_000_000,
+        unpriced_tokens: 0,
+    };
+    disp.policy()
+        .record_spend("default", &used, now_ms)
+        .unwrap();
     let spend_err = alice
         .call::<_, RunView>(
             "run.start",
@@ -415,10 +430,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await
         .unwrap_err();
     assert_eq!(spend_err.code, ErrorCode::Refused);
-    assert!(
-        refused_by(&spend_err, "policy_spend_ceiling"),
-        "{spend_err:?}"
-    );
+    assert!(refused_by(&spend_err, "project_limit"), "{spend_err:?}");
 
     // 6. Rate limiting refuses burst requests and records rejections in audit.
     let _: PolicyStatusView = admin
@@ -465,7 +477,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     assert!(audit
         .records
         .iter()
-        .any(|r| r.rule.as_deref() == Some("policy_spend_ceiling")));
+        .any(|r| r.rule.as_deref() == Some("project_limit")));
     assert!(audit
         .records
         .iter()
@@ -612,7 +624,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 50_000,
+            max_tokens: Some(50_000),
             expires_at_ms: now_ms + 60_000,
             key_id: disp.policy().keypair().key_id().into(),
         },

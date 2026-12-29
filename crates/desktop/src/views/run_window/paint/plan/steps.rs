@@ -4,8 +4,11 @@ use gpui::{
     div, prelude::*, px, relative, AnyElement, Context, Div, FontWeight, HighlightStyle, Hsla,
     UnderlineStyle,
 };
+use surco_tokens::Tone;
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::plan::card::{PlanStepState, StepLine, UndoLook};
-use yunta_render::plan::card::sign;
+use yunta_render::mark::tone_of_a_step;
+use yunta_render::plan::card::sign as said;
 use yunta_render::run_window::due;
 
 use super::super::super::plan::{Along, InSteps, Person, StepsLine};
@@ -15,12 +18,17 @@ use super::{Flow, Heard, RunWindowView, Sheet};
 use crate::theme::DesktopTheme;
 use crate::views::components::Icon;
 use crate::views::run_window::text::Words;
+use crate::views::signs::{ink_of, sign};
 
 /// Where the words of a step start, after its number.
 pub(super) const UNDER_THE_TITLE: f32 = 30.;
 
 /// Where the line that goes down through the signs is, which is their middle.
 const DOWN: f32 = 9.5;
+
+/// The side of a sign as wide as the number it takes the place of: its drawing leaves a twelfth of
+/// it empty at each end.
+const STEP_SIGN: f32 = 22.;
 
 /// The middle of the first sign, where that line starts and ends.
 const FIRST_SIGN: f32 = 18.;
@@ -35,10 +43,7 @@ struct Beside {
 /// Its files, or who does it, then when it happens. The lanes already draw that last one, so it is
 /// read there where they are not.
 fn beside(step: &StepLine, lanes: bool) -> Vec<Beside> {
-    let stands_out = matches!(
-        step.state,
-        PlanStepState::Working | PlanStepState::NeedsYou | PlanStepState::Failed
-    );
+    let stands_out = tone_of_a_step(step.state.mark()) != Tone::Muted;
     let last = step.says.len().checked_sub(1).filter(|_| stands_out);
     let mut says: Vec<_> = (step.says.iter().enumerate())
         .map(|(at, says)| Beside {
@@ -67,8 +72,8 @@ fn beside(step: &StepLine, lanes: bool) -> Vec<Beside> {
 /// What a step says to somebody who does not see its sign nor its lane.
 fn heard(step: &StepLine) -> String {
     let done = (step.state == PlanStepState::Done).then(|| "done".to_string());
-    let before = (step.title.was.as_ref()).map(|was| format!("{}, {was}", sign::CHANGED));
-    let changed = (step.title.changed && before.is_none()).then(|| sign::CHANGED.to_string());
+    let before = (step.title.was.as_ref()).map(|was| format!("{}, {was}", said::CHANGED));
+    let changed = (step.title.changed && before.is_none()).then(|| said::CHANGED.to_string());
     let beside = beside(step, false).into_iter().map(|it| it.says);
     let said = done.into_iter().chain(before).chain(changed);
     let said = said.chain(beside).chain(step.also.iter().cloned());
@@ -105,43 +110,36 @@ fn sign_room(sign: impl IntoElement, t: &DesktopTheme) -> Div {
         .child(sign)
 }
 
-/// The number of a step, or the sign of how it ended in its place.
-fn step_sign(step: &StepLine, lit: bool, t: &DesktopTheme) -> Div {
-    let on_a_mark = t.surface_base();
-    let chip = |ground: Hsla, ink: Hsla| {
-        number(step.step.number, false, t)
-            .min_w(t.scaled(20.))
-            .h(t.scaled(20.))
-            .px_0()
-            .rounded(t.scaled(10.))
-            .bg(ground)
-            .text_color(ink)
-    };
-    let sign = |sign: Icon, ground: Hsla, ink: Hsla| {
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(t.scaled(20.))
-            .rounded(t.scaled(10.))
-            .bg(ground)
-            .child(sign.draw(t, 12., ink))
-    };
-    match step.state {
-        PlanStepState::Done => sign(Icon::Check, t.tone_success_fg(), on_a_mark),
-        PlanStepState::Failed => sign(Icon::Close, t.tone_danger_fg(), on_a_mark),
-        PlanStepState::NeedsYou => chip(t.tone_warning_fg(), on_a_mark),
-        PlanStepState::Stopped if lit => sign(Icon::Minus, t.data(1.), on_a_mark),
-        PlanStepState::Stopped => sign(Icon::Minus, t.control_active(), t.ink_muted()),
-        PlanStepState::Working => chip(t.data(1.), on_a_mark),
-        _ if lit => chip(t.data(1.), on_a_mark),
-        PlanStepState::LeftOut => chip(on_a_mark, t.ink_muted())
-            .border_1()
-            .border_color(t.border_default()),
-        PlanStepState::Proposed | PlanStepState::Waiting => {
-            chip(t.control_active(), t.ink_primary())
-        }
+/// The number of a step, and in its place how it went once it ended. While somebody works on it the
+/// sign of that goes around the number, and a number that needs an answer is solid as its sign is.
+fn step_sign(step: &StepLine, lit: bool, t: &DesktopTheme) -> AnyElement {
+    let mark = step.state.mark();
+    if mark.has_ended() {
+        return sign(mark, STEP_SIGN, t);
     }
+    let number = number(step.step.number, lit, t)
+        .min_w(t.scaled(20.))
+        .h(t.scaled(20.))
+        .px_0()
+        .rounded(t.scaled(10.));
+    if mark.asks() {
+        let solid = number.bg(ink_of(mark, t)).text_color(t.surface_base());
+        return solid.into_any_element();
+    }
+    if lit || !step.state.is_under_way() {
+        return number.into_any_element();
+    }
+    let around = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    number
+        .relative()
+        .bg(gpui::transparent_black())
+        .child(around.child(sign(mark, STEP_SIGN, t)))
+        .into_any_element()
 }
 
 impl RunWindowView {
@@ -199,11 +197,7 @@ impl RunWindowView {
         let title = self.says(sheet, "title", Heard::ByItsControl, title, cx);
         let draws_when = line.lanes.is_some() && (line.calendar || !sheet.fold.is_narrow());
         let out = HighlightStyle {
-            color: Some(match step.state {
-                PlanStepState::NeedsYou => t.tone_warning_fg(),
-                PlanStepState::Failed => t.tone_danger_fg(),
-                _ => t.tone_accent_fg(),
-            }),
+            color: Some(ink_of(step.state.mark(), t)),
             font_weight: Some(FontWeight::SEMIBOLD),
             ..HighlightStyle::default()
         };
@@ -275,15 +269,10 @@ impl RunWindowView {
     ) -> AnyElement {
         let t = sheet.t;
         let (sign, who_ink) = if person.past {
-            (
-                Icon::Check.draw(t, 15., t.tone_success_fg()),
-                t.ink_primary(),
-            )
+            (sign(Mark::Done, 16., t), t.ink_primary())
         } else {
-            (
-                Icon::Waiting.draw(t, 15., t.tone_warning_fg()),
-                t.tone_warning_fg(),
-            )
+            let ink = t.tone_warning_fg();
+            (Icon::Waiting.draw(t, 15., ink).into_any_element(), ink)
         };
         let who = HighlightStyle {
             color: Some(who_ink),
@@ -419,7 +408,7 @@ mod tests {
                 was: None,
                 changed: false,
             },
-            state: PlanStepState::Working,
+            state: PlanStepState::Running,
             files: words(files),
             says: words(says),
             when: Some("in 5 min".to_string()),

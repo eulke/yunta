@@ -1,0 +1,45 @@
+== 80 columns, every state
+^[[0;1m  yunta  / Runs                                ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
+
+   ^[[0;1mRuns  ^[[0;2mAll 13/13  a Active only^[[0m                                    / Filter
+   --------------------------------------------------------------------------
+   ^[[0;2mNeeds you 1^[[0m                        |
+   ^[[0;1;7m> ? 000005  fragua      needs you ^[[0m |  ^[[0;1mfragua  000005 - rev 214^[[0m
+   ^[[0;1;7m    Past its limit        ! $26.45^[[0m |  ^[[0;2mshop - needs you^[[0m
+   ^[[0;2mRunning 10^[[0m                         |  ^[[0;2mCost      ^[[0;1m! $26.45^[[0;2m of $25^[[0m
+     * 000000  fragua                 |  ^[[0;2m          ^[[0m[####################|#]
+   ^[[0;2m    Nothing used yet        ^[[0m ^[[0;1m$0.00^[[0m |  ^[[0;2m          $1.45 over^[[0m
+     * 000001  fragua                 |  Past its limit
+   ^[[0;2m    Far from its limit      ^[[0m ^[[0;1m$3.95^[[0m |  + plan  done
+     * 000002  fragua                 |  ^[[0;1;7m?^[[0m implement  needs you
+   ^[[0;2m    Agents at work         ^[[0m ^[[0;1m$11.14^[[0m |
+     * 000003  fragua                 |  Enter Open
+   ^[[0;2m    A turn about to start  ^[[0m ^[[0;1m$11.14^[[0m |
+     * 000004  fragua                 |
+   ^[[0;2m    Near its limit       ^[[0m ^[[0;1m! $22.31^[[0m |
+     * 000006  fragua                 |
+   ^[[0;2m    No limit                ^[[0m ^[[0;1m$3.95^[[0m |
+     * 000009  fragua                 |
+   ^[[0;2m    A model with ... ^[[0m ^[[0;1m4.10M tokens^[[0m |
+     * 000010  fragua                 |
+   ^[[0;2m    With and without a ... ^[[0m ^[[0;1m$16.75^[[0m |
+     * 000011  fragua                 |
+   ^[[0;2m    Prices hidden by the... ^[[0m ^[[0;1m! 89%^[[0m |
+     * 000012  fragua                 |
+   ^[[0;2m    A limit in to... ^[[0m ^[[0;1m16.9M tokens^[[0m |
+   ^[[0;2mFinished and closed 2^[[0m              |
+     + 000007  fragua                 |
+   ^[[0;2m    Finished                ^[[0m ^[[0;1m$3.95^[[0m |
+     + 000008  fragua                 |
+   ^[[0;2m    A turn nev... ^[[0m ^[[0;1mat least $26.45^[[0m |
+                                      |
+                                      |
+                                      |
+                                      |
+                                      |
+                                      |
+   --------------------------------------------------------------------------
+   Space Actions  2 Delivery  6 Initiatives
+
+
+Enter Open  j/k Move  s New run  i Inbox  : Jump  q Quit

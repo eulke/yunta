@@ -12,6 +12,9 @@
 //! from the model each time, so a row never shows what the model no longer holds: to add a picker,
 //! add its menu and say its rows in [`NewRunScreen::rows_of`].
 //!
+//! [`Menu::Limit`] is the one with no rows: its two amounts are texts, and its cursor says which of
+//! them is being written.
+//!
 //! The model picker lives in the model from the pill to its close. The rows of a run with several
 //! are a menu like any other, [`Menu::Models`]; the models of one of them are
 //! [`super::model_picker`]'s, so [`NewRunScreen::open_models`] says which of the two is on
@@ -22,8 +25,10 @@ use std::collections::BTreeMap;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::id::RunId;
 use yunta_domain::id::Timestamp;
+use yunta_domain::spend::Measure;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Method, ModelRefresh};
+use yunta_protocol::methods::{Method, Refresh};
+use yunta_protocol::usage::WorkflowUsageView;
 use yunta_protocol::views::{
     PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunView,
     WorkflowSummaryView,
@@ -57,6 +62,10 @@ pub(crate) const LABEL_GAP: usize = 2;
 
 /// The widest a field's label gets, so its value keeps more than half of the smallest terminal.
 const LABEL_CELLS: usize = 22;
+
+/// The cells an amount of the limit is written in: `$1000000` and `1000000000` with room to see
+/// that it goes on.
+pub(crate) const AMOUNT_CELLS: usize = 12;
 
 /// The widest a picker gets: a workflow's description reads in two rows and the eye still finds
 /// the value at the right end.
@@ -232,6 +241,8 @@ pub(crate) enum Menu {
     /// The rows of the run with their model, or the models of the row the person went into.
     Models,
     Decisions,
+    /// What the run may use: the cost, then the tokens.
+    Limit,
     /// The answers of one gate.
     Answers(String),
     Options,
@@ -408,8 +419,13 @@ impl NewRunScreen {
     }
 
     fn load_editor(&mut self) {
-        let text = self.written().map(|field| self.text_of(&field));
+        let field = self.written();
+        let text = field.as_ref().map(|field| self.text_of(field));
         self.editor = TextEditBuffer::from_lines(&text.unwrap_or_default());
+        // A person who opens an amount writes another one, and does not add digits to it.
+        if matches!(field, Some(Field::Limit(_))) {
+            self.editor.select_all();
+        }
     }
 
     fn focus_on(&mut self, focus: Focus) {
@@ -420,6 +436,12 @@ impl NewRunScreen {
         };
         let option = match &field {
             Field::Text => None,
+            Field::Limit(measure) => {
+                let at = Measure::ALL.iter().position(|it| it == measure);
+                self.place = Place::Pill(PillKind::Limit);
+                self.picker = Some(Picker::new(Menu::Limit, None, at.unwrap_or(0)));
+                return self.load_editor();
+            }
             Field::Input(name) => {
                 let options = self.run.options();
                 options.iter().position(|option| option.input == *name)
@@ -447,7 +469,7 @@ impl NewRunScreen {
         let listed = self.picker.as_ref().and_then(|picker| {
             let rows = self.rows_of(&picker.menu, picker.search.as_str())?;
             Some(match picker.menu {
-                Menu::Projects => picker.cursor,
+                Menu::Projects | Menu::Limit => picker.cursor,
                 // The rows wait for the person to come back to the one they went into.
                 Menu::Models if self.open_models().is_some() => picker.cursor,
                 _ => stop_from(&rows, picker.cursor).unwrap_or(0),
@@ -475,6 +497,7 @@ impl NewRunScreen {
         let field = match (&self.picker, &self.place) {
             (Some(picker), _) => match &picker.menu {
                 Menu::Text(input) => return Some(Field::Input(input.clone())),
+                Menu::Limit => return Measure::ALL.get(picker.cursor).copied().map(Field::Limit),
                 _ => return None,
             },
             (None, Place::Field(field)) => field,
@@ -482,6 +505,8 @@ impl NewRunScreen {
         };
         let text = match field {
             Field::Text => true,
+            // Only its picker writes it.
+            Field::Limit(_) => false,
             Field::Input(name) => self.input(name).is_some_and(|input| {
                 matches!(input.control, Control::ShortText | Control::LongText)
             }),
@@ -507,6 +532,12 @@ impl NewRunScreen {
                 BoxText::Offered(_) => String::new(),
             },
             Field::Input(name) => self.input(name).map(|input| input.text).unwrap_or_default(),
+            Field::Limit(measure) => {
+                let fields = self.run.limit_picker().into_iter();
+                let mut fields = fields.flat_map(|picker| picker.fields);
+                let field = fields.find(|field| field.measure == *measure);
+                field.map(|field| field.text).unwrap_or_default()
+            }
         }
     }
 
@@ -514,6 +545,7 @@ impl NewRunScreen {
     fn takes_lines(&self, field: &Field) -> bool {
         match field {
             Field::Text => true,
+            Field::Limit(_) => false,
             Field::Input(name) => self
                 .input(name)
                 .is_some_and(|input| input.control == Control::LongText),
@@ -531,14 +563,12 @@ impl NewRunScreen {
 
     /// The width `field` wraps at, in a terminal of `cols`.
     pub(crate) fn text_cells(&self, field: &Field, cols: usize) -> usize {
-        let cells = if self.picker.is_some() {
-            picker_cells(cols) - 2 * PICKER_SIDE
-        } else {
-            let inside = screen_cells(cols).saturating_sub(2 * BOX_SIDE);
-            match field {
-                Field::Text => inside,
-                Field::Input(_) => inside.saturating_sub(self.label_cells() + LABEL_GAP),
-            }
+        let inside = screen_cells(cols).saturating_sub(2 * BOX_SIDE);
+        let cells = match field {
+            Field::Limit(_) => AMOUNT_CELLS,
+            _ if self.picker.is_some() => picker_cells(cols) - 2 * PICKER_SIDE,
+            Field::Text => inside,
+            Field::Input(_) => inside.saturating_sub(self.label_cells() + LABEL_GAP),
         };
         cells.max(1)
     }
@@ -571,6 +601,10 @@ impl NewRunScreen {
             Menu::Workflows => "Choose a workflow".to_string(),
             Menu::Models => "Models".to_string(),
             Menu::Decisions => "Decisions".to_string(),
+            Menu::Limit => {
+                let picker = self.run.limit_picker();
+                picker.map_or("Limit", |picker| picker.title).to_string()
+            }
             Menu::Answers(gate) => {
                 let mut early = self.run.decision_picker().early.into_iter();
                 early
@@ -589,6 +623,7 @@ impl NewRunScreen {
     pub(crate) fn rows_of(&self, menu: &Menu, search: &str) -> Option<Vec<Row>> {
         match menu {
             Menu::Projects | Menu::Text(_) => Some(Vec::new()),
+            Menu::Limit => self.run.limit_picker().map(|_| Vec::new()),
             Menu::StartFrom => self.branch_rows(),
             Menu::Workflows => Some(self.workflow_rows(search)),
             Menu::Models => match self.run.model_picker(Timestamp(0))? {
@@ -603,7 +638,7 @@ impl NewRunScreen {
         .filter(|rows| {
             let may_be_empty = matches!(
                 menu,
-                Menu::Projects | Menu::Text(_) | Menu::Workflows | Menu::Models
+                Menu::Projects | Menu::Text(_) | Menu::Workflows | Menu::Models | Menu::Limit
             );
             may_be_empty || !rows.is_empty()
         })
@@ -1178,6 +1213,10 @@ impl TuiApp {
                     params,
                 },
                 Call::ListModels(params) => ask(params.refresh),
+                Call::ReadUsage(params) => Effect::ReadWorkflowUsage {
+                    screen: id.clone(),
+                    params,
+                },
             })
             .collect();
         let beside = self.new_runs.get(id).map(|screen| self.beside(screen));
@@ -1383,7 +1422,9 @@ impl TuiApp {
             Place::Project => Menu::Projects,
             Place::StartFrom => Menu::StartFrom,
             Place::Field(Field::Input(name)) => Menu::Values(name),
-            Place::Field(Field::Text) => return UpdateOutcome::handled(Vec::new()),
+            Place::Field(Field::Text | Field::Limit(_)) => {
+                return UpdateOutcome::handled(Vec::new());
+            }
             Place::Offer => {
                 return UpdateOutcome::handled(self.act_on_new_run(Action::OpenText));
             }
@@ -1396,6 +1437,11 @@ impl TuiApp {
                 return UpdateOutcome::handled(self.act_on_new_run(open));
             }
             Place::Pill(PillKind::Decisions) => Menu::Decisions,
+            Place::Pill(PillKind::Limit) => {
+                let effects = self.act_on_new_run(Action::OpenLimit);
+                self.open_menu(Menu::Limit);
+                return UpdateOutcome::handled(effects);
+            }
             Place::Pill(PillKind::Options) => Menu::Options,
             Place::Details => {
                 screen.details = !screen.details;
@@ -1510,6 +1556,9 @@ impl TuiApp {
                 }
             };
         }
+        if picker.menu == Menu::Limit {
+            return UpdateOutcome::handled(self.handle_limit_key(key));
+        }
         if picker.menu == Menu::Models {
             if let Some(outcome) = self.handle_models_key(key) {
                 return outcome;
@@ -1546,6 +1595,28 @@ impl TuiApp {
             _ => {}
         }
         UpdateOutcome::handled(Vec::new())
+    }
+
+    /// The keys of the two amounts of the limit. Leaving one of them asks about it, as leaving any
+    /// field does.
+    fn handle_limit_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let screen = self.new_runs.current_mut();
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => screen.close_picker(),
+            KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                let back = matches!(key.code, KeyCode::BackTab | KeyCode::Up);
+                let step = if back { Measure::ALL.len() - 1 } else { 1 };
+                if let Some(picker) = &mut screen.picker {
+                    picker.cursor = (picker.cursor + step) % Measure::ALL.len();
+                }
+                screen.load_editor();
+            }
+            _ => {
+                let write = |editor: &mut TextEditBuffer, wrap| editor.press(key, wrap);
+                return self.write_in_new_run(write).unwrap_or_default();
+            }
+        }
+        self.act_on_new_run(Action::LeaveField)
     }
 
     /// The keys of the model picker. `None` for one the rows of a run take as any list does.
@@ -1701,11 +1772,15 @@ impl TuiApp {
             }
         }
         if project.is_none() {
+            let is_another = self.new_runs.opened_name() != Some(view.name.as_str());
             self.new_runs.opened_project = Some(ListedProject {
                 name: view.name.clone(),
                 path: view.path.clone(),
             });
             self.list_opened_runs();
+            if is_another {
+                effects.extend(self.preview_beside_the_project());
+            }
         }
         effects
     }
@@ -1741,7 +1816,7 @@ impl TuiApp {
     /// waited for them.
     pub(super) fn models_in_new_runs(
         &mut self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Option<&[ProviderModelsView]>,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
@@ -1766,6 +1841,23 @@ impl TuiApp {
             if let Some(screen) = self.new_runs.get_mut(&id) {
                 screen.run.runs_listed(runs);
             }
+        }
+    }
+
+    /// What the last runs of `workflow` used, for the screen that asked.
+    pub(super) fn take_workflow_usage(
+        &mut self,
+        id: &NewRunId,
+        workflow: &str,
+        answer: Result<WorkflowUsageView, ProtocolError>,
+    ) {
+        let Some(screen) = self.new_runs.get_mut(id) else {
+            return;
+        };
+        match answer {
+            Ok(usage) => screen.run.usage_read(workflow, usage),
+            // The form says what the limit is without it.
+            Err(_) => screen.run.usage_unread(workflow),
         }
     }
 

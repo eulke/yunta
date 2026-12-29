@@ -10,16 +10,17 @@
 
 use std::collections::BTreeMap;
 
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::Part;
 use yunta_domain::id::{Digest, SessionId, TaskId, Timestamp};
 use yunta_domain::plan::card::{
-    Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanLink, PlanStepState, PlanTarget,
-    StepRow,
+    Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanLink, PlanStanding,
+    PlanStepState, PlanTarget, StepRow,
 };
 use yunta_domain::plan::PlanPlace;
 use yunta_protocol::thread::ThreadEntryBody;
-use yunta_render::run_window::evidence::steps_of;
 use yunta_render::run_window::{due, Action, ChatAct, NoteOn, Quoted, RunWindow};
+use yunta_render::views::built_so_far;
 
 use super::evidence::{About, Evidence};
 use super::laid::{Pane, PieceId, Position, Stop};
@@ -42,6 +43,8 @@ pub(crate) struct CardNow {
     notes: Vec<(PlanTarget, NoteOn)>,
     /// How long is left until each moment somebody waits for.
     left: Vec<(Timestamp, String)>,
+    /// How much of it is built, which its title draws in the place of the words the card has.
+    pub(crate) built: Option<Breakdown>,
 }
 
 impl CardNow {
@@ -269,7 +272,8 @@ impl RunScreen {
     /// A round that another one replaced is a line, unless somebody opened it or reads there.
     pub(crate) fn is_card_folded(&self, entry: &str, card: &PlanCard) -> bool {
         let held = self.held_open.contains(entry);
-        card.replaced_by.is_some() && !self.is_open(&Fold::Round(entry.to_string()), held)
+        card.standing == PlanStanding::Replaced
+            && !self.is_open(&Fold::Round(entry.to_string()), held)
     }
 
     pub(crate) fn card_now(&self, plan: PlanEntry<'_>) -> CardNow {
@@ -291,6 +295,7 @@ impl RunScreen {
             folded,
             notes: notes.collect(),
             left: waits.map(|until| (until, due(until, self.now))).collect(),
+            built: built_so_far(self.window.run(), plan.card),
         }
     }
 
@@ -410,7 +415,7 @@ impl RunScreen {
             first = stops.next().map(|(_, stop)| stop.clone());
             Position::at(pane, top.min(pane.last_top()), &self.position)
         } else {
-            Position::at_the_next(pane, piece, &self.position)
+            Position::on(piece, pane, &self.position)
         };
         if folded {
             self.fold(Fold::Round(entry.to_string()), true);
@@ -490,7 +495,10 @@ impl RunScreen {
         let shown = pane.shown();
         let mut parts = Vec::new();
         let mut fresh = Vec::new();
-        for plan in self.plans().filter(|plan| plan.card.replaced_by.is_none()) {
+        for plan in self
+            .plans()
+            .filter(|plan| plan.card.standing != PlanStanding::Replaced)
+        {
             for block in &plan.card.blocks {
                 let Some(part) = place_read_in(block) else {
                     continue;
@@ -582,9 +590,9 @@ impl RunScreen {
         let Some(plan) = self.plans().find(|plan| plan.document == document) else {
             return Work::default();
         };
-        let line = steps_of(plan.card).find(|line| line.step.id == *step);
+        let line = plan.card.steps().find(|line| line.step.id == *step);
         Work {
-            is_working: line.is_some_and(|line| line.state == PlanStepState::Working),
+            is_working: line.is_some_and(|line| line.state == PlanStepState::Running),
             sessions: plan.sessions.get(step).cloned().unwrap_or_default(),
         }
     }
@@ -592,7 +600,7 @@ impl RunScreen {
     /// The steps of a plan, in the order of its card.
     pub(super) fn steps_beside(&self, document: &Digest) -> Vec<TaskId> {
         let card = self.card_of(document);
-        let steps = card.into_iter().flat_map(steps_of);
+        let steps = card.into_iter().flat_map(PlanCard::steps);
         steps.map(|line| line.step.id.clone()).collect()
     }
 }

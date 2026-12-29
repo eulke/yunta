@@ -15,7 +15,10 @@ use crate::id::{
     CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId, OutputName,
     RunnerName, SecretName, SkillName, SourceId, WorkflowName,
 };
+use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
 use crate::network::NetworkSpec;
+use crate::outside_plan::OutsidePlan;
+use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default live-session judgment retry attempts before failing an `agent` or `tasks` node.
@@ -29,6 +32,9 @@ pub struct Workflow {
     pub inputs: IndexMap<InputName, WorkflowInput>,
     pub outputs: IndexMap<OutputName, (SourceSpan, String)>,
     pub defaults: WorkflowDefaults,
+    /// What one run of it may use: `max_cost`, `max_tokens`. It holds for a run that starts here,
+    /// and not for this workflow inside the run of one that calls it.
+    pub limit: SpendLimit,
     pub nodes: IndexMap<NodeId, Node>,
 }
 
@@ -48,6 +54,7 @@ pub struct WorkflowDefaults {
     pub runner: Option<RunnerName>,
     pub ask: Option<AskPolicy>,
     pub loads: Option<LoadsPolicy>,
+    pub outside_plan: Option<OutsidePlan>,
     pub on_failure: IndexMap<String, (SourceSpan, FailureRoute)>,
 }
 
@@ -240,6 +247,20 @@ pub struct Node {
 }
 
 impl Node {
+    /// What each session of this step may use by the workflow alone: its `max_cost` and
+    /// `max_tokens`. Not all that holds for one, which the run's configuration limits too.
+    #[must_use]
+    pub const fn session_limit(&self) -> SpendLimit {
+        match &self.kind {
+            NodeKind::Agent(agent) => agent.limit,
+            NodeKind::Tasks(tasks) => tasks.limit,
+            NodeKind::Command(_)
+            | NodeKind::Gate(_)
+            | NodeKind::Call(_)
+            | NodeKind::PullRequest(_) => SpendLimit::NONE,
+        }
+    }
+
     /// Returns whether this node can modify the worktree.
     pub fn writes_tree(&self) -> bool {
         match &self.kind {
@@ -248,6 +269,15 @@ impl Node {
             NodeKind::Tasks(_) => true,
             NodeKind::Gate(_) | NodeKind::Call(_) | NodeKind::PullRequest(_) => false,
         }
+    }
+
+    /// Whether agents look at what the run changed and write nothing, so they answer for each
+    /// test it changed. An agent that edits reads the changes to go on with them.
+    #[must_use]
+    pub fn is_a_review(&self) -> bool {
+        matches!(&self.kind, NodeKind::Agent(agent)
+            if agent.permissions != PermissionsMode::Edit
+                && agent.context.iter().any(|read| read.kind == ReadKind::Changes))
     }
 
     /// Whether a visit of this node runs a provider session, so its runner's definition decides
@@ -351,6 +381,7 @@ pub struct AgentNode {
     pub criteria: Vec<NodeCriterion>,
     pub attempts: u32,
     pub ask: Option<AskPolicy>,
+    pub outside_plan: Option<OutsidePlan>,
     pub loads: Option<LoadsPolicy>,
     pub network: Option<NetworkSpec>,
     pub secrets: Vec<SecretName>,
@@ -358,7 +389,8 @@ pub struct AgentNode {
     pub environment: Option<EnvName>,
     pub attributes: IndexMap<String, Vec<String>>,
     pub knowledge_rag: Vec<SourceId>,
-    pub max_weighted_tokens: Option<u64>,
+    /// What each session of the step may use: `max_cost`, `max_tokens`.
+    pub limit: SpendLimit,
     pub allows_protected_proposal: Vec<String>,
 }
 
@@ -411,6 +443,7 @@ pub struct TasksNode {
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
     pub context: Vec<ReadSpec>,
+    pub outside_plan: Option<OutsidePlan>,
     pub loads: Option<LoadsPolicy>,
     pub network: Option<NetworkSpec>,
     pub secrets: Vec<SecretName>,
@@ -419,7 +452,8 @@ pub struct TasksNode {
     pub concurrency: Concurrency,
     pub environment: Option<EnvName>,
     pub knowledge_rag: Vec<SourceId>,
-    pub max_weighted_tokens: Option<u64>,
+    /// What each session of the step may use: `max_cost`, `max_tokens`.
+    pub limit: SpendLimit,
 }
 
 /// One option on a `gate` node.
@@ -446,6 +480,15 @@ pub struct GateNode {
     pub expires: Option<DurationSpec>,
     pub on_expiry: Option<(SourceSpan, OptionId)>,
     pub approvers: Vec<String>,
+}
+
+impl GateNode {
+    /// What its author wrote for it to ask, when they wrote anything.
+    #[must_use]
+    pub fn says(&self) -> Option<&str> {
+        let message = self.message.as_deref()?.trim();
+        (!message.is_empty()).then_some(message)
+    }
 }
 
 /// `call` node fields.
@@ -525,6 +568,7 @@ pub fn parse_workflow_node(root: &YamlNode) -> Result<Workflow, YamlError> {
         Some((_, d)) => parse_defaults(d)?,
         None => WorkflowDefaults::default(),
     };
+    let limit = LimitKeys::WORKFLOW.read(map, "")?;
 
     let nodes_entry = map.get("nodes").ok_or_else(|| {
         YamlError::at("missing-key", root.span, "workflow requires `nodes`", None)
@@ -543,6 +587,7 @@ pub fn parse_workflow_node(root: &YamlNode) -> Result<Workflow, YamlError> {
         inputs,
         outputs,
         defaults,
+        limit,
         nodes,
     })
 }
@@ -618,7 +663,11 @@ fn parse_input(node: &YamlNode) -> Result<WorkflowInput, YamlError> {
 
 fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
     let map = node.as_mapping("defaults")?;
-    reject_unknown_keys(map, &["runner", "ask", "loads", "on_failure"], "defaults")?;
+    reject_unknown_keys(
+        map,
+        &["runner", "ask", "loads", "outside_plan", "on_failure"],
+        "defaults",
+    )?;
     let runner = match map.get("runner") {
         Some((_, r)) => Some(
             RunnerName::parse(r.as_str("defaults.runner")?)
@@ -642,8 +691,16 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
         runner,
         ask,
         loads,
+        outside_plan: parse_outside_plan(map)?,
         on_failure,
     })
+}
+
+fn parse_outside_plan(
+    map: &IndexMap<String, (SourceSpan, YamlNode)>,
+) -> Result<Option<OutsidePlan>, YamlError> {
+    let said = map.get("outside_plan");
+    said.map(|(_, said)| OutsidePlan::read(said)).transpose()
 }
 
 fn parse_on_failure(
@@ -709,6 +766,8 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "inputs",
             "outputs",
             "defaults",
+            "max_cost",
+            "max_tokens",
             "nodes",
         ],
         "agent" => &[
@@ -732,6 +791,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "criteria",
             "attempts",
             "ask",
+            "outside_plan",
             "loads",
             "network",
             "secrets",
@@ -739,7 +799,8 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "environment",
             "attributes",
             "knowledge_rag",
-            "max_weighted_tokens",
+            "max_cost",
+            "max_tokens",
             "allows_protected_proposal",
         ],
         "command" => &[
@@ -779,6 +840,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "prompt",
             "skills",
             "context",
+            "outside_plan",
             "loads",
             "network",
             "secrets",
@@ -788,7 +850,8 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "environment",
             "attributes",
             "knowledge_rag",
-            "max_weighted_tokens",
+            "max_cost",
+            "max_tokens",
         ],
         "gate" => &[
             "kind",
@@ -972,6 +1035,7 @@ fn parse_agent_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<AgentNode, YamlError> {
+    refuse_renamed(Place::Step, map)?;
     reject_unknown_keys(map, node_keys("agent"), &format!("agent node `{id}`"))?;
     let runner = match map.get("runner") {
         Some((_, r)) => Some(
@@ -1093,10 +1157,7 @@ fn parse_agent_node(
         }
     }
     let knowledge_rag = parse_source_ids_opt(map.get("knowledge_rag"))?;
-    let max_weighted_tokens = match map.get("max_weighted_tokens") {
-        Some((_, v)) => Some(v.as_u64("max_weighted_tokens")?),
-        None => None,
-    };
+    let limit = LimitKeys::WORKFLOW.read(map, "")?;
     let mut allows_protected_proposal = Vec::new();
     if let Some((_, a)) = map.get("allows_protected_proposal") {
         for item in a.as_seq("allows_protected_proposal")? {
@@ -1117,6 +1178,7 @@ fn parse_agent_node(
         criteria,
         attempts,
         ask,
+        outside_plan: parse_outside_plan(map)?,
         loads,
         network,
         secrets,
@@ -1124,7 +1186,7 @@ fn parse_agent_node(
         environment,
         attributes,
         knowledge_rag,
-        max_weighted_tokens,
+        limit,
         allows_protected_proposal,
     })
 }
@@ -1226,6 +1288,7 @@ fn parse_tasks_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<TasksNode, YamlError> {
+    refuse_renamed(Place::Step, map)?;
     reject_unknown_keys(map, node_keys("tasks"), &format!("tasks node `{id}`"))?;
     let plan_node = map.get("plan").ok_or_else(|| {
         YamlError::at(
@@ -1323,10 +1386,7 @@ fn parse_tasks_node(
         None => None,
     };
     let knowledge_rag = parse_source_ids_opt(map.get("knowledge_rag"))?;
-    let max_weighted_tokens = match map.get("max_weighted_tokens") {
-        Some((_, v)) => Some(v.as_u64("max_weighted_tokens")?),
-        None => None,
-    };
+    let limit = LimitKeys::WORKFLOW.read(map, "")?;
 
     Ok(TasksNode {
         plan,
@@ -1336,6 +1396,7 @@ fn parse_tasks_node(
         prompt,
         skills,
         context,
+        outside_plan: parse_outside_plan(map)?,
         loads,
         network,
         secrets,
@@ -1344,7 +1405,7 @@ fn parse_tasks_node(
         concurrency,
         environment,
         knowledge_rag,
-        max_weighted_tokens,
+        limit,
     })
 }
 

@@ -7,7 +7,7 @@
 // Reached by: `crates/testkit/data/model_picker_script.json`, `crates/protocol/src/views.rs`.
 
 import { describe, expect, it } from "vitest";
-import type { ConfigEdit, ModelRefresh } from "../../protocol/generated";
+import type { ConfigEdit, Refresh } from "../../protocol/generated";
 import { modelWords } from "./model";
 import type { Dock, Section } from "./modelPicker";
 import { NextModel } from "./nextModel";
@@ -49,9 +49,9 @@ type Asks = NextModel | RunnerSettings;
 /** A place, with what it asked the daemon as a screen keeps it. */
 abstract class Screen<M extends Asks> {
   /** The `provider.models` no `models_asked` step took yet, oldest first. */
-  private readonly asked: ModelRefresh[] = [];
+  private readonly asked: Refresh[] = [];
   /** The newest one, until it is answered. */
-  private listing: ModelRefresh | null = null;
+  private listing: Refresh | null = null;
 
   constructor(
     protected readonly model: M,
@@ -65,7 +65,7 @@ abstract class Screen<M extends Asks> {
     this.finish();
   }
 
-  protected ask(refresh: ModelRefresh | null) {
+  protected ask(refresh: Refresh | null) {
     if (refresh === null) {
       return;
     }

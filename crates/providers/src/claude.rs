@@ -7,6 +7,8 @@
 //! `dangerouslyDisableSandbox`), records file writes only after a clean
 //! `tool_result`, and preserves session continuity across turns and resumes.
 
+mod usage;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,14 +23,16 @@ use yunta_sandbox::confinement::wrap_command;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
+use self::usage::ClaudeUsage;
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
     classify_exit_failure, classify_provider_error, may_name_another_place, name_at, BoxFuture,
     LastReport, ModelReport, PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime,
     Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec,
-    StopReason, ToolPhase, Turn, Usage, WhenFlagged,
+    StopReason, ToolPhase, Turn, WhenFlagged,
 };
+use crate::quota;
 use crate::skills::materialize_skills;
 use crate::transport::{
     bounded_line_reader, finalize_session_process, spawn_session_watchdog, spawn_stderr_tail_task,
@@ -389,6 +393,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     let killer_bg = killer.clone();
     let resume_bg = Arc::clone(&resume_arc);
     let mut model = ClaudeModel::default();
+    let mut usage = ClaudeUsage::new(spec.resume_handle.is_some(), &spec.already_counted);
     let turn_id_bg = Arc::clone(&turn_id_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -403,7 +408,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut turn_text = String::new();
         let mut voice_redactor = redactor.streaming();
         let mut streamed_in_message = false;
-        let mut usage = TurnUsage::default();
         let mut framing_error: Option<String> = None;
         // The last message names its error by code, and the result after it only in words.
         let mut model_refused = false;
@@ -444,6 +448,21 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 crate::activity::end_prose(&tx, voice_redactor.finish()).await;
                 // best-effort: receiver may have dropped on session close.
                 let _ = tx.send(SessionEvent::model(policy.as_ref(), report)).await;
+            }
+
+            if let Some(reading) = quota::claude::hears(&val) {
+                // best-effort: receiver may have dropped on session close.
+                let _ = tx.send(SessionEvent::Quota(reading)).await;
+            }
+
+            if quota::claude::pays_with_a_key(&val) {
+                // best-effort: receiver may have dropped on session close.
+                let _ = tx.send(SessionEvent::PaysWithAKey).await;
+            }
+
+            if let Some(used) = usage.hears(&val) {
+                // best-effort: receiver may have dropped on session close.
+                let _ = tx.send(SessionEvent::Usage(used)).await;
             }
 
             match msg_type {
@@ -555,13 +574,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         }
                     }
                     streamed_in_message = false;
-                    if let Some(message) = val.get("message") {
-                        let delta = usage.assistant(message);
-                        if !delta.is_zero() {
-                            // best-effort: emit mid-turn usage delta.
-                            let _ = tx.send(SessionEvent::Usage(delta)).await;
-                        }
-                    }
                 }
                 "stream_event" => {
                     let ev_type = val
@@ -570,9 +582,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if ev_type == "message_start" {
-                        usage.start_message(
-                            val.pointer("/event/message/id").and_then(Value::as_str),
-                        );
                         streamed_in_message = false;
                     }
                     if let Some(text) = val
@@ -598,7 +607,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                     {
                         for item in content {
                             if item.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                usage.start_message(None);
                                 let call_id = item
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
@@ -637,13 +645,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                     let stop_reason_field =
                         val.get("stop_reason").and_then(Value::as_str).unwrap_or("");
                     let failed = turn_failed(&val);
-                    let cost = val.get("total_cost_usd").and_then(Value::as_f64);
-                    let (remainder, reported_turn_usage) =
-                        std::mem::take(&mut usage).finish_report(val.get("usage"), cost);
-                    if !remainder.is_zero() {
-                        // best-effort: emit final turn usage remainder.
-                        let _ = tx.send(SessionEvent::Usage(remainder)).await;
-                    }
+                    let used = usage.ends(&val);
 
                     let trailing_voice = voice_redactor.finish();
                     if !trailing_voice.is_empty() {
@@ -684,7 +686,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason: StopReason::Failed(cause),
-                                usage: reported_turn_usage,
+                                usage: used,
                                 response_text,
                             })
                             .await;
@@ -701,7 +703,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason,
-                                usage: reported_turn_usage,
+                                usage: used,
                                 response_text,
                             })
                             .await;
@@ -990,104 +992,6 @@ fn extract_write_path(input: Option<&Value>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Claude repeats a message snapshot on each content block. Unidentified blocks
-/// share the current message until a stream start or tool result separates them.
-/// The turn total supplies any usage that lacks a distinguishable message boundary.
-#[derive(Default)]
-struct TurnUsage {
-    messages: HashMap<String, Usage>,
-    current: Option<String>,
-    anonymous: Usage,
-    emitted: Usage,
-}
-
-impl TurnUsage {
-    fn start_message(&mut self, id: Option<&str>) {
-        self.current = id.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        self.anonymous = Usage::default();
-    }
-
-    fn assistant(&mut self, message: &Value) -> Usage {
-        if let Some(id) = message
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            self.current = Some(id.to_owned());
-        }
-        let previous = match &self.current {
-            Some(id) => self
-                .messages
-                .entry(id.clone())
-                .or_insert(std::mem::take(&mut self.anonymous)),
-            None => &mut self.anonymous,
-        };
-        let delta = parse_claude_usage(message.get("usage"), None)
-            .map(|snapshot| snapshot.delta_from(previous))
-            .unwrap_or_default();
-        self.emitted.saturating_add_assign(delta);
-        delta
-    }
-
-    fn finish_report(self, report: Option<&Value>, cost: Option<f64>) -> (Usage, Option<Usage>) {
-        let mut incomplete = false;
-        let mut counter = |key: &str, streamed| {
-            report
-                .and_then(|v| v.get(key))
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    incomplete |= streamed != 0 || matches!(key, "input_tokens" | "output_tokens");
-                    streamed
-                })
-        };
-        let mut total = Usage::from_counters(
-            counter("input_tokens", self.emitted.uncached_input),
-            counter("cache_creation_input_tokens", self.emitted.cache_write),
-            counter("cache_read_input_tokens", self.emitted.cache_read),
-            counter("output_tokens", self.emitted.output),
-            cost,
-        );
-        total.uncertain = incomplete;
-        self.finish(Some(total))
-    }
-
-    fn finish(mut self, result: Option<Usage>) -> (Usage, Option<Usage>) {
-        let remainder = result
-            .filter(|total| !total.corrects(&self.emitted))
-            .map(|total| total.delta_from(&mut self.emitted))
-            .unwrap_or_default();
-        self.emitted.cost_usd = result.and_then(|u| u.cost_usd);
-        (
-            remainder,
-            result.or_else(|| (!self.emitted.is_zero()).then_some(self.emitted)),
-        )
-    }
-}
-
-fn parse_claude_usage(usage_val: Option<&Value>, cost_usd: Option<f64>) -> Option<Usage> {
-    let obj = usage_val?;
-    let uncached_input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let output = obj
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read = obj
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = obj
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Some(Usage::from_counters(
-        uncached_input,
-        cache_write,
-        cache_read,
-        output,
-        cost_usd,
-    ))
-}
-
 /// Exposed for unit testing of Claude write/command policy gating without spawning.
 pub fn check_claude_tool_policy(
     tool_name: &str,
@@ -1269,107 +1173,14 @@ mod tests {
     }
 
     #[test]
-    fn repeated_blocks_only_advance_individual_counters() {
-        let mut turn = TurnUsage::default();
-        let a = json!({"id":"a","usage":{"input_tokens":100,"cache_creation_input_tokens":8,"cache_read_input_tokens":30,"output_tokens":1}});
-        assert_eq!(
-            turn.assistant(&a),
-            Usage::from_counters(100, 8, 30, 1, None)
-        );
-        assert!(turn.assistant(&a).is_zero());
-        assert_eq!(
-            turn.assistant(&json!({"id":"b","usage":{"input_tokens":50}}))
-                .uncached_input,
-            50
-        );
-        assert_eq!(turn.assistant(&json!({"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":12,"output_tokens":3}})),
-            Usage::from_counters(0, 4, 0, 2, None));
-        let total = Usage::from_counters(150, 12, 50, 4, Some(0.1));
-        assert_eq!(
-            turn.finish(Some(total)),
-            (Usage::from_counters(0, 0, 20, 1, Some(0.1)), Some(total))
-        );
-    }
-
-    #[test]
-    fn turn_end_corrects_overstated_partial_counters() {
-        let mut turn = TurnUsage::default();
-        turn.assistant(&json!({"id":"a", "usage":{"input_tokens":500}}));
-        let total = Usage::from_counters(400, 0, 0, 1, None);
-        let (delta, settled) = turn.finish(Some(total));
-        assert!(delta.is_zero());
-        assert_eq!(settled, Some(total));
-    }
-
-    #[test]
-    fn partial_and_metadata_only_results_cannot_confirm_an_interrupted_turn() {
-        for value in [
-            json!({"input_tokens":35}),
-            json!({"output_tokens":3}),
-            json!({"server_tool_use":{}}),
-            json!({"input_tokens":null,"output_tokens":0}),
-        ] {
-            let (_, actual) = TurnUsage::default().finish_report(Some(&value), None);
-            assert!(actual.is_none_or(|usage| usage.uncertain), "{value}");
-        }
-        let (_, complete) = TurnUsage::default()
-            .finish_report(Some(&json!({"input_tokens":35,"output_tokens":0})), None);
-        assert_eq!(complete, Some(Usage::from_counters(35, 0, 0, 0, None)));
-    }
-
-    #[test]
-    fn partial_closure_preserves_streamed_counts_and_avoids_transient_overcharge() {
-        for value in [json!(null), json!({}), json!({"output_tokens":4})] {
-            let mut turn = TurnUsage::default();
-            turn.assistant(&json!({"usage":{"input_tokens":1000}}));
-            let (_, actual) = turn.finish_report(Some(&value), None);
-            let actual = actual.unwrap();
-            assert!(actual.uncertain);
-            assert_eq!(actual.uncached_input, 1000);
-        }
-        for fresh in [0, 500] {
-            let mut turn = TurnUsage::default();
-            turn.assistant(&json!({"usage":{"input_tokens":1000}}));
-            let (remainder, actual) = turn.finish_report(
-                Some(&json!({"input_tokens":fresh,"cache_read_input_tokens":500})),
-                None,
-            );
-            assert!(remainder.is_zero());
-            assert_eq!(actual.unwrap().weighted_tokens, fresh + 50);
-        }
-    }
-
-    #[test]
-    fn missing_ids_share_stream_boundaries_and_reconcile_at_turn_end() {
-        let mut turn = TurnUsage::default();
-        let block = json!({"usage":{"input_tokens":100}});
-        assert_eq!(turn.assistant(&block).uncached_input, 100);
-        assert!(turn.assistant(&block).is_zero());
-        assert!(turn
-            .assistant(&json!({"id":"a","usage":{"input_tokens":100}}))
-            .is_zero());
-        turn.start_message(Some("b"));
-        assert_eq!(turn.assistant(&block).uncached_input, 100);
-        assert!(turn.assistant(&block).is_zero());
-        turn.start_message(None);
-        assert_eq!(turn.assistant(&block).uncached_input, 100);
-        let total = Usage::from_counters(400, 0, 0, 0, None);
-        assert_eq!(
-            turn.finish(Some(total)),
-            (Usage::from_counters(100, 0, 0, 0, None), Some(total))
-        );
-        let mut next = TurnUsage::default();
-        next.assistant(&block);
-        assert_eq!(next.finish(None).1.unwrap().uncached_input, 100);
-    }
-
-    #[test]
     fn denies_dangerously_disable_sandbox_and_unknown_tools() {
         let dir = TempDir::new().unwrap();
-        let policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap(),
-        );
+        let policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            dir.path().to_path_buf(),
+            &["src/**".into()],
+            vec![],
+            true,
+        ));
         let bypass = check_claude_tool_policy(
             "Bash",
             &json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
@@ -1399,7 +1210,7 @@ mod tests {
         }
         std::fs::write(login.join("token"), "secret").unwrap();
         std::os::unix::fs::symlink(login.join("token"), tree.join("link")).unwrap();
-        let broker = || DefaultPolicyBroker::new(desk.clone(), &[], vec![], false).unwrap();
+        let broker = || DefaultPolicyBroker::new(desk.clone(), &[], vec![], false);
         let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
         let places = [desk.clone(), tree.clone()];
         let some: Arc<dyn PolicyBroker> = Arc::new(broker().with_reads_only_in(places));
@@ -1505,7 +1316,12 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let make_policy = || -> Arc<dyn PolicyBroker> {
-            Arc::new(DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap())
+            Arc::new(DefaultPolicyBroker::new(
+                tree.clone(),
+                &[],
+                Vec::new(),
+                false,
+            ))
         };
         // A gateway on loopback, and, with `secret`, a token Yunta hands Claude Code in
         // `ANTHROPIC_AUTH_TOKEN`; `args` follow the program in `providers.corp.command`.
@@ -1588,6 +1404,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy: make_policy(),
             redactor: SecretRedactor::new(Vec::new()),
         };

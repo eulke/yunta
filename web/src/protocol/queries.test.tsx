@@ -70,18 +70,7 @@ const RUN_A = {
   sessions: [],
   tasks: [],
   trees: [],
-  usage: {
-    cache_hit_rate: 0,
-    cap: 100,
-    weighted_tokens: 10,
-    tokens: {
-      uncached_input: 5,
-      output: 5,
-      cache_read: 0,
-      cache_write: 0,
-      weighted_tokens: 10,
-    },
-  },
+  usage: { models: [], steps: [] },
 };
 
 /** A page that shows a run at `revision`, as the run's window hears it. */

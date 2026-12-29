@@ -1,19 +1,25 @@
 import { ArrowRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
-import type { RunView } from "../../protocol/generated";
+import { formatCount, goesOnByItself } from "../../lib/format";
+import { wordOf } from "../../lib/marks";
+import { counted } from "../../lib/words";
+import type { RunOutcome, RunStatus, RunView } from "../../protocol/generated";
+import { capital } from "../models/words";
 import type { Inspection } from "./HealthRuns";
 import { Change, HealthTrends } from "./HealthTrends";
 import { extractProjectName, type HealthDerivedData } from "./healthData";
 import {
+  cacheSays,
   cards,
   display,
-  extraVisits,
   type Metric,
   metrics,
   type Report,
   type Totals,
   totals,
+  unpricedNote,
 } from "./healthHistory";
+import { RepeatVisits, repeatVisitsOf, totalRepeats } from "./RepeatVisits";
 
 type Inspect = (selection: Inspection) => void;
 export function Breakdown({ title, rows }: { title: string; rows: Record<string, ReactNode> }) {
@@ -43,21 +49,26 @@ function groupRuns(runs: RunView[], key: (run: RunView) => string) {
 }
 
 function OutcomeBar({ runs, inspect }: { runs: RunView[]; inspect: Inspect }) {
-  const grouping = groupRuns(runs, (r) => r.outcome ?? r.status);
-  const labels = {
-    delivered: "Delivered",
-    no_changes: "No changes",
-    closed: "Closed",
-    waiting: "Waiting",
-    running: "Running",
-    stopped: "Stopped",
-    finished: "Finished",
-  };
-  const groups = Object.entries(labels).flatMap(([key, label], index) => {
+  const grouping = groupRuns(
+    runs,
+    (r) => r.outcome ?? (goesOnByItself(r.status) ? "running" : r.status),
+  );
+  const ended = (it: RunOutcome) => [it, wordOf("RunOutcome", it)] as const;
+  // Nobody knows who reads these, so a run waits for an answer and not for the reader.
+  const stands = (it: RunStatus) => [it, wordOf("RunStatus", it, "unknown")] as const;
+  const kinds = [
+    ended("delivered"),
+    ended("no_changes"),
+    stands("closed"),
+    stands("waiting"),
+    stands("running"),
+    stands("stopped"),
+    stands("finished"),
+  ];
+  const groups = kinds.flatMap(([key, word], index) => {
     const items = grouping[key];
-    return items
-      ? [{ label, items, color: `var(--s-dataviz-${[1, 0, 3, 2, 4, 6, 5][index]})` }]
-      : [];
+    const color = `var(--s-dataviz-${[1, 0, 3, 2, 4, 6, 5][index]})`;
+    return items ? [{ label: capital(word), items, color }] : [];
   });
   return (
     <section className="health-results" aria-label="Outcome summary">
@@ -102,6 +113,7 @@ function Detail({
   denied: Set<string>;
 }) {
   const quality = report === "Quality";
+  const unpriced = unpricedNote(stats.used?.unpriced);
   const metricLink = (title: string, value: number | null, match: (run: RunView) => boolean) =>
     value ? (
       <button
@@ -122,14 +134,15 @@ function Detail({
             <Breakdown
               title="Rework"
               rows={{
-                "Extra node visits": stats.extra,
+                "Repeat visits":
+                  stats.visits === null ? null : <RepeatVisits of={repeatVisitsOf(runs)} />,
                 "Open findings": metricLink("Open findings", stats.open, (r) =>
                   r.findings.some((f) => !f.settled),
                 ),
-                "Runs with repeated steps": metricLink(
-                  "Repeated steps",
+                "Runs with rework": metricLink(
+                  "Runs with rework",
                   stats.repeated,
-                  (r) => extraVisits(r) > 0,
+                  (r) => totalRepeats(r.repeat_visits) > 0,
                 ),
               }}
             />
@@ -142,7 +155,7 @@ function Detail({
               }}
             />
           </div>
-          <p>Extra visits can be intentional. Inspect the route before changing the workflow.</p>
+          <p>Repeat visits can be intentional. Inspect the route before changing the workflow.</p>
         </>
       ) : (
         <>
@@ -150,14 +163,13 @@ function Detail({
             <Breakdown
               title="Token use"
               rows={{
-                "Weighted tokens": stats.tokens?.toLocaleString(),
-                "Cache read tokens": stats.cache?.toLocaleString(),
-                "Average per run":
-                  stats.avg == null ? null : Math.round(stats.avg).toLocaleString(),
+                Total: stats.used && formatCount(stats.used.tokens),
+                "Cache reads": stats.used && cacheSays(stats.used.cached, stats.used.input),
+                "Average per run": stats.avg == null ? null : formatCount(stats.avg),
               }}
             />
             <Breakdown
-              title="Estimate"
+              title="Cost"
               rows={{
                 Total: display("cost", stats.cost),
                 Deliveries: stats.delivered,
@@ -165,15 +177,12 @@ function Detail({
               }}
             />
           </div>
-          <p>
-            History uses $3 per million weighted tokens. The system snapshot uses recorded amounts
-            when available.
-          </p>
+          {unpriced ? <p>{unpriced}</p> : null}
         </>
       )}
       {!denied.has("quality_rework") && (
         <>
-          <h2>Runs with and without repeated steps</h2>
+          <h2>Runs with and without repeat visits</h2>
           <div className="health-table">
             <table>
               <thead>
@@ -181,12 +190,14 @@ function Detail({
                   <th scope="col">Route</th>
                   <th scope="col">Runs</th>
                   <th scope="col">Delivery</th>
-                  {!denied.has("economics") && <th scope="col">Est. / delivery</th>}
+                  {!denied.has("economics") && <th scope="col">Cost / delivery</th>}
                 </tr>
               </thead>
               <tbody>
-                {["Single pass", "Repeated steps"].map((title, i) => {
-                  const items = runs.filter((r) => Boolean(extraVisits(r)) === Boolean(i));
+                {["Single pass", "Repeat visits"].map((title, i) => {
+                  const items = runs.filter(
+                    (r) => totalRepeats(r.repeat_visits) > 0 === Boolean(i),
+                  );
                   const row = totals(items, denied);
                   return (
                     <tr key={title}>
@@ -250,7 +261,7 @@ export function HealthOverview({
     .map((k) => (k === "median" && workflow ? "total" : k))
     .filter(
       (k) =>
-        !(denied.has("quality_rework") && (k === "repeat" || k === "extra")) &&
+        !(denied.has("quality_rework") && (k === "repeat" || k === "visits")) &&
         !(
           denied.has("economics") &&
           (k === "cost" || k === "unit" || k === "avg" || k === "tokens")
@@ -275,7 +286,7 @@ export function HealthOverview({
               onClick={() => onMetric(key)}
             >
               <span>{metrics[key][0]}</span>
-              <strong>{display(key, stats[key], base)}</strong>
+              <strong>{display(key, stats[key])}</strong>
               <Change metric={key} value={stats[key]} previous={base} />
               <small>{metrics[key][1]}</small>
             </button>
@@ -365,7 +376,8 @@ export function HealthOverview({
       <OutcomeBar runs={runs} inspect={inspect} />
       <div className="health-row">
         <button type="button" onClick={() => inspect({ title: "Contributing runs", runs })}>
-          Inspect all {runs.length} runs · {days} days <ArrowRight size={14} />
+          Inspect {counted(runs.length, "run", "runs")} · {counted(days, "day", "days")}{" "}
+          <ArrowRight size={14} />
         </button>
         <div className="health-actions health-work">
           {stats.running > 0 && (
@@ -375,7 +387,7 @@ export function HealthOverview({
           )}
           {stats.waiting > 0 && (
             <button type="button" onClick={() => openWork("waiting", data.selectedRepo)}>
-              Waiting in Work
+              Waiting for an answer in Work
             </button>
           )}
           {stats.stopped > 0 && (
@@ -398,8 +410,8 @@ export function HealthOverview({
                   <th scope="col">Project</th>
                   <th scope="col">Runs</th>
                   <th scope="col">Delivered</th>
-                  <th scope="col">Waiting</th>
-                  {!denied.has("economics") && <th scope="col">Weighted tokens</th>}
+                  <th scope="col">Waiting for an answer</th>
+                  {!denied.has("economics") && <th scope="col">Tokens</th>}
                 </tr>
               </thead>
               <tbody>
@@ -418,7 +430,7 @@ export function HealthOverview({
                       <td>
                         <button
                           type="button"
-                          aria-label={`${row.waiting} waiting runs in ${name}`}
+                          aria-label={`${counted(row.waiting, "run", "runs")} waiting for an answer in ${name}`}
                           onClick={() => openWork("waiting", name)}
                         >
                           {row.waiting}

@@ -37,6 +37,10 @@ pub mod secondary_state;
 pub mod settings;
 pub mod state;
 pub mod theme;
+// The pictures use the rest of it, and they are of Unix alone.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
+mod usage_cases;
 pub mod views;
 
 pub use editor::{EditorOutcome, EditorRequest, EditorSpanDiagnostic, EditorTarget};
@@ -60,7 +64,9 @@ mod tests {
     use yunta_protocol::error::{ErrorCode, ProtocolError};
 
     use crate::geometry::display_width;
+    use crate::usage_cases::from_the_cache;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
+    use yunta_domain::spend::Usd;
 
     fn press_code(app: &mut TuiApp, code: KeyCode) -> Vec<Effect> {
         app.handle_key(KeyEvent::plain(code), false).effects
@@ -261,10 +267,10 @@ mod tests {
         app.apply_news(News::RunsLoaded(runs.clone()));
         let initial = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            initial.contains("Inbox") && initial.contains("Needs you: 2"),
+            initial.contains("Inbox") && initial.contains("2 cases need your attention"),
             "{initial}"
         );
-        assert!(initial.contains("Paused or stopped"));
+        assert!(initial.contains("Stopped by a person"));
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         runs[0].decisions[1].expires_at = Some(Timestamp::from_millis(100));
         runs[0].revision += 1;
@@ -283,7 +289,7 @@ mod tests {
         app.apply_news(News::ConnectedRole(Some(Role::Viewer)));
         let view = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            view.contains("Read only") && view.contains("Nothing needs your action"),
+            view.contains("Waiting for an operator") && view.contains("Nothing needs your action"),
             "{view}"
         );
     }
@@ -505,13 +511,13 @@ mod tests {
         app.screen = ScreenId::Runs;
         let work = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
         assert!(
-            work.contains("Read only") && !work.contains("Needs you"),
+            work.contains("Waiting for an approver 1") && !work.contains("Needs you"),
             "{work}"
         );
     }
 
     #[test]
-    fn failure_inbox_distinguishes_an_automatic_retry_a_decision_and_a_deliberate_stop() {
+    fn a_failure_needs_you_only_while_its_decision_is_open() {
         use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
         use yunta_domain::id::Timestamp;
         use yunta_protocol::views::NodeFailureView;
@@ -525,8 +531,8 @@ mod tests {
         run.failures.push(NodeFailureView {
             node: decision.node.clone(),
             visit: 1,
+            sign: None,
             at: Timestamp::from_millis(0),
-            retry_at: Some(Timestamp::from_millis(1234)),
             kind: FailureKind::Command,
             exit_code: Some(7),
         });
@@ -536,18 +542,20 @@ mod tests {
             text.contains("In progress") && text.contains("Nothing needs your action"),
             "{text}"
         );
-        assert!(text.contains("Retry scheduled after 1234 ms"), "{text}");
         run.status = RunStatus::Waiting;
         run.revision += 1;
-        let mut last = run.failures[0].clone();
-        last.visit = 2;
-        last.retry_at = None;
-        run.failures.push(last);
         run.decisions.push(decision);
         app.apply_news(News::RunsLoaded(vec![run.clone(), run.clone()]));
         let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            text.contains("Needs you: 1") && text.contains("Attempt 2 failed  Exit 7"),
+            text.contains("1 case needs your attention · ✕ 1 failed")
+                && text.contains("approve-plan · Command failed  "),
+            "{text}"
+        );
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &theme);
+        assert!(
+            text.contains("approve-plan · Command fai… █")
+                && text.contains("Command failed · Exit 7"),
             "{text}"
         );
         run.revision += 1;
@@ -556,17 +564,70 @@ mod tests {
         run.decisions[0].open = false;
         app.screen = ScreenId::Inbox;
         app.apply_news(News::RunsLoaded(vec![run.clone()]));
-        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &theme);
         assert!(
-            text.contains("Nothing needs your action") && text.contains("1 stopped"),
+            text.contains("Nothing needs your action    1 run stopped by a person"),
             "{text}"
         );
+        let narrow = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(narrow.contains("Stopped by a person"), "{narrow}");
         run.revision += 1;
         run.stop_reason = Some(StopReason::EngineFault {
             fault_id: "f1".into(),
         });
         app.apply_news(News::RunUpdated(run));
-        assert_eq!(app.inbox().needs_you, 1);
+        assert_eq!(app.inbox().cases.total(), 1);
+        assert_eq!(app.inbox().stopped_by_a_person, 0, "it is counted once");
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("1 case needs your attention") && !text.contains("by a person"),
+            "{text}"
+        );
+    }
+
+    /// Reached by: `crates/render/src/views.rs`, `crates/domain/src/mark.rs`, `crates/domain/src/breakdown.rs`
+    #[test]
+    fn runs_stand_in_groups_that_count_what_failed() {
+        use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+        use yunta_domain::id::RunId;
+        let mut app = seeded_app();
+        let waiting = app.runs[0].clone();
+        let at = |nth: u64, change: &dyn Fn(&mut yunta_protocol::views::RunView)| {
+            let mut run = waiting.clone();
+            run.id = RunId::from_parts(1_700_000_000_000 + nth, u128::from(nth));
+            run.request = None;
+            change(&mut run);
+            run
+        };
+        let runs = vec![
+            at(1, &|run| {
+                run.status = RunStatus::Stopped;
+                run.stop_reason = Some(StopReason::Person);
+                run.decisions.clear();
+            }),
+            at(2, &|_| {}),
+            at(3, &|run| run.decisions[0].kind = DecisionKind::Failure),
+            at(4, &|run| run.decisions[0].can_resolve = Some(false)),
+        ];
+        app.runs.clear();
+        app.apply_news(News::RunsLoaded(runs));
+        app.screen = ScreenId::Runs;
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &TuiTheme::plain_unicode());
+        let mut rest = text.as_str();
+        for title in [
+            "Needs you 2  ✕ 1 failed",
+            "Waiting for an approver 1",
+            "Stopped 1",
+        ] {
+            let at = rest.find(title);
+            let at = at.unwrap_or_else(|| panic!("{title} is not next in\n{text}"));
+            rest = &rest[at + title.len()..];
+        }
+        app.screen = ScreenId::Inbox;
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &TuiTheme::plain_unicode());
+        assert!(text.contains("1 run stopped by a person"), "{text}");
+        let said = text.matches("stopped").count();
+        assert_eq!(said, 1, "a row repeats the word of its heading\n{text}");
     }
 
     #[test]
@@ -677,7 +738,10 @@ mod tests {
                 median_duration_ms: 14_200,
             }),
             quality_rework: Some(QualityReworkMetrics {
-                total_reroutes: 1,
+                repeat_visits: yunta_domain::visits::RepeatVisits {
+                    after_failure: 2,
+                    sent_back: 1,
+                },
                 open_findings: 2,
                 quarantined_flaky_tests: 1,
                 clean_delivery_rate_bps: 9450,
@@ -689,11 +753,12 @@ mod tests {
                 engine_faults: 0,
             }),
             economics: Some(EconomicsMetrics {
-                cost_basis: None,
-                total_weighted_tokens: 180_000,
-                total_cache_read_tokens: 112_000,
-                avg_weighted_tokens_per_run: 15_000,
-                estimated_cost_cents: 42,
+                cost: Usd::from_micros(50_400_000),
+                tokens: 180_000_000,
+                unpriced_tokens: 1_500_000,
+                input_tokens: 160_000_000,
+                cache_read_tokens: 112_000_000,
+                avg_cost_per_run: Usd::from_micros(4_200_000),
             }),
         })));
 
@@ -710,7 +775,7 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
         let inspected = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-        assert!(inspected.contains("waiting gates"));
+        assert!(inspected.contains("Inspect Flow waiting for an answer"));
         assert!(inspected.contains("gaps"));
 
         // ASCII theme keeps Health 100% ASCII with zero Braille leak.
@@ -720,6 +785,17 @@ mod tests {
             grid_asc.is_ascii(),
             "Health ASCII view leaked non-ASCII:\n{grid_asc}"
         );
+        for whole in [
+            "waiting for an answer        1",
+            "repeats & findings         3/2",
+        ] {
+            assert!(grid_asc.contains(whole), "{whole}:\n{grid_asc}");
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        let opened = assert_exact_grid_geometry(&mut app, 60, 24, &asc);
+        let why = "repeat visits  3: 2 after a failure, 1 sent back";
+        assert!(opened.contains(why), "{why}:\n{opened}");
 
         // Policy-disabled state displays calm explanation without fabricated numbers.
         let _ = app.apply_news(News::MetricsPolicyDisabled(
@@ -894,19 +970,19 @@ nodes:
         let mut app = seeded_app();
         let template = app.runs[0].clone();
         app.runs.clear();
-        // 32 runs -> 2 runs per bucket across 16 buckets; bucket 0 holds 80% + 40% cache hit -> exact 60.0% mean.
+        // 32 runs -> 2 runs per bucket across 16 buckets; bucket 0 read 80% and 40% of its input from the cache -> exact 60.0% mean.
         for idx in 0u64..32 {
             let mut run = template.clone();
             run.id = yunta_domain::id::RunId::from_parts(
                 1_700_000_000_000 + idx * 1000,
                 u128::from(idx + 1),
             );
-            run.usage.weighted_tokens = 1_000;
-            run.usage.cache_hit_rate = match idx {
-                0 => 0.80,
-                1 => 0.40,
-                _ => 0.50,
+            let from_cache = match idx {
+                0 => 800,
+                1 => 400,
+                _ => 500,
             };
+            run.usage = from_the_cache("2", 1_000, from_cache);
             run.delivery = vec![yunta_protocol::views::DeliveryView {
                 commit: format!("c{idx:06}"),
                 passed: idx < 2,
@@ -921,8 +997,8 @@ nodes:
         let rows = app.health_metric_rows();
         let cache_row = rows
             .iter()
-            .find(|r| r.name == "cache hit rate")
-            .expect("cache hit rate row");
+            .find(|r| r.name == "cache reads")
+            .expect("cache reads row");
         assert_eq!(cache_row.buckets[0], Some(60.0));
         assert_eq!(cache_row.buckets[1], Some(50.0));
         let clean_row = rows
@@ -931,13 +1007,13 @@ nodes:
             .expect("clean delivery row");
         assert_eq!(clean_row.buckets[0], Some(100.0));
         assert_eq!(clean_row.buckets[15], Some(0.0));
-        // `avg tokens/run` bucket must be the per-bucket mean (1_000.0), NOT sum (2_000.0)!
-        let tok_row = rows
+        // `cost per run` bucket must be the per-bucket mean ($2), NOT sum ($4)!
+        let cost_row = rows
             .iter()
-            .find(|r| r.name == "avg tokens/run")
-            .expect("avg tokens/run row");
-        assert_eq!(tok_row.buckets[0], Some(1_000.0));
-        assert_eq!(tok_row.buckets[15], Some(1_000.0));
+            .find(|r| r.name == "cost per run")
+            .expect("cost per run row");
+        assert_eq!(cost_row.buckets[0], Some(2.0));
+        assert_eq!(cost_row.buckets[15], Some(2.0));
 
         // A stop that is no fault must NOT inflate `refusals & faults` buckets,
         // and non-zero policy_refusals audit counts must suppress misleading all-zero buckets.
@@ -1648,7 +1724,7 @@ nodes:
     #[test]
     fn providers_says_each_list_by_family_and_why_there_is_none() {
         use yunta_domain::model::{ModelFamily, ModelRule};
-        use yunta_protocol::methods::ModelRefresh;
+        use yunta_protocol::methods::Refresh;
         use yunta_protocol::views::RunnerModelView;
         use yunta_testkit::model_picker::{CaseLists, ListChange, ModelPickerScript};
 
@@ -1699,7 +1775,7 @@ nodes:
         app.now = script.now;
         let asked = app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
         let never = Effect::GetProviderModels {
-            refresh: ModelRefresh::Never,
+            refresh: Refresh::Never,
         };
         assert!(asked.effects.contains(&never), "{:?}", asked.effects);
         let _ = app.apply_news(News::ProvidersLoaded(statuses));
@@ -1710,12 +1786,12 @@ nodes:
                 lists: lists.clone(),
             })
         };
-        let next = listed(&mut app, ModelRefresh::Never);
+        let next = listed(&mut app, Refresh::Never);
         let when_old = Effect::GetProviderModels {
-            refresh: ModelRefresh::WhenOld,
+            refresh: Refresh::WhenOld,
         };
         assert_eq!(next, [when_old]);
-        assert_eq!(listed(&mut app, ModelRefresh::WhenOld), []);
+        assert_eq!(listed(&mut app, Refresh::WhenOld), []);
 
         let expected: [&[&str]; 3] = [
             &[
@@ -1756,7 +1832,7 @@ nodes:
 
         let looks = press_code(&mut app, KeyCode::Char('r'));
         let now = Effect::GetProviderModels {
-            refresh: ModelRefresh::Now,
+            refresh: Refresh::Now,
         };
         assert!(looks.contains(&now), "{looks:?}");
     }
@@ -1793,6 +1869,10 @@ nodes:
             issues: vec![route_issue.clone()],
         }]));
         let listed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            listed.contains("▸ claude      Not ready") && listed.contains("claude [Not ready]"),
+            "{listed}"
+        );
         assert!(
             listed.contains("is not declared") && listed.contains("p probes how this provider"),
             "the provider's issue and the probe key show before any probe:\n{listed}"

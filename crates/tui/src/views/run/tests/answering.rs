@@ -1,14 +1,14 @@
 //! What a person has to have seen, and where they have to be, before a key signs for them.
 
-use yunta_protocol::thread::ThreadEntryBody;
+use yunta_protocol::thread::{AddresseeKind, ThreadEntryBody};
 use yunta_render::run_window::{Call, Press};
 
 use super::recorded::Watched;
 use super::*;
 use yunta_testkit::run_thread::RecordedRun;
 
-use crate::intent::News;
 use crate::run_calls::RunCall;
+use crate::state::run::evidence::About;
 
 fn plain() -> TuiTheme {
     TuiTheme::plain_unicode()
@@ -127,13 +127,7 @@ fn a_place_opened_on_another_screen_is_open_here() {
     let marks = |call: &Call| matches!(call, Call::MarkOpened(_));
     let told = watched.takes("to mark a place", marks);
     watched.tell_answer(told, Err(refusal(ErrorCode::Unavailable, "It is away.")));
-    for connected in [false, true] {
-        watched.tell(News::ConnectionChanged {
-            connected,
-            resyncing: false,
-            detail: None,
-        });
-    }
+    watched.reconnects();
     let told = watched.takes("to mark the place again", marks);
     let opened = json!({ "ok": true, "detail": left.join(",") });
     watched.tell_answer(told, Ok(opened));
@@ -182,6 +176,45 @@ fn a_question_left_out_is_one_key_away() {
     let is_there = matches!(&on, Some(Stop::Question { question, .. } | Stop::Value { question, .. })
         if question.as_str() == id.as_str());
     assert!(is_there, "the keys are on {on:?}");
+}
+
+/// The words that warn of what is not in the plan lead to the first of those files, from the box
+/// and from the row of a question that is not in it.
+///
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/engine/src/thread/beside.rs`,
+/// `crates/testkit/data/run_thread.json`
+#[test]
+fn what_a_question_warns_of_opens_the_first_file() {
+    const WARNS: &str = "Six files were not in the plan.";
+    for may_answer in [true, false] {
+        let mut run = RecordedRun::in_state("beside_to_ship").expect("the run is recorded");
+        run.thread
+            .addressees
+            .retain(|to| may_answer || !matches!(to.to, AddresseeKind::Decision { .. }));
+        let mut watched = Watched::open_run(run, WIDE, &plain());
+        watched.walk("the warning", &|stop| matches!(stop, Stop::Warning(_)));
+        let seen = watched.at.look();
+        assert!(seen.lit.contains(WARNS), "{}", seen.lit);
+        let (says, not) = match may_answer {
+            true => (seen.the_box(), seen.thread()),
+            false => (seen.thread(), seen.the_box()),
+        };
+        assert_eq!(seen.says(&says, WARNS), Ok(()));
+        assert!(seen.says(&not, WARNS).is_err(), "{not}");
+        let painted = watched.at.paint();
+        let cells = painted.backend().buffer().content().iter();
+        let links =
+            cells.filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+        let links: String = links.map(ratatui::buffer::Cell::symbol).collect();
+        assert!(links.contains(WARNS), "{links}");
+        watched.press(KeyCode::Enter);
+        let open = watched.screen().evidence.as_ref();
+        let about = open.map(|open| &open.about);
+        assert!(
+            matches!(about, Some(About::File { path }) if path == "tests/doubling.sh"),
+            "{about:?}"
+        );
+    }
 }
 
 /// A question answered from a list shows the answer in force, the agent's before anybody chooses

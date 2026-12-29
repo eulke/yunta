@@ -1523,7 +1523,7 @@ pub fn eval_fits(expr: &Expr, env: &dyn ValueEnv) -> Result<FitsOutcome, ExprErr
 }
 
 /// Validates a glob expression under `literal_separator(true)` semantics.
-fn validate_glob_literal_sep(pattern: &str) -> Result<(), String> {
+pub(crate) fn validate_glob_literal_sep(pattern: &str) -> Result<(), String> {
     #[cfg(feature = "full")]
     {
         GlobBuilder::new(pattern)
@@ -1538,22 +1538,39 @@ fn validate_glob_literal_sep(pattern: &str) -> Result<(), String> {
     }
 }
 
+/// A glob whose `*` never crosses `/`. Reading it costs far more than a match, so whoever asks
+/// about many paths reads it once.
+#[derive(Debug, Clone)]
+pub(crate) struct LiteralSepGlob {
+    #[cfg(feature = "full")]
+    matcher: globset::GlobMatcher,
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    matcher: regex_lite::Regex,
+}
+
+impl LiteralSepGlob {
+    pub(crate) fn parse(pattern: &str) -> Result<Self, String> {
+        #[cfg(feature = "full")]
+        {
+            let glob = GlobBuilder::new(pattern).literal_separator(true).build();
+            let matcher = glob.map_err(|e| e.to_string())?.compile_matcher();
+            Ok(Self { matcher })
+        }
+        #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+        {
+            let matcher = compile_wasm_glob_regex(pattern)?;
+            Ok(Self { matcher })
+        }
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        self.matcher.is_match(path)
+    }
+}
+
 /// Evaluates a single glob expression against `path` without allowing `*` to cross `/`.
 pub(crate) fn glob_matches_literal_sep(pattern: &str, path: &str) -> Result<bool, String> {
-    #[cfg(feature = "full")]
-    {
-        let matcher = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| e.to_string())?
-            .compile_matcher();
-        Ok(matcher.is_match(path))
-    }
-    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
-    {
-        let compiled = compile_wasm_glob_regex(pattern)?;
-        Ok(compiled.is_match(path))
-    }
+    Ok(LiteralSepGlob::parse(pattern)?.matches(path))
 }
 
 /// Compiles a glob pattern onto `regex_lite::Regex` with `globset` `literal_separator(true)`

@@ -249,7 +249,7 @@ impl Canonicalizer {
             }
         }
         if self.opts.normalize_timestamps {
-            for key in ["expires_at", "retry_at", "from", "until"] {
+            for key in ["expires_at", "from", "until"] {
                 if let Some(val) = obj.get_mut(key) {
                     if !val.is_null() {
                         *val = Value::String("<TS>".to_string());

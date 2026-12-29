@@ -4,13 +4,23 @@
       "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
+          "const": "cost",
+          "description": "Millionths of a dollar the run may cost.",
+          "type": "string"
+        },
+        {
           "const": "tokens",
-          "description": "The run's weighted token budget.",
+          "description": "Tokens the run may use.",
+          "type": "string"
+        },
+        {
+          "const": "session_cost",
+          "description": "Millionths of a dollar one session may cost, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "description": "Tokens one session may use, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
@@ -20,7 +30,7 @@
         },
         {
           "const": "visits",
-          "description": "Node visits the run makes.",
+          "description": "The visits the run makes to all its nodes.",
           "type": "string"
         },
         {
@@ -46,17 +56,35 @@
     },
     "DecisionKind": {
       "description": "Closed set of decision kinds.",
-      "enum": [
-        "gate",
-        "questions",
-        "scope",
-        "contest",
-        "judge_change",
-        "failure",
-        "cap",
-        "reopen"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "gate",
+            "questions",
+            "contest",
+            "judge_change",
+            "failure",
+            "cap",
+            "reopen"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "outside_plan",
+          "description": "Whether a step takes a file its plan does not name.",
+          "type": "string"
+        },
+        {
+          "const": "start_step",
+          "description": "Whether a step of a plan starts, asked where the plan says a person says so.",
+          "type": "string"
+        },
+        {
+          "const": "step_done",
+          "description": "Whether a step somebody else does is done.",
+          "type": "string"
+        }
+      ]
     },
     "DecisionResolutionHow": {
       "description": "How a decision was resolved.",
@@ -86,6 +114,7 @@
         "document",
         "findings",
         "notes",
+        "tests_owed",
         "command",
         "merge",
         "forge",
@@ -114,6 +143,54 @@
       ],
       "type": "string"
     },
+    "LimitPeriod": {
+      "description": "How long what a project may use holds before it starts again, in UTC.",
+      "enum": [
+        "day",
+        "month"
+      ],
+      "type": "string"
+    },
+    "LimitStop": {
+      "description": "The limit a step stopped at, its own or the run's, in the unit of `cap`.",
+      "properties": {
+        "allowed": {
+          "description": "The whole limit, also for a step that could not use all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap": {
+          "$ref": "#/$defs/CapKind"
+        },
+        "kept": {
+          "description": "What of `allowed` the run keeps for the steps after its tasks, when it was a task that\nstopped: it had that much less.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wanted": {
+          "description": "What the turn that could not start would have set aside. Absent when the cap stopped\nsomething under way.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cap",
+        "used",
+        "allowed"
+      ],
+      "type": "object"
+    },
     "NodePath": {
       "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
       "type": "string"
@@ -122,6 +199,32 @@
       "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
       "type": "string"
     },
+    "ProjectLimit": {
+      "description": "A limit of the organization that a project reached.",
+      "properties": {
+        "limit": {
+          "$ref": "#/$defs/SpendLimit"
+        },
+        "period": {
+          "$ref": "#/$defs/LimitPeriod"
+        },
+        "starts_again_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the next period starts, and with it the count."
+        },
+        "used": {
+          "$ref": "#/$defs/Used",
+          "description": "What every run of the project used in the period."
+        }
+      },
+      "required": [
+        "period",
+        "used",
+        "limit",
+        "starts_again_at"
+      ],
+      "type": "object"
+    },
     "RunOutcome": {
       "description": "Terminal outcome of a finished run.",
       "enum": [
@@ -129,6 +232,30 @@
         "no_changes"
       ],
       "type": "string"
+    },
+    "SpendLimit": {
+      "description": "How much may be used: a cost, a number of tokens, or both, and then whichever is reached first\nholds. One that names neither is no limit.",
+      "properties": {
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "StopReason": {
       "description": "Typed reason a run entered [`RunStatus::Stopped`].",
@@ -146,6 +273,7 @@
           "type": "object"
         },
         {
+          "description": "Somebody answered that the run stops at a limit of its own, or of one of its steps.",
           "properties": {
             "cap": {
               "$ref": "#/$defs/CapKind"
@@ -158,6 +286,20 @@
           "required": [
             "kind",
             "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectLimit",
+          "description": "The organization's limit for the project. No grant to the run raises it.",
+          "properties": {
+            "kind": {
+              "const": "project_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         },
@@ -200,6 +342,36 @@
       "format": "int64",
       "type": "integer"
     },
+    "Usd": {
+      "description": "An amount of dollars, in millionths: whole numbers, so every replay adds up to the same.\nNot cents, because one request to a small model costs less than one.\n\nWritten as the dollars it is, with every decimal it has and no more: `26.445347`, `32`.",
+      "type": "string"
+    },
+    "Used": {
+      "description": "The figures of what was used that a limit is compared with and a meter draws.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Usd",
+          "description": "Of the tokens that have a price."
+        },
+        "tokens": {
+          "description": "Every token, with a price or not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unpriced_tokens": {
+          "description": "The part of `tokens` nobody publishes a price for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cost",
+        "tokens"
+      ],
+      "type": "object"
+    },
     "WorkflowName": {
       "description": "Bare project workflow name or pack-qualified `publisher/workflow` name.",
       "type": "string"
@@ -232,6 +404,13 @@
         },
         "reason": {
           "$ref": "#/$defs/StopReason"
+        },
+        "says": {
+          "description": "Who reached the limit that stopped it. The daemon writes it as it sends the event, for\nwhoever reads it: `The project reached its daily limit: $50.20, over the project's\nlimit of $50 a day. It starts again 2026-12-28 00:00 UTC.`",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -337,8 +516,26 @@
           "const": "node_failed",
           "type": "string"
         },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LimitStop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The limit it stopped at. Absent for any other failure, and for a limit of dollars when\nwhoever reads may not see prices."
+        },
         "node": {
           "$ref": "#/$defs/NodePath"
+        },
+        "says": {
+          "description": "Who reached that limit and how far they got, written as [`PublicEvent::RunStopped`] has\nit: `The run reached its limit: $26.45, over the run's limit of $25`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "visit": {
           "format": "uint32",

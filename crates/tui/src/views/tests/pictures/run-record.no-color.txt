@@ -1,0 +1,155 @@
+== 80 columns, its usage
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m     ^[[0;1m! $22.31^[[0;2m of $25^[[0m   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+────────────────────────────────────────────────────────────────────────────────
+ ^[[0;1mRecord^[[0m ^[[0;2m3 of 5^[[0m                                                        Esc Close
+────────────────────────────────────────────────────────────────────────────────
+^[[0;1m▸^[[0;2mThe run’s own record, in order. The thread is drawn from it. Side chat^[[0m
+ ^[[0;2mquestions never enter it.^[[0m
+
+ ^[[0;2mEvents^[[0m  ^[[0;2mReceipt^[[0m  ^[[0;1m[Usage]^[[0m  ^[[0;2mSteps^[[0m  ^[[0;2mDetails^[[0m
+
+ ^[[0;1m$22.31^[[0;2m of $25^[[0m                                               ^[[0;1m! $2.69 left^[[0m
+ ████████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░
+ ^[[0;2mAt API prices, not billed by your plans.^[[0m
+
+ Compare in Health
+
+ ^[[0;1mBy provider^[[0m
+ ^[[0;2m█ Cache read^[[0m   ▒^[[0;2m New input^[[0m   ░^[[0;2m Cache write^[[0m   ^[[0;1m▓^[[0;2m Output^[[0m
+ Claude Code  Fable 5.2^[[0;2m  15 sessions^[[0m
+   tokens  ^[[0;2m███████████████████^[[0m░^[[0;1m▓^[[0m                                    ^[[0;1m8.68M^[[0m
+   cost    ^[[0;2m███^[[0m░░░░░░░░░░░░░░░░░░^[[0;1m▓▓▓▓▓▓▓▓▓^[[0m                          ^[[0;1m$16.75^[[0m
+ Antigravity  Gemini 4 Neon^[[0;2m  2 sessions · in progress^[[0m
+   tokens  ^[[0;2m███████████████████^[[0m                                      ^[[0;1m8.19M^[[0m
+   cost    ██████████                                               ^[[0;1m$5.56^[[0m
+
+ ^[[0;1mBy step^[[0m
+ build  ████████████████████████████████████████                   ^[[0;1m$18.46^[[0m
+ plan   ████████                                                    ^[[0;1m$3.85^[[0m
+
+ ^[[0;1mBy session^[[0m
+ ^[[0;2mThe output of a finished turn counts its reasoning too.^[[0m
+ overflow · Gemini 4 Neon · visit 1                                       ^[[0;1m$4.51^[[0m
+ cap · Gemini 4 Neon · visit 1                                            ^[[0;1m$1.05^[[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+^[[0;1m  ↑↓^[[0m Move^[[0;1m  ] →^[[0m Next^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 100 columns, its usage
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m        ^[[0;1m! $22.31^[[0;2m of $25^[[0m ███████████▓▓▓░░   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ^[[0;1mRecord^[[0m ^[[0;2m3 of 5^[[0m                                                                            Esc Close
+────────────────────────────────────────────────────────────────────────────────────────────────────
+^[[0;1m▸^[[0;2mThe run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.^[[0m
+
+ ^[[0;2mEvents^[[0m  ^[[0;2mReceipt^[[0m  ^[[0;1m[Usage]^[[0m  ^[[0;2mSteps^[[0m  ^[[0;2mDetails^[[0m
+
+ ^[[0;1m$22.31^[[0;2m of $25^[[0m                                               ^[[0;1m! $2.69 left^[[0m
+ ████████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░
+ ^[[0;2mAt API prices, not billed by your plans.^[[0m
+
+ Compare in Health
+
+ ^[[0;1mBy provider^[[0m
+ ^[[0;2m█ Cache read^[[0m   ▒^[[0;2m New input^[[0m   ░^[[0;2m Cache write^[[0m   ^[[0;1m▓^[[0;2m Output^[[0m
+ Claude Code  Fable 5.2^[[0;2m  15 sessions^[[0m
+   tokens  ^[[0;2m███████████████████^[[0m░^[[0;1m▓^[[0m                                    ^[[0;1m8.68M^[[0m
+   cost    ^[[0;2m███^[[0m░░░░░░░░░░░░░░░░░░^[[0;1m▓▓▓▓▓▓▓▓▓^[[0m                          ^[[0;1m$16.75^[[0m
+ Antigravity  Gemini 4 Neon^[[0;2m  2 sessions · in progress^[[0m
+   tokens  ^[[0;2m███████████████████^[[0m                                      ^[[0;1m8.19M^[[0m
+   cost    ██████████                                               ^[[0;1m$5.56^[[0m
+
+ ^[[0;1mBy step^[[0m
+ build  ████████████████████████████████████████                   ^[[0;1m$18.46^[[0m
+ plan   ████████                                                    ^[[0;1m$3.85^[[0m
+
+ ^[[0;1mBy session^[[0m
+ ^[[0;2mThe output of a finished turn counts its reasoning too.^[[0m
+ overflow · Gemini 4 Neon · visit 1                                                           ^[[0;1m$4.51^[[0m
+ cap · Gemini 4 Neon · visit 1                                                                ^[[0;1m$1.05^[[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+^[[0;1m  ↑↓^[[0m Move^[[0;1m  ] →^[[0m Next^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 140 columns, its usage
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                                                            ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m                                    ^[[0;1m│^[[0m ^[[0;1mRecord^[[0m ^[[0;2m3 of 5^[[0m                                             Esc Close
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m                   ^[[0;1m! $22.31^[[0;2m of $25^[[0m ^[[0;1m│^[[0m─────────────────────────────────────────────────────────────────────
+──────────────────────────────────────────────────────────────────────^[[0;1m│▸^[[0;2mThe run’s own record, in order. The thread is drawn from it. Side^[[0m
+ › Cap the retry delay at one minute                                  ^[[0;1m│^[[0m ^[[0;2mchat questions never enter it.^[[0m
+   Attempt 64 overflows today.                                        ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;2mEvents^[[0m  ^[[0;2mReceipt^[[0m  ^[[0;1m[Usage]^[[0m  ^[[0;2mSteps^[[0m  ^[[0;2mDetails^[[0m
+ ✓ ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                      ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m
+ ✓ ^[[0;1mApprove plan^[[0;2m · you signed^[[0m                                          ^[[0;1m│^[[0m ^[[0;1m$22.31^[[0;2m of $25^[[0m                                          ^[[0;1m! $2.69 left^[[0m
+                                                                      ^[[0;1m│^[[0m █████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░
+ ● ^[[0;1mcap^[[0m ^[[0;2mfast · Gemini 4 Neon^[[0m                       ^[[0;1m$1.05^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m▴^[[0m ^[[0;1m│^[[0m ^[[0;2mAt API prices, not billed by your plans.^[[0m
+                                                                      ^[[0;1m│^[[0m
+ ● ^[[0;1moverflow^[[0m ^[[0;2mfast · Gemini 4 Neon^[[0m                ^[[0;1m! $4.51^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m▴^[[0m ^[[0;1m│^[[0m Compare in Health
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;1mBy provider^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;2m█ Cache read^[[0m   ▒^[[0;2m New input^[[0m   ░^[[0;2m Cache write^[[0m   ^[[0;1m▓^[[0;2m Output^[[0m
+                                                                      ^[[0;1m│^[[0m Claude Code  Fable 5.2^[[0;2m  15 sessions^[[0m
+                                                                      ^[[0;1m│^[[0m   tokens  ^[[0;2m███████████████████^[[0m░^[[0;1m▓^[[0m                               ^[[0;1m8.68M^[[0m
+                                                                      ^[[0;1m│^[[0m   cost    ^[[0;2m███^[[0m░░░░░░░░░░░░░░░░░░^[[0;1m▓▓▓▓▓▓▓▓▓^[[0m                     ^[[0;1m$16.75^[[0m
+                                                                      ^[[0;1m│^[[0m Antigravity  Gemini 4 Neon^[[0;2m  2 sessions · in progress^[[0m
+                                                                      ^[[0;1m│^[[0m   tokens  ^[[0;2m███████████████████^[[0m                                 ^[[0;1m8.19M^[[0m
+                                                                      ^[[0;1m│^[[0m   cost    ██████████                                          ^[[0;1m$5.56^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;1mBy step^[[0m
+                                                                      ^[[0;1m│^[[0m build  ████████████████████████████████████████              ^[[0;1m$18.46^[[0m
+                                                                      ^[[0;1m│^[[0m plan   ████████                                               ^[[0;1m$3.85^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;1mBy session^[[0m
+                                                                      ^[[0;1m│^[[0m ^[[0;2mThe output of a finished turn counts its reasoning too.^[[0m
+                                                                      ^[[0;1m│^[[0m overflow · Gemini 4 Neon · visit 1                            ^[[0;1m$4.51^[[0m
+                                                                      ^[[0;1m│^[[0m cap · Gemini 4 Neon · visit 1                                 ^[[0;1m$1.05^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+                                                                      ^[[0;1m│^[[0m
+┌────────────────────────────────────────────────────────────────────┐^[[0;1m│^[[0m
+│ ^[[0;2mMessage builder…^[[0m                                                   │^[[0;1m│^[[0m
+│ ^[[0;2mTo cap · builder ▾^[[0m                       [Interrupt turn…]  ^[[0;2m[Send]^[[0m │^[[0;1m│^[[0m
+└────────────────────────────────────────────────────────────────────┘^[[0;1m│^[[0m
+^[[0;1m  ↑↓^[[0m Move^[[0;1m  ] →^[[0m Next^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys

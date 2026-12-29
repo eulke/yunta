@@ -7,8 +7,7 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Role, SharedString, Stateful};
 
 use super::{RunWindowView, Sheet};
-use crate::views::components::Icon;
-use crate::views::run_window::paint::relay::tip;
+use crate::views::components::{tip, Icon};
 use crate::views::run_window::piece::{Does, ASKS};
 use crate::views::run_window::plan::AtPlace;
 use crate::views::run_window::text::Words;
@@ -119,7 +118,8 @@ impl RunWindowView {
         self.handles.insert(id.clone(), handle);
         let sign = act.sign.draw(t, 14., t.ink_muted());
         let ink = t.ink_primary();
-        self.control(&id, does.role(), act.label.clone(), &does, t, cx)
+        let (says, theme) = (act.label.clone(), *t);
+        self.control(&id, does.role(), act.label, &does, t, cx)
             .flex()
             .items_center()
             .justify_center()
@@ -128,7 +128,7 @@ impl RunWindowView {
             .rounded(t.scaled(7.))
             .group(id.clone())
             .hover(|act| act.bg(t.control_highlight()))
-            .tooltip(tip(act.label, t))
+            .tooltip(move |_, cx| tip(says.clone(), theme, cx))
             .child(sign.group_hover(id, move |sign| sign.text_color(ink)))
     }
 }

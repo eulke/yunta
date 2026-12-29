@@ -8,19 +8,26 @@
 //! none of it can open or close, so a sentence there that gives an order stays a sentence somebody
 //! wrote.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, FindingSeverity};
 use yunta_domain::event::{
     CriterionJudgment, CriterionVerdict, DecisionKind, Event, EventBody, Failure, RunStatus,
     StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
+use yunta_domain::grant::{at_cap, grouped};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId, Timestamp};
-use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::mark::{Answerer, Mark, Marked};
+use yunta_domain::model::capital;
+use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, SessionStanding, StepStanding};
+use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::plan::{PlanChoice, PlanStep};
+use yunta_domain::spend::Prices;
+use yunta_domain::visits::{StepOutcome, StepVisit, VisitTarget, Visits};
 use yunta_protocol::side_chat::ReferenceTarget;
 use yunta_protocol::thread::{RunPlan, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
@@ -31,6 +38,7 @@ use yunta_workspace::diff::{DiffLine, FileDiff};
 
 use super::references::{choice_label, line_label, task_label, MarkerKey, References};
 use super::rows::Rows;
+use crate::exec_loop::steps::{IT_IS_DONE, START_IT};
 use crate::model_views::{workers, Worker};
 use crate::working_time::WorkingTime;
 
@@ -83,6 +91,26 @@ pub(super) struct RunRecord {
     pub(super) change: Result<Arc<Vec<FileDiff>>, String>,
     /// How long each step usually takes in this project, in milliseconds.
     pub(super) usual: BTreeMap<NodePath, i64>,
+    /// Whether whoever asks may see what things cost. The rest of the record is worded for them.
+    pub(super) prices: Prices,
+}
+
+impl RunRecord {
+    /// When the run stopped or ended, absent while it goes on. A question that was open then still
+    /// is, so its step stands still since that moment.
+    fn rests_since(&self) -> Option<Timestamp> {
+        let mut events = self.events.iter().rev();
+        let last = events.find(|event| {
+            matches!(
+                event.body,
+                EventBody::RunStopped { .. }
+                    | EventBody::RunFinished { .. }
+                    | EventBody::RunClosed
+                    | EventBody::RunResumed { .. }
+            )
+        })?;
+        (!matches!(last.body, EventBody::RunResumed { .. })).then_some(last.at)
+    }
 }
 
 pub(super) struct StepWords {
@@ -124,6 +152,7 @@ impl Brief {
         key: MarkerKey,
         clean: &dyn Fn(&str) -> String,
     ) -> Self {
+        let run = record.events.iter().fold(RunState::default(), fold);
         let mut writer = Writer {
             record,
             quotes: Quotes { clean },
@@ -134,7 +163,7 @@ impl Brief {
             ),
             desk: Vec::new(),
             references: References::new(key),
-            took: step_times(&record.events),
+            visits: run.visits,
             workers: workers(&record.events),
         };
         writer.run();
@@ -272,77 +301,25 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..SHORT_COMMIT).unwrap_or(commit)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct VisitTime {
-    visit: u32,
-    from: Timestamp,
-    end: VisitEnd,
+/// How long the step took in a visit, in milliseconds. Absent while it goes on and when something
+/// else ended it before its work was.
+pub(super) fn took(visit: &StepVisit) -> Option<i64> {
+    let end = visit.end.as_ref()?;
+    let by_itself = matches!(
+        end.how,
+        StepOutcome::Done | StepOutcome::SentBack | StepOutcome::Failed { .. }
+    );
+    by_itself.then(|| since(visit.started.at, end.at.at))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum VisitEnd {
-    GoesOn,
-    Ended(Timestamp),
-    /// The run stopped with the visit halfway.
-    Cut(Timestamp),
-}
-
-impl VisitTime {
-    /// How long its step took, in milliseconds. Absent while it goes on and when the run left it
-    /// halfway.
-    pub(super) fn took(&self) -> Option<i64> {
-        match self.end {
-            VisitEnd::Ended(to) => Some(since(self.from, to)),
-            VisitEnd::GoesOn | VisitEnd::Cut(_) => None,
-        }
+/// How something stands, in the word its screens have for it. Whoever reads the page sees no sign,
+/// so a failure that somebody must answer says so.
+fn stands(state: &impl Marked) -> String {
+    let word = Answerer::Unknown.word_of(state);
+    match state.mark() {
+        Mark::FailedNeedsYou => format!("{word}, and a person must say how to go on"),
+        _ => word.to_string(),
     }
-}
-
-pub(super) fn step_times(events: &[Event]) -> BTreeMap<NodePath, Vec<VisitTime>> {
-    let mut times: BTreeMap<NodePath, Vec<VisitTime>> = BTreeMap::new();
-    let mut state = RunState::default();
-    for event in events {
-        state = fold(state, event);
-        match &event.body {
-            EventBody::NodeStarted { node, visit, .. } => {
-                times.entry(node.clone()).or_default().push(VisitTime {
-                    visit: *visit,
-                    from: event.at,
-                    end: VisitEnd::GoesOn,
-                });
-            }
-            EventBody::NodeFinished { node, visit, .. }
-            | EventBody::NodeFailed { node, visit, .. } => {
-                let open = times
-                    .get_mut(node)
-                    .and_then(|visits| visits.iter_mut().rfind(|time| time.visit == *visit));
-                if let Some(time) = open {
-                    time.end = VisitEnd::Ended(event.at);
-                }
-            }
-            EventBody::RunStopped { .. } | EventBody::RunFinished { .. } | EventBody::RunClosed => {
-                for time in times.values_mut().flatten() {
-                    if matches!(time.end, VisitEnd::GoesOn) {
-                        time.end = VisitEnd::Cut(event.at);
-                    }
-                }
-            }
-            // An open question and a workflow inside this one go on in the same visit. Any other
-            // step starts again in another.
-            EventBody::RunResumed { .. } => {
-                for (node, visits) in &mut times {
-                    let goes_on = state.nodes.get(node).is_some_and(|step| step.in_flight)
-                        || state.open_decisions.values().any(|open| open.node == *node);
-                    let cut = |time: &&mut VisitTime| matches!(time.end, VisitEnd::Cut(_));
-                    if let Some(time) = visits.last_mut().filter(cut).filter(|_| goes_on) {
-                        time.end = VisitEnd::GoesOn;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    times
 }
 
 struct Writer<'a> {
@@ -352,7 +329,7 @@ struct Writer<'a> {
     page: String,
     desk: Vec<DeskFile>,
     references: References,
-    took: BTreeMap<NodePath, Vec<VisitTime>>,
+    visits: Visits,
     workers: BTreeMap<SessionId, Worker>,
 }
 
@@ -431,14 +408,20 @@ impl Writer<'_> {
         let due = thread.outlook.at.map_or_else(String::new, |at| {
             format!(" in {}", span(since(self.record.now, at)))
         });
+        let says = thread.moment.trim_end_matches('.');
+        let outlook = thread.outlook.text.trim_end_matches('.');
+        // One line says both when a step asks and others go on.
+        let outlook = match says == outlook {
+            true => String::new(),
+            false => format!(" {outlook}{due}."),
+        };
         self.line(&format!(
-            "At this moment, as this person reads it: {}. {}{due}.",
-            thread.moment, thread.outlook.text
+            "At this moment, as this person reads it: {says}.{outlook}"
         ));
         let doing: Vec<String> = view
             .sessions
             .iter()
-            .filter(|session| is_at_work(session))
+            .filter(|session| session.standing == SessionStanding::Running)
             .map(|session| format!("{} works on `{}`", session.runner, step_name(&session.node)))
             .collect();
         if view.status == RunStatus::Waiting {
@@ -447,6 +430,8 @@ impl Writer<'_> {
             } else {
                 "It waits for a person, and what does not need the answer goes on meanwhile."
             });
+        } else if view.status == RunStatus::Held {
+            self.line("Every step left waits for its day. The run goes on by itself then.");
         }
         if !doing.is_empty() {
             self.line(&format!("{}.", doing.join(", ")));
@@ -532,15 +517,12 @@ impl Writer<'_> {
 
     fn stop(&mut self, stop: &RouteStop) -> String {
         let record = self.record;
-        let state = match stop.mark {
-            RouteStopMark::Ahead => "to come",
-            RouteStopMark::Asks => "to come, and it asks a person",
-            RouteStopMark::Answered => "already answered, so it asks nobody",
-            RouteStopMark::Running => "under way",
-            RouteStopMark::Waiting => "waits for a person",
-            RouteStopMark::Done => "done",
-            RouteStopMark::Failed => "failed",
-            RouteStopMark::Stopped => "left halfway, because the run stopped there",
+        let state = stands(&stop.standing);
+        let state = match stop.standing {
+            StepStanding::Asks => format!("{state}, and it asks a person"),
+            StepStanding::Answered => format!("{state}, because it has its answer already"),
+            StepStanding::LeftOut => format!("{state}, so the run did not enter it"),
+            _ => state,
         };
         let kind = match stop.kind {
             RouteStopKind::Agent => "agent",
@@ -560,33 +542,42 @@ impl Writer<'_> {
                 line.push_str(&format!(" {}", self.quotes.start_of(theirs, LONG_TEXT)));
             }
         }
-        if stop.mark == RouteStopMark::Answered {
+        if stop.standing == StepStanding::Answered {
             line.push_str(&format!(" {}.", self.quotes.of(&stop.label)));
         }
-        let last = self
-            .took
-            .get(node)
-            .and_then(|visits| visits.last().copied());
-        if let Some(time) = last {
-            let took = |to| span(since(time.from, to));
-            line.push_str(&match time.end {
-                VisitEnd::Ended(to) => format!(" It took {}.", took(to)),
-                VisitEnd::Cut(at) => {
-                    format!(" It had been going for {} when the run stopped.", took(at))
+        let visits = self.visits.of(&VisitTarget::Step { node: node.clone() });
+        let last = visits.last();
+        if let Some(visit) = last {
+            let going = |to| span(since(visit.started.at, to));
+            let ended = visit.end.as_ref();
+            let asked = ended.filter(|end| end.how == StepOutcome::Asked);
+            let stopped = ended.map(|end| end.at.at).or_else(|| record.rests_since());
+            line.push_str(&match (took(visit), asked, stopped) {
+                (Some(took), ..) => format!(" It took {}.", span(took)),
+                (None, Some(end), _) => {
+                    let after = going(end.at.at);
+                    format!(" It got the answer it asked for after {after}.")
                 }
-                VisitEnd::GoesOn => format!(" It has been going for {}.", took(record.now)),
+                (None, None, Some(at)) => {
+                    format!(" It had been going for {} when the run stopped.", going(at))
+                }
+                (None, None, None) => format!(" It has been going for {}.", going(record.now)),
             });
-            if time.visit > 1 {
-                line.push_str(&format!(" This was visit {}.", time.visit));
+        }
+        match (&stop.sign, last) {
+            (Some(sign), _) => line.push_str(&format!(" {}.", sign.sentence())),
+            (None, Some(visit)) if visit.number > 1 => {
+                line.push_str(&format!(" This was visit {}.", visit.number));
             }
+            _ => {}
         }
         if stop.kind != RouteStopKind::Gate {
             if let Some(usual) = record.usual.get(node) {
                 line.push_str(&format!(" It usually takes {}.", span(*usual)));
             }
         }
-        if let Some(time) = last {
-            let mark = self.step_mark(node, time.visit);
+        if let Some(visit) = last.map(|visit| visit.number) {
+            let mark = self.step_mark(node, visit);
             line.push_str(&format!(" {mark}"));
         }
         line
@@ -613,8 +604,8 @@ impl Writer<'_> {
         };
         self.line(&format!(
             "Written by `{by}`: {} and {}.{round} {mark}",
-            counted(plan.steps.len(), "step"),
-            counted(plan.choices.len(), "choice"),
+            counted(plan.steps.len(), "step", "steps"),
+            counted(plan.choices.len(), "choice", "choices"),
         ));
         self.line(&self.quotes.start_of(&plan.claim, LONG_TEXT));
         let how = plan.how.as_ref().and_then(|how| how.text.as_ref());
@@ -688,12 +679,13 @@ impl Writer<'_> {
             .iter()
             .find(|seen| seen.id == task.id.as_str())
             .map_or_else(
-                || "not started".to_string(),
+                || stands(&PlanStepState::Proposed),
                 |seen| {
+                    let state = stands(&seen.state);
                     let commit = seen.commit.as_deref().map(short_commit);
                     match commit {
-                        Some(commit) => format!("{}, in commit {commit}", seen.status),
-                        None => seen.status.clone(),
+                        Some(commit) => format!("{state}, in commit {commit}"),
+                        None => state,
                     }
                 },
             );
@@ -768,13 +760,7 @@ impl Writer<'_> {
             .and_then(|accounting| accounting.task.as_deref());
         let label = step_name(&session.node);
         let mark = self.worker_mark(session, task);
-        let state = if is_at_work(session) {
-            "at work"
-        } else if session.parked {
-            "waiting for an answer"
-        } else {
-            "its session ended"
-        };
+        let state = stands(&session.standing);
         let on = task.map_or_else(String::new, |task| format!(", step `{task}` of the plan"));
         let worker = self.workers.get(&session.id);
         let model = worker.map_or_else(
@@ -875,7 +861,7 @@ impl Writer<'_> {
             .route
             .stops
             .iter()
-            .filter(|stop| stop.mark == RouteStopMark::Asks)
+            .filter(|stop| stop.standing == StepStanding::Asks)
             .map(|stop| self.quotes.of(&stop.label))
             .collect();
         if ahead.is_empty() {
@@ -913,6 +899,9 @@ impl Writer<'_> {
             "- `{label}`, {what}: {} {state} {mark}",
             self.quotes.start_of(&decision.question, LONG_TEXT)
         ));
+        if let Some(detail) = &decision.detail {
+            self.line(&format!("  {}", self.quotes.start_of(detail, LONG_TEXT)));
+        }
         if let Some(text) = &decision.resolved_text {
             self.line(&format!(
                 "  Written with the answer: {}",
@@ -930,10 +919,15 @@ impl Writer<'_> {
             return;
         }
         if let Some(ThreadEntryBody::Decision {
-            detail, caution, ..
+            detail,
+            caution,
+            not_in_the_plan,
+            ..
         }) = row.map(|row| &row.body)
         {
-            let said = [Some(detail), caution.as_ref()].into_iter().flatten();
+            let beside = not_in_the_plan.as_ref().map(|files| &files.says);
+            let said = [Some(detail), caution.as_ref(), beside];
+            let said = said.into_iter().flatten();
             for said in said.filter(|said| !said.is_empty()) {
                 self.line(&format!(
                     "  This person reads under it: {}",
@@ -991,16 +985,20 @@ impl Writer<'_> {
 
     fn failures(&mut self) {
         let record = self.record;
+        // The run may reach a limit before a step starts. No visit fails then, and the decision
+        // about the limit has its words.
+        let visits = record.thread.visits.iter().flat_map(|step| &step.visits);
+        let ends: BTreeSet<_> = visits.filter_map(|visit| Some(visit.ended?.seq)).collect();
         let failed: Vec<_> = record
             .events
             .iter()
+            .filter(|event| ends.contains(&event.seq))
             .filter_map(|event| match &event.body {
                 EventBody::NodeFailed {
                     node,
                     visit,
                     failure,
-                    retry_at,
-                } => Some((event.at, node, *visit, failure, *retry_at)),
+                } => Some((event.at, node, *visit, failure)),
                 _ => None,
             })
             .collect();
@@ -1020,22 +1018,22 @@ impl Writer<'_> {
         if skipped > 0 {
             self.line(&format!("{skipped} earlier failures are in `record.txt`."));
         }
-        for (at, node, visit, failure, retry_at) in failed.into_iter().skip(skipped) {
+        for (at, node, visit, failure) in failed.into_iter().skip(skipped) {
             let mark = self.step_mark(node, visit);
             let label = step_name(node);
             let ran_again = record.events.iter().any(|event| {
                 matches!(&event.body, EventBody::NodeFinished { node: done, visit: v, .. }
                     if done == node && *v > visit)
             });
-            let after = match (ran_again, retry_at) {
-                (true, _) => " A later visit of the step finished.",
-                (false, Some(_)) => " The run tries it again by itself.",
-                (false, None) => "",
+            let after = if ran_again {
+                " A later visit of the step finished."
+            } else {
+                ""
             };
             self.line(&format!(
                 "- `{label}`, visit {visit}, {}: {}{after} {mark}",
                 self.ago(at),
-                failure_words(failure, self.quotes),
+                failure_words(failure, self.quotes, record.prices),
             ));
             let output = match failure {
                 Failure::Command { output, .. } => output.as_ref(),
@@ -1111,8 +1109,8 @@ impl Writer<'_> {
         if record.view.findings.is_empty() {
             self.line("Nothing is written down.");
         }
-        let entries = record.thread.entries.iter();
-        let of_steps = entries.filter_map(|entry| match &entry.body {
+        let rows = record.thread.every_row();
+        let of_steps = rows.filter_map(|entry| match &entry.body {
             ThreadEntryBody::Step { findings, .. } => Some(findings),
             _ => None,
         });
@@ -1172,8 +1170,9 @@ impl Writer<'_> {
             (sum.0 + file.added, sum.1 + file.removed)
         });
         self.line(&format!(
-            "{}, {added} lines added and {removed} removed, against the base. {mark}",
-            counted(files.len(), "file"),
+            "{}, {} added and {removed} removed, against the base. {mark}",
+            counted(files.len(), "file", "files"),
+            counted(added, "line", "lines"),
         ));
         for file in files.iter().take(LISTED_FILES) {
             let mark = self.references.mark(
@@ -1196,7 +1195,8 @@ impl Writer<'_> {
             ));
         }
         if files.len() > LISTED_FILES {
-            self.line(&format!("And {} more files.", files.len() - LISTED_FILES));
+            let more = counted(files.len() - LISTED_FILES, "more file", "more files");
+            self.line(&format!("And {more}."));
         }
         let diff = self.numbered_diff(&files);
         let lines = diff.lines().count();
@@ -1253,7 +1253,8 @@ impl Writer<'_> {
                 ));
             }
             if file.cut > 0 {
-                diff.push_str(&format!("... {} more lines\n", file.cut));
+                let more = counted(file.cut, "more line", "more lines");
+                diff.push_str(&format!("... {more}\n"));
             }
         }
         diff
@@ -1275,18 +1276,32 @@ impl Writer<'_> {
             ));
         }
         let usage = &record.view.usage;
-        let ceiling = if usage.cap > 0 {
-            format!(" of the {} it may spend", usage.cap)
-        } else {
-            String::new()
-        };
-        self.line(&format!(
-            "It spent {} weighted tokens{ceiling}: {} read, {} read again from the provider's cache, {} written. The run records tokens and no price. {mark}",
-            usage.weighted_tokens,
-            usage.tokens.uncached_input.saturating_add(usage.tokens.cache_write),
-            usage.tokens.cache_read,
-            usage.tokens.output,
-        ));
+        let shown = record.prices == Prices::Shown;
+        if let Some(meter) = &usage.meter {
+            let at = if shown {
+                ", at the prices of its providers' APIs"
+            } else {
+                ""
+            };
+            self.line(&format!("What it used{at}: {}. {mark}", meter.reader));
+        }
+        if !shown {
+            self.line("The organization keeps prices from whoever asks.");
+        }
+        for model in &usage.models {
+            let cost = match record.prices {
+                Prices::Hidden => String::new(),
+                Prices::Shown if model.used.has_no_price() => " no price".to_owned(),
+                Prices::Shown => format!(" {}", model.used.cost.reading()),
+            };
+            self.line(&format!(
+                "{} used{cost}: {} tokens read, {} read again from the provider's cache, {} written. {mark}",
+                model.model_name,
+                grouped(model.tokens.uncached_input.saturating_add(model.tokens.cache_write)),
+                grouped(model.tokens.cache_read),
+                grouped(model.tokens.output),
+            ));
+        }
         if record.usual.is_empty() {
             self.line("This project has too few finished runs of this workflow to say how long a step usually takes.");
         }
@@ -1330,14 +1345,6 @@ impl Writer<'_> {
     }
 }
 
-fn counted(count: usize, what: &str) -> String {
-    if count == 1 {
-        format!("1 {what}")
-    } else {
-        format!("{count} {what}s")
-    }
-}
-
 fn file_name(name: &str) -> String {
     /// 40 characters: enough to tell two checks apart.
     const LONGEST: usize = 40;
@@ -1355,7 +1362,12 @@ fn stop_words(reason: &StopReason) -> String {
             "A person stopped it. It goes on when somebody resumes it.".to_string()
         }
         StopReason::Cap { cap } => {
-            format!("It stopped at its ceiling of {cap}. It goes on when somebody resumes it.")
+            let noun = cap.noun();
+            format!("It stopped at a limit of {noun}. It goes on when somebody raises that limit and resumes it.")
+        }
+        StopReason::ProjectLimit(limit) => {
+            let period = limit.period.noun();
+            format!("{}, which the organization sets for all its runs together. It can go on once the {period} ends, in UTC, or the organization raises that limit, and somebody resumes it.", limit.title())
         }
         StopReason::ProviderLimit { .. } => {
             "It stopped at a limit of the provider's account.".to_string()
@@ -1365,16 +1377,19 @@ fn stop_words(reason: &StopReason) -> String {
 }
 
 fn decision_words(decision: &DecisionView) -> &'static str {
+    // by hand: what each kind of decision asks
     match decision.kind {
         DecisionKind::Gate => "a decision the workflow asks",
         DecisionKind::Questions => "questions of an agent",
-        DecisionKind::Scope => "an agent asks to change more files",
+        DecisionKind::OutsidePlan => "an agent asks to change more files",
         DecisionKind::Contest => "an agent says a check is wrong",
         DecisionKind::JudgeChange => "an agent changed a file that judges it",
         DecisionKind::Failure if decision.about_the_checks => "the checks of the run failed",
         DecisionKind::Failure => "a step failed",
-        DecisionKind::Cap => "the run reached a ceiling",
+        DecisionKind::Cap => "a limit was reached",
         DecisionKind::Reopen => "a decision the workflow asks again",
+        DecisionKind::StartStep => "a step of the plan starts with a person's yes",
+        DecisionKind::StepDone => "a person does a step of the plan, and says when it is done",
     }
 }
 
@@ -1395,9 +1410,10 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
         }));
     }
     if let Some(grant) = &option.grant {
-        words.push(format!("it raises the ceiling by {}", grant.amount));
+        words.push(format!("it raises the limit by {}", grant.amount));
     }
     if option.to_node.is_none() {
+        // by hand: what each answer does
         let known = match (decision.kind, option.option.as_str()) {
             (DecisionKind::Failure, "retry") if decision.about_the_checks => {
                 Some("it runs the checks again on the same commit, and the work done so far stays")
@@ -1408,9 +1424,17 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
             (_, "stop" | "stop_run") => {
                 Some("it stops the run, and what is committed stays on its branch")
             }
+            (DecisionKind::StartStep, START_IT) => Some("the step starts"),
+            (DecisionKind::StepDone, IT_IS_DONE) => {
+                Some("the step counts as done, and the ones that wait for it go on")
+            }
             _ => None,
         };
         words.extend(known.map(str::to_string));
+        words.extend(option.leaves_undone.as_ref().map(|undone| {
+            let undone = undone.trim_end_matches('.');
+            undone.replacen("Step", "step", 1)
+        }));
         if !option.next_nodes.is_empty() {
             let next: Vec<String> = option
                 .next_nodes
@@ -1451,10 +1475,6 @@ fn answer_of(
         }
         _ => None,
     })
-}
-
-fn is_at_work(session: &SessionView) -> bool {
-    session.active && !session.parked
 }
 
 fn is_red(judgment: &CriterionJudgment) -> bool {
@@ -1503,11 +1523,13 @@ fn red_checks(events: &[Event], node: &NodePath) -> Vec<(String, Option<Digest>)
 }
 
 fn verdict_words(verdict: &CriterionVerdict, quotes: Quotes<'_>) -> String {
+    let word = capital(verdict.word());
     match verdict {
-        CriterionVerdict::Green => "It passes.".to_string(),
-        CriterionVerdict::Red { exit_code } => format!("It fails, with exit {exit_code}."),
-        CriterionVerdict::NoResult { cause } => format!("It gave no result: {}", quotes.of(cause)),
-        CriterionVerdict::Skipped { reason } => format!("It was skipped: {}", quotes.of(reason)),
+        CriterionVerdict::Green => format!("{word}."),
+        CriterionVerdict::Red { exit_code } => format!("{word}, with exit {exit_code}."),
+        CriterionVerdict::NoResult { cause: why } | CriterionVerdict::Skipped { reason: why } => {
+            format!("{word}: {}", quotes.of(why))
+        }
     }
 }
 
@@ -1521,7 +1543,7 @@ fn base_words(status: BaseStatus) -> &'static str {
     }
 }
 
-fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
+fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices) -> String {
     let list = |items: &[String]| {
         let items: Vec<String> = items.iter().map(|item| quotes.of(item)).collect();
         items.join(" ")
@@ -1544,10 +1566,19 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
             format!("the document it wrote is not valid: {}", list(problems))
         }
         Failure::Findings { open_count, .. } => {
-            format!("{} left open.", counted(*open_count as usize, "finding"))
+            format!(
+                "{} left open.",
+                counted(*open_count as usize, "finding", "findings")
+            )
         }
         Failure::Notes { unanswered } => {
-            format!("{} not answered.", counted(unanswered.len(), "note"))
+            format!(
+                "{} not answered.",
+                counted(unanswered.len(), "note", "notes")
+            )
+        }
+        Failure::TestsOwed { paths } => {
+            format!("it said nothing of tests that changed: {}", list(paths))
         }
         Failure::Command { exit_code, .. } => exit_code.map_or_else(
             || "the command ended without an exit code.".to_string(),
@@ -1581,14 +1612,7 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
             quotes.of(criterion),
             quotes.start_of(reason, LONG_TEXT)
         ),
-        Failure::Cap { cap, used, allowed } => {
-            let notation = cap.notation();
-            format!(
-                "it reached its ceiling of {cap}, {} of {}.",
-                notation.reading(*used),
-                notation.reading(*allowed)
-            )
-        }
+        Failure::Cap(stop) => format!("it reached a limit: {}.", at_cap(stop, prices)),
         Failure::Checkout { .. } => {
             "its copy of the repository was not at the commit it expected.".to_string()
         }
@@ -1609,7 +1633,7 @@ fn event_place(body: &EventBody) -> String {
         | EventBody::NodeFinished { node, visit, .. }
         | EventBody::NodeFailed { node, visit, .. }
         | EventBody::SessionOpened { node, visit, .. } => format!(" {node}, visit {visit}"),
-        EventBody::TaskStarted { task, attempt, .. } => format!(" {task}, attempt {attempt}"),
+        EventBody::TaskStarted { task, visit, .. } => format!(" {task}, visit {visit}"),
         EventBody::TaskClosed { task, passed, .. } => {
             format!(" {task}, {}", if *passed { "passed" } else { "failed" })
         }

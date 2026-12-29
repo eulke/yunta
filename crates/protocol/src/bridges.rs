@@ -99,6 +99,7 @@ impl Method {
             | Self::WorkList
             | Self::WorkDiagnose
             | Self::WorkspaceWorkflows
+            | Self::RunGrantPreview
             | Self::DecisionMarkOpened => Some(BridgeUse::ForAPerson),
 
             Self::RunStop | Self::RunResume | Self::RunClose => Some(BridgeUse::OnItsRuns),

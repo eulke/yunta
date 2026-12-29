@@ -2,11 +2,13 @@
 //! routing to owed visits or tasks, round-over-round diffing, and answer enforcement.
 //!
 //! The text of an answer that sends work back is a note too, on the whole decision
-//! ([`Part::Decision`]). It is read from the recorded answer by `DecisionNotes`, never recorded
-//! a second time, so the answer and what the agent is told cannot differ.
+//! ([`Part::Decision`]), and so is the one that goes with an answer about files outside the plan:
+//! the step that asked goes on with it. It is read from the recorded answer by `DecisionNotes`,
+//! never recorded a second time, so the answer and what the agent is told cannot differ.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, Part, Passage};
 use yunta_domain::event::{DecisionKind, DecisionOption, Event, EventBody, NoteKey};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId};
@@ -67,7 +69,7 @@ impl OpenedDecision {
 }
 
 /// What people wrote on the decisions of a run, read from its events: the notes on the parts a
-/// decision shows, and the text of each answer that sends work back.
+/// decision shows, and the text of each answer that some step goes on with.
 #[derive(Default)]
 pub(crate) struct DecisionNotes {
     opened: BTreeMap<DecisionId, OpenedDecision>,
@@ -126,7 +128,7 @@ impl DecisionNotes {
                     option,
                     text: Some(digest),
                     ..
-                } if read.sent_back(decision, option).is_some() => {
+                } if read.reaches_a_step(decision, option) => {
                     read.notes.entry(decision.clone()).or_default().insert(
                         NoteKey {
                             decision: decision.clone(),
@@ -165,6 +167,14 @@ impl DecisionNotes {
         said.iter().all(|(key, digest)| {
             self.on(decision).and_then(|kept| kept.get(key)) == digest.as_ref()
         })
+    }
+
+    /// Whether what a person writes with `option` is a note that a step answers.
+    fn reaches_a_step(&self, decision: &DecisionId, option: &OptionId) -> bool {
+        let Some(opened) = self.opened.get(decision) else {
+            return false;
+        };
+        opened.kind == DecisionKind::OutsidePlan || opened.sent_back(option).is_some()
     }
 
     /// The step `option` of `decision` sends back to work, if any.
@@ -553,7 +563,10 @@ pub(crate) fn extract_passage_with_task_proofs(
     if end > total {
         return Err(ProtocolError::invalid(
             "passage_out_of_bounds",
-            format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+            format!(
+                "passage `{pass}` exceeds `{part}`, which holds {}",
+                counted(total, "line", "lines")
+            ),
         )
         .with_data(serde_json::json!({ "total_lines": total, "requested_end": end })));
     }

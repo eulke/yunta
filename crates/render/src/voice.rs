@@ -23,16 +23,6 @@ impl CallStatus {
             _ => Self::Incomplete,
         }
     }
-
-    #[must_use]
-    pub const fn words(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Finished => "finished",
-            Self::Failed => "failed",
-            Self::Incomplete => "incomplete",
-        }
-    }
 }
 
 #[must_use]
@@ -73,44 +63,4 @@ pub fn preview(tool: &ToolCallView) -> String {
         .and_then(|s| s.lines().next())
         .unwrap_or_default()
         .to_owned()
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Group {
-    pub count: usize,
-    pub failed: usize,
-    pub running: usize,
-    pub incomplete: usize,
-}
-
-impl Group {
-    pub fn add(&mut self, status: CallStatus) {
-        self.count += 1;
-        match status {
-            CallStatus::Failed => self.failed += 1,
-            CallStatus::Running => self.running += 1,
-            CallStatus::Finished => {}
-            CallStatus::Incomplete => self.incomplete += 1,
-        }
-    }
-
-    #[must_use]
-    pub fn summary(self) -> String {
-        let mut summary = format!("{} tools", self.count);
-        for (n, status) in [
-            (self.failed, CallStatus::Failed),
-            (self.running, CallStatus::Running),
-            (self.incomplete, CallStatus::Incomplete),
-            (
-                self.count
-                    .saturating_sub(self.failed + self.running + self.incomplete),
-                CallStatus::Finished,
-            ),
-        ] {
-            if n > 0 {
-                summary.push_str(&format!(" · {n} {}", status.words()));
-            }
-        }
-        summary
-    }
 }

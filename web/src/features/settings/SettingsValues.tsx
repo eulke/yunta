@@ -1,16 +1,18 @@
 import { ArrowDown, ArrowUp, Plus, RotateCcw, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui";
-import type { ConfigField, ConfigQuantity } from "../../protocol/generated";
+import { isAmount } from "../../lib/amounts";
+import type { ConfigField } from "../../protocol/generated";
 import { choiceFor, displayValue } from "./settingsChoices";
 import {
   formatQuantity,
   integerError,
+  type MeasuredKind,
   magnitude,
   splitQuantity,
   units,
 } from "./settingsQuantities";
-import { at, type Change, record, useFieldValidation } from "./useSettingsForm";
+import { at, type Change, type FieldIssue, record, useFieldValidation } from "./useSettingsForm";
 
 export const inputStyle =
   "min-h-[44px] sm:min-h-9 pointer-coarse:min-h-[44px] min-w-0 w-full rounded-md border border-border-default bg-surface-base px-2.5 py-2 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-2 focus:outline-border-focus aria-invalid:border-tone-danger-border disabled:opacity-60";
@@ -251,7 +253,7 @@ function QuantityInput({
   set,
 }: {
   field: Field;
-  kind: ConfigQuantity;
+  kind: MeasuredKind;
   props: InputProps;
   value: string;
   placeholder: string | undefined;
@@ -333,6 +335,28 @@ function QuantityInput({
         {advanced ? "Use amount and unit" : "Advanced value"}
       </Button>
     </div>
+  );
+}
+
+/** Why the daemon or this screen cannot take what a field says. */
+export function FieldIssueText({ issue, label }: { issue: FieldIssue; label: string }) {
+  if (!issue.rule) return issue.message;
+  return (
+    <>
+      <p>
+        {issue.message} Correct {label} before saving.
+      </p>
+      <details>
+        <summary className="cursor-pointer">Technical details</summary>
+        <code>{issue.rule}</code>
+        {issue.location ? (
+          <p>
+            {issue.location}
+            {issue.message}
+          </p>
+        ) : null}
+      </details>
+    </>
   );
 }
 
@@ -486,7 +510,7 @@ export function SettingValue({
               </option>
             ))}
           </select>
-        ) : rules?.quantity ? (
+        ) : rules?.quantity && !isAmount(rules.quantity) ? (
           <QuantityInput
             field={field}
             kind={rules.quantity}
@@ -533,25 +557,7 @@ export function SettingValue({
         ) : null}
         {issue ? (
           <div id={`${id}-error`} role="alert" className="text-caption text-tone-danger-fg">
-            {"rule" in issue && issue.rule ? (
-              <>
-                <p>
-                  {issue.message} Correct {label} before saving.
-                </p>
-                <details>
-                  <summary className="cursor-pointer">Technical details</summary>
-                  <code>{issue.rule}</code>
-                  {issue.location ? (
-                    <p>
-                      {issue.location}
-                      {issue.message}
-                    </p>
-                  ) : null}
-                </details>
-              </>
-            ) : (
-              issue.message
-            )}
+            <FieldIssueText issue={issue} label={label} />
           </div>
         ) : null}
         {(explicit || input) && !field.required && !radios ? (

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use gpui::{div, prelude::*, Context, Div, Entity, Focusable, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
+use yunta_domain::breakdown::counted;
 use yunta_domain::organizations::{Organization, Team};
 use yunta_domain::routing::WorkspaceWorkflowEntry;
 use yunta_domain::workspaces::{Access, Member, Operation, Workspace};
@@ -904,10 +905,10 @@ impl FactoryWorkspaceView {
 
             // Summary metrics row
             let mut meta_parts = vec![
-                format!("{} grants", ws.members.len()),
+                counted(ws.members.len(), "grant", "grants"),
                 format!("{} knowledge", ws.knowledge.len()),
-                format!("{} operations", ws.operations.len()),
-                format!("{} rules", ws.automations.len()),
+                counted(ws.operations.len(), "operation", "operations"),
+                counted(ws.automations.len(), "rule", "rules"),
             ];
             if !ws.administrators.is_empty() {
                 meta_parts.push(format!("admins: {}", ws.administrators.join(", ")));

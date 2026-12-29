@@ -9,19 +9,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::check::CheckedWorkflow;
 use crate::document::{DocumentKind, FindingSeverity};
 use crate::event::{
-    Actor, CapKind, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
-    EventBody, Failure, RunOutcome, RunStatus,
+    Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody, Failure,
+    LimitStop, RouteRule, RoutingDecision, RunOutcome, RunStatus, TaskRef,
 };
 use crate::expr::{
     eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv, RefPath, ValueEnv,
 };
-use crate::fold::RunState;
+use crate::fold::{RunState, Work};
 use crate::grant::GrantProposal;
 use crate::id::{
     DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
     StepId, StepKind, Timestamp,
 };
 use crate::ingestion::facts_in;
+use crate::spend::Prices;
+use crate::visits::Visits;
 use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind, WorkflowInput};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
@@ -89,7 +91,7 @@ pub enum Step {
         from: NodePath,
         to: NodePath,
         round: u32,
-        rule: String,
+        rule: RouteRule,
     },
     OpenFailureDecision {
         step: StepId,
@@ -106,6 +108,9 @@ pub enum Step {
         step: StepId,
         commit: String,
         delivery_point: String,
+        /// Whether the work answers to the checks of every workflow of the run and not only of the
+        /// one it is in: at the end of the run, and before any pull request, which takes it out.
+        includes_enclosing_invariants: bool,
     },
     OpenPullRequest {
         step: StepId,
@@ -209,11 +214,12 @@ fn judgment_before(
     kind: &NodeKind,
     state: &RunState,
     plan: &CheckedWorkflow,
+    is_subworkflow: bool,
 ) -> Option<Step> {
-    let delivery = matches!(kind, NodeKind::PullRequest(_))
+    let publishing = matches!(kind, NodeKind::PullRequest(_));
+    let delivery = publishing
         || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-    if !delivery || !needs_delivery_judgment(state, plan, matches!(kind, NodeKind::PullRequest(_)))
-    {
+    if !delivery || !needs_delivery_judgment(state, plan, publishing) {
         return None;
     }
     let path = NodePath::from_node(id);
@@ -227,6 +233,7 @@ fn judgment_before(
         ),
         commit: state.head_commit.clone(),
         delivery_point: id.as_str().to_string(),
+        includes_enclosing_invariants: publishing || !is_subworkflow,
     })
 }
 
@@ -264,15 +271,18 @@ pub fn is_walked(state: &RunState, plan: &CheckedWorkflow) -> bool {
     let progress = walk_progress(state, plan, &walk.active);
     let mut visits = state.nodes.values();
     walk.unresolved.is_empty()
-        && !progress.values().any(|visit| matches!(visit, Visit::Ready))
+        && !progress
+            .values()
+            .any(|visit| matches!(visit, Visit::Ready | Visit::AtRest))
         && !visits
-            .any(|visit| visit.in_flight || visit.owed_by_route || visit.last_failed.is_some())
+            .any(|visit| visit.work.is_open() || visit.owed_by_route || visit.last_failed.is_some())
 }
 
 fn is_ready(id: &NodeId, state: &RunState, progress: &BTreeMap<NodeId, Visit>) -> bool {
     let visit = state.nodes.get(&NodePath::from_node(id));
+    // One that rests and is ready worked from what was written again since, and begins anew.
     matches!(progress.get(id), Some(Visit::Ready))
-        && !visit.is_some_and(|visit| visit.in_flight || visit.last_failed.is_some())
+        && !visit.is_some_and(|visit| visit.in_flight() || visit.last_failed.is_some())
 }
 
 /// Projects a parent [`RunState`] into the child-relative view for an active `call` frame
@@ -291,6 +301,12 @@ pub fn project_call_state(
         }
     }
 
+    // The path this call knows a node by. The node of another call keeps its own.
+    let known_as = |node: &NodePath| node.strip_prefix(call_path).unwrap_or_else(|| node.clone());
+    let within = |task: &TaskRef| TaskRef {
+        node: known_as(&task.node),
+        ..task.clone()
+    };
     let mut open_decisions = BTreeMap::new();
     let mut expired_decisions = BTreeSet::new();
     for (did, od) in &root_state.open_decisions {
@@ -298,6 +314,7 @@ pub fn project_call_state(
             if rel.depth() == 1 {
                 let mut child_od = od.clone();
                 child_od.node = rel;
+                child_od.about = od.about.as_ref().map(within);
                 open_decisions.insert(did.clone(), child_od);
                 if root_state.expired_decisions.contains(did) {
                     expired_decisions.insert(did.clone());
@@ -305,7 +322,8 @@ pub fn project_call_state(
                 continue;
             }
         }
-        // Keep non-local open decisions visible so the child scheduler waits instead of advancing.
+        // Keep non-local open decisions visible so the child scheduler waits instead of advancing
+        // when one asks about the run.
         open_decisions.insert(did.clone(), od.clone());
     }
 
@@ -316,10 +334,16 @@ pub fn project_call_state(
         }
     }
 
+    let mut held_tasks = root_state.held_tasks.clone();
+    for held in held_tasks.values_mut() {
+        held.task = within(&held.task);
+    }
+
     let writer_lease_held_by = root_state
         .writer_lease_held_by
         .as_ref()
         .and_then(|p| p.strip_prefix(call_path));
+    let step_in_the_tree = root_state.tree_kept_by().map(known_as);
 
     // A grant to the whole run stays the run's; a grant to a node of this call reads under the
     // path the call knows the node by; a grant to any other node is not this call's.
@@ -361,6 +385,7 @@ pub fn project_call_state(
         base_sha: root_state.base_sha.clone(),
         head_commit: root_state.head_commit.clone(),
         last_seq: root_state.last_seq,
+        last_at: root_state.last_at,
         has_unknown_event: root_state.has_unknown_event,
         inputs: frame.inputs.clone(),
         given_gates: frame.given_gates.clone(),
@@ -371,17 +396,23 @@ pub fn project_call_state(
         active_sessions,
         active_leases: root_state.active_leases.clone(),
         deadlines: root_state.deadlines.clone(),
-        tokens: root_state.tokens,
+        held_tasks,
+        outside_plan: root_state.outside_plan.clone(),
         grants,
         open_findings: root_state.open_findings.clone(),
         delivery_judgments: frame.delivery_judgments.clone(),
-        // They are the run's own. What fails inside a call shows at the call.
+        // The run answers for them, and says so before it asks the walk inside a call.
         red_checks: None,
         allocations: root_state.allocations.clone(),
         partial_usage: root_state.partial_usage.clone(),
+        // The whole run's, which is what its limit counts.
+        sessions: root_state.sessions.clone(),
         expired_decisions,
         total_node_visits: root_state.total_node_visits,
+        // Their paths are the ones of the run, and the walk inside a call asks for none of them.
+        visits: Visits::default(),
         writer_lease_held_by,
+        step_in_the_tree,
         bound_branch: root_state.bound_branch.clone(),
         knowledge_pins: root_state.knowledge_pins.clone(),
         external_refs: root_state.external_refs.clone(),
@@ -555,6 +586,7 @@ pub fn prefix_step(call_path: &NodePath, call_visit: u32, step: Step) -> Step {
             step,
             commit,
             delivery_point,
+            includes_enclosing_invariants,
         } => {
             let dp = format!("{}/{delivery_point}", call_path.as_str());
             let dp_node = NodePath::parse(&dp).unwrap_or_else(|_| call_path.clone());
@@ -573,6 +605,7 @@ pub fn prefix_step(call_path: &NodePath, call_visit: u32, step: Step) -> Step {
                 step: prefixed_step,
                 commit,
                 delivery_point: dp,
+                includes_enclosing_invariants,
             }
         }
         Step::OpenPullRequest { node, visit, .. } => {
@@ -611,8 +644,9 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
-    // 2. If any decision is open (or a session is parked), wait for resolution.
-    if !state.open_decisions.is_empty() || state.has_parked_session() {
+    // 2. A question about the run holds all of it. One about a step holds that step, and the node
+    // that builds the plan knows which.
+    if state.asks_about_the_run() {
         return Vec::new();
     }
 
@@ -623,39 +657,32 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         unresolved,
     } = resolve_walk(state, plan);
 
-    // 3b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`),
-    // unless a retry backoff deadline is currently pending.
-    let retry_wait_pending = state
-        .deadlines
-        .values()
-        .any(|(kind, _)| *kind == DeadlineKind::RetryWait);
-    if !retry_wait_pending {
-        for (path, ns) in &state.nodes {
-            if ns.in_flight {
-                continue;
-            }
-            let Some(failure) = &ns.last_failed else {
-                continue;
-            };
-            let Ok(nid) = NodeId::parse(path.as_str()) else {
-                continue;
-            };
-            let Some(node) = plan.workflow.nodes.get(&nid) else {
-                continue;
-            };
-            if let Some(step) = route_failed_node(
-                &nid,
-                path,
-                node,
-                ns,
-                failure,
-                state,
-                plan,
-                &active_walk,
-                &env,
-            ) {
-                return vec![step];
-            }
+    // 3b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`).
+    for (path, ns) in &state.nodes {
+        if ns.work.is_open() {
+            continue;
+        }
+        let Some(failure) = &ns.last_failed else {
+            continue;
+        };
+        let Ok(nid) = NodeId::parse(path.as_str()) else {
+            continue;
+        };
+        let Some(node) = plan.workflow.nodes.get(&nid) else {
+            continue;
+        };
+        if let Some(step) = route_failed_node(
+            &nid,
+            path,
+            node,
+            ns,
+            failure,
+            state,
+            plan,
+            &active_walk,
+            &env,
+        ) {
+            return vec![step];
         }
     }
 
@@ -732,45 +759,34 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
+    // A node at rest goes on where it was while what it reads is what it read, and so does what it
+    // left in the tree of the run. One whose plan is being written again waits for that plan.
+    let goes_on = |path: &NodePath| {
+        path.depth() > 1
+            || matches!(
+                progress.get(&path.leaf()),
+                Some(Visit::AtRest | Visit::Skipped(_))
+            )
+    };
+    let tree_kept_by = state.tree_kept_by().filter(|keeper| goes_on(keeper));
+
     // 5. Check standby nodes first when owed a visit by a route.
     for (nid, node) in &plan.workflow.nodes {
-        if !node.common.standby {
+        if !node.common.standby || tree_kept_by.is_some() {
             continue;
         }
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
-        if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
-            if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+        if ns.is_some_and(|s| s.owed_by_route && !s.work.is_open()) {
+            if let Some(step) = judgment_before(nid, &node.kind, state, plan, is_subworkflow) {
                 return vec![step];
             }
-            if !matches!(node.kind, NodeKind::Gate(_)) {
-                let visits_cap = state.effective_visits_cap(Some(&path));
-                if state.total_node_visits >= visits_cap {
-                    let failure = Failure::Cap {
-                        cap: CapKind::Visits,
-                        used: u64::from(state.total_node_visits),
-                        allowed: u64::from(visits_cap),
-                    };
-                    let default_ns = crate::fold::NodeVisitState::default();
-                    return vec![open_failure_decision_step(
-                        &path,
-                        node,
-                        ns.unwrap_or(&default_ns),
-                        &failure,
-                        state,
-                        None,
-                    )];
-                }
+            if let Some(asks) = out_of_visits(&path, node, 0, state) {
+                return vec![asks];
             }
             let visit = ns.map_or(1, |s| s.visits + 1);
-            if let Some(env_name) = node_required_environment(node, &state.config) {
-                if !state.active_environments.contains_key(&env_name) {
-                    return vec![Step::ProvisionEnv {
-                        step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
-                        node: path,
-                        env_name,
-                    }];
-                }
+            if let Some(step) = provision_before(&path, node, visit, state) {
+                return vec![step];
             }
             return vec![step_for_node(
                 nid,
@@ -784,12 +800,30 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
-    // 6. Find ready nodes in the active walk using the single "up to date" rule.
-    let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
         .writer_lease_held_by
         .as_ref()
-        .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight));
+        .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight()));
+
+    // 5b. Go back to a node that rested, once something woke it. Its visit goes on, so it spends
+    // none of the visits a person allowed.
+    let mut rested = state.nodes.iter().filter(|(path, visit)| {
+        let tree_is_free = !writer_scheduled && tree_kept_by.is_none_or(|keeper| keeper == *path);
+        // What rests inside a call goes on with the workflow of that call.
+        path.depth() == 1 && visit.work == Work::Woken && tree_is_free && goes_on(path)
+    });
+    if let Some((path, visit)) = rested.next() {
+        let nid = path.leaf();
+        if let Some(node) = plan.workflow.nodes.get(&nid) {
+            let step = provision_before(path, node, visit.visits, state).unwrap_or_else(|| {
+                step_for_node(&nid, node, visit.visits, state, plan, &active_walk, &env)
+            });
+            return vec![step];
+        }
+    }
+
+    // 6. Find ready nodes in the active walk using the single "up to date" rule.
+    let mut ready_steps = Vec::new();
 
     for nid in &plan.topo_order {
         let Some(node) = plan.workflow.nodes.get(nid) else {
@@ -800,7 +834,14 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
         let path = NodePath::from_node(nid);
 
-        if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+        let judged_before = judgment_before(nid, &node.kind, state, plan, is_subworkflow);
+        // A person can be asked beside a step that is half done in the tree of the run. Whatever
+        // reads, writes or judges that tree waits.
+        let only_asks = matches!(node.kind, NodeKind::Gate(_)) && judged_before.is_none();
+        if tree_kept_by.is_some() && !only_asks {
+            continue;
+        }
+        if let Some(step) = judged_before {
             return vec![step];
         }
 
@@ -813,40 +854,16 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
             continue;
         }
 
-        if !matches!(node.kind, NodeKind::Gate(_)) {
-            let visits_cap = state.effective_visits_cap(Some(&path));
-            let projected_visits = state
-                .total_node_visits
-                .saturating_add(u32::try_from(ready_steps.len()).unwrap_or(u32::MAX));
-            if projected_visits >= visits_cap {
-                if !ready_steps.is_empty() {
-                    break;
-                }
-                let failure = Failure::Cap {
-                    cap: CapKind::Visits,
-                    used: u64::from(state.total_node_visits),
-                    allowed: u64::from(visits_cap),
-                };
-                let default_ns = crate::fold::NodeVisitState::default();
-                return vec![open_failure_decision_step(
-                    &path,
-                    node,
-                    state.nodes.get(&path).unwrap_or(&default_ns),
-                    &failure,
-                    state,
-                    None,
-                )];
+        if let Some(asks) = out_of_visits(&path, node, ready_steps.len(), state) {
+            // The ones that still fit in the limit go first.
+            if ready_steps.is_empty() {
+                return vec![asks];
             }
+            break;
         }
         let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
-        if let Some(env_name) = node_required_environment(node, &state.config) {
-            if !state.active_environments.contains_key(&env_name) {
-                return vec![Step::ProvisionEnv {
-                    step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
-                    node: path,
-                    env_name,
-                }];
-            }
+        if let Some(step) = provision_before(&path, node, visit, state) {
+            return vec![step];
         }
         ready_steps.push(step_for_node(
             nid,
@@ -867,7 +884,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
     if state
         .nodes
         .values()
-        .any(|s| s.in_flight || s.last_failed.is_some())
+        .any(|s| s.work.is_open() || s.last_failed.is_some())
     {
         return Vec::new();
     }
@@ -880,6 +897,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
             step: StepId::run_level(StepKind::DeliveryJudge, 1),
             commit: state.head_commit.clone(),
             delivery_point: "end".to_string(),
+            includes_enclosing_invariants: !is_subworkflow,
         }];
     }
 
@@ -909,6 +927,21 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         step: StepId::run_level(StepKind::Finish, 1),
         outcome,
     }]
+}
+
+/// Provisions the environment `node` runs in, when nobody did yet.
+fn provision_before(
+    path: &NodePath,
+    node: &crate::workflow::Node,
+    visit: u32,
+    state: &RunState,
+) -> Option<Step> {
+    let env_name = node_required_environment(node, &state.config)?;
+    (!state.active_environments.contains_key(&env_name)).then(|| Step::ProvisionEnv {
+        step: StepId::derive(path, visit, None, StepKind::ProvisionEnv, 1),
+        node: path.clone(),
+        env_name,
+    })
 }
 
 /// Returns the ephemeral environment required before executing `node`, checking both
@@ -1051,7 +1084,7 @@ pub fn excluded_reasons(
                 if state
                     .nodes
                     .get(&path)
-                    .is_some_and(|n| n.in_flight || n.owed_by_route)
+                    .is_some_and(|n| n.work.is_open() || n.owed_by_route)
                 {
                     return None;
                 }
@@ -1356,7 +1389,7 @@ fn known_values(state: &RunState, plan: &CheckedWorkflow, paths: &BTreeSet<Strin
         // A preview without simulated facts must still wait for the producer.
         if NodeId::parse(path.as_str()).is_ok_and(|id| plan.call_outputs.contains_key(&id))
             && ns.last_finished_seq.is_some()
-            && !ns.in_flight
+            && !ns.work.is_open()
             && ns.last_failed.is_none()
         {
             for name in declared.iter().flat_map(|d| d.keys()) {
@@ -1466,6 +1499,57 @@ pub fn value_env_for_node(
     env
 }
 
+/// Whether a question is open about a step of a plan that a visit to `target` writes again:
+/// `target` wrote it, or a node after `target` did and runs again with it. The answer would be
+/// about a plan that is gone.
+fn asks_about_a_plan_of(target: &NodeId, state: &RunState, plan: &CheckedWorkflow) -> bool {
+    // A visit wrote what was accepted between its start and its end. A call wrote what the nodes
+    // beneath it did.
+    let wrote = |node: &NodeId, plan: u64| {
+        let visit = state.nodes.get(&NodePath::from_node(node));
+        visit.is_some_and(|visit| {
+            let ended = visit.last_finished_seq.is_some_and(|end| plan < end);
+            visit.last_started_seq.is_some_and(|start| start < plan)
+                && (ended || visit.work.is_open())
+        })
+    };
+    let mut asked = state
+        .open_decisions
+        .values()
+        .filter_map(|open| open.about.as_ref());
+    asked.any(|step| {
+        let mut nodes = plan.workflow.nodes.keys();
+        nodes.any(|node| {
+            wrote(node, step.plan.get())
+                && (node == target || plan.ancestors(node).contains(target))
+        })
+    })
+}
+
+/// What the run asks in the place of a visit to `node` that its limit has no room for, after the ones
+/// that start with it. `None` while there is room. A person answers a gate, so no limit holds it.
+fn out_of_visits(
+    path: &NodePath,
+    node: &crate::workflow::Node,
+    starting: usize,
+    state: &RunState,
+) -> Option<Step> {
+    let (made, allowed) = (state.total_node_visits, state.effective_visits_cap());
+    let starting = u32::try_from(starting).unwrap_or(u32::MAX);
+    if matches!(node.kind, NodeKind::Gate(_)) || made.saturating_add(starting) < allowed {
+        return None;
+    }
+    let failure = Failure::Cap(LimitStop::at(
+        CapKind::Visits,
+        u64::from(made),
+        u64::from(allowed),
+    ));
+    let never = crate::fold::NodeVisitState::default();
+    let visit = state.nodes.get(path).unwrap_or(&never);
+    let asks = open_failure_decision_step(path, node, visit, &failure, state, None);
+    Some(asks)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_failed_node(
     nid: &NodeId,
@@ -1490,15 +1574,9 @@ fn route_failed_node(
             if node.writes_tree() && state.writer_lease_held_by.is_some() {
                 return None;
             }
-            Some(step_for_node(
-                nid,
-                node,
-                ns.visits + 1,
-                state,
-                plan,
-                active_walk,
-                env,
-            ))
+            let visit = ns.visits + 1;
+            let again = || step_for_node(nid, node, visit, state, plan, active_walk, env);
+            Some(out_of_visits(path, node, 0, state).unwrap_or_else(again))
         }
         Some(FailureRoute::To { target, max }) => {
             let target_path = NodePath::from_node(target);
@@ -1510,6 +1588,9 @@ fn route_failed_node(
                     .get(target)
                     .is_some_and(|n| n.common.standby);
             if used < *max && target_reachable {
+                if asks_about_a_plan_of(target, state, plan) {
+                    return None;
+                }
                 return Some(Step::RouteFailure {
                     step: StepId::derive(
                         path,
@@ -1521,7 +1602,7 @@ fn route_failed_node(
                     from: path.clone(),
                     to: target_path,
                     round: used + 1,
-                    rule: failure.kind().as_str().to_string(),
+                    rule: RouteRule::Failure(failure.kind()),
                 });
             }
             Some(open_failure_decision_step(
@@ -1567,9 +1648,9 @@ fn open_failure_decision_step(
         })
     };
     let mut menu = Vec::new();
-    if let Failure::Cap { cap, used, allowed } = failure {
-        let proposal = GrantProposal::for_cap(*cap, *used, *allowed, path);
-        menu.extend(option("grant", proposal.label()));
+    if let Failure::Cap(stop) = failure {
+        let proposal = GrantProposal::for_cap(stop, path);
+        menu.extend(option("grant", proposal.label(Prices::Shown)));
     } else {
         menu.extend(option("retry", "Retry step".to_string()));
         if node.runs_session() {
@@ -1762,6 +1843,8 @@ pub(crate) fn can_skip_advice(
 /// latest active predecessor finish so a later visit also invalidates the join.
 pub(crate) enum Visit {
     Ready,
+    /// It waits for a person or a day, and nothing it read was written again since.
+    AtRest,
     Current(u64),
     Skipped(u64),
 }
@@ -1783,7 +1866,7 @@ pub(crate) fn walk_progress(
             .flatten()
             .try_fold(0, |latest, dep| match progress.get(dep) {
                 Some(Visit::Current(seq) | Visit::Skipped(seq)) => Some(latest.max(*seq)),
-                Some(Visit::Ready) | None => None,
+                Some(Visit::Ready | Visit::AtRest) | None => None,
             });
         let Some(latest) = latest else {
             continue;
@@ -1792,20 +1875,24 @@ pub(crate) fn walk_progress(
             progress.insert(nid.clone(), Visit::Skipped(latest));
             continue;
         }
-        let finished = state
+        let since = state
             .nodes
             .get(&NodePath::from_node(nid))
             .and_then(|visit| {
                 let start = visit.last_started_seq?;
-                let finish = visit.last_finished_seq?;
-                (start > latest
-                    && finish >= start
-                    && !visit.in_flight
-                    && !visit.owed_by_route
-                    && visit.last_failed.is_none())
-                .then_some(finish)
+                if start <= latest || visit.owed_by_route || visit.last_failed.is_some() {
+                    return None;
+                }
+                match visit.work {
+                    Work::Asleep | Work::Woken => Some(Visit::AtRest),
+                    Work::InFlight => None,
+                    Work::None => {
+                        let finish = visit.last_finished_seq?;
+                        (finish >= start).then_some(Visit::Current(finish))
+                    }
+                }
             });
-        progress.insert(nid.clone(), finished.map_or(Visit::Ready, Visit::Current));
+        progress.insert(nid.clone(), since.unwrap_or(Visit::Ready));
     }
     progress
 }
@@ -2196,7 +2283,6 @@ pub fn run_pure_driver(
                         visit,
                         base_commit: state.head_commit.clone(),
                         reads: Vec::new(),
-                        owed_by_route: None,
                         run_changed_digest: None,
                     },
                     &mut state,
@@ -2244,7 +2330,6 @@ pub fn run_pure_driver(
                         visit,
                         base_commit: state.head_commit.clone(),
                         reads: Vec::new(),
-                        owed_by_route: None,
                         run_changed_digest: None,
                     },
                     &mut state,
@@ -2265,6 +2350,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2291,6 +2377,7 @@ pub fn run_pure_driver(
                         text: None,
                         how,
                         checked_revision: None,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2302,7 +2389,10 @@ pub fn run_pure_driver(
                             from: node,
                             to: target,
                             round,
-                            rule: chosen.as_str().to_string(),
+                            rule: RouteRule::Option {
+                                of: RoutingDecision::Gate,
+                                option: chosen,
+                            },
                         },
                         &mut state,
                         &mut events,
@@ -2326,6 +2416,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2337,6 +2428,7 @@ pub fn run_pure_driver(
                         text: None,
                         checked_revision: None,
                         how: DecisionResolutionHow::Fit,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2376,6 +2468,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2386,6 +2479,7 @@ pub fn run_pure_driver(
                 step,
                 commit,
                 delivery_point,
+                includes_enclosing_invariants,
             } => {
                 push(
                     EventBody::DeliveryJudged {
@@ -2393,7 +2487,7 @@ pub fn run_pure_driver(
                         commit,
                         delivery_point,
                         results: Vec::new(),
-                        includes_enclosing_invariants: true,
+                        includes_enclosing_invariants,
                     },
                     &mut state,
                     &mut events,
@@ -2409,6 +2503,7 @@ pub fn run_pure_driver(
                         text: None,
                         checked_revision: None,
                         how: DecisionResolutionHow::Expiry,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2591,77 +2686,194 @@ nodes:
         cfg
     }
 
-    /// The visit cap stops the next node with a decision whose `grant` names that node; a grant
-    /// of visits to that node lets it run, and a grant to another node does not.
+    /// Every step counts toward the visits the run may make, so what a person grants once it
+    /// stops serves the steps after the one it stopped at too.
     #[test]
-    fn a_visits_grant_lets_the_node_it_names_run() {
+    fn a_visits_grant_serves_every_step_that_is_left() {
         let workflow = parse_workflow(
-            "version: 1\ndefaults: {on_failure: {\"*\": ask}}\nnodes:\n  build: {kind: command, script: \"true\"}\n  publish: {kind: command, after: [build], script: \"true\"}\n",
+            "version: 1\ndefaults: {on_failure: {\"*\": ask}}\nnodes:\n  one: {kind: command, script: \"true\"}\n  two: {kind: command, after: [one], script: \"true\"}\n  three: {kind: command, after: [two], script: \"true\"}\n  four: {kind: command, after: [three], script: \"true\"}\n",
         )
         .unwrap();
         let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
-        let build = NodePath::parse("build").unwrap();
-        let publish = NodePath::parse("publish").unwrap();
         let mut created = base_created();
         if let EventBody::RunCreated { config, .. } = &mut created {
-            config.limits.visits = 1;
+            config.limits.visits = 4;
         }
-        let grant = |seq, node: &NodePath| {
-            mk_ev(
-                seq,
-                EventBody::GrantRecorded {
-                    cap: CapKind::Visits,
-                    amount: 1,
-                    node: Some(node.clone()),
-                },
-            )
+        let mut state = replay(&[mk_ev(1, created)]);
+        let log = |state: &mut RunState, body| {
+            let event = mk_ev(state.last_seq + 1, body);
+            *state = fold(std::mem::take(state), &event);
         };
-        let state = replay(&[
-            mk_ev(1, created),
-            mk_ev(
-                2,
-                EventBody::NodeStarted {
-                    node: build.clone(),
-                    visit: 1,
-                    base_commit: "a".repeat(40),
-                    reads: vec![],
-                    owed_by_route: None,
-                    run_changed_digest: None,
-                },
-            ),
-            mk_ev(
-                3,
-                EventBody::NodeFinished {
-                    node: build.clone(),
-                    visit: 1,
-                    outputs: BTreeMap::new(),
-                },
-            ),
-        ]);
-        let steps = next(&state, &plan);
-        assert!(
-            matches!(steps.as_slice(), [Step::OpenFailureDecision { node, menu, .. }]
-                if node == &publish
-                    && menu.iter().map(|o| (o.id.as_str(), o.label.as_str())).collect::<Vec<_>>()
-                        == [("grant", "Grant 1 more visit"), ("stop", "Stop run")]),
-            "{steps:?}"
+        let mut failures = 3;
+        let mut stops = Vec::new();
+        // Twice what the run takes, so one that never ends fails too.
+        for _ in 0..20 {
+            let Some(step) = next(&state, &plan).into_iter().next() else {
+                break;
+            };
+            match step {
+                Step::RunCommand { node, visit, .. } => {
+                    log(
+                        &mut state,
+                        EventBody::NodeStarted {
+                            node: node.clone(),
+                            visit,
+                            base_commit: "a".repeat(40),
+                            reads: vec![],
+                            run_changed_digest: None,
+                        },
+                    );
+                    let fails = node.as_str() == "two" && failures > 0;
+                    failures -= u32::from(fails);
+                    log(
+                        &mut state,
+                        if fails {
+                            EventBody::NodeFailed {
+                                node,
+                                visit,
+                                failure: Failure::Command {
+                                    exit_code: Some(1),
+                                    output: None,
+                                },
+                            }
+                        } else {
+                            EventBody::NodeFinished {
+                                node,
+                                visit,
+                                outputs: BTreeMap::new(),
+                            }
+                        },
+                    );
+                }
+                Step::OpenFailureDecision {
+                    node,
+                    failure,
+                    menu,
+                    ..
+                } => {
+                    let grant = match failure {
+                        Failure::Cap(stop) => {
+                            stops.push((node.to_string(), menu[0].label.clone()));
+                            let proposed = GrantProposal::for_cap(&stop, &node);
+                            Some(EventBody::GrantRecorded {
+                                cap: stop.cap,
+                                amount: 3,
+                                node: proposed.node,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let decision = DecisionId::parse(format!("01J{:023}", state.last_seq)).unwrap();
+                    let option = menu[0].id.clone();
+                    log(
+                        &mut state,
+                        EventBody::DecisionOpened {
+                            decision: decision.clone(),
+                            decision_kind: match grant {
+                                Some(_) => DecisionKind::Cap,
+                                None => DecisionKind::Failure,
+                            },
+                            node,
+                            menu,
+                            commit: None,
+                            expires_at: None,
+                            parked_session: None,
+                            discarded_auto: None,
+                            allowed_approvers: None,
+                            about: None,
+                        },
+                    );
+                    log(
+                        &mut state,
+                        EventBody::DecisionResolved {
+                            decision,
+                            option,
+                            text: None,
+                            checked_revision: None,
+                            how: DecisionResolutionHow::Person,
+                            outside_plan: None,
+                        },
+                    );
+                    if let Some(grant) = grant {
+                        log(&mut state, grant);
+                    }
+                }
+                _ => break,
+            }
+        }
+        // `one` took a visit and `two` three, all of them red.
+        assert_eq!(
+            stops,
+            [("two".to_owned(), "Grant the run 1 more visit".to_owned())]
         );
-        let elsewhere = fold(state.clone(), &grant(4, &build));
+        assert_eq!(state.total_node_visits, 7);
+    }
+
+    /// An automatic retry is one more visit, and the limit counts them all.
+    #[test]
+    fn an_automatic_retry_asks_for_more_once_the_run_is_at_its_limit() {
+        let workflow = parse_workflow(
+            "version: 1\ndefaults: {on_failure: {command: {retry: 1}, \"*\": ask}}\nnodes:\n  one: {kind: command, script: \"false\"}\n",
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let one = NodePath::parse("one").unwrap();
+        let next_with = |limit: u32| {
+            let mut created = base_created();
+            if let EventBody::RunCreated { config, .. } = &mut created {
+                config.limits.visits = limit;
+            }
+            let state = replay(&[
+                mk_ev(1, created),
+                mk_ev(
+                    2,
+                    EventBody::NodeStarted {
+                        node: one.clone(),
+                        visit: 1,
+                        base_commit: "a".repeat(40),
+                        reads: vec![],
+                        run_changed_digest: None,
+                    },
+                ),
+                mk_ev(
+                    3,
+                    EventBody::NodeFailed {
+                        node: one.clone(),
+                        visit: 1,
+                        failure: Failure::Command {
+                            exit_code: Some(1),
+                            output: None,
+                        },
+                    },
+                ),
+            ]);
+            next(&state, &plan)
+        };
         assert!(matches!(
-            next(&elsewhere, &plan).as_slice(),
-            [Step::OpenFailureDecision { .. }]
+            &next_with(2)[..],
+            [Step::RunCommand { visit: 2, .. }]
         ));
-        let granted = fold(state, &grant(4, &publish));
+        let at_the_limit = next_with(1);
         assert!(
-            matches!(next(&granted, &plan).as_slice(), [Step::RunCommand { node, .. }] if node == &publish),
-            "{:?}",
-            next(&granted, &plan)
+            matches!(
+                &at_the_limit[..],
+                [Step::OpenFailureDecision {
+                    failure: Failure::Cap(LimitStop {
+                        cap: CapKind::Visits,
+                        used: 1,
+                        allowed: 1,
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "{at_the_limit:?}"
         );
     }
 
-    /// A called workflow's scheduler reads a grant by the path the grant names: a visits grant to
-    /// a node under the call lets that node run, in a call nested in another too; a grant to a
-    /// node of the same name outside the call is not the call's; a grant to the whole run is.
+    /// A called workflow's scheduler reads a grant by the path the grant names: a grant to a node
+    /// under the call is that node's, in a call nested in another too; a grant to a node of the
+    /// same name outside the call is not the call's; a grant to the whole run is.
     #[test]
     fn a_called_node_reads_the_grants_that_name_it() {
         let child = parse_workflow(
@@ -2686,7 +2898,6 @@ nodes:
                         visit: 1,
                         base_commit: "a".repeat(40),
                         reads: vec![],
-                        owed_by_route: None,
                         run_changed_digest: None,
                     },
                 ));
@@ -2708,38 +2919,35 @@ nodes:
                 ));
             }
             let call = NodePath::parse(calls[calls.len() - 1]).unwrap();
-            let steps_with = |grant: Option<Option<NodePath>>| {
+            let called = |grant: Option<(CapKind, Option<NodePath>)>| {
                 let mut log = events.clone();
-                if let Some(node) = grant {
+                if let Some((cap, node)) = grant {
                     let seq = u64::try_from(log.len()).unwrap() + 1;
-                    log.push(mk_ev(
-                        seq,
-                        EventBody::GrantRecorded {
-                            cap: CapKind::Visits,
-                            amount: 1,
-                            node,
-                        },
-                    ));
+                    let amount = 1;
+                    log.push(mk_ev(seq, EventBody::GrantRecorded { cap, amount, node }));
                 }
                 let state = replay(&log);
                 let frame = state.active_calls.get(&call).unwrap();
-                next_for_call(&project_call_state(&state, &call, frame), &plan)
+                project_call_state(&state, &call, frame)
             };
-            let stops = |steps: &[Step]| matches!(steps, [Step::OpenFailureDecision { node, failure: Failure::Cap { cap: CapKind::Visits, .. }, .. }] if node == &x);
-            let runs =
-                |steps: &[Step]| matches!(steps, [Step::RunCommand { node, .. }] if node == &x);
-
-            let ungranted = steps_with(None);
-            assert!(stops(&ungranted), "{call}: {ungranted:?}");
-            let outside = steps_with(Some(Some(x.clone())));
+            let ungranted = next_for_call(&called(None), &plan);
             assert!(
-                stops(&outside),
-                "{call}: a grant to `x` outside the call: {outside:?}"
+                matches!(ungranted.as_slice(), [Step::OpenFailureDecision { node, failure: Failure::Cap(LimitStop { cap: CapKind::Visits, .. }), .. }] if node == &x),
+                "{call}: {ungranted:?}"
             );
-            let named = steps_with(Some(Some(call.join_path(&x))));
-            assert!(runs(&named), "{call}: a grant to `{call}/x`: {named:?}");
-            let run_wide = steps_with(Some(None));
-            assert!(runs(&run_wide), "{call}: a grant to the run: {run_wide:?}");
+            let granted = next_for_call(&called(Some((CapKind::Visits, None))), &plan);
+            assert!(
+                matches!(granted.as_slice(), [Step::RunCommand { node, .. }] if node == &x),
+                "{call}: a grant to the run: {granted:?}"
+            );
+
+            let of_a_session = |node: Option<NodePath>| {
+                let cap = CapKind::SessionTokens;
+                called(Some((cap, node))).granted(cap, Some(&x))
+            };
+            assert_eq!(of_a_session(Some(call.join_path(&x))), 1, "{call}/x");
+            assert_eq!(of_a_session(Some(x.clone())), 0, "`x` outside of {call}");
+            assert_eq!(of_a_session(None), 1, "the run");
         }
     }
 
@@ -2828,14 +3036,12 @@ nodes:
             visit: 1,
             base_commit: "a".repeat(40),
             reads: vec![],
-            owed_by_route: None,
             run_changed_digest: None,
         };
         let failed = EventBody::NodeFailed {
             node,
             visit: 1,
             failure,
-            retry_at: None,
         };
         let log = [
             mk_ev(1, base_created()),
@@ -2877,7 +3083,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: vec![],
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -2885,7 +3090,7 @@ nodes:
                 3,
                 EventBody::DecisionOpened {
                     decision: decision.clone(),
-                    decision_kind: DecisionKind::Scope,
+                    decision_kind: DecisionKind::OutsidePlan,
                     node: node.clone(),
                     menu: vec![],
                     commit: None,
@@ -2893,6 +3098,7 @@ nodes:
                     parked_session: Some(SessionId::example()),
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -2903,7 +3109,6 @@ nodes:
                     failure: Failure::Session {
                         cause: SessionFailureCause::Died,
                     },
-                    retry_at: None,
                 },
             ),
         ]);
@@ -2918,6 +3123,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         );
@@ -3115,7 +3321,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -3134,7 +3339,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -3156,6 +3360,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3166,6 +3371,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
             mk_ev(
@@ -3182,7 +3388,10 @@ nodes:
                     from: review.clone(),
                     to: work.clone(),
                     round: 1,
-                    rule: "gate:redo".into(),
+                    rule: RouteRule::Option {
+                        of: RoutingDecision::Gate,
+                        option: OptionId::parse("redo").unwrap(),
+                    },
                 },
             ),
             // Visit 2 starts and parks on Questions.
@@ -3193,7 +3402,6 @@ nodes:
                     visit: 2,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: Some(Seq::new(8).unwrap()),
                     run_changed_digest: None,
                 },
             ),
@@ -3215,6 +3423,7 @@ nodes:
                     parked_session: Some(sess),
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3225,6 +3434,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         ];
@@ -3247,7 +3457,6 @@ nodes:
                 failure: Failure::Session {
                     cause: SessionFailureCause::Died,
                 },
-                retry_at: None,
             },
         ));
         events.push(mk_ev(
@@ -3268,6 +3477,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         ));
         events.push(mk_ev(
@@ -3278,6 +3488,7 @@ nodes:
                 text: None,
                 checked_revision: None,
                 how: DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         ));
         let state_after_retry = replay(&events);
@@ -3333,7 +3544,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -3351,7 +3561,10 @@ nodes:
                     from: gate,
                     to: repair.clone(),
                     round: 1,
-                    rule: "gate:fix".into(),
+                    rule: RouteRule::Option {
+                        of: RoutingDecision::Gate,
+                        option: OptionId::parse("fix").unwrap(),
+                    },
                 },
             ),
             mk_ev(
@@ -3361,7 +3574,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -3373,7 +3585,6 @@ nodes:
                     failure: Failure::Session {
                         cause: SessionFailureCause::Died,
                     },
-                    retry_at: None,
                 },
             ),
             mk_ev(
@@ -3394,6 +3605,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3404,6 +3616,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         ];
@@ -4162,7 +4375,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -4274,7 +4486,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -4293,7 +4504,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -4309,6 +4519,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -4319,6 +4530,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
             mk_ev(
@@ -4336,7 +4548,6 @@ nodes:
                     visit: 1,
                     base_commit: "a".repeat(40),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),

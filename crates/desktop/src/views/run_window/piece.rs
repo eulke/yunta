@@ -9,17 +9,23 @@
 use std::rc::Rc;
 
 use gpui::SharedString;
+use surco_tokens::Tone;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::{DecisionId, RunId, SessionId, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::meter::Meter;
 use yunta_domain::plan::PlanPlace;
 use yunta_domain::relay::Figure;
-use yunta_protocol::thread::{ChangedFile, FactTone, StepState};
+use yunta_domain::visits::VisitsSign;
+use yunta_protocol::thread::ChangedFile;
 use yunta_protocol::views::FindingView;
+use yunta_render::mark::tone_of;
 use yunta_render::relay::Relay;
 use yunta_render::run_window::{
-    Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, Quoting, ToolRow,
-    WaitingDecision,
+    Action, ChatAct, KeptNote, LineTone, QuestionRow, Quoted, Quoting, ToolRow, WaitingDecision,
 };
+use yunta_render::usage::{ModelRow, StepRow};
 
 use super::evidence::code::{reaching, CodeLine};
 use super::plan::{AtPlace, OnPlan, PlanRow};
@@ -27,6 +33,7 @@ use super::record::Narrowed;
 use super::roll::{Frame, Goes, Line, Row};
 use super::text::{Spot, Words};
 use crate::run_window::{CardPart, Evidence, Pointed, RecordSection, RunScreen};
+use crate::views::signs::Things;
 
 /// Between two parts of a page of evidence: enough to tell where one ends.
 pub(super) const SECTION: f32 = 18.;
@@ -45,6 +52,11 @@ pub(super) enum Does {
     Turn {
         row: SharedString,
         open: bool,
+    },
+    /// Opens a list that showed only its start, and goes to `first`, the first row that brings.
+    ShowTheRest {
+        row: SharedString,
+        first: SharedString,
     },
     Show(Evidence, Option<Pointed>),
     /// Shows another section of the record from its tab, which keeps the focus.
@@ -107,26 +119,12 @@ pub(super) enum Voice {
     Bad,
 }
 
-/// How a row of a step stands, for its mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mark {
-    Working,
-    Waiting,
-    Done,
-    Failed,
-    Stopped,
-    Quiet,
-}
-
-impl From<StepState> for Mark {
-    fn from(state: StepState) -> Self {
-        match state {
-            StepState::Working => Self::Working,
-            StepState::Waiting => Self::Waiting,
-            StepState::Done => Self::Done,
-            StepState::Failed => Self::Failed,
-            StepState::Stopped => Self::Stopped,
-        }
+/// The tone of a line that tells how something stands: what went as it should stays quiet.
+pub(super) fn tone_of_telling(mark: Mark) -> LineTone {
+    if tone_of(mark) == Tone::Danger {
+        LineTone::Bad
+    } else {
+        LineTone::Plain
     }
 }
 
@@ -140,35 +138,102 @@ impl From<LineTone> for Voice {
     }
 }
 
-impl From<FactTone> for Mark {
-    fn from(tone: FactTone) -> Self {
-        match tone {
-            FactTone::Neutral => Self::Quiet,
-            FactTone::Good => Self::Done,
-            FactTone::Bad => Self::Failed,
-        }
-    }
-}
-
+/// The line of a step, or of the checks of a commit.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct StepLine {
+pub(super) struct WorkLine {
     pub(super) label: SharedString,
+    pub(super) mark: Mark,
+    /// How it stands, for whoever does not see the sign. Empty where `says` has it.
+    pub(super) word: SharedString,
+    pub(super) visits: Option<VisitsSign>,
     /// How it went, or who does it.
     pub(super) says: SharedString,
     pub(super) says_who: bool,
     /// Who worked in it, as somebody hears it, where another model came in and `says` leaves
     /// that out.
     pub(super) changed: Option<SharedString>,
-    pub(super) state: StepState,
     pub(super) began: Timestamp,
     pub(super) ended: Option<Timestamp>,
+    pub(super) used: Option<StepUsed>,
+    /// A later visit has a row of its own, so all of this one is quiet.
+    pub(super) over: bool,
+    /// `None` where there is nothing more to show.
+    pub(super) open: Option<bool>,
+}
+
+/// What a step used, beside its time.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum StepUsed {
+    Cost(SharedString),
+    /// What its agent, at work, used of a limit of its own.
+    OfItsLimit(Box<Meter>),
+}
+
+impl StepUsed {
+    pub(super) fn heard(&self) -> &str {
+        match self {
+            Self::Cost(cost) => cost,
+            Self::OfItsLimit(meter) => &meter.reader,
+        }
+    }
+}
+
+/// What one session used, in a row that opens into its counts.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SessionLine {
+    pub(super) about: SharedString,
+    pub(super) figure: Figure,
+    pub(super) visit: SharedString,
+    pub(super) cost: SharedString,
+    /// The longest cost of all the sessions, which says how wide their column is.
+    pub(super) widest: SharedString,
+    /// The whole of it, as somebody hears it.
+    pub(super) heard: SharedString,
     pub(super) open: bool,
+}
+
+/// A row that a later visit holds inside its own. It has no sign: one for each would repeat the
+/// same drawing down the list.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct EarlierLine {
+    /// Which visit it was. Empty for what ran in between.
+    pub(super) nth: SharedString,
+    pub(super) says: SharedString,
+    pub(super) came: SharedString,
+    pub(super) began: Timestamp,
+    pub(super) ended: Option<Timestamp>,
+    pub(super) cost: Option<SharedString>,
+    /// `None` where its line says all there is.
+    pub(super) open: Option<bool>,
+}
+
+/// One visit in the record, with the moment and the event it began at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VisitOfStep {
+    pub(super) nth: SharedString,
+    pub(super) ended: SharedString,
+    /// What follows `ended` in the same line.
+    pub(super) rest: SharedString,
+    pub(super) at: SharedString,
+}
+
+/// How what a title names stands.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Stands {
+    /// `✓ 2/3`.
+    Filled { of: Breakdown, things: Things },
+    /// `✕ failed`: it is about one thing alone.
+    Alone { mark: Mark, word: SharedString },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Title {
     pub(super) title: SharedString,
+    pub(super) visits: Option<VisitsSign>,
+    pub(super) stands: Option<Stands>,
     pub(super) beside: SharedString,
+    /// The words of what `stands` paints, for whoever hears the title. Empty where it is words.
+    pub(super) heard: SharedString,
     /// What the words beside the title open.
     pub(super) opens: Option<Does>,
     /// The link at the far end.
@@ -194,6 +259,8 @@ pub(super) struct NamedValue {
     pub(super) value: SharedString,
     pub(super) mono: bool,
     pub(super) opens: Option<Does>,
+    /// A total that fills up, which is drawn in place of the value that says it.
+    pub(super) filled: Option<(Breakdown, Things)>,
 }
 
 impl NamedValue {
@@ -203,6 +270,14 @@ impl NamedValue {
             value: value.into(),
             mono: false,
             opens: None,
+            filled: None,
+        }
+    }
+
+    pub(super) fn filled(name: impl Into<SharedString>, of: Breakdown, things: Things) -> Self {
+        Self {
+            filled: Some((of.clone(), things)),
+            ..Self::new(name, of.done_says(None))
         }
     }
 
@@ -245,7 +320,10 @@ pub(super) enum Piece {
         first: bool,
         last: bool,
     },
-    Heading(SharedString),
+    Heading {
+        words: SharedString,
+        stands: Option<Stands>,
+    },
     /// One of several things listed under a heading.
     Item {
         words: SharedString,
@@ -264,6 +342,24 @@ pub(super) enum Piece {
         label: SharedString,
         open: bool,
     },
+    /// The calls between two things that an agent said, which open in place.
+    Tools {
+        calls: Breakdown,
+        open: bool,
+    },
+    /// The words of the visits to a step, which open the rows it holds.
+    Visits {
+        says: SharedString,
+        open: bool,
+    },
+    Earlier(EarlierLine),
+    VisitOfStep(VisitOfStep),
+    /// The name of a step in the record, which goes to its row when it has one.
+    StepOfRecord {
+        label: SharedString,
+        does: Option<Does>,
+        visits: Option<VisitsSign>,
+    },
     /// The heading of a part of a card, with what stands beside it.
     Rule {
         heading: SharedString,
@@ -279,18 +375,13 @@ pub(super) enum Piece {
     End(f32),
 
     // The thread.
-    Step(StepLine),
+    Work(WorkLine),
     Fact {
-        mark: Mark,
+        /// `None` for what only happened.
+        mark: Option<Mark>,
         /// The start of `text` that names what it is about.
         name: SharedString,
         text: SharedString,
-    },
-    /// The checks while they run.
-    Checking {
-        name: SharedString,
-        text: SharedString,
-        since: Timestamp,
     },
     /// What a session is at, and when it was last heard.
     Live(SessionId),
@@ -310,7 +401,10 @@ pub(super) enum Piece {
     Plan(Box<PlanRow>),
     File(ChangedFile),
     Finding(FindingView),
-    Waits(Box<WaitingDecision>),
+    Waits {
+        waits: Box<WaitingDecision>,
+        mark: Mark,
+    },
     Question {
         decision: DecisionId,
         row: Box<QuestionRow>,
@@ -342,6 +436,33 @@ pub(super) enum Piece {
         severity: SharedString,
         bad: bool,
         beside: SharedString,
+    },
+
+    // What the run used.
+    Meter(Box<Meter>),
+    /// A heading over bars of tokens, with the shade of each kind.
+    KindsHeading(SharedString),
+    /// A heading with a way to the rest of what is under it.
+    HeadingAnd {
+        words: SharedString,
+        label: SharedString,
+        does: Does,
+    },
+    /// `widest` is the longest amount of all the rows it is one of, here and in a step.
+    ModelUsed {
+        row: Box<ModelRow>,
+        widest: SharedString,
+    },
+    StepUsed {
+        row: Box<StepRow>,
+        widest: SharedString,
+    },
+    SessionUsed(Box<SessionLine>),
+    /// A line of a table: what it is about, then its figures. One that `titles` stands over
+    /// others.
+    Figures {
+        cells: Vec<SharedString>,
+        titles: bool,
     },
 
     // The side chat.
@@ -403,7 +524,7 @@ impl Piece {
                 | Self::Plan(_)
                 | Self::File(_)
                 | Self::Finding(_)
-                | Self::Waits(_)
+                | Self::Waits { .. }
                 | Self::Question { .. }
         )
     }
@@ -503,7 +624,8 @@ impl<'a> Telling<'a> {
     }
 
     pub(super) fn values(&mut self, name: &str, above: f32, values: Vec<NamedValue>) {
-        let opens: Vec<bool> = values.iter().map(|value| value.opens.is_some()).collect();
+        let is_pressed = |value: &NamedValue| value.opens.is_some() || value.filled.is_some();
+        let opens: Vec<bool> = values.iter().map(is_pressed).collect();
         let mut row = self.row(name, above, Piece::Values(values));
         for (at, _) in opens.iter().enumerate().filter(|(_, opens)| **opens) {
             let id = format!("{}/{at}", row.key);
@@ -568,14 +690,10 @@ impl<'a> Telling<'a> {
             .cloned()
             .collect();
         for (at, note) in here.into_iter().enumerate() {
-            let tone = match note.standing {
-                NoteStanding::NotKept { .. } => LineTone::Bad,
-                _ => LineTone::Plain,
-            };
             let piece = Piece::Noted {
                 says: note.says().into(),
+                tone: tone_of_telling(note.standing.mark()),
                 words: note.words.into(),
-                tone,
             };
             self.put(&format!("{name}/note:{at}"), above, piece);
         }
@@ -613,7 +731,24 @@ impl<'a> Telling<'a> {
     }
 
     pub(super) fn heading(&mut self, name: &str, above: f32, words: impl Into<SharedString>) {
-        self.put(name, above, Piece::Heading(words.into()));
+        let words = words.into();
+        let stands = None;
+        self.put(name, above, Piece::Heading { words, stands });
+    }
+
+    pub(super) fn heading_and(
+        &mut self,
+        name: &str,
+        above: f32,
+        words: impl Into<SharedString>,
+        label: SharedString,
+        does: Does,
+    ) {
+        let words = words.into();
+        let piece = Piece::HeadingAnd { words, label, does };
+        let row = self.row(name, above, piece);
+        let id = format!("{}/0", row.key);
+        self.add(row.control(id));
     }
 
     /// One thing under the other, each with a mark of its own.
@@ -634,10 +769,27 @@ impl<'a> Telling<'a> {
         }
     }
 
+    /// How far in the rows stand now.
+    pub(super) const fn inset(&self) -> f32 {
+        self.inset
+    }
+
     pub(super) fn inside(&mut self, inset: f32, inside: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.inset, inset);
         inside(self);
         self.inset = before;
+    }
+
+    /// Writes a row of the thread that the row of this part holds, `inset` in. It is a part of its
+    /// own, so whatever goes there finds it, and none of it is news: it is the past.
+    pub(super) fn held(&mut self, held: &str, inset: f32, rows: impl FnOnce(&mut Self)) {
+        let of = std::mem::replace(&mut self.of, held.to_string().into());
+        let from = self.rows.len();
+        self.inside(inset, rows);
+        for row in self.rows.get_mut(from..).unwrap_or_default() {
+            row.begins = false;
+        }
+        self.of = of;
     }
 
     pub(super) fn card(&mut self, above: f32, rows: impl FnOnce(&mut Self)) {

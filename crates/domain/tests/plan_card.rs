@@ -6,28 +6,36 @@
 //! by hand what must hold whatever the file says.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::slice;
 
 use jiff::civil::date;
 use serde_json::{json, Value};
 use yunta_domain::document::SpecDocument;
+use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{TaskId, Timestamp, SECS_PER_DAY};
+use yunta_domain::mark::Answerer;
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::outline::TaskProof;
+use yunta_domain::outside_plan::Leeway;
 use yunta_domain::plan::card::{
-    LaneMark, OutcomeStands, Painted, PlanBlockBody, PlanCard, PlanFact, PlanStepState, PlanTarget,
-    RouteMap, Share, StepLine, StepRow, StepsView,
+    LaneMark, OutcomeStands, Painted, PlanBlockBody, PlanCard, PlanEvidence, PlanFact,
+    PlanStanding, PlanStepState, PlanTarget, RouteMap, Share, StepLine, StepRow, StepsView,
 };
 use yunta_domain::plan::check::{faults, PlanRule};
+use yunta_domain::plan::existing_tests::ExistingTests;
 use yunta_domain::plan::figures::{self, Scale};
 use yunta_domain::plan::forecast::{Built, Forecast, Said, WorkCost};
 use yunta_domain::plan::schedule::{Began, Stretch};
 use yunta_domain::plan::telling::{
-    Ahead, Approval, Around, Asks, Before, Did, LeftOutBy, Pick, Progress, Review, Stands,
-    StepProgress, Telling, TestChange, Unplanned, Worked,
+    self, Ahead, Approval, Around, Asks, Before, Did, LeftOutBy, Pick, Progress, Review, Several,
+    Stands, StepProgress, Telling, TestChange, Unplanned, Worked,
 };
-use yunta_domain::plan::{Amount, PlanDocument, PlannedChange, Undo};
+use yunta_domain::plan::{Amount, PlanDocument, Undo};
+use yunta_domain::run_change::{FileFate, TouchedFile};
+use yunta_domain::spend::{Measure, Prices, SpendLimit, Usd, Used};
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
@@ -61,12 +69,46 @@ fn changed(name: &str, change: impl FnOnce(&mut Value)) -> PlanDocument {
     serde_json::from_value(plan).unwrap()
 }
 
+/// What every test from before the run says here.
+const SAID_THERE: &str = "it expects 512\n";
+
+/// Which of the tests `there` it changes, with the proofs another step wrote ahead.
+fn tests_changed_by(
+    plan: &PlanDocument,
+    ahead: Option<&SpecDocument>,
+    there: &[&str],
+) -> ExistingTests {
+    let said = |_: &str| Some(SAID_THERE.to_owned());
+    ExistingTests::changed_by(plan, ahead, |path| there.contains(&path), said)
+}
+
 fn id(step: &str) -> TaskId {
     TaskId::parse(step).unwrap()
 }
 
 fn cents(count: i64) -> Amount {
     Amount::from_hundredths(count)
+}
+
+fn usd(cents: u64) -> Usd {
+    Usd::from_micros(cents * Usd::CENT.micros())
+}
+
+/// What agents that cost so many cents used, as a meter says it.
+fn used(cents: u64) -> Option<Meter> {
+    used_with(cents, 0)
+}
+
+/// The same with some tokens nobody prices.
+fn used_with(cents: u64, unpriced: u64) -> Option<Meter> {
+    Meter::read(Metered {
+        spent: Used {
+            cost: usd(cents),
+            tokens: cents * 20_000 + unpriced,
+            unpriced_tokens: unpriced,
+        },
+        ..Metered::default()
+    })
 }
 
 fn your_pick(option: &str) -> Pick {
@@ -122,8 +164,8 @@ fn earlier_runs() -> Forecast {
         took: 20 * MINUTE * pace / 1_000,
         after: after * MINUTE,
         cost: Some(WorkCost {
-            steps: cents(120),
-            after: cents(35),
+            steps: usd(120),
+            after: usd(35),
         }),
     });
     Forecast::of(&runs.collect::<Vec<_>>()).unwrap()
@@ -134,8 +176,9 @@ fn worked(at: u64, ended: Option<u64>) -> StepProgress {
     StepProgress {
         state: match ended {
             Some(_) => PlanStepState::Done,
-            None => PlanStepState::Working,
+            None => PlanStepState::Running,
         },
+        answerer: Answerer::Reader,
         worked: Worked::At(Began::first(at, ended)),
         until: None,
         proof: match ended {
@@ -149,6 +192,8 @@ fn worked(at: u64, ended: Option<u64>) -> StepProgress {
 /// What a step did with a file the plan does not name, with nobody asked.
 fn unplanned(path: &str, did: Did, why: &str) -> Unplanned {
     Unplanned {
+        was: None,
+        several: None,
         path: path.to_owned(),
         did,
         answered_by: None,
@@ -158,7 +203,7 @@ fn unplanned(path: &str, did: Did, why: &str) -> Unplanned {
 
 fn changed_test(review: Review) -> Vec<Unplanned> {
     let test = TestChange {
-        expected: Some("the tenth try after 512 seconds".to_owned()),
+        expected: Some("The tenth try after 512 seconds.".to_owned()),
         expects: Some("30".to_owned()),
         review,
     };
@@ -197,8 +242,17 @@ fn fix_building() -> Progress {
     Progress {
         now: 11 * MINUTE,
         steps: steps.into(),
-        spent: Some(cents(58)),
+        spent: used(58),
         ..Progress::default()
+    }
+}
+
+fn touched(path: &str, fate: FileFate) -> TouchedFile {
+    TouchedFile {
+        path: path.to_owned(),
+        was: None,
+        fate,
+        test: None,
     }
 }
 
@@ -226,8 +280,18 @@ fn fix_built() -> Progress {
         now: 27 * MINUTE,
         steps: steps.into(),
         asked: Some(27 * MINUTE),
-        spent: Some(cents(162)),
-        files: Some(5),
+        spent: used(162),
+        // These and the two that the plan does not name.
+        files: Some(6),
+        named: Some(
+            [
+                touched("docs/webhooks.md", FileFate::Changed),
+                touched("src/attempt.rs", FileFate::Changed),
+                touched("src/retry.rs", FileFate::Changed),
+                touched("tests/retry.rs", FileFate::Added),
+            ]
+            .into(),
+        ),
         ..Progress::default()
     }
 }
@@ -242,7 +306,9 @@ fn move_waits_for_a_person() -> Progress {
         (
             id("read-new"),
             StepProgress {
-                state: PlanStepState::NeedsYou,
+                state: PlanStepState::Waiting {
+                    on: DecisionKind::StartStep,
+                },
                 worked: Worked::NotYet,
                 ..worked(0, None)
             },
@@ -251,7 +317,7 @@ fn move_waits_for_a_person() -> Progress {
     Progress {
         now: 67 * HOUR,
         steps: steps.into(),
-        spent: Some(cents(410)),
+        spent: used(410),
         ..Progress::default()
     }
 }
@@ -284,7 +350,7 @@ fn move_waits_for_a_day() -> Progress {
     const ASKS_AT: i64 = 1_798_795_800_000;
     let mut steps = move_done_to_the_report();
     let waits = StepProgress {
-        state: PlanStepState::Waiting,
+        state: PlanStepState::Pending,
         worked: Worked::NotYet,
         until: Some(Timestamp::from_millis(ASKS_AT)),
         ..worked(0, None)
@@ -293,7 +359,7 @@ fn move_waits_for_a_day() -> Progress {
     Progress {
         now: 129 * HOUR,
         steps,
-        spent: Some(cents(720)),
+        spent: used(720),
         ..Progress::default()
     }
 }
@@ -347,8 +413,26 @@ fn move_built_with_steps_left_out() -> Progress {
         left_out: [(id("stop-old"), by)].into(),
         others: vec![("Fix findings".to_owned(), fixed)],
         asked: Some(135 * HOUR),
-        spent: Some(cents(765)),
-        files: Some(14),
+        spent: used(765),
+        // These and the four that the plan does not name.
+        files: Some(16),
+        named: Some(
+            [
+                touched("config/flags.toml", FileFate::Changed),
+                touched("jobs/copy_invoices.rs", FileFate::Added),
+                touched("migrations/0081_invoices.sql", FileFate::Added),
+                touched("src/invoices/compare.rs", FileFate::Added),
+                touched("src/invoices/read.rs", FileFate::Changed),
+                touched("src/invoices/store.rs", FileFate::Changed),
+                touched("src/reports/monthly.rs", FileFate::Changed),
+                touched("tests/compare.rs", FileFate::Added),
+                touched("tests/invoices.rs", FileFate::Added),
+                touched("tests/read.rs", FileFate::Added),
+                touched("tests/reports.rs", FileFate::Added),
+                touched("tests/schema.rs", FileFate::Added),
+            ]
+            .into(),
+        ),
         ..Progress::default()
     }
 }
@@ -358,10 +442,13 @@ fn told(plan: &str, telling: &Telling<'_>) -> Value {
     json!({ "plan": plan, "card": telling.card() })
 }
 
+/// Where the plans of the samples write files that were not there.
+const NEW_THERE: [&str; 4] = ["jobs/", "migrations/", "src/invoices/compare.rs", "tests/"];
+
 /// A card with what opens beside it.
 fn opened(plan: &str, telling: &Telling<'_>) -> Value {
     let around = Around {
-        in_base: &|path| !path.starts_with("tests/") && path != "src/invoices/compare.rs",
+        in_base: &|path| !NEW_THERE.iter().any(|new| path.starts_with(new)),
         planned_by: Some("planner · Opus 5.6 · in 1 min 12 s"),
     };
     json!({ "plan": plan, "card": telling.card(), "panes": telling.panes(around) })
@@ -375,7 +462,7 @@ fn cards() -> BTreeMap<String, Value> {
     for name in ["word", "move", "page", "study", "shop", "trip"] {
         let plan = plan(name);
         // Its steps are the work of people, so no run builds the last three.
-        let built_here = plan.steps.iter().all(|step| step.who.is_none());
+        let built_here = plan.steps.iter().all(|step| step.is_built());
         let telling = Telling {
             ahead: built_here.then_some(if name == "move" { &builds } else { &ahead }),
             ..Telling::alone(&plan)
@@ -453,7 +540,7 @@ fn cards() -> BTreeMap<String, Value> {
             .unwrap()
             .push(change);
     });
-    let there = BTreeSet::from(["tests/old_table.rs".to_owned()]);
+    let there = tests_changed_by(&plan, None, &["tests/old_table.rs"]);
     let telling = Telling {
         existing_tests: Some(&there),
         ahead: Some(&builds),
@@ -617,18 +704,18 @@ fn full_drawings() -> [Value; 8] {
             result("They say what went wrong", "1 of 10 today, all after", &["half-hour", "person"]),
         ],
     });
-    let amount = |what: &str, today: i64, after: i64, steps: &[&str]| json!({ "what": what, "today": today, "after": after, "steps": steps });
+    let amount = |what: &str, today: f64, after: f64, steps: &[&str]| json!({ "what": what, "today": today, "after": after, "steps": steps });
     let amounts = json!({
         "kind": "amounts",
         "sign": "US$",
         "rows": [
-            amount("Databases, with the copy of every night", 1_250_000, 640_000, &["first-week", "person"]),
-            amount("Servers", 2_480_500, 2_480_500, &[]),
-            amount("Internationalization", 0, 118_250, &["accounts"]),
-            amount("Mail", 86_400, 0, &["computer"]),
-            amount("Searching", 412_000, 398_750, &["half-hour"]),
-            amount("Support", 975_300, 1_020_000, &[]),
-            amount("Everything else that nobody looks at", 1, 1, &["person"]),
+            amount("Databases, with the copy of every night", 101_250_000.5, 98_640_000.25, &["first-week", "person"]),
+            amount("Servers", 2_480_500., 2_480_500., &[]),
+            amount("Internationalization", 0., 118_250., &["accounts"]),
+            amount("Mail", 86_400., 0., &["computer"]),
+            amount("Searching", 412_000., 398_750., &["half-hour"]),
+            amount("Support", 975_300., 1_020_000., &[]),
+            amount("Everything else that nobody looks at", 1., 1., &["person"]),
         ],
         "total": "A year, for the three countries",
     });
@@ -857,7 +944,7 @@ fn four_facts_say_how_long_how_much_what_and_how_far_back() {
             [
                 "Time: about 10 days / estimated, and it asks you 3 times",
                 "Cost: $11 / then $64 more a month",
-                "Touches: 2 databases / and 7 files",
+                "Touches: 2 databases / and 8 files",
                 "Undo: Until step 7 / one switch, in a minute",
             ],
         ),
@@ -895,6 +982,34 @@ fn four_facts_say_how_long_how_much_what_and_how_far_back() {
             ..Telling::alone(&plan)
         };
         assert_eq!(facts(&telling.card()), expected, "{name}");
+    }
+}
+
+/// Only a person can say that a step of somebody else is done, so the run comes back for each. One
+/// that does not build the plan comes back for none.
+#[test]
+fn a_step_of_somebody_else_is_one_more_time_that_it_asks() {
+    let builds = agents(1);
+    let time = |others: usize, ahead: Option<&Ahead>| {
+        let plan = changed("fix", |plan| {
+            for step in 0..others {
+                plan["steps"][step]["who"] = "Ana".into();
+            }
+        });
+        let telling = Telling {
+            ahead,
+            ..Telling::alone(&plan)
+        };
+        facts(&telling.card()).remove(0)
+    };
+    for (others, ahead, says) in [
+        (0, Some(&builds), "/ estimated"),
+        (1, Some(&builds), "/ estimated, and it asks you once"),
+        (3, Some(&builds), "/ estimated, and it asks you 3 times"),
+        (3, None, "/ estimated"),
+    ] {
+        let time = time(others, ahead);
+        assert!(time.ends_with(says), "{others}: {time}");
     }
 }
 
@@ -972,7 +1087,7 @@ fn earlier_runs_and_the_real_work_take_the_place_of_the_guess() {
     let runs = |plan| Telling {
         ahead: Some(&ahead),
         forecast: Some(&forecast),
-        limit: Some(cents(500)),
+        limit: SpendLimit::only(Measure::Cost, usd(500).micros()),
         ..Telling::alone(plan)
     };
     let two = |telling: Telling<'_>| facts(&telling.card())[..2].to_vec();
@@ -1022,7 +1137,7 @@ fn earlier_runs_and_the_real_work_take_the_place_of_the_guess() {
         [
             "Time: 27 min / planned 25 to 35 min",
             "Cost: $1.62 / planned about $1.60",
-            "Touches: 5 files / 2 not in the plan",
+            "Touches: 6 files / 2 not in the plan",
             "Undo: All of it / nothing has left the branch",
         ]
     );
@@ -1051,8 +1166,8 @@ fn a_machine_that_hides_prices_says_none() {
     for stands in [Stands::Proposed, Stands::Building(&progress)] {
         let telling = Telling {
             forecast: Some(&forecast),
-            limit: Some(cents(500)),
-            prices: false,
+            limit: SpendLimit::only(Measure::Cost, usd(500).micros()),
+            prices: Prices::Hidden,
             stands,
             ..Telling::alone(&fix)
         };
@@ -1068,10 +1183,154 @@ fn a_machine_that_hides_prices_says_none() {
     // What a plan itself spends is what it is about, not what the agents cost.
     let shop = plan("shop");
     let telling = Telling {
-        prices: false,
+        prices: Prices::Hidden,
         ..Telling::alone(&shop)
     };
     assert_eq!(facts(&telling.card())[1], "Cost: $48,300 / at most $55,000");
+}
+
+/// Reached by: `crates/domain/src/spend.rs`
+#[test]
+fn whatever_limits_the_run_is_said_beside_its_cost() {
+    let (fix, forecast) = (plan("fix"), earlier_runs());
+    let unknown = changed("fix", |plan| {
+        plan.as_object_mut().unwrap().remove("work_cost");
+    });
+    let cost = |plan: &PlanDocument, forecast: Option<&Forecast>, limit| {
+        let telling = Telling {
+            forecast,
+            limit,
+            ..Telling::alone(plan)
+        };
+        facts(&telling.card()).remove(1)
+    };
+    let dollars = SpendLimit::only(Measure::Cost, usd(500).micros());
+    let tokens = SpendLimit::only(Measure::Tokens, 40_000_000);
+    let both = SpendLimit {
+        tokens: tokens.tokens,
+        ..dollars
+    };
+    for (limit, says) in [
+        (dollars, "the limit is $5"),
+        (tokens, "the limit is 40M tokens"),
+        (both, "the limit is $5 or 40M tokens"),
+    ] {
+        assert_eq!(
+            cost(&fix, Some(&forecast), limit),
+            format!("Cost: about $1.40 / {says}")
+        );
+        assert_eq!(
+            cost(&fix, None, limit),
+            format!("Cost: about $1.40 / estimated, {says}")
+        );
+        assert_eq!(
+            cost(&unknown, None, limit),
+            format!("Cost: not known yet / too few past runs, {says}")
+        );
+    }
+}
+
+/// Somebody pays for both, so they read both before the yes.
+#[test]
+fn what_a_plan_buys_never_hides_what_its_agents_cost() {
+    let around = Around {
+        in_base: &|_| true,
+        planned_by: None,
+    };
+    let told = |buys: i64, work: Value, built: bool| {
+        let plan = changed("fix", |plan| {
+            plan["money"] = json!({
+                "currency": "$", "title": "The new servers", "total": buys,
+                "rows": [{ "what": "Servers", "amount": buys }],
+            });
+            plan["work_cost"] = work;
+            if !built {
+                for step in plan["steps"].as_array_mut().unwrap() {
+                    step["who"] = json!("Ana");
+                }
+            }
+        });
+        let telling = Telling::alone(&plan);
+        let pane = telling.panes(around).cost;
+        let rows = pane.rows.iter().map(|row| row.amount.clone());
+        let pane = [vec![pane.title], rows.collect(), pane.notes].concat();
+        (facts(&telling.card()).remove(1), pane.join(" / "))
+    };
+    let says = |fact: &str, pane: &str| (fact.to_owned(), pane.to_owned());
+    assert_eq!(
+        told(0, json!(12), true),
+        says(
+            "Cost: about $12 / estimated",
+            "About $12 / Estimated by the planner. / The new servers: $0."
+        )
+    );
+    assert_eq!(
+        told(30, json!(12), true),
+        says(
+            "Cost: $30 / about $12 for the agents",
+            "The new servers / $30 / Besides, about $12 for the agents."
+        )
+    );
+    // Nobody can say what the work costs yet.
+    assert_eq!(
+        told(30, Value::Null, true),
+        says("Cost: $30", "The new servers / $30")
+    );
+    assert_eq!(
+        told(0, Value::Null, false),
+        says("Cost: $0", "The new servers / $0")
+    );
+}
+
+/// Reached by: `crates/domain/src/meter.rs`
+#[test]
+fn tokens_nobody_prices_are_never_left_out_of_what_a_plan_cost() {
+    let fix = plan("fix");
+    let around = Around {
+        in_base: &|_| true,
+        planned_by: None,
+    };
+    let read = |spent, is_built| {
+        let progress = Progress {
+            spent,
+            ..fix_built()
+        };
+        let telling = Telling {
+            stands: match is_built {
+                true => Stands::Built(&progress),
+                false => Stands::Building(&progress),
+            },
+            ..Telling::alone(&fix)
+        };
+        let pane = telling.panes(around).cost;
+        let notes = pane.notes.join(" ");
+        (facts(&telling.card()).remove(1), pane.title, notes)
+    };
+    let says = |fact: &str, title: &str, note: &str| {
+        let notes = format!("{note} Planned about $1.40 by the planner.");
+        (fact.to_owned(), title.to_owned(), notes)
+    };
+    assert_eq!(
+        read(used_with(162, 2_100_000), true),
+        says(
+            "Cost: $1.62 / + 2.10M tokens",
+            "It cost $1.62",
+            "2.10M tokens more have no price."
+        )
+    );
+    for (is_built, title) in [
+        (true, "It used 2.10M tokens"),
+        (false, "2.10M tokens so far"),
+    ] {
+        assert_eq!(
+            read(used_with(0, 2_100_000), is_built),
+            says(
+                "Cost: 2.10M tokens / no price",
+                title,
+                "They have no price."
+            )
+        );
+    }
 }
 
 #[test]
@@ -1144,8 +1403,8 @@ fn earlier_runs_with_no_price_say_how_long_and_not_how_much() {
         (cost, telling.panes(around).cost.notes.remove(0))
     };
     let priced = Some(WorkCost {
-        steps: cents(120),
-        after: cents(0),
+        steps: usd(120),
+        after: Usd::ZERO,
     });
     let says = |cost: &str, note: &str| (cost.to_owned(), note.to_owned());
     assert_eq!(
@@ -1257,7 +1516,28 @@ fn a_plan_touches_what_its_steps_still_do() {
         planned_by: None,
     };
     let rows = alone.panes(around).touches.rows;
-    assert_eq!((rows.len(), rows[0].says.as_str()), (6, "may change"));
+    let rows = rows
+        .iter()
+        .map(|row| (&*row.says, &*row.what, row.steps.len()));
+    let rows: Vec<_> = rows.collect();
+    assert_eq!(
+        rows,
+        [
+            ("may change", "tests/retry.rs", 2),
+            ("may change", "src/**", 3),
+            ("may change", "docs/**", 3),
+        ]
+    );
+
+    // Nobody knows what a plan with no file left out, so it does not say that there is nothing.
+    let nothing_else = |plan: &PlanDocument| {
+        let touches = Telling::alone(plan).panes(around).touches;
+        touches.nothing_outside.unwrap()
+    };
+    let inside = changed("fix", |plan| plan["outside"] = json!([]));
+    assert_eq!(nothing_else(&inside), "Nothing outside this repository.");
+    let nowhere = changed("trip", |plan| plan["outside"] = json!([]));
+    assert_eq!(nothing_else(&nowhere), "Nothing it names.");
 
     // The guide is the only one of the three files that no other step touches.
     let fix = plan("fix");
@@ -1266,7 +1546,7 @@ fn a_plan_touches_what_its_steps_still_do() {
         words: None,
     };
     let progress = Progress {
-        left_out: [(id("guide"), by)].into(),
+        left_out: [(id("guide"), by.clone())].into(),
         ..fix_building()
     };
     let telling = Telling {
@@ -1274,8 +1554,211 @@ fn a_plan_touches_what_its_steps_still_do() {
         ..Telling::alone(&fix)
     };
     assert_eq!(touches(&telling), "Touches: 2 files / and their tests");
+    let mut fewer = progress.clone();
+    fewer.left_out.insert(id("attempt"), by);
+    let of_one = Telling {
+        stands: Stands::Building(&fewer),
+        ..Telling::alone(&fix)
+    };
+    assert_eq!(touches(&of_one), "Touches: 1 file / and its tests");
     let rows = telling.panes(around).touches.rows;
     assert!(!rows.iter().any(|row| row.what == "docs/webhooks.md"));
+}
+
+/// A plan tells the changes worth reading, not each one. A file it only lets a step write is one
+/// more that a yes changes, and one more test from before the run.
+#[test]
+fn a_file_counts_also_when_the_plan_does_not_tell_its_change() {
+    let untold = changed("fix", |plan| {
+        plan["steps"][0]["scope"] = json!(["src/**", "tests/delivery.rs", "tests/retry.rs"]);
+        plan["steps"][1]["scope"] = json!(["src/attempt.rs", "tests/retry.rs", "jobs"]);
+        plan["steps"][2]["changes"] = json!([]);
+    });
+    let there = tests_changed_by(&untold, None, &["tests/delivery.rs"]);
+    let telling = Telling {
+        existing_tests: Some(&there),
+        ..Telling::alone(&untold)
+    };
+    let card = telling.card();
+    assert_eq!(facts(&card)[2], "Touches: 4 files / and their tests");
+    let (_, lines) = steps(&card);
+    let files: Vec<_> = lines.iter().map(|line| line.files.join(", ")).collect();
+    let of_each = [
+        "src/retry.rs, tests/delivery.rs",
+        "src/attempt.rs",
+        "docs/webhooks.md",
+    ];
+    assert_eq!(files, of_each);
+    let box_says = telling.approval(&Leeway::default(), None, Vec::new());
+    assert!(
+        box_says.starts.starts_with("Changes 4 files on a branch."),
+        "{}",
+        box_says.starts
+    );
+
+    let PlanBlockBody::First { rows } = body(&card, "first") else {
+        panic!("not what goes first");
+    };
+    let test = rows
+        .iter()
+        .find(|row| row.what == "Step 1 changes an existing test.");
+    let test = test.map(|row| row.why.as_str());
+    assert_eq!(
+        test,
+        Some("`tests/delivery.rs`: the plan does not say how.")
+    );
+
+    let around = Around {
+        in_base: &|path| path != "docs/webhooks.md",
+        planned_by: None,
+    };
+    let rows = telling.panes(around).touches.rows;
+    let rows = rows.iter().map(|row| format!("{} {}", row.says, row.what));
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [
+            "changes src/retry.rs",
+            "changes tests/retry.rs",
+            "changes src/attempt.rs",
+            "may change tests/delivery.rs",
+            "may change jobs",
+            "new docs/webhooks.md",
+        ]
+    );
+}
+
+/// Each file or place under `What it touches`: `new tests/a.rs [1, 2] its proof`.
+fn touched_rows(telling: &Telling<'_>, in_base: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let around = Around {
+        in_base,
+        planned_by: None,
+    };
+    let rows = telling.panes(around).touches.rows.into_iter().map(|row| {
+        let steps = row.steps.iter().map(|step| step.number.to_string());
+        let steps = steps.collect::<Vec<_>>().join(", ");
+        let note = row.note.map_or_else(String::new, |note| format!(" {note}"));
+        format!("{} {} [{steps}]{note}", row.says, row.what)
+    });
+    rows.collect()
+}
+
+/// A plan of one step that tells three changes, may write in two directories and is proven by two
+/// files: `checks/own.rs`, which it writes itself, and `checks/ahead.rs`, which came before it.
+fn one_step_with_places() -> (PlanDocument, SpecDocument) {
+    let plan = changed("word", |plan| {
+        plan["steps"] = json!([{
+            "id": "cap", "title": "Cap it", "does": "It caps it.", "takes": "5m",
+            "scope": ["src/**", "gen/**"],
+            "criteria": [
+                { "cmd": "check", "proves": "It is capped", "proof": ["checks/own.rs"] },
+            ],
+            "changes": [
+                { "at": "src/retry.rs", "what": "The limit" },
+                { "at": "src/wait.rs", "what": "Goes to the clock" },
+                { "at": "docs/a.md", "what": "Tells the limit" },
+            ],
+        }]);
+    });
+    let ahead = json!({ "tasks": { "cap": { "tests": [], "files": [
+        { "path": "checks/ahead.rs", "content": "" },
+    ] } } });
+    (plan, serde_json::from_value(ahead).unwrap())
+}
+
+#[test]
+fn what_a_plan_touches_has_its_proofs_and_every_place_it_may_write_in() {
+    let (plan, ahead) = one_step_with_places();
+    let telling = Telling {
+        proofs: Some(&ahead),
+        ..Telling::alone(&plan)
+    };
+    let told = [
+        "changes src/retry.rs [1] The limit",
+        "changes src/wait.rs [1] Goes to the clock",
+        "new docs/a.md [1] Tells the limit",
+    ];
+    assert_eq!(
+        touched_rows(&telling, &|path| path.starts_with("src/")),
+        [
+            &told[..],
+            &[
+                "new checks/ahead.rs [1] its proof",
+                "new checks/own.rs [1] its proof",
+                "may change gen/** [1] where it may write",
+            ]
+        ]
+        .concat()
+    );
+    // Who wrote a proof ahead did change it. Whether the step changes its own nobody knows yet.
+    let there = touched_rows(&telling, &|path| path != "docs/a.md");
+    assert_eq!(
+        there[3..5],
+        [
+            "changes checks/ahead.rs [1] its proof",
+            "may change checks/own.rs [1] its proof",
+        ]
+    );
+}
+
+/// A place says where a step may write, and no longer matters once it did.
+#[test]
+fn a_built_plan_touches_what_did_change() {
+    let (plan, ahead) = one_step_with_places();
+    let rows = |changed: Option<&[TouchedFile]>| {
+        let progress = Progress {
+            now: 5 * MINUTE,
+            steps: [(id("cap"), worked(0, Some(5 * MINUTE)))].into(),
+            named: changed.map(Into::into),
+            ..Progress::default()
+        };
+        let telling = Telling {
+            stands: Stands::Built(&progress),
+            proofs: Some(&ahead),
+            ..Telling::alone(&plan)
+        };
+        touched_rows(&telling, &|_| true)
+    };
+    let moved = |was: &str, path: &str| TouchedFile {
+        was: Some(was.to_owned()),
+        ..touched(path, FileFate::Changed)
+    };
+    let mut changed = vec![
+        touched("checks/ahead.rs", FileFate::Added),
+        // The plan tells of it by the name it had.
+        moved("src/wait.rs", "src/clock.rs"),
+        touched("src/old.rs", FileFate::Removed),
+        touched("src/retry.rs", FileFate::Changed),
+        moved("src/one.rs", "src/two.rs"),
+    ];
+    let told = [
+        "changed src/retry.rs [1] The limit",
+        "removed src/wait.rs [1] Goes to the clock",
+        "not changed docs/a.md [1] Tells the limit",
+        "added checks/ahead.rs [1] its proof",
+    ];
+    let untold = [
+        "added src/clock.rs [1]",
+        "removed src/old.rs [1]",
+        "changed src/two.rs [1] was src/one.rs",
+    ];
+    assert_eq!(rows(Some(&changed)), [&told[..], &untold].concat());
+
+    // More than somebody reads one by one.
+    let many = |place: &str| {
+        let files = (0..13).map(|n| touched(&format!("{place}/{n}.rs"), FileFate::Added));
+        files.collect::<Vec<_>>()
+    };
+    changed.extend(many("gen"));
+    changed.extend(many("src/more"));
+    let in_both = [
+        "changed gen/** [1] 13 files",
+        "changed src/** [1] 16 more files",
+    ];
+    assert_eq!(rows(Some(&changed)), [&told[..], &in_both].concat());
+
+    let unknown = rows(None);
+    assert_eq!(unknown[0], "changes src/retry.rs [1] The limit");
+    assert_eq!(unknown[5], "may change gen/** [1] where it may write");
 }
 
 fn order(card: &PlanCard) -> Vec<&str> {
@@ -1346,7 +1829,7 @@ fn a_run_that_ended_says_its_plan_stopped() {
     }
     .card();
     assert_eq!(card.title, "Plan stopped");
-    assert_eq!(card.says.unwrap(), "1 of 3 steps done · 2 failed");
+    assert_eq!(card.says.unwrap(), "1 of 3 steps done, 2 failed");
 }
 
 #[test]
@@ -1359,10 +1842,10 @@ fn what_a_run_cut_is_not_finished_and_what_it_never_began_asks_nothing() {
         ..Telling::alone(&plan)
     };
     let card = telling.card();
-    assert_eq!(card.says.as_deref(), Some("3 of 8 steps done"));
+    assert_eq!(card.says.as_deref(), Some("3 of 8 steps done, 1 stopped"));
     let (view, lines) = steps(&card);
     let states: Vec<_> = lines.iter().map(|step| step.state).collect();
-    let (done, waits) = (PlanStepState::Done, PlanStepState::Waiting);
+    let (done, waits) = (PlanStepState::Done, PlanStepState::Pending);
     assert_eq!(
         states,
         [
@@ -1379,10 +1862,7 @@ fn what_a_run_cut_is_not_finished_and_what_it_never_began_asks_nothing() {
     let says: Vec<_> = lines[3..5].iter().map(|step| step.says.last()).collect();
     assert_eq!(
         says,
-        [
-            Some(&"not finished".to_owned()),
-            Some(&"not started".to_owned())
-        ]
+        [Some(&"stopped".to_owned()), Some(&"not started".to_owned())]
     );
     // It was cut when the run ended, and nothing after it has a place in time.
     let marks: Vec<_> = lines[3].bars.iter().map(|bar| (bar.mark, bar.to)).collect();
@@ -1452,18 +1932,30 @@ fn a_step_tried_again_shows_the_time_of_every_try() {
 #[test]
 fn a_step_left_out_does_not_count_as_done() {
     let fix = plan("fix");
-    let mut progress = fix_building();
     let by = LeftOutBy {
         who: "You".to_owned(),
         words: None,
     };
-    progress.left_out.insert(id("cap"), by);
-    let card = Telling {
-        stands: Stands::Building(&progress),
-        ..Telling::alone(&fix)
-    }
-    .card();
-    assert_eq!(card.says.as_deref(), Some("0 of 3 steps done · 3 left out"));
+    let says = |done: &[&str]| {
+        let mut steps = fix_building().steps;
+        steps.retain(|step, _| done.contains(&step.as_str()));
+        for step in steps.values_mut() {
+            step.state = PlanStepState::Done;
+        }
+        let progress = Progress {
+            steps,
+            left_out: [(id("cap"), by.clone())].into(),
+            ..fix_building()
+        };
+        let telling = Telling {
+            stands: Stands::Building(&progress),
+            ..Telling::alone(&fix)
+        };
+        telling.card().says.unwrap()
+    };
+    assert_eq!(says(&[]), "3 steps left out");
+    // Built for the plan of the round before, and still what this one asks for.
+    assert_eq!(says(&["attempt"]), "1 of 1 step done, 2 left out");
 }
 
 /// What the row of an outcome says of how it is checked, by its place.
@@ -1729,13 +2221,13 @@ fn a_file_counts_once_and_only_when_somebody_touched_it() {
         };
         facts(&telling.card())[2].clone()
     };
-    assert_eq!(touches(&progress), "Touches: 5 files / 2 not in the plan");
+    assert_eq!(touches(&progress), "Touches: 6 files / 2 not in the plan");
     let again = changed_guide().remove(0);
     progress.others.push(("Fix findings".to_owned(), again));
     let first = progress.steps.get_mut(&id("cap")).unwrap();
     let refused = unplanned("AGENTS.md", Did::Without, "It names the old wait.");
     first.also.push(refused);
-    assert_eq!(touches(&progress), "Touches: 5 files / 2 not in the plan");
+    assert_eq!(touches(&progress), "Touches: 6 files / 2 not in the plan");
     let card = Telling {
         stands: Stands::Built(&progress),
         ..Telling::alone(&fix)
@@ -1777,6 +2269,127 @@ fn a_file_several_steps_changed_is_one_row_that_names_them() {
         differs(&card)[0],
         ("Step 1 changed an existing test", expected)
     );
+}
+
+/// Nobody reads five hundred rows, and a test that moved is not one that is gone.
+#[test]
+fn a_file_that_moved_has_both_names_and_many_of_a_kind_are_one_row() {
+    let fix = plan("fix");
+    let mut progress = fix_built();
+    for step in progress.steps.values_mut() {
+        step.also.clear();
+    }
+    let mut moved = changed_test(Review::Nobody).remove(0);
+    moved.was = Some("tests/old.rs".to_owned());
+    let mut generated = unplanned("generated/api/", Did::Added, "The build writes them.");
+    generated.several = Some(Several {
+        files: 480,
+        first: "generated/api/a.rs".to_owned(),
+    });
+    let first = progress.steps.get_mut(&id("cap")).unwrap();
+    first.also = vec![moved, generated];
+    let telling = Telling {
+        stands: Stands::Built(&progress),
+        ..Telling::alone(&fix)
+    };
+    let card = telling.card();
+    assert_eq!(
+        differs(&card),
+        [
+            (
+                "Step 1 changed an existing test",
+                "`tests/delivery.rs` (was `tests/old.rs`) expected the tenth try after 512 \
+                 seconds. Now it expects 30. No review looked at it."
+            ),
+            (
+                "Step 1 also added 480 files in `generated/api/`",
+                "The build writes them."
+            ),
+        ]
+    );
+    assert_eq!(facts(&card)[2], "Touches: 6 files / 481 not in the plan");
+    let PlanBlockBody::Differs { rows } = body(&card, "differs") else {
+        panic!("not what differs");
+    };
+    let opens = |nth: usize| match &rows[nth].link.to {
+        PlanTarget::Evidence {
+            evidence: PlanEvidence::Change { path },
+        } => (rows[nth].link.label.as_str(), path.as_str()),
+        other => panic!("it opens {other:?}"),
+    };
+    assert_eq!(opens(0), ("See the change", "tests/delivery.rs"));
+    assert_eq!(opens(1), ("See the first one", "generated/api/a.rs"));
+}
+
+/// It is all a person reads of it before they ship, so the first file is the one that matters most.
+#[test]
+fn the_question_that_ships_says_how_many_files_and_opens_the_first() {
+    let gone = || {
+        let mut file = changed_test(Review::Nobody).remove(0);
+        file.path = "tests/gone.rs".to_owned();
+        file.did = Did::Removed(None);
+        file
+    };
+    let lost_test = || Unplanned {
+        did: Did::Removed(Some(TestChange {
+            expected: None,
+            expects: None,
+            review: Review::Nobody,
+        })),
+        ..gone()
+    };
+    let test = || changed_test(Review::Nobody).remove(0);
+    let guide = || changed_guide().remove(0);
+    let without = || unplanned("AGENTS.md", Did::Without, "It names the old wait.");
+    let many = Unplanned {
+        several: Some(Several {
+            files: 40,
+            first: "generated/a.rs".to_owned(),
+        }),
+        ..unplanned("generated/", Did::Added, "The build writes them.")
+    };
+    for (files, says) in [
+        (vec![], None),
+        (vec![without()], None),
+        (
+            vec![guide()],
+            Some(("One file was not in the plan.", "docs/limits.md")),
+        ),
+        (
+            vec![test()],
+            Some((
+                "One file was not in the plan. It is an existing test.",
+                "tests/delivery.rs",
+            )),
+        ),
+        (
+            vec![guide(), test()],
+            Some((
+                "Two files were not in the plan. One is an existing test.",
+                "tests/delivery.rs",
+            )),
+        ),
+        (
+            vec![test(), lost_test(), test()],
+            Some((
+                "Two files were not in the plan. Both are existing tests.",
+                "tests/gone.rs",
+            )),
+        ),
+        (
+            vec![many, test(), lost_test()],
+            Some((
+                "42 files were not in the plan. Two are existing tests.",
+                "tests/gone.rs",
+            )),
+        ),
+    ] {
+        let caution = telling::caution(&files);
+        let read = caution
+            .as_ref()
+            .map(|it| (it.says.as_str(), it.opens.as_str()));
+        assert_eq!(read, says);
+    }
 }
 
 #[test]
@@ -1839,7 +2452,7 @@ fn a_step_left_out_takes_with_it_the_ones_that_wait_for_it() {
         ..Telling::alone(&plan)
     };
     let card = telling.card();
-    assert_eq!(card.says.as_deref(), Some("3 of 8 steps done · 5 left out"));
+    assert_eq!(card.says.as_deref(), Some("3 of 3 steps done, 5 left out"));
     let (view, lines) = steps(&card);
     let says: Vec<_> = lines.iter().map(|step| step.says.join(", ")).collect();
     let with = "left out with 3";
@@ -1915,32 +2528,93 @@ fn what_does_not_come_true_is_no_worse() {
 
 #[test]
 fn a_test_the_plan_changes_is_told_before_the_yes() {
-    let mut fix = plan("fix");
-    let path = "tests/delivery.rs";
-    fix.steps[0].changes.push(PlannedChange {
-        at: path.to_owned(),
-        what: "The tenth try comes after 30 seconds.".to_owned(),
-        code: None,
-    });
-    let first = |there: &BTreeSet<String>| {
-        let card = Telling {
-            existing_tests: Some(there),
-            ..Telling::alone(&fix)
-        }
-        .card();
+    let expects = |at: &str, what: &str| json!({ "at": at, "what": what });
+    let changing = |changes: &[Value]| {
+        changed("fix", |plan| {
+            let told = plan["steps"][0]["changes"].as_array_mut().unwrap();
+            told.retain(|change| change["at"] == "src/retry.rs");
+            told.extend(changes.iter().cloned());
+        })
+    };
+    let row = |telling: &Telling<'_>| {
+        let card = telling.card();
         let PlanBlockBody::First { rows } = body(&card, "first") else {
             panic!("not what goes first");
         };
-        let rows = rows.iter().map(|row| (row.what.clone(), row.why.clone()));
-        rows.collect::<Vec<_>>()
+        let mut rows = rows.iter();
+        let row = rows.find(|row| row.what.starts_with("Step 1 changes"))?;
+        Some((format!("{} {}", row.what, row.why), row.changed))
     };
-    let told = (
-        "Step 1 changes an existing test.".to_owned(),
-        format!("`{path}`: The tenth try comes after 30 seconds."),
+    let there = ["tests/a.rs", "tests/b.rs", "tests/c.rs", "tests/retry.rs"];
+    let says = |changes: &[Value], ahead: Option<&SpecDocument>| {
+        let plan = changing(changes);
+        let tests = tests_changed_by(&plan, ahead, &there);
+        let telling = Telling {
+            proofs: ahead,
+            existing_tests: Some(&tests),
+            ..Telling::alone(&plan)
+        };
+        row(&telling).map(|(says, _)| says)
+    };
+    let a = expects("tests/a.rs", "The tenth try comes after 30 seconds");
+    let b = expects("tests/b.rs", "All of them take 3 minutes.");
+    let c = expects("tests/c.rs", "Nothing waits longer.");
+    let one =
+        "Step 1 changes an existing test. `tests/a.rs`: The tenth try comes after 30 seconds.";
+    assert_eq!(says(slice::from_ref(&a), None).as_deref(), Some(one));
+    // Two pieces of one file.
+    let again = expects("tests/a.rs", "So does the eleventh.");
+    let twice = format!("{one} So does the eleventh.");
+    assert_eq!(says(&[a.clone(), again], None), Some(twice));
+    assert_eq!(
+        says(&[a.clone(), b.clone()], None).as_deref(),
+        Some(
+            "Step 1 changes 2 existing tests. `tests/a.rs`: The tenth try comes after 30 seconds. \
+             `tests/b.rs`: All of them take 3 minutes."
+        )
     );
-    assert!(first(&[path.to_owned()].into()).contains(&told));
-    // A file the step writes for the first time is no test that was there.
-    assert!(!first(&BTreeSet::new()).contains(&told));
+    assert_eq!(
+        says(&[a.clone(), b, c], None).as_deref(),
+        Some("Step 1 changes 3 existing tests. `tests/a.rs`, `tests/b.rs` and `tests/c.rs`.")
+    );
+    // A file the step writes for the first time is no test that was there, and nobody can say yet
+    // what the proof it writes for itself does to one.
+    let new = expects("tests/new.rs", "The tenth try comes after 30 seconds.");
+    assert_eq!(says(&[new], None), None);
+    let own = expects("tests/retry.rs", "The tenth try comes after 30 seconds.");
+    assert_eq!(says(&[own], None), None);
+    // One that another step wrote ahead is there to read.
+    let ahead = |content: &str| -> SpecDocument {
+        let file = json!({ "path": "tests/retry.rs", "content": content });
+        serde_json::from_value(json!({ "tasks": { "cap": { "files": [file], "tests": [] } } }))
+            .unwrap()
+    };
+    assert_eq!(
+        says(&[], Some(&ahead("it expects 30\n"))).as_deref(),
+        Some("Step 1 changes an existing test. `tests/retry.rs`: its proof shows what it expects now.")
+    );
+    let adds = ahead(&format!("{SAID_THERE}it expects 30\n"));
+    assert_eq!(says(&[], Some(&adds)), None);
+
+    // The round before said it with the same words, or it did not.
+    let plan = changing(&[a]);
+    let tests = tests_changed_by(&plan, None, &there);
+    let is_new = |before: &PlanDocument| {
+        let before = Before {
+            plan: before,
+            notes: None,
+            picks: BTreeMap::new(),
+        };
+        let telling = Telling {
+            round: 2,
+            before: Some(&before),
+            existing_tests: Some(&tests),
+            ..Telling::alone(&plan)
+        };
+        row(&telling).unwrap().1
+    };
+    assert!(!is_new(&plan));
+    assert!(is_new(&changing(&[])));
 }
 
 #[test]
@@ -1953,9 +2627,9 @@ fn a_round_another_one_replaced_says_which() {
     .card();
     assert_eq!(card.title, "Plan, round 1");
     assert_eq!(card.says.as_deref(), Some("replaced by round 2"));
-    assert_eq!(card.replaced_by, Some(2));
+    assert_eq!(card.standing, PlanStanding::Replaced);
     let proposed = Telling::alone(&fix).card();
-    assert_eq!(proposed.replaced_by, None);
+    assert_eq!(proposed.standing, PlanStanding::Proposed);
     let proposed: Vec<_> = proposed.blocks.into_iter().map(|b| b.id).collect();
     let kept: Vec<_> = card.blocks.into_iter().map(|b| b.id).collect();
     assert_eq!(kept, proposed);
@@ -1971,6 +2645,135 @@ fn steps(card: &PlanCard) -> (&StepsView, Vec<&StepLine>) {
         _ => None,
     });
     (view, lines.collect())
+}
+
+/// The day all of a plan happens on would tell no step from another.
+#[test]
+fn a_plan_of_one_day_says_how_long_each_step_takes() {
+    let one_day = changed("fix", |plan| plan["starts"] = "2027-03-01".into());
+    let two_days = changed("fix", |plan| {
+        plan["starts"] = "2027-03-01".into();
+        plan["steps"][2]["not_before"] = "2027-03-02".into();
+    });
+    let when = |plan: &PlanDocument| {
+        let card = Telling::alone(plan).card();
+        let (view, steps) = steps(&card);
+        let ticks = view.ticks.iter().map(|tick| tick.label.clone());
+        let when = steps.iter().filter_map(|step| step.when.clone());
+        (when.collect::<Vec<_>>(), ticks.collect::<Vec<_>>())
+    };
+    assert_eq!(when(&one_day), when(&plan("fix")));
+    assert_eq!(when(&two_days).0, ["Mon", "Mon", "Tue"]);
+}
+
+/// An author starts each text of theirs as they like, and it goes on inside a line of the card. A
+/// name keeps its capital there: it is a word the plan never writes small, or the one of somebody
+/// who does a step.
+#[test]
+fn the_words_of_an_author_go_on_inside_a_line() {
+    let trip = |ask: Value, costs: &str, missed: &str| {
+        let plan = changed("trip", |plan| {
+            plan["steps"][3]["ask_first"] = ask;
+            plan["steps"][3]["undo"] = json!({ "costs": costs });
+            plan["sources"]["missed"] = json!([missed]);
+            plan["steps"][0]["does"] = "Ask about prices after the hotel answers.".into();
+        });
+        let card = Telling::alone(&plan).card();
+        let (view, _) = steps(&card);
+        let mut says: Vec<String> = Vec::new();
+        for row in &view.rows {
+            match row {
+                StepRow::Person {
+                    who, what, when, ..
+                } => {
+                    says.push(format!("{who} {what}"));
+                    says.extend(when.clone());
+                }
+                StepRow::Line { says: line, .. } => says.push(line.clone()),
+                _ => {}
+            }
+        }
+        let PlanBlockBody::Source { missed, .. } = body(&card, "source") else {
+            panic!("the sources are not sources");
+        };
+        says.extend(missed.clone());
+        says.extend(facts(&card).pop());
+        says
+    };
+    assert_eq!(
+        trip(
+            json!({ "what": "Sign the price?", "when": "After the hotel answers." }),
+            "The hotel keeps $558.",
+            "Prices of the trains",
+        ),
+        [
+            "You sign the price",
+            "after the hotel answers",
+            "From here, the hotel keeps $558",
+            "Could not read prices of the trains",
+            "Undo: Free until step 4 / then the hotel keeps $558",
+        ]
+    );
+    assert_eq!(
+        trip(
+            json!({ "what": "Pay, or call it off", "when": "Irene has the money" }),
+            "Irene loses $558",
+            "Tomás and his calendar",
+        ),
+        [
+            "You pay, or call it off",
+            "Irene has the money",
+            "From here, Irene loses $558",
+            "Could not read Tomás and his calendar",
+            "Undo: Free until step 4 / then Irene loses $558",
+        ]
+    );
+
+    // A short plan writes a word once, and somebody can be called as a thing is.
+    let kept = |kept: &str| {
+        let plan = changed("word", |plan| {
+            plan["limits"]["same"] = json!([kept]);
+            plan["steps"][0]["does"] = "Grace marks the word, by the grace of nobody.".into();
+            plan["steps"][0]["who"] = "Grace".into();
+        });
+        let card = Telling::alone(&plan).card();
+        let PlanBlockBody::Nothing { text } = body(&card, "nothing") else {
+            panic!("the plan says more of its limits");
+        };
+        text.clone()
+    };
+    let rest = "No choices were made for you. No risks found.";
+    assert_eq!(
+        kept("Everything the step does not name."),
+        format!("Stays the same: everything the step does not name. {rest}")
+    );
+    assert_eq!(
+        kept("Grace keeps her page."),
+        format!("Stays the same: Grace keeps her page. {rest}")
+    );
+}
+
+/// What an author writes of one thing stands beside a value, where nothing else is a sentence.
+#[test]
+fn the_words_of_an_author_beside_a_value_are_no_sentence() {
+    let of_nobody = changed("trip", |plan| {
+        plan["money"] = Value::Null;
+        plan["work_cost"] = json!(0);
+        plan["way_back"] = "Cancel the hotel before March.".into();
+        plan["outside"] = json!([{ "what": "The guests", "note": "Each one says when they come.",
+                     "touch": "changes", "count": 9, "unit": "person" }]);
+        for step in plan["steps"].as_array_mut().unwrap() {
+            step["undo"] = json!("free");
+        }
+    });
+    let facts = facts(&Telling::alone(&of_nobody).card());
+    // A guess of zero is no guess, and no agent works on this one.
+    let expected = [
+        "Cost: Nothing it names",
+        "Touches: 9 people / each one says when they come",
+        "Undo: All of it / cancel the hotel before March",
+    ];
+    assert_eq!(facts[1..], expected);
 }
 
 fn agents(at_once: usize) -> Ahead {
@@ -2017,14 +2820,14 @@ fn nobody_draws_when_a_step_happened_if_the_run_does_not_know() {
     };
     let states = [
         PlanStepState::Done,
-        PlanStepState::Working,
-        PlanStepState::Waiting,
+        PlanStepState::Running,
+        PlanStepState::Pending,
     ];
     for (step, state) in fix.steps.iter().zip(states) {
         let step_progress = StepProgress {
             state,
             worked: match state {
-                PlanStepState::Waiting => Worked::NotYet,
+                PlanStepState::Pending => Worked::NotYet,
                 _ => Worked::Unseen,
             },
             ..worked(0, None)
@@ -2305,7 +3108,7 @@ fn a_date_says_its_year_only_when_it_is_another() {
 
 #[test]
 fn a_cost_nobody_paid_yet_is_rounded_as_a_guess_is() {
-    let rough = |count| figures::money("$", figures::rough(cents(count)));
+    let rough = |count| figures::money("$", figures::rough(usd(count)));
     let said = [1, 14, 97, 143, 996, 1_449, 4_830_049].map(rough);
     assert_eq!(
         said,
@@ -2327,18 +3130,16 @@ fn several_of_a_thing_take_its_plural() {
         "phone call",
     ];
     assert_eq!(
-        several.map(|one| figures::counted(2, one)),
+        several.map(figures::plural),
         [
-            "2 files",
-            "2 people",
-            "2 databases",
-            "2 copies",
-            "2 days",
-            "2 boxes",
-            "2 branches",
-            "2 phone calls",
+            "files",
+            "people",
+            "databases",
+            "copies",
+            "days",
+            "boxes",
+            "branches",
+            "phone calls",
         ]
     );
-    assert_eq!(figures::counted(1, "person"), "1 person");
-    assert_eq!(figures::counted(1_200, "row"), "1,200 rows");
 }

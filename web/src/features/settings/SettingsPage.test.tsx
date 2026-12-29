@@ -10,6 +10,8 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../../components/usageCases";
+import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 
@@ -28,14 +30,22 @@ import type {
   InitializeResult,
   MigrationPlanView,
   OrgPolicy,
+  OutsidePlan,
   ProjectInitView,
 } from "../../protocol/generated";
 import { editedRunners, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
+import {
+  asWritten,
+  fieldSaying,
+  layerSaying,
+  OUTSIDE_PLAN_PATH,
+} from "../outside-plan/layerScript";
 import { SettingsPage, type SettingsScope } from "./SettingsPage";
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 function renderSettings(scope: SettingsScope, queryClient: QueryClient, search = "") {
@@ -55,7 +65,9 @@ function renderSettings(scope: SettingsScope, queryClient: QueryClient, search =
   return render(
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <ActiveProjectProvider>
+          <RouterProvider router={router} />
+        </ActiveProjectProvider>
       </QueryClientProvider>
     </ThemeProvider>,
   );
@@ -75,7 +87,7 @@ const SAMPLE_EFFECTIVE_CONFIG = {
     branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
     worktree_template: `${"$"}{project.slug}/${"$"}{run.short_id}`,
   },
-  limits: { weighted_tokens_per_run: 0 },
+  limits: { run: { cost: "25" } },
 };
 
 const INIT_PREVIEW: ProjectInitView = {
@@ -114,7 +126,7 @@ const VISITS: ConfigField = {
   path: ["limits", "visits"],
   section: "Limits",
   kind: "number",
-  description: "Limit repeated visits to a step.",
+  description: "Limit the visits a run makes to all its steps.",
   options: [],
   effective: "3",
   rules: { min: 0, max: 4294967295, inherited: "100", zero: "Zero prevents every visit." },
@@ -124,8 +136,8 @@ function mountFields(
   role: "admin" | "runner" = "admin",
   scope: SettingsScope = "project",
   signed: OrgPolicy = {
-    max_tokens_per_run: 100,
-    daily_spend_ceiling_cents: 50,
+    max_tokens_per_run: 40_000_000,
+    max_cost_per_day: "50",
     adoption_max_level: 3,
     providers_allow: ["claude"],
   },
@@ -178,27 +190,32 @@ async function sign(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("SettingsPage", () => {
-  it("signs only whole policy limits and distinguishes an explicit zero from no ceiling", async () => {
+  it("signs limits in dollars and in tokens, and no limit for an empty one", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
       "organization",
     );
-    const spend = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
-    const tokens = screen.getByLabelText<HTMLInputElement>("Max weighted tokens / run");
+    const day = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
+    const run = screen.getByLabelText<HTMLInputElement>("Each run, at most: Tokens");
+    expect([day.value, run.value]).toEqual(["50", "40M"]);
+    expect(screen.getByLabelText<HTMLInputElement>("Each month: Cost").placeholder).toBe(
+      "No limit",
+    );
     const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
     fireEvent.click(screen.getByRole("radio", { name: /Level 2/ }));
-    for (const raw of ["1e3", "1.9", "-19", "", "9007199254740993"]) {
-      fireEvent.change(spend, { target: { value: raw } });
-      expect(spend.value).toBe(raw);
-      expect(spend.getAttribute("aria-invalid")).toBe("true");
+    for (const raw of ["1e3", "1.", "-19", "0", "9007199254740993"]) {
+      fireEvent.change(day, { target: { value: raw } });
+      expect(day.value).toBe(raw);
+      expect(day.getAttribute("aria-invalid")).toBe("true");
       expect(save.disabled).toBe(true);
     }
-    fireEvent.change(spend, { target: { value: "0" } });
-    fireEvent.change(tokens, { target: { value: "12.5" } });
+    fireEvent.change(day, { target: { value: "0.50" } });
+    fireEvent.change(run, { target: { value: "12.5" } });
     fireEvent.click(save);
     expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Remove token ceiling" }));
+    fireEvent.change(run, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Each month: Tokens"), { target: { value: "1.5B" } });
     fireEvent.click(save);
     const confirm = await screen.findByRole<HTMLButtonElement>("button", {
       name: "Sign & apply policy",
@@ -208,13 +225,47 @@ describe("SettingsPage", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("policy.save", {
         policy: {
-          max_tokens_per_run: null,
-          daily_spend_ceiling_cents: 0,
+          max_cost_per_day: "0.5",
+          max_tokens_per_month: 1_500_000_000,
           adoption_max_level: 2,
           providers_allow: ["claude"],
         },
       }),
     );
+  });
+  it("shows the project closest to the limit of a day, and the one closest to that of a month", async () => {
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "admin", "organization");
+    const answers = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      const answer = (await answers?.(method, params)) as object;
+      return method === "policy.status"
+        ? ({
+            ...answer,
+            today: { project: "shop", meter: meterOf("working") },
+            this_month: { project: "billing", meter: meterOf("near") },
+          } as never)
+        : (answer as never);
+    });
+    const today = await screen.findByRole("meter", { name: "shop today" });
+    expect(today.getAttribute("aria-valuetext")).toBe(meterOf("working").reader);
+    expect(screen.getByRole("meter", { name: "billing this month" })).toBeTruthy();
+    const says = screen.getAllByText(/of it in progress/).map((each) => each.textContent);
+    expect(says).toEqual([
+      "shop used $11.14 of $25 today, $2.64 of it in progress",
+      "billing used $22.31 of $25 this month, $5.56 of it in progress",
+    ]);
+  });
+  it("has no field in dollars for who may not see prices, and says why", async () => {
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "runner", "organization");
+    const answers = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      const answer = (await answers?.(method, params)) as object;
+      return (method === "policy.status" ? { ...answer, prices_hidden: true } : answer) as never;
+    });
+    const run = await screen.findByLabelText<HTMLInputElement>("Each run, at most: Tokens");
+    expect(run.value).toBe("40M");
+    expect(screen.queryByLabelText(/: Cost$/)).toBeNull();
+    expect(screen.getByText("Your organization hides prices.")).toBeTruthy();
   });
   it("signs all, some or none of the models of each provider, and shows what it signed", async () => {
     const user = userEvent.setup();
@@ -1368,14 +1419,17 @@ describe("Resolved settings controls", () => {
     expect(screen.getByText(/Change the allowed variables/)).toBeTruthy();
   });
 
-  it("groups Limits, explains the resolved cap, and preserves compound durations", async () => {
+  it("groups Limits, explains the limit that holds, and preserves compound durations", async () => {
     const fields: ConfigField[] = [
       VISITS,
       {
         ...VISITS,
-        path: ["limits", "weighted_tokens_per_run"],
-        label: "Tokens per run",
-        rules: { zero: "Zero removes this budget." },
+        path: ["limits", "tokens_per_run"],
+        label: "Tokens",
+        row: "Each run",
+        kind: "text",
+        effective: null,
+        rules: { quantity: "tokens" },
       },
       {
         ...VISITS,
@@ -1412,7 +1466,7 @@ describe("Resolved settings controls", () => {
         },
       },
     }));
-    for (const name of ["Budget", "Concurrency", "Execution", "Timeouts", "Storage"])
+    for (const name of ["Cost and tokens", "Concurrency", "Execution", "Timeouts", "Storage"])
       expect(await screen.findByRole("heading", { name })).toBeTruthy();
     expect(screen.getByText(/Requested 8 · Effective 4/)).toBeTruthy();
     expect(screen.getByText("The Machine limit is 4.")).toBeTruthy();
@@ -1433,11 +1487,152 @@ describe("Resolved settings controls", () => {
         }),
       ),
     );
-    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "budget" } });
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "each run" } });
     expect(screen.queryByLabelText("Idle timeout")).toBeNull();
-    expect(screen.getByLabelText("Tokens per run")).toBeTruthy();
+    expect(screen.getByLabelText("Each run: Tokens")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(screen.getByLabelText<HTMLInputElement>("Idle timeout").value).toBe("1h 30m");
+  });
+
+  const limitOf = (row: string, path: [string, string, string], effective: (string | null)[]) => {
+    const [mapping, ...keys] = path;
+    const about = "What it may use. Empty is no limit.";
+    return ["Cost", "Tokens"].map((label, at): ConfigField => {
+      const quantity = at === 0 ? ("money" as const) : ("tokens" as const);
+      return {
+        label,
+        row,
+        path: [mapping, keys[at] ?? ""],
+        section: "Limits",
+        kind: "text",
+        description: about,
+        options: [],
+        effective: effective[at] ?? null,
+        rules: { quantity },
+      };
+    });
+  };
+
+  it("shows a limit as one line in dollars and in tokens, and takes an empty field as none", async () => {
+    const fields = [
+      ...limitOf("Each run", ["limits", "cost_per_run", "tokens_per_run"], ["$25", null]),
+      ...limitOf("Side chat, each day", ["side_chat", "cost_per_day", "tokens_per_day"], []),
+    ];
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# limit` : source,
+      fields,
+      values: { limits: { cost_per_run: 25 } },
+    }));
+    const cost = await screen.findByLabelText<HTMLInputElement>("Each run: Cost");
+    const tokens = screen.getByLabelText<HTMLInputElement>("Each run: Tokens");
+    expect([cost.value, tokens.value, tokens.placeholder]).toEqual(["25", "", "No limit"]);
+    expect(screen.getAllByText("What it may use. Empty is no limit.")).toHaveLength(2);
+    expect(screen.getByText("1 of 2 set here")).toBeTruthy();
+
+    fireEvent.change(tokens, { target: { value: "$5" } });
+    expect(tokens.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText("Write tokens, such as 40M or 600,000.")).toBeTruthy();
+    const sent = (edits: unknown) =>
+      waitFor(() =>
+        expect(call).toHaveBeenLastCalledWith("config.edit", expect.objectContaining({ edits })),
+      );
+    fireEvent.change(tokens, { target: { value: "40M" } });
+    await sent([{ op: "set", path: ["limits", "tokens_per_run"], value: "40M" }]);
+    fireEvent.change(cost, { target: { value: "30" } });
+    await sent([{ op: "set", path: ["limits", "cost_per_run"], value: "$30" }]);
+    fireEvent.change(cost, { target: { value: "" } });
+    await sent([{ op: "unset", path: ["limits", "cost_per_run"] }]);
+  });
+
+  it("draws the limit of a session and what is kept inside the limit of the run", async () => {
+    const run = (effective: (string | null)[]) => [
+      ...limitOf("Each run", ["limits", "cost_per_run", "tokens_per_run"], effective),
+      ...limitOf(
+        "Each session of an agent",
+        ["limits", "cost_per_session", "tokens_per_session"],
+        ["$5", "8M"],
+      ),
+      ...limitOf(
+        "Kept for after the plan",
+        ["limits", "downstream_cost", "downstream_tokens"],
+        ["$4"],
+      ),
+    ];
+    const drawn = async (effective: (string | null)[]) => {
+      mountFields(({ source }) => ({ source, fields: run(effective), values: {} }));
+      await screen.findByLabelText("Each run: Cost");
+      const bars = screen.queryAllByRole("img").map((bar) => bar.getAttribute("aria-label"));
+      cleanup();
+      return bars;
+    };
+    expect(await drawn(["$25", "40M"])).toEqual([
+      "$5 of the run's $25",
+      "$4 kept of the run's $25",
+    ]);
+    expect(await drawn([null, "40M"])).toEqual(["8M of the run's 40M"]);
+    expect(await drawn([])).toEqual([]);
+  });
+
+  it("says what a layer above does to each amount of a line", async () => {
+    const [cost, tokens] = limitOf(
+      "Kept for after the plan",
+      ["limits", "downstream_cost", "downstream_tokens"],
+      ["$4", "6M"],
+    );
+    if (!cost || !tokens) throw new Error("a line has two fields");
+    const impact = "Organization keeps $4. This layer can keep more, not less.";
+    mountFields(({ source }) => ({
+      source,
+      fields: [
+        { ...cost, rules: { quantity: "money", impact } },
+        { ...tokens, description: `${tokens.description} Inherited from Machine.` },
+      ],
+      values: { limits: { downstream_cost: "$1" } },
+    }));
+    const field = await screen.findByLabelText<HTMLInputElement>("Kept for after the plan: Tokens");
+    expect(field.placeholder).toBe("6M");
+    const says = document.getElementById(field.getAttribute("aria-describedby") ?? "");
+    expect([...(says?.children ?? [])].map((line) => line.textContent?.trim())).toEqual([
+      "What it may use. Empty is no limit.",
+      `Cost: $4 holds. ${impact}`,
+      "Tokens: Inherited from Machine.",
+    ]);
+  });
+
+  it("shows the prices a person set of a model as one line, and removes them together", async () => {
+    const rate = { input: "$1", cache_read: "$0.10", output: "$4" };
+    const fields = Object.entries({ input: "Input", cache_read: "Cache read", output: "Output" });
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# price` : source,
+      fields: fields.map(
+        ([key, label]): ConfigField => ({
+          label,
+          row: "internal-coder-2",
+          path: ["prices", "models", "internal-coder-2", key],
+          section: "Prices",
+          kind: "text",
+          description: "Dollars for a million tokens.",
+          options: [],
+          effective: rate[key as keyof typeof rate],
+          rules: { quantity: "money" },
+        }),
+      ),
+      values: { prices: { models: { "internal-coder-2": rate } } },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Prices" }));
+    const read = screen.getByLabelText<HTMLInputElement>("internal-coder-2: Cache read");
+    expect(read.value).toBe("0.10");
+    fireEvent.change(read, { target: { value: "0" } });
+    expect(read.getAttribute("aria-invalid")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove your price of internal-coder-2" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenLastCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "unset", path: ["prices", "models", "internal-coder-2"] }],
+        }),
+      ),
+    );
   });
 
   it("finds nested labels and visible model IDs without indexing command bodies or credentials", async () => {
@@ -1475,7 +1670,7 @@ describe("Settings access and recovery", () => {
       "runner",
       "organization",
     );
-    const field = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
+    const field = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     expect(field.matches(":disabled")).toBe(true);
     expect(screen.getByRole("radio", { name: /Level 2/ }).matches(":disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: /Save signed policy/ })).toBeNull();
@@ -1624,4 +1819,246 @@ it("lets users inspect a compound duration as seconds without rewriting it", asy
   fireEvent.click(screen.getByRole("button", { name: "Advanced value for Session timeout" }));
   expect(screen.getByLabelText<HTMLInputElement>("Session timeout").value).toBe("1h 30m");
   expect(screen.queryByText("unsaved")).toBeNull();
+});
+
+describe("What a step does outside its plan", () => {
+  const TITLE = "When a step needs something outside the plan";
+  const NEEDS = "Name a place or a number of files.";
+  type User = ReturnType<typeof userEvent.setup>;
+  const describedBy = (field: HTMLElement) =>
+    document.getElementById(field.getAttribute("aria-describedby") ?? "") as HTMLElement;
+
+  /** The settings of a person who says `own` under an organization that says `above`. */
+  async function mountLayer(own?: OutsidePlan, above?: OutsidePlan) {
+    const saidIn = (source: string): OutsidePlan | undefined => {
+      const said = /^permissions: (.*)$/m.exec(source)?.[1];
+      return source === SOURCE ? own : said && JSON.parse(said).outside_plan;
+    };
+    const { call } = mountFields(
+      ({ source, edits }) => {
+        let said = saidIn(source);
+        for (const edit of edits ?? []) {
+          expect(edit.path).toEqual(OUTSIDE_PLAN_PATH);
+          said = edit.op === "set" ? asWritten(edit.value as OutsidePlan) : undefined;
+        }
+        const permissions = said && { outside_plan: said };
+        return {
+          source: edits?.length
+            ? `version: 1\n${permissions ? `permissions: ${JSON.stringify(permissions)}\n` : ""}`
+            : source,
+          fields: [fieldSaying(said, above)],
+          values: permissions ? { permissions } : {},
+        };
+      },
+      "admin",
+      "person",
+    );
+    await screen.findByRole("radiogroup", { name: TITLE }, { timeout: 10_000 });
+    /** What the page asked the daemon to write, oldest first. `undefined` takes the value out. */
+    const written = () =>
+      call.mock.calls
+        .filter(([method]) => method === "config.edit")
+        .flatMap(([, params]) => (params as ConfigEditParams).edits ?? [])
+        .map((edit) => (edit.op === "set" ? edit.value : undefined));
+    return {
+      call,
+      written,
+      user: userEvent.setup({ delay: null }),
+      save: screen.getByRole<HTMLButtonElement>("button", { name: "Save" }),
+    };
+  }
+  const way = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
+  const place = (at: number) =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: `In these places ${at}` });
+  const except = (at: number) =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: `Except in these places ${at}` });
+  const files = () =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: "Or past files in one step" });
+  const press = (user: User, name: string) => user.click(screen.getByRole("button", { name }));
+  const picks = (name: string) => (user: User) => user.click(way(name));
+  /** Every line and the count, as they are on screen. */
+  const cases = () => screen.queryAllByRole<HTMLInputElement>("textbox", { name: /place|past/ });
+
+  it.each<[string, OutsidePlan, (user: User) => Promise<void>, OutsidePlan, string, string[]]>([
+    ["goes on", "never", picks("Go on and say so"), "go_on", "Go on and say so", []],
+    ["always asks", "never", picks("Always ask first"), "ask", "Always ask first", []],
+    ["stays inside", "ask", picks("Stay inside the plan"), "never", "Stay inside the plan", []],
+    [
+      "asks in some places and past some files",
+      "ask",
+      async (user) => {
+        await picks("Ask first in some cases")(user);
+        await user.type(place(1), "migrations/**");
+        await press(user, "Add a place");
+        await user.type(place(2), " src/billing/** ");
+        await user.type(files(), "4x");
+      },
+      { ask_in: ["migrations/**", "src/billing/**"], ask_after_files: 4 },
+      "Ask first in some cases",
+      ["migrations/**", "src/billing/**", "4"],
+    ],
+    [
+      "asks past some files alone",
+      { ask_in: ["migrations/**"], ask_after_files: 4 },
+      (user) => press(user, "Remove migrations/**"),
+      { ask_after_files: 4 },
+      "Ask first in some cases",
+      ["", "4"],
+    ],
+    [
+      "always asks but in some places",
+      "ask",
+      async (user) => {
+        await press(user, "Except in some places");
+        await user.type(except(1), "docs/**");
+      },
+      { go_on_in: ["docs/**"] },
+      "Always ask first",
+      ["docs/**"],
+    ],
+    [
+      "always asks once no place is left out",
+      { go_on_in: ["docs/**"] },
+      (user) => press(user, "Remove docs/**"),
+      "ask",
+      "Always ask first",
+      [],
+    ],
+  ])("writes that it %s, and reads it back", async (_, own, does, value, name, lines) => {
+    const { user, save, call } = await mountLayer(own);
+    await does(user);
+    await waitFor(() => expect(save.disabled).toBe(false));
+    await user.click(save);
+    await waitFor(() => expect(call.mock.calls.some(([m]) => m === "config.save")).toBe(true));
+    const saved = call.mock.calls.find(([method]) => method === "config.save")?.[1];
+    expect((saved as { source: string }).source).toContain(
+      `permissions: ${JSON.stringify({ outside_plan: value })}\n`,
+    );
+    cleanup();
+    await mountLayer(value);
+    expect(way(name).checked).toBe(true);
+    expect(cases().map((line) => line.value)).toEqual(lines);
+  });
+
+  it("names the group, each option and what it says", async () => {
+    await mountLayer();
+    const group = within(screen.getByRole("radiogroup", { name: TITLE }));
+    const OPTIONS = [
+      ["Go on and say so", "You see it on the step, and again before it ships."],
+      ["Ask first in some cases", "It goes on in the rest."],
+      ["Always ask first", "The step waits. Steps that don’t depend on it go on."],
+      ["Stay inside the plan", "The step does without it and says so."],
+    ] as const;
+    expect(group.getAllByRole("radio")).toEqual(OPTIONS.map(([name]) => way(name)));
+    for (const [name, says] of OPTIONS) expect(describedBy(way(name)).textContent).toContain(says);
+    expect(describedBy(way("Go on and say so")).textContent).toMatch(/^Default/);
+    expect(way("Go on and say so").checked).toBe(true);
+    expect(screen.getByText("For the runs you start.")).toBeTruthy();
+    expect(screen.getByText(/a person decides anything that can’t be undone/)).toBeTruthy();
+    expect(screen.getByText("Not set here")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: `Reset ${TITLE}` })).toBeNull();
+  });
+
+  it("keeps what a stricter layer rules out in reach, with its reason, and picks none of it", async () => {
+    const { user, written } = await mountLayer(undefined, "ask");
+    const why = "Your organization picked “Always ask first”. Here you can only be stricter.";
+    expect(screen.getByText("From your organization")).toBeTruthy();
+    expect(way("Always ask first").checked).toBe(true);
+    for (const name of ["Go on and say so", "Ask first in some cases"]) {
+      expect(way(name).getAttribute("aria-disabled")).toBe("true");
+      expect(way(name).disabled, "whoever cannot see it grey gets to it").toBe(false);
+      await user.click(way(name));
+      expect(document.activeElement).toBe(way(name));
+      expect(within(describedBy(way(name))).getByText(why)).toBeTruthy();
+      expect(way(name).checked).toBe(false);
+    }
+    expect(way("Always ask first").checked).toBe(true);
+    expect(cases(), "the places of a layer above are not of this one").toEqual([]);
+    await user.click(way("Stay inside the plan"));
+    await waitFor(() => expect(written()).toEqual(["never"]));
+  });
+
+  it("says when the project a person looks at is stricter than what they picked", async () => {
+    const stricter = "This project is stricter, and the strictest wins.";
+    window.localStorage.setItem("yunta.web.activeProject", "payments-api");
+    mountFields(
+      ({ source, project }) => {
+        const own = fieldSaying("go_on");
+        const note = project === "payments-api" ? stricter : undefined;
+        return {
+          source,
+          fields: [{ ...own, leeway: { ...layerSaying("go_on"), note } }],
+          values: { permissions: { outside_plan: "go_on" } },
+        };
+      },
+      "admin",
+      "person",
+    );
+    expect(await screen.findByText(stricter, {}, { timeout: 10_000 })).toBeTruthy();
+  });
+
+  it("does not save a list with nothing in it, and says at the field what it lacks", async () => {
+    const { user, written, save } = await mountLayer("ask");
+    await user.click(way("Ask first in some cases"));
+    expect(way("Ask first in some cases").checked).toBe(true);
+    for (const field of [place(1), files()]) {
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      expect(describedBy(field).textContent).toBe(NEEDS);
+    }
+    await user.type(place(1), "  ");
+    expect(save.disabled).toBe(true);
+    await user.type(files(), "4");
+    expect(screen.queryByText(NEEDS)).toBeNull();
+    await waitFor(() => expect(written()).toEqual([{ ask_after_files: 4 }]));
+    await waitFor(() => expect(save.disabled).toBe(false));
+    await user.clear(files());
+    expect(describedBy(files()).textContent).toBe(NEEDS);
+    expect(save.disabled).toBe(true);
+  });
+
+  it("goes back to what the others say", async () => {
+    const { user, written } = await mountLayer({ ask_in: ["migrations/**"] });
+    expect(screen.getByText("Set here")).toBeTruthy();
+    await press(user, `Reset ${TITLE}`);
+    await waitFor(() => expect(written()).toEqual([undefined]));
+    expect(await screen.findByText("Not set here")).toBeTruthy();
+    expect(way("Go on and say so").checked).toBe(true);
+    expect(cases()).toEqual([]);
+  });
+
+  it("goes through every option and every place with the keyboard, and keeps the places", async () => {
+    const { user, save, written } = await mountLayer({
+      ask_in: ["migrations/**"],
+      ask_after_files: 4,
+    });
+    way("Ask first in some cases").focus();
+    await user.tab();
+    expect(document.activeElement).toBe(place(1));
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Remove migrations/**" }),
+    );
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement, "the line it adds").toBe(place(2));
+    await user.keyboard("docs/**");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement, "the line that is left").toBe(place(1));
+    await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(document.activeElement).toBe(files());
+
+    way("Ask first in some cases").focus();
+    for (const name of ["Always ask first", "Stay inside the plan", "Go on and say so"]) {
+      await user.keyboard("{ArrowDown}");
+      expect(document.activeElement).toBe(way(name));
+      expect(way(name).checked).toBe(true);
+    }
+    await waitFor(() => expect(written().at(-1), "the last one it stood on").toBe("go_on"));
+    await waitFor(() => expect(save.disabled, "the daemon answered").toBe(false));
+    await user.keyboard("{ArrowDown}");
+    expect(cases().map((line) => line.value)).toEqual(["migrations/**", "4"]);
+  });
 });

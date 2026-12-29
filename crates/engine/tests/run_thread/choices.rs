@@ -301,7 +301,7 @@ async fn an_option_of_the_engine_says_what_it_does_and_which_step_goes_on() {
     at.settles().await;
     assert_eq!(
         choices(&at, &run),
-        ["Grant 1 more visit -> report", "Stop run -> "]
+        ["Grant the run 1 more visit -> report", "Stop run -> "]
     );
 
     let asks = at.runs("brief", Some(SMALL_REQUEST)).await;
@@ -309,7 +309,11 @@ async fn an_option_of_the_engine_says_what_it_does_and_which_step_goes_on() {
     let reaches = at.runs("guide", Some(SMALL_REQUEST)).await;
     assert_eq!(
         choices(&at, &reaches),
-        ["Approve -> change", "Deny -> change"]
+        [
+            "Allow it -> change",
+            "Allow all in this run -> change",
+            "Do without it -> change"
+        ]
     );
 }
 
@@ -321,7 +325,7 @@ async fn an_agent_that_asks_to_change_an_answer_says_why_beside_the_question() {
     at.settles().await;
     assert_eq!(
         lines(&at.thread(&run)).last().unwrap(),
-        "How deep does it go? | Look asks to change the answer it had. The change touches three services: billing, mail and search. | open"
+        "How deep does it go? | The look step asks to change the answer it had. The change touches three services: billing, mail and search. | open"
     );
     assert_eq!(
         choices(&at, &run),
@@ -340,6 +344,6 @@ async fn a_run_stopped_by_a_limit_of_its_provider_waits_for_somebody_to_resume_i
     assert_eq!(view.status, RunStatus::Stopped);
     assert_eq!(
         lines(&at.thread(&run)).last().unwrap(),
-        "neutral: The provider's limit was reached"
+        "stopped: The provider's limit was reached"
     );
 }

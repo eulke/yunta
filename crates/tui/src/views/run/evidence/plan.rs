@@ -11,15 +11,14 @@ use surco_tokens::Tone;
 use yunta_domain::document::Part;
 use yunta_domain::id::{Digest, TaskId};
 use yunta_domain::plan::card::{
-    CostPane, SourcesPane, StepPane, StepRef, TouchRow, TouchesPane, UnplannedView,
+    CostPane, PlanCard, SourcesPane, StepPane, StepRef, TouchRow, TouchesPane, UnplannedView,
 };
 use yunta_domain::plan::{PlanShape, PlanStep, PlannedPiece, Touch};
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::FindingView;
 use yunta_render::plan::drawing;
 use yunta_render::run_window::evidence::{
-    finding_is_about, findings_of, heading, name_of_the_cost, proof_files_of, proves_of, steps_of,
-    NO_STEP,
+    finding_is_about, heading, name_of_the_cost, proof_files_of, proves_of, NO_STEP,
 };
 
 use super::super::pen::{after, flow, indented};
@@ -46,7 +45,9 @@ pub(super) fn title(screen: &RunScreen, about: &About) -> String {
             let pane = pane.map(|pane| pane.title.clone());
             // Its card has the same words while the plan is on its way.
             let card = screen.card_of(document).into_iter();
-            let line = card.flat_map(steps_of).find(|line| line.step.id == *step);
+            let line = card
+                .flat_map(PlanCard::steps)
+                .find(|line| line.step.id == *step);
             let line = line.map(|line| format!("{}. {}", line.step.number, line.title.text));
             pane.or(line).unwrap_or_else(|| step.to_string())
         }
@@ -274,7 +275,7 @@ impl<'a> Tells<'a> {
             }
             self.say(why);
         }
-        let about: Vec<&FindingView> = (findings_of(self.screen.entries()).into_iter())
+        let about: Vec<&FindingView> = (self.found().into_iter())
             .filter(|finding| !finding.settled && finding_is_about(finding, step))
             .collect();
         for (at, finding) in about.into_iter().enumerate() {

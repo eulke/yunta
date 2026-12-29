@@ -404,6 +404,31 @@
   height: 20px;
   color: var(--s-tone-warning-fg);
 }
+.low-plans {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--s-ink-muted);
+}
+.low-plans > p {
+  padding-left: 24px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.low-plans > p:has(svg) {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 8px;
+  padding-left: 0;
+  font-weight: 500;
+  color: var(--s-tone-warning-fg);
+}
+.low-plans svg {
+  width: 16px;
+  height: 20px;
+}
 /* The room of a sentence and a row of stops, shown as such only when the answer takes a while. */
 .run-outline-coming {
   height: 64px;
@@ -525,6 +550,27 @@
   font-size: 12px;
   line-height: 17px;
   color: var(--s-ink-muted);
+  text-wrap: pretty;
+}
+
+/* The two amounts of the limit, one under the other, with what says of each. */
+.limit-field > input {
+  width: 132px;
+  font-variant-numeric: tabular-nums;
+}
+.limit-field > input[aria-invalid="true"] {
+  border-color: var(--s-tone-danger-fg);
+}
+.limit-field > [role="alert"] {
+  display: contents;
+}
+.limit-field > small {
+  margin-top: 0;
+}
+.limit-past {
+  margin: 16px 8px 8px;
+}
+.limit-past > figcaption {
   text-wrap: pretty;
 }
 

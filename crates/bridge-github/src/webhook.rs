@@ -18,7 +18,6 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::ingestion::{
     ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTriggerActor,
 };
@@ -232,7 +231,7 @@ fn ignored(why: &str) -> Value {
 /// goes before one that stopped, and that before one that is over.
 fn about(runs: Vec<RunView>) -> Option<RunView> {
     runs.into_iter().max_by_key(|run| {
-        let at_work = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        let at_work = run.status.is_live();
         (at_work, !run.status.is_final(), run.id.clone())
     })
 }
@@ -453,6 +452,7 @@ fn without_a_name() -> ProtocolError {
 mod tests {
     use super::*;
     use crate::comment::tests::run_of;
+    use yunta_bridge::domain::event::RunStatus;
     use yunta_bridge::domain::id::RunId;
 
     /// Several runs can have opened one pull request, and it is news for the one at work.
@@ -462,10 +462,11 @@ mod tests {
         let mut runs = Vec::new();
         assert_eq!(about(runs.clone()), None);
         for (last, status) in [
-            (4, RunStatus::Finished),
-            (3, RunStatus::Stopped),
+            (5, RunStatus::Finished),
+            (4, RunStatus::Stopped),
             (1, RunStatus::Waiting),
-            (2, RunStatus::Running),
+            (2, RunStatus::Held),
+            (3, RunStatus::Running),
         ] {
             runs.push(run_of(10, &id(last), status));
             let run = about(runs.clone()).unwrap();

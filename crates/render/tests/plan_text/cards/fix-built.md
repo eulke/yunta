@@ -23,7 +23,7 @@ The first five tries land at the same moment as today.
 
 - **Time**: **27 min** (planned 25 to 35 min)
 - **Cost**: **$1.62** (planned about $1.60)
-- **Touches**: **5 files** (2 not in the plan)
+- **Touches**: **6 files** (2 not in the plan)
 - **Undo**: **All of it** (nothing has left the branch)
 
 ### Before and now

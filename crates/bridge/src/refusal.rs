@@ -83,6 +83,16 @@ pub fn runs_of_teams() -> ProtocolError {
     )
 }
 
+/// Why `/yunta status` says nothing, for a bridge whose answers more people read than whoever wrote
+/// the command: what a run used is not for all of them.
+#[must_use]
+pub fn status_is_private() -> ProtocolError {
+    ProtocolError::refused(
+        "status_is_private",
+        "Everybody here would read the answer, and it says what the run used. Open the run in Yunta.",
+    )
+}
+
 /// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
 /// writes a command and why it is refused. A `/yunta run` that several places refused has a reason in
 /// each, unless they are places of teams, which only the answer to the person can name.
@@ -105,11 +115,7 @@ pub fn refusal_in_words(
     };
     let Place { flag, what, .. } = place;
     let why = format!("Several {what}s can take this. Name the one you mean with `{flag}`.");
-    let named = ProtocolError {
-        fix: why,
-        ..refusal.clone()
-    };
-    refused(command, &named)
+    refused(command, &refusal.clone().with_fix(why))
 }
 
 /// What the person who wrote `command` is asked when its `refusal` says that several workspaces, or
@@ -218,12 +224,11 @@ pub(crate) fn passes_by_itself(refused: &ProtocolError) -> bool {
 /// `refused` as a tool is answered that sends an event again: `unavailable` when the reason passes
 /// by itself. Any other as it is.
 pub(crate) fn or_unavailable(refused: ProtocolError) -> ProtocolError {
-    let code = if passes_by_itself(&refused) {
-        ErrorCode::Unavailable
+    if passes_by_itself(&refused) {
+        refused.with_code(ErrorCode::Unavailable)
     } else {
-        refused.code
-    };
-    ProtocolError { code, ..refused }
+        refused
+    }
 }
 
 /// Whether `refused` says what is wrong with the command or its run. Not a refusal of the person,

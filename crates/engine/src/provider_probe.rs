@@ -472,6 +472,7 @@ impl ProbeWorkspace {
         SessionBoxInput {
             tree: &self.tree,
             project_root: engine.project_root(),
+            git_folder: engine.workspace().git_folder(),
             data_dir: engine.data_dir(),
             session_dir,
             knowledge_ro_dir: &self.knowledge,
@@ -1110,10 +1111,12 @@ impl ProofSteps<'_> {
         let (launch, _private_files) = self
             .networked_launch(self.session, &turn_dir, network)
             .await?;
-        let policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(self.workspace.tree.clone(), &[], Vec::new(), false)
-                .map_err(|e| e.to_string())?,
-        );
+        let policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            self.workspace.tree.clone(),
+            &[],
+            Vec::new(),
+            false,
+        ));
         let driver = (engine.provider_factory())(self.decl.kind);
         let spec = SessionSpec {
             when_flagged: WhenFlagged::CliChooses,
@@ -1131,12 +1134,14 @@ impl ProofSteps<'_> {
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy,
             redactor: redactor.clone(),
         };
         let mut session = driver.open(spec).await.map_err(|e| e.to_string())?;
         let control = Arc::clone(&session.control);
         let turn_id = "probe-turn".to_string();
+        let mut payer = engine.payer_of(&self.cfg.host, self.session);
         let answer = async {
             control
                 .send(Turn {
@@ -1146,6 +1151,7 @@ impl ProofSteps<'_> {
                 .await
                 .map_err(|e| e.to_string())?;
             while let Some(event) = session.events.recv().await {
+                payer.hears(engine, &event);
                 match event {
                     SessionEvent::TurnEnded {
                         turn_id: ended,
@@ -1258,12 +1264,13 @@ fn ended_before_the_turn(end: &SessionEnd) -> String {
             }
         }
         SessionEnd::Failed(SessionFailureCause::Silent) => "the CLI went silent".to_string(),
-        SessionEnd::Failed(SessionFailureCause::CapExceeded { cap, used, limit }) => {
-            let notation = cap.notation();
+        SessionEnd::Failed(SessionFailureCause::CapExceeded(stop)) => {
+            let notation = stop.cap.notation();
             format!(
-                "the session went past `{cap}` ({} of {})",
-                notation.reading(notation.round_up(*used)),
-                notation.reading(*limit)
+                "the session went past `{}` ({} of {})",
+                stop.cap,
+                notation.reading(notation.round_up(stop.used)),
+                notation.reading(stop.allowed)
             )
         }
     };

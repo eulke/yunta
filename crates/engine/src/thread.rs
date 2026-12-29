@@ -14,14 +14,17 @@
 //! its place and keeps its id.
 //!
 //! The sentences are in `words`; what each kind of row knows of itself is in `step`, `plan` and
-//! `decision`; `building` is how the steps of a plan go; `service` is the engine's side: what it
-//! reads for a thread and what it keeps.
+//! `decision`; `building` is how the steps of a plan go, `beside` what the work did that no plan
+//! names, and `repeats` makes one row of what the run did again by itself; `service` is the
+//! engine's side: what it reads for a thread and what it keeps.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 use serde::de::DeserializeOwned;
+use yunta_domain::breakdown::counted;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
@@ -29,57 +32,79 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     included_change, Actor, CallInputDocument, CriterionJudgment, CriterionVerdict, DecisionKind,
-    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, StopReason,
+    DecisionResolutionHow, Event, EventBody, Failure, RunStatus, StopReason, TaskRef,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::grant::{at_cap, granted, raised};
+use yunta_domain::grant::{at_cap_by_step, cap_question, granted, raised};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, TaskId, Timestamp,
+    DecisionId, Digest, NodePath, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
 };
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::model::capital;
 use yunta_domain::outline::{
-    self, beside, gate_question, step_name, stops, OnceBuilt, PlansWritten, Progress,
-    PullRequestNews, Reader, RouteStopKind, RouteStopMark,
+    self, beside, gate_question, standing_by_log, step_name, Judgment, OnceBuilt, PlansWritten,
+    Progress, PullRequestNews, Reader, Route, RouteStopKind, StepStanding,
 };
-use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::outside_plan::Leeway;
+use yunta_domain::plan::approval::PlanApproval;
+use yunta_domain::plan::card::{
+    DiffersRow, NotInThePlan, PlanBlockBody, PlanCard, PlanPanes, PlanTarget,
+};
+use yunta_domain::plan::difference::ChangedTest;
 use yunta_domain::plan::forecast::{self, Forecast, Said, WorkCost};
-use yunta_domain::plan::telling::{self, Ahead};
+use yunta_domain::plan::telling::{self, were_left_out, Ahead, StepQuestion, Telling};
+use yunta_domain::plan::work::{PlanStepsNow, PlanWork};
 use yunta_domain::plan::PlanDocument;
-use yunta_domain::scheduler::{
-    next, next_for_call, prefix_step, project_call_state, value_env_from_state, Step,
+use yunta_domain::scheduler::{project_call_state, value_env_from_state};
+use yunta_domain::spend::{Prices, SpendLimit, Used};
+use yunta_domain::visits::{
+    asks_about_the_checks_at, step_of_check, StepVisit, VisitTarget, VisitsSign,
 };
 use yunta_domain::workflow::{GateNode, Node, NodeCriterion, NodeKind, ReadKind, TaskPlanSource};
 use yunta_protocol::thread::{
-    Addressee, AddresseeKind, ChangedFile, CheckFailure, ChecksState, FactTone, RunThread,
-    StepDoes, ThreadEntry, ThreadEntryBody, ThreadNote,
+    Addressee, AddresseeKind, ChangedFile, CheckFailure, ChecksState, RunThread, StepDoes,
+    ThreadEntry, ThreadEntryBody, ThreadNote, VisitLine, Visited,
 };
+use yunta_protocol::usage::{sessions_cost, UsageView};
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
+use crate::changes::Found;
+use crate::exec_loop::budget::LiveSpends;
+use crate::exec_loop::steps::{IT_IS_DONE, START_IT};
 use crate::exec_loop::tasks::max_parallel;
 use crate::follow::NextStart;
+use crate::left_out::steps_left_out;
+use crate::limit_stops::starts_again;
 use crate::model_views::{
     nobody_left, reviews_done, rule_in_words, seat_views, workers, NobodyLeft, Worker,
 };
 use crate::notes::DecisionNotes;
+use crate::outside;
 use crate::projection::{
-    contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
+    contest_asks, delivery_of, promised, red_checks, Findings, ReadBlob, CONTEST_WAIVES,
 };
 use crate::reach::distinct;
+use crate::tasks_at_work::{self, is_built_in_one_go, Stage};
 use crate::tools::validate::validate_spec_against_plan;
 use crate::working_time::{Moment, WorkingTime};
 
+mod beside;
 mod building;
 mod decision;
 mod plan;
+mod repeats;
 mod service;
 mod step;
 pub(crate) mod words;
 
-use building::{Building, Built, Stage, TaskWork};
+use beside::Beside;
+use building::{Building, Built, LeftOut};
 use decision::{About, Answer, Asked};
-use plan::{price, Followed, Outcome, PlanEntry, Seen, Standing, Written};
+use plan::{Followed, Outcome, PlanEntry, Seen, Standing, Written};
+use repeats::{put_inside, Tells, VisitTold};
 pub(crate) use service::KeptThreads;
 pub use service::RunReader;
-use step::{End, Share, Work};
+use step::{End, Question, Share, Work};
 use words::Reads;
 
 /// Where a row goes.
@@ -112,8 +137,15 @@ pub(crate) struct Sources<'a> {
     pub(crate) forecast: &'a dyn Fn() -> Option<Forecast>,
     /// The branch the configuration names for the pull requests of the project.
     pub(crate) project_base: &'a dyn Fn() -> Option<String>,
+    /// What the run found when it started. Asked only for a run with a plan.
+    pub(crate) found: &'a dyn Fn(&RunState) -> Option<Arc<Found>>,
+    /// What one of those files said then. Asked only for a test that somebody writes again before
+    /// its step.
+    pub(crate) text_found: &'a dyn Fn(&RunState, &str) -> Option<Arc<String>>,
     /// Whether the readers are on another machine.
     pub(crate) remote: bool,
+    /// Whether they may see what things cost.
+    pub(crate) prices: Prices,
 }
 
 impl Sources<'_> {
@@ -170,7 +202,12 @@ struct Row {
     place: Place,
     id: String,
     at: Timestamp,
+    tells: Tells,
     says: Says,
+    /// What the run did before and because of it, which has no other place.
+    inside: Vec<Row>,
+    /// Whether another visit came after the one it tells.
+    is_over: bool,
 }
 
 enum Says {
@@ -187,6 +224,7 @@ enum Says {
 impl Row {
     fn new<'a>(
         (place, id, at): (Place, String, Timestamp),
+        tells: Tells,
         people: impl IntoIterator<Item = &'a str>,
         say: impl Fn(Reads<'_>) -> ThreadEntryBody,
     ) -> Self {
@@ -195,6 +233,9 @@ impl Row {
             place,
             id,
             at,
+            tells,
+            inside: Vec::new(),
+            is_over: false,
             says: Says::Worded {
                 all: Box::new(say(Reads(None))),
                 to: people
@@ -204,14 +245,71 @@ impl Row {
             },
         }
     }
+
+    /// The entry of a plan, by its place in [`Told::plan_entries`].
+    fn of_plan((place, id, at): (Place, String, Timestamp), entry: usize) -> Self {
+        Self {
+            place,
+            id,
+            at,
+            tells: Tells::Apart,
+            inside: Vec::new(),
+            is_over: false,
+            says: Says::Plan(entry),
+        }
+    }
+
+    /// The row and what is inside it, as whoever has one of these `names` reads them. `plan` words
+    /// the entry of a plan.
+    fn read(
+        &self,
+        names: &BTreeSet<String>,
+        plan: &dyn Fn(usize) -> Option<ThreadEntryBody>,
+    ) -> Option<ThreadEntry> {
+        let mut body = match &self.says {
+            Says::Worded { all, to } => {
+                let theirs = names.iter().find_map(|name| to.get(name));
+                theirs.unwrap_or(all).clone()
+            }
+            Says::Plan(entry) => plan(*entry)?,
+        };
+        if let ThreadEntryBody::Step { inside, over, .. }
+        | ThreadEntryBody::Checks { inside, over, .. } = &mut body
+        {
+            let held = self.inside.iter().filter_map(|row| row.read(names, plan));
+            *inside = held.map(without_sign).collect();
+            *over = self.is_over;
+        }
+        let entry = ThreadEntry {
+            id: self.id.clone(),
+            at: self.at,
+            body,
+        };
+        Some(match self.is_over {
+            true => without_sign(entry),
+            false => entry,
+        })
+    }
+}
+
+/// `row` for who already reads from another one how many visits there were.
+fn without_sign(mut row: ThreadEntry) -> ThreadEntry {
+    if let ThreadEntryBody::Step { sign, .. } | ThreadEntryBody::Checks { sign, .. } = &mut row.body
+    {
+        *sign = None;
+    }
+    row
 }
 
 /// The thread of a run before anybody reads it.
 pub(crate) struct Told {
+    prices: Prices,
     state: RunState,
     plan: CheckedWorkflow,
     calls: BTreeMap<NodePath, CheckedWorkflow>,
     plans: BTreeMap<NodePath, PlansWritten>,
+    /// The steps of the plan each node builds.
+    steps: BTreeMap<NodePath, PlanStepsNow>,
     red_checks: Option<String>,
     /// Who wrote the notes the work under way answers.
     noted_by: BTreeSet<String>,
@@ -224,12 +322,28 @@ pub(crate) struct Told {
     plan_entries: Vec<PlanEntry>,
     /// The plan each gate shows, among `written`.
     shows: BTreeMap<DecisionId, usize>,
+    /// What saying yes means at each open gate that asks about a plan.
+    to_approve: BTreeMap<DecisionId, ToApprove>,
     forecast: Option<Forecast>,
+    beside: Beside,
+    visits: Vec<Visited>,
     /// How many decisions each person answered.
     answered: BTreeMap<String, u32>,
     open: BTreeMap<DecisionId, AnswerBox>,
+    /// The gates that show what the run changed.
+    asks_about_the_change: BTreeSet<DecisionId>,
     /// In the order of their rows.
     at_work: Vec<AtWork>,
+}
+
+/// A plan that waits for a yes.
+#[derive(Clone)]
+pub(crate) struct ToApprove {
+    /// What whoever answers reads and picks.
+    pub(crate) approval: PlanApproval,
+    /// What the step that goes by the plan may do outside of it with nothing picked. It says which
+    /// picks are refused.
+    pub(crate) leeway: Leeway,
 }
 
 /// An open decision, for whoever answers it and whoever only reads it.
@@ -255,8 +369,10 @@ pub(crate) struct ReaderNow<'a> {
     pub(crate) now: Timestamp,
     /// Where the days of a plan begin: the zone of this machine.
     pub(crate) zone: &'a TimeZone,
-    /// Whether the policy of this machine shows what tokens cost.
-    pub(crate) prices: bool,
+    /// What the turns under way used so far.
+    pub(crate) live: &'a LiveSpends,
+    /// What the organization lets any run use.
+    pub(crate) organization: SpendLimit,
     /// The open decisions they can answer.
     pub(crate) answers: &'a BTreeSet<DecisionId>,
     /// The sessions that take their words now.
@@ -333,6 +449,11 @@ impl Told {
         })
     }
 
+    /// `None` when `decision` asks about no plan, or no step waits to go by the one it shows.
+    pub(crate) fn to_approve(&self, decision: &DecisionId) -> Option<&ToApprove> {
+        self.to_approve.get(decision)
+    }
+
     fn last_entry_of(&self, document: &Digest) -> Option<&PlanEntry> {
         self.plan_entries.iter().rfind(|entry| {
             let written = self.written.get(entry.plan);
@@ -349,17 +470,51 @@ impl Told {
     ) -> Option<T> {
         let written = self.written.get(entry.plan)?;
         let before = written.before.and_then(|before| self.written.get(before));
-        let mut people = written.people();
+        let mut people = written.named().chain(entry.beside.people());
         let seen = Seen {
             reads: Reads(people.find(|person| reader.names.contains(*person))),
             names: reader.names,
+            answers: reader.answers,
             now: self.time.moment(reader.now),
             zone: reader.zone,
-            prices: reader.prices,
+            prices: self.prices,
+            live: reader.live,
+            limit: self.state.run_limit().tighter(reader.organization),
             forecast: self.forecast.as_ref(),
             run: &self.state,
         };
         Some(tell(written, before, &seen))
+    }
+
+    /// The tests that were there before the run and are not as it found them.
+    pub(crate) fn changed_tests(&self) -> &[ChangedTest] {
+        &self.beside.tests
+    }
+
+    /// What to look at before the change `decision` asks about leaves the branch. `None` when it
+    /// asks about something else, or the plan names all that changed.
+    pub(crate) fn caution_at(&self, decision: &DecisionId) -> Option<NotInThePlan> {
+        let asks = self.asks_about_the_change.contains(decision);
+        asks.then(|| self.beside.caution()).flatten()
+    }
+
+    /// The files the plans do not name, each with who changed it and why, as `reader` reads them.
+    pub(crate) fn not_in_the_plan(&self, reader: &ReaderNow<'_>) -> Vec<DiffersRow> {
+        let mut entries = self.plan_entries.iter();
+        let built = entries.rfind(|entry| matches!(entry.stands, Standing::Built(_)));
+        let card = built.and_then(|entry| {
+            self.of_plan(entry, reader, |written, before, seen| {
+                written.told(entry, before, seen, |telling| telling.card())
+            })
+        });
+        let blocks = card.into_iter().flat_map(|card| card.blocks);
+        let rows = blocks.flat_map(|block| match block.body {
+            PlanBlockBody::Differs { rows } => rows,
+            _ => Vec::new(),
+        });
+        // The others are the steps somebody left out.
+        let of_files = rows.filter(|row| matches!(row.link.to, PlanTarget::Evidence { .. }));
+        of_files.collect()
     }
 
     pub(crate) fn state(&self) -> &RunState {
@@ -386,6 +541,7 @@ impl Told {
             plan: &self.plan,
             calls: &self.calls,
             plans: &self.plans,
+            steps: &self.steps,
             red_checks: self.red_checks.as_deref(),
         };
         let whom = Reader {
@@ -404,6 +560,7 @@ impl Told {
             outlook: progress.outlook(&whom, news),
             moment: moment.words,
             entries: self.entries(reader, &around),
+            visits: self.visits.clone(),
             addressees: self.addressees(reader, &around),
         };
         (thread, moment.stage)
@@ -411,32 +568,28 @@ impl Told {
 
     fn entries(&self, reader: &ReaderNow<'_>, around: &Around) -> Vec<ThreadEntry> {
         let answered = |name: &String| self.answered.get(name).copied().unwrap_or_default();
-        let worded = |row: &Row| match &row.says {
-            Says::Worded { all, to } => {
-                let mut names = reader.names.iter();
-                let mine = names.find_map(|name| to.get(name));
-                Some(mine.unwrap_or(all).clone())
-            }
-            Says::Plan(entry) => {
-                let entry = self.plan_entries.get(*entry)?;
-                self.of_plan(entry, reader, |written, before, seen| {
-                    written.entry(entry, before, seen)
-                })
-            }
+        let plan = |entry: usize| {
+            let entry = self.plan_entries.get(entry)?;
+            self.of_plan(entry, reader, |written, before, seen| {
+                written.entry(entry, before, seen)
+            })
         };
         let of_the_run = self.rows.iter().filter_map(|row| {
-            let mut body = worded(row)?;
-            match &mut body {
+            let mut entry = row.read(reader.names, &plan)?;
+            self.say_costs(&mut entry, reader.live);
+            match &mut entry.body {
                 ThreadEntryBody::Request { follows, .. } if around.followed_is_gone => {
                     *follows = None;
                 }
                 ThreadEntryBody::Outcome {
                     decisions_by_reader,
                     pull_request,
+                    cost,
                     ..
                 } => {
                     *decisions_by_reader = reader.names.iter().map(answered).sum();
                     pull_request.clone_from(&around.pull_request);
+                    *cost = self.cost_of_the_run(reader.live);
                 }
                 ThreadEntryBody::Decision {
                     decision, detail, ..
@@ -449,11 +602,7 @@ impl Told {
                 }
                 _ => {}
             }
-            Some(ThreadEntry {
-                id: row.id.clone(),
-                at: row.at,
-                body,
-            })
+            Some(entry)
         });
         let after = around.followed_by.iter().map(|(run, at)| ThreadEntry {
             id: format!("followed_by:{run}"),
@@ -461,6 +610,37 @@ impl Told {
             body: ThreadEntryBody::FollowedBy { run: run.clone() },
         });
         of_the_run.chain(after).collect()
+    }
+
+    /// Says in `row`, and in each one inside it, what its own sessions cost.
+    fn say_costs(&self, row: &mut ThreadEntry, live: &LiveSpends) {
+        if let ThreadEntryBody::Step { sessions, cost, .. } = &mut row.body {
+            *cost = self.cost_of(sessions, live);
+        }
+        if let ThreadEntryBody::Step { inside, .. } | ThreadEntryBody::Checks { inside, .. } =
+            &mut row.body
+        {
+            for row in inside {
+                self.say_costs(row, live);
+            }
+        }
+    }
+
+    /// What the sessions of a row used, with what the open ones used so far. No session works in
+    /// two visits, so no two rows count the same one.
+    fn cost_of(&self, sessions: &[SessionId], live: &LiveSpends) -> Option<String> {
+        match self.prices {
+            Prices::Shown => sessions_cost(&self.state, sessions, live),
+            Prices::Hidden => None,
+        }
+    }
+
+    fn cost_of_the_run(&self, live: &LiveSpends) -> Option<String> {
+        match self.prices {
+            // What a run used reads the same under any limit.
+            Prices::Shown => UsageView::of(&self.state, live, SpendLimit::NONE).cost_in_words(),
+            Prices::Hidden => None,
+        }
     }
 
     /// Who takes the reader's words now: the open decisions they can answer, then the agents at
@@ -472,7 +652,7 @@ impl Told {
             RunStatus::Closed => Vec::new(),
             RunStatus::Finished => next.into_iter().collect(),
             RunStatus::Stopped => next.into_iter().chain(self.asks(reader)).collect(),
-            RunStatus::Running | RunStatus::Waiting => {
+            RunStatus::Running | RunStatus::Waiting | RunStatus::Held => {
                 let sessions = self
                     .at_work
                     .iter()
@@ -487,7 +667,10 @@ impl Told {
                         external: false,
                     });
                 let mut takes: Vec<Addressee> = self.asks(reader).chain(sessions).collect();
-                if takes.is_empty() && reader.may_message && self.state.open_decisions.is_empty() {
+                // The next agent of a run that waits for a day may be days away.
+                let next_is_near =
+                    self.state.status != RunStatus::Held && self.state.open_decisions.is_empty();
+                if takes.is_empty() && reader.may_message && next_is_near {
                     takes.extend(self.next_agent());
                 }
                 takes
@@ -495,10 +678,11 @@ impl Told {
         }
     }
 
-    /// The open decisions the reader can answer, oldest first.
+    /// The open decisions the reader can answer, each in its
+    /// [turn](yunta_domain::fold::OpenDecision::turn).
     fn asks<'a>(&'a self, reader: &'a ReaderNow<'_>) -> impl Iterator<Item = Addressee> + 'a {
         let mut open: Vec<_> = self.state.open_decisions.values().collect();
-        open.sort_by_key(|open| open.opened_at_seq);
+        open.sort_by_key(|open| open.turn());
         open.into_iter()
             .filter(|open| reader.answers.contains(&open.decision))
             .filter_map(|open| {
@@ -518,17 +702,17 @@ impl Told {
     /// The agent that is about to start: of a step that already did, or of the next one. Not one
     /// a person's answer comes before.
     fn next_agent(&self) -> Option<Addressee> {
-        let stops = stops(&self.state, &self.plan);
+        let stops = Route::of(&self.state, &self.plan, &self.calls).stops();
         let next = stops
             .iter()
             .filter(|stop| {
                 matches!(
-                    stop.mark,
-                    RouteStopMark::Running | RouteStopMark::Ahead | RouteStopMark::Asks
+                    stop.standing,
+                    StepStanding::Running | StepStanding::Ahead | StepStanding::Asks
                 )
             })
-            .find(|stop| stop.kind == RouteStopKind::Agent || stop.mark == RouteStopMark::Asks)
-            .filter(|stop| stop.mark != RouteStopMark::Asks)?;
+            .find(|stop| stop.kind == RouteStopKind::Agent || stop.standing == StepStanding::Asks)
+            .filter(|stop| stop.standing != StepStanding::Asks)?;
         let node = next.node.clone()?;
         let step = step_name(&node);
         let runner = next.only_runner();
@@ -555,6 +739,7 @@ fn next_run(state: &RunState, around: &Around) -> Addressee {
         NextStart::ThisChange(run) => (Some(run), "From this run's branch".to_owned()),
         NextStart::PassedOn(run) => (Some(run), format!("From the change of {}", run.short_id())),
     };
+    // by hand: what a person can start from here
     let (label, prompt) = if state.status == RunStatus::Stopped {
         ("Start over", "What should change?")
     } else {
@@ -576,7 +761,8 @@ struct Judged {
     place: Place,
     at: Timestamp,
     point: String,
-    attempt: u32,
+    /// How many times that point was judged, with this one.
+    visit: usize,
     commit: String,
     results: Vec<CriterionJudgment>,
 }
@@ -585,8 +771,12 @@ struct Judged {
 struct Asking {
     question: String,
     detail: String,
+    /// What to look at before the answer.
+    caution: Option<String>,
     /// The same for the row of the agent once somebody answered.
     asked: String,
+    /// As in [`Asked::once_answered`].
+    once_answered: Vec<(&'static str, String)>,
 }
 
 /// Where a building is.
@@ -598,17 +788,10 @@ struct BuildingAt {
     building: usize,
 }
 
-struct FailedTry {
-    failure: Failure,
-    attempt: u32,
-}
-
 /// A session of an agent.
 struct Opened {
     seq: u64,
     at: Moment,
-    /// The weighted tokens it used, once its provider said some.
-    used: Option<u64>,
 }
 
 /// Reads the log event by event and keeps what each row needs to say.
@@ -635,8 +818,8 @@ struct Teller<'a> {
     asked: Vec<Asked>,
     judged: Vec<Judged>,
     findings: Findings,
-    /// The last visit of each step that failed and did not do its work since.
-    failed: BTreeMap<NodePath, FailedTry>,
+    /// What failed last at each step that did not do its work since, as a person reads it.
+    failed: BTreeMap<NodePath, Failure>,
     questions: BTreeMap<SessionId, Digest>,
     /// What each decision is about, said by the event before the one that opens it.
     asking: BTreeMap<DecisionId, Asking>,
@@ -721,8 +904,6 @@ impl<'a> Teller<'a> {
     }
 
     fn hear(&mut self, event: &Event) {
-        // The run forgets whose turn it was once the turn is told.
-        self.counts(&event.body);
         self.state = fold(std::mem::take(&mut self.state), event);
         self.findings.hear(&event.body, self.from.read);
         let seq = event.seq.get();
@@ -733,6 +914,7 @@ impl<'a> Teller<'a> {
             event.body,
             EventBody::GrantRecorded { .. }
                 | EventBody::RunnerRebound { .. }
+                | EventBody::TaskLeftOut { .. }
                 | EventBody::ModelPicked { .. }
         ) {
             self.just_answered = None;
@@ -742,6 +924,11 @@ impl<'a> Teller<'a> {
             EventBody::ModelPicked { .. } | EventBody::RunResumed { .. }
         ) {
             self.picked = None;
+        }
+        let now = self.now;
+        let building = tasks_at_work::step_of(&event.body);
+        if let Some(building) = building.and_then(|step| self.building_of(step)) {
+            building.hear(&event.body, now);
         }
         match &event.body {
             EventBody::RunCreated { .. } => self.started = Some((at, event.actor.clone())),
@@ -785,38 +972,14 @@ impl<'a> Teller<'a> {
                 ..
             } => self.document_arrives(node, *visit, *doc_kind, digest, session.as_ref(), at),
             EventBody::TaskStarted { node, task, .. } => self.task_starts(node, task, seq, at),
-            EventBody::CriteriaJudged {
-                node,
-                task: Some(task),
-                results,
-                ..
-            } => {
-                if let Some(work) = self.task_work(node, task) {
-                    work.hear(results);
-                }
-            }
-            // The agent that plans for itself is judged on every task at once.
-            EventBody::CriteriaJudged {
-                node,
-                task: None,
-                results,
-                ..
-            } => {
-                let promised = self.promised();
-                let Some(building) = self.building_of(node) else {
-                    return;
-                };
-                for result in results {
-                    let of = promised.get(&result.name).map(|(task, _)| task);
-                    if let Some(work) = of.and_then(|task| building.tasks.get_mut(task)) {
-                        work.hear([result]);
-                    }
-                }
-            }
             EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
                 let row = self.of_session.get(session).copied();
+                let handed_over = row.is_some_and(|row| self.handed_its_plan_over(row));
                 if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
                     work.closed = Some(at);
+                    if handed_over {
+                        work.end = Some((at, End::Done));
+                    }
                     if let EventBody::SessionLost { refusal, .. } = &event.body {
                         work.lost.clone_from(refusal);
                     }
@@ -835,7 +998,10 @@ impl<'a> Teller<'a> {
                         plan.proofs = Some(proofs);
                     }
                 }
-                self.task_closes(node, task, *passed, at);
+                let row = self.row_of(node, &Share::Task(task.clone()));
+                if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+                    work.end = Some((at, if *passed { End::Done } else { End::NotPassed }));
+                }
             }
             EventBody::NoteAnswered {
                 note,
@@ -894,19 +1060,7 @@ impl<'a> Teller<'a> {
                     building.built = Some(built);
                 }
             }
-            EventBody::NodeFailed {
-                node,
-                failure,
-                retry_at,
-                ..
-            } => {
-                self.step_fails(node, failure, at);
-                for row in self.current.get(node).into_iter().flatten() {
-                    if let Some(work) = self.works.get_mut(*row) {
-                        work.tries_again = retry_at.is_some();
-                    }
-                }
-            }
+            EventBody::NodeFailed { node, failure, .. } => self.step_fails(node, failure, at),
             EventBody::PullRequestOpened { number, .. } => {
                 self.pull_request = Some(*number);
                 let opens =
@@ -921,32 +1075,42 @@ impl<'a> Teller<'a> {
                 results,
                 ..
             } if !results.is_empty() => {
-                let judged = self.judged.iter();
-                let before = judged.filter(|judged| judged.point == *delivery_point);
+                let target = VisitTarget::checks_at(delivery_point);
                 self.judged.push(Judged {
                     place: Place::at(seq),
                     at,
-                    attempt: u32::try_from(before.count()).unwrap_or(u32::MAX) + 1,
+                    visit: self.state.visits.of(&target).len(),
                     point: delivery_point.clone(),
                     commit: commit.clone(),
                     results: results.clone(),
                 });
                 self.failed
-                    .retain(|node, _| node.as_str() != delivery_point);
+                    .remove(&asks_about_the_checks_at(delivery_point));
             }
-            EventBody::ScopeRequested {
+            EventBody::OutsideAsked {
                 decision: Some(decision),
                 session,
-                paths,
-                reason,
+                task,
+                plan,
+                files,
+                why,
+                for_a_setting,
+                ..
             } => {
-                let who = self.who_asks(session);
+                let of_a_plan = plan.and_then(|seq| {
+                    let plan = self.plan_of(seq)?;
+                    outside::numbered(&plan.document, task.as_ref()?)
+                });
+                let who = of_a_plan.unwrap_or_else(|| self.who_asks(session, Work::asks_as));
+                let more = counted(files.len(), "more file", "more files");
                 self.asking.insert(
                     decision.clone(),
                     Asking {
-                        question: scope_asks(&who, paths),
-                        detail: words::sentence(reason),
-                        asked: format!("Asked to edit {}", words::count(paths.len(), "more file")),
+                        question: outside::question(&who, files),
+                        detail: words::sentence(why),
+                        caution: outside::look_first(files, *for_a_setting),
+                        asked: format!("Asked to change {more}"),
+                        once_answered: words::once_answered_about(&outside::paths_of(files)),
                     },
                 );
             }
@@ -966,7 +1130,9 @@ impl<'a> Teller<'a> {
                     Asking {
                         question: contest_asks(criterion, &who),
                         detail: format!("{} {CONTEST_WAIVES}", words::sentence(reason)),
+                        caution: None,
                         asked: "Contested a check".to_owned(),
+                        once_answered: Vec::new(),
                     },
                 );
             }
@@ -991,54 +1157,35 @@ impl<'a> Teller<'a> {
         }
     }
 
-    /// What a turn used, by the session it was of. One the log tells twice counts once.
-    fn counts(&mut self, body: &EventBody) {
-        let EventBody::TurnFinished {
-            session,
-            usage,
-            metrics,
-            ..
-        } = body
-        else {
-            return;
-        };
-        let is_final = !metrics.as_ref().is_some_and(|metrics| metrics.unsettled);
-        if !is_final || usage.weighted_tokens == 0 {
-            return;
-        }
-        if self.state.owns_charge(session, metrics.as_ref()) {
-            if let Some(opened) = self.sessions.get_mut(session) {
-                let used = opened.used.get_or_insert(0);
-                *used = used.saturating_add(usage.weighted_tokens);
-            }
-        }
+    /// What the sessions `which` picks used. `None` when nobody can say what it cost: a part of it
+    /// has no price, or a turn ended without a word of what it used.
+    fn priced(&self, which: impl Fn(&SessionId, &Opened) -> bool) -> Option<Used> {
+        let picked = self.sessions.iter();
+        let picked = picked.filter(|(id, opened)| which(id, opened));
+        let kept = picked.filter_map(|(id, _)| self.state.sessions.get(id));
+        kept.map(|kept| (kept.spent.used(), kept.at_least))
+            .try_fold(Used::default(), |all, (used, at_least)| {
+                (!at_least && used.unpriced_tokens == 0).then(|| all.plus(used))
+            })
     }
 
-    /// The weighted tokens of the sessions `which` picks. `None` when no provider said any.
-    fn used(&self, which: impl Fn(&SessionId, &Opened) -> bool) -> Option<u64> {
-        let picked = self
-            .sessions
-            .iter()
-            .filter(|(id, opened)| which(id, opened));
-        picked
-            .filter_map(|(_, opened)| opened.used)
-            .reduce(u64::saturating_add)
-    }
-
-    fn who_asks(&self, session: &SessionId) -> String {
+    /// Who asks, as `said` puts it: by its label, or in the middle of a sentence.
+    fn who_asks(&self, session: &SessionId, said: impl Fn(&Work) -> String) -> String {
         self.of_session
             .get(session)
             .and_then(|row| self.works.get(*row))
-            .map_or_else(|| "the agent".to_owned(), Work::label)
+            .map_or_else(|| "the agent".to_owned(), said)
     }
 
     fn work(&self, node: &NodePath, visit: u32, does: StepDoes, share: Share) -> Work {
+        let target = share.target(node);
         Work {
             place: Place::at(0),
             at: Timestamp::from_millis(0),
             node: node.clone(),
             visit,
-            attempt: self.next_attempt(node),
+            nth: self.state.visits.of(&target).len(),
+            target,
             does,
             share,
             by: None,
@@ -1052,13 +1199,7 @@ impl<'a> Teller<'a> {
             asked: None,
             closed: None,
             lost: None,
-            tries_again: false,
         }
-    }
-
-    /// Which try of the step comes next, since it last did its work.
-    fn next_attempt(&self, node: &NodePath) -> u32 {
-        self.failed.get(node).map_or(1, |last| last.attempt + 1)
     }
 
     fn add(&mut self, work: Work) -> usize {
@@ -1150,33 +1291,25 @@ impl<'a> Teller<'a> {
             .buildings
             .iter()
             .position(|building| building.node == *node && building.built.is_none());
-        let nth = match unfinished {
-            Some(nth) => nth,
-            None => {
-                written.buildings.push(Building {
-                    node: node.clone(),
-                    visit,
-                    place: Place::at(seq),
-                    at,
-                    since: seq,
-                    tasks: BTreeMap::new(),
-                    built: None,
-                    by_its_author: written.node == *node,
-                });
-                written.buildings.len() - 1
-            }
-        };
-        if let Some(building) = written.buildings.get_mut(nth) {
-            building.place = Place::at(seq);
-            building.at = at;
-            building.visit = visit;
-            building.tasks.values_mut().for_each(TaskWork::waits);
+        let nth = unfinished.unwrap_or_else(|| {
+            let alone = is_built_in_one_go(&written.document, &written.node, node);
+            let building = Building::new(node, seq, at, alone);
+            written.buildings.push(building);
+            written.buildings.len() - 1
+        });
+        // Before the one it builds now starts, because it may be the same.
+        if let Some(before) = self.building_of(node) {
+            before.tasks.gives_way();
         }
-        let at = BuildingAt {
+        let now = BuildingAt {
             plan,
             building: nth,
         };
-        self.building.insert(node.clone(), at);
+        self.building.insert(node.clone(), now);
+        let now = self.now;
+        if let Some(building) = self.building_of(node) {
+            building.starts(visit, seq, at, now);
+        }
     }
 
     fn building_of(&mut self, node: &NodePath) -> Option<&mut Building> {
@@ -1184,9 +1317,18 @@ impl<'a> Teller<'a> {
         self.plans.get_mut(at.plan)?.buildings.get_mut(at.building)
     }
 
-    fn task_work(&mut self, node: &NodePath, task: &TaskId) -> Option<&mut TaskWork> {
-        let building = self.building_of(node)?;
-        Some(building.tasks.entry(task.clone()).or_default())
+    /// Whether this is the work of an agent that wrote the plan of its own step for others to
+    /// build. It ends with its session, long before the step does.
+    fn handed_its_plan_over(&self, row: usize) -> bool {
+        let Some(work) = self.works.get(row) else {
+            return false;
+        };
+        let at = self.building.get(&work.node);
+        let plan = at.and_then(|at| self.plans.get(at.plan));
+        work.share == Share::Whole
+            && plan.is_some_and(|plan| {
+                plan.node == work.node && plan.visit == work.visit && plan.document.has_a_stop()
+            })
     }
 
     /// The row of a task in the visit its step is in, right after the plan it belongs to.
@@ -1226,21 +1368,6 @@ impl<'a> Teller<'a> {
         if let Some(work) = self.works.get_mut(row) {
             work.end = None;
         }
-        let now = self.now;
-        if let Some(work) = self.task_work(node, task) {
-            work.starts(now);
-        }
-    }
-
-    fn task_closes(&mut self, node: &NodePath, task: &TaskId, passed: bool, at: Timestamp) {
-        let now = self.now;
-        if let Some(work) = self.task_work(node, task) {
-            work.closes(passed, now);
-        }
-        let row = self.row_of(node, &Share::Task(task.clone()));
-        if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
-            work.end = Some((at, if passed { End::Done } else { End::NotPassed }));
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1267,31 +1394,14 @@ impl<'a> Teller<'a> {
             }),
         };
         self.of_session.insert(session.clone(), row);
-        let (opened, used) = (self.now, None);
-        self.sessions.entry(session.clone()).or_insert(Opened {
-            seq,
-            at: opened,
-            used,
-        });
-        // The agent that builds its own plan starts no step by name.
-        let building = self.building_of(node).filter(|it| it.by_its_author);
-        for work in building.into_iter().flat_map(|it| it.tasks.values_mut()) {
-            work.goes_on(session, opened);
-        }
+        let first = Opened { seq, at: self.now };
+        self.sessions.entry(session.clone()).or_insert(first);
         if let Some(work) = self.works.get_mut(row) {
             if !work.sessions.contains(session) {
                 work.sessions.push(session.clone());
             }
             (work.closed, work.lost) = (None, None);
-            work.by.clone_from(&by);
-        }
-        if let Share::Task(task) = &share {
-            if let Some(work) = self.task_work(node, task) {
-                if !work.sessions.contains(session) {
-                    work.sessions.push(session.clone());
-                }
-                work.by = by;
-            }
+            work.by = by;
         }
     }
 
@@ -1387,6 +1497,7 @@ impl<'a> Teller<'a> {
             before,
             changed,
             notes,
+            existing_tests: None,
         };
         match self.plans.get_mut(until) {
             Some(corrected) => *corrected = written,
@@ -1396,35 +1507,27 @@ impl<'a> Teller<'a> {
             .node(node)
             .is_some_and(|node| matches!(node.kind, NodeKind::Tasks(_)));
         if builds_it {
-            self.building.remove(node);
             self.builds(until, node, visit, seq, at);
-            self.author_builds(node, row);
+            if self.building_of(node).is_some_and(|it| it.by_its_author) {
+                self.author_builds(node, row);
+            }
         }
     }
 
     /// The agent that planned for itself goes on to build every task, in the same session.
     fn author_builds(&mut self, node: &NodePath, row: Option<usize>) {
         let author = row.and_then(|row| self.works.get(row));
-        let Some((by, sessions)) = author.map(|work| (work.by.clone(), work.sessions.clone()))
-        else {
+        let plan = self.building.get(node).map(|at| at.plan);
+        let plan = plan.and_then(|plan| self.plans.get(plan));
+        let (Some(author), Some(plan)) = (author, plan) else {
             return;
         };
-        let Some(at) = self.building.get(node) else {
-            return;
-        };
-        let tasks = self.plans.get(at.plan).map(|plan| &plan.document.steps);
-        let tasks: Vec<TaskId> = tasks
-            .into_iter()
-            .flatten()
-            .map(|task| task.id.clone())
-            .collect();
+        let sessions = author.sessions.clone();
+        let steps = plan.document.steps.iter().map(|step| step.id.clone());
+        let steps: Vec<TaskId> = steps.collect();
         let now = self.now;
-        for task in tasks {
-            if let Some(work) = self.task_work(node, &task) {
-                work.starts(now);
-                work.by.clone_from(&by);
-                work.sessions.clone_from(&sessions);
-            }
+        if let Some(building) = self.building_of(node) {
+            building.author_builds(steps, &sessions, now);
         }
     }
 
@@ -1467,17 +1570,6 @@ impl<'a> Teller<'a> {
     /// in the middle of it, and nothing of it stays: they wait for the next visit.
     fn step_fails(&mut self, node: &NodePath, failure: &Failure, at: Timestamp) {
         let promised = self.promised();
-        let red: &[String] = match failure {
-            Failure::Criteria { red } | Failure::Guards { red } => red,
-            Failure::Merge {
-                broken_criteria, ..
-            } => broken_criteria,
-            _ => &[],
-        };
-        let of_tasks: BTreeSet<&TaskId> = red
-            .iter()
-            .filter_map(|name| promised.get(name).map(|(task, _)| task))
-            .collect();
         let says = |red: &[String]| -> Vec<String> {
             let says = red.iter().map(|name| self.check_says(name, &promised));
             says.collect()
@@ -1494,30 +1586,13 @@ impl<'a> Teller<'a> {
             },
             _ => failure.clone(),
         };
+        self.failed.insert(node.clone(), failure.clone());
         let mut spared = BTreeSet::new();
-        let now = self.now;
         if let Some(building) = self.building_of(node) {
-            for (task, work) in &mut building.tasks {
-                let fails = match of_tasks.is_empty() {
-                    true => !work.passes(),
-                    false => of_tasks.contains(task),
-                };
-                if work.stage == Stage::Working {
-                    match fails {
-                        true => work.fails(&failure, now),
-                        false => work.waits(),
-                    }
-                }
-                if !fails {
-                    spared.insert(task.clone());
-                }
-            }
+            let tasks = building.tasks.iter();
+            let not_failed = tasks.filter(|(_, work)| work.stage() != Stage::Failed);
+            spared.extend(not_failed.map(|(task, _)| task.clone()));
         }
-        let failed = FailedTry {
-            failure: failure.clone(),
-            attempt: self.next_attempt(node),
-        };
-        self.failed.insert(node.clone(), failed);
         for row in self.current.get(node).into_iter().flatten() {
             let Some(work) = self.works.get_mut(*row) else {
                 continue;
@@ -1552,6 +1627,7 @@ impl<'a> Teller<'a> {
             node,
             menu,
             parked_session,
+            about: task,
             ..
         } = &event.body
         else {
@@ -1559,13 +1635,18 @@ impl<'a> Teller<'a> {
         };
         let seq = event.seq.get();
         let step = step_name(node);
-        let asker = parked_session
-            .as_ref()
-            .map(|session| self.who_asks(session));
+        let asks = |said: fn(&Work) -> String| {
+            let session = parked_session.as_ref()?;
+            Some(self.who_asks(session, said))
+        };
+        let asker = asks(Work::label);
+        let who = asks(Work::asks_as);
         let mut recommender = None;
+        let mut caution = None;
+        let mut once_answered = Vec::new();
         let about = match decision_kind {
             DecisionKind::Gate => {
-                let (about, by) = self.gate(node);
+                let (about, by) = self.gate(node, event.seq);
                 recommender = by;
                 if let About::Gate {
                     plan: Some(plan), ..
@@ -1578,7 +1659,8 @@ impl<'a> Teller<'a> {
                 about
             }
             DecisionKind::Reopen => {
-                let question = gate_question(self.gate_node(node), node);
+                let shows_a_plan = self.plan_shown(node).is_some();
+                let question = gate_question(self.gate_node(node), node, shows_a_plan);
                 let mut labels = menu.iter().map(|option| option.label.as_str());
                 let detail = match labels.find_map(|label| words::said_after(*decision_kind, label))
                 {
@@ -1586,7 +1668,7 @@ impl<'a> Teller<'a> {
                     Some(why) => {
                         let asked = "Asked to change an answer".to_owned();
                         self.asks_for(parked_session.as_ref(), asked);
-                        let who = words::capitalized(asker.as_deref().unwrap_or("An agent"));
+                        let who = capital(who.as_deref().unwrap_or("an agent"));
                         let why = words::sentence(why);
                         format!("{who} asks to change the answer it had. {why}")
                     }
@@ -1600,24 +1682,28 @@ impl<'a> Teller<'a> {
                     .and_then(|session| self.questions.get(session))
                     .and_then(|asked| self.from.document(asked));
                 let many = asked.as_ref().map_or(1, |asked| asked.questions.len());
-                let said = format!("Asked {}", words::count(many, "question"));
+                let said = format!("Asked {}", counted(many, "question", "questions"));
                 self.asks_for(parked_session.as_ref(), said);
                 About::Questions(asked)
             }
-            DecisionKind::Scope | DecisionKind::Contest => {
+            DecisionKind::OutsidePlan | DecisionKind::Contest => {
                 let asking = self.asking.remove(decision).unwrap_or_else(|| Asking {
                     question: format!("{step} asks for a permission"),
                     detail: String::new(),
+                    caution: None,
                     asked: "Asked for a permission".to_owned(),
+                    once_answered: Vec::new(),
                 });
                 self.asks_for(parked_session.as_ref(), asking.asked);
+                caution = asking.caution;
+                once_answered = asking.once_answered;
                 About::Asks {
                     question: asking.question,
                     detail: asking.detail,
                 }
             }
             DecisionKind::JudgeChange => {
-                let who = asker.as_deref().unwrap_or(&step);
+                let who = who.unwrap_or_else(|| outside::named(&step));
                 let mut labels = menu.iter().map(|option| option.label.as_str());
                 let files = labels.find_map(|label| words::said_after(*decision_kind, label));
                 self.asks_for(
@@ -1630,30 +1716,60 @@ impl<'a> Teller<'a> {
                     detail: files.unwrap_or_default().to_owned(),
                 }
             }
-            DecisionKind::Cap => About::Asks {
-                question: words::how_to_go_on(&format!("{step} reached a limit")),
-                detail: match self.failed.get(node).map(|last| &last.failure) {
-                    Some(Failure::Cap { cap, used, allowed }) => {
-                        words::sentence(&at_cap(*cap, *used, *allowed))
+            DecisionKind::Cap => match self.failed.get(node) {
+                Some(Failure::Cap(stop)) => {
+                    let (prices, visits) = (self.from.prices, Some(&self.state.visits));
+                    About::Asks {
+                        question: cap_question(stop.cap, &step),
+                        detail: words::sentence(&at_cap_by_step(stop, prices, visits)),
                     }
-                    _ => String::new(),
+                }
+                _ => About::Asks {
+                    question: words::how_to_go_on(&format!("{step} reached a limit")),
+                    detail: String::new(),
                 },
             },
-            DecisionKind::Failure => {
-                let of_its_visit = self.failed.get(node);
-                let checks = self
-                    .judged
-                    .last()
-                    .filter(|judged| of_its_visit.is_none() && judged.point == node.as_str());
-                match checks {
-                    Some(judged) => About::RedChecks(words::checks_label(&judged.results)),
-                    None => About::Failure {
-                        cause: of_its_visit.map(|last| last.failure.clone()),
-                        attempt: of_its_visit.map_or(1, |last| last.attempt),
-                        nobody_left: self.nobody_left(node, seq),
+            DecisionKind::StartStep | DecisionKind::StepDone => {
+                let asks = task.as_ref().and_then(|task| {
+                    StepQuestion::of(&self.work_around(task)?, &task.task, *decision_kind)
+                });
+                if let Some(task) = task
+                    .as_ref()
+                    .filter(|_| *decision_kind == DecisionKind::StepDone)
+                {
+                    let now = self.now;
+                    if let Some(building) = self.building_of(&task.node) {
+                        building.somebody_else_starts(&task.task, now);
+                    }
+                }
+                let id = task.as_ref().map_or(step.as_str(), |of| of.task.as_str());
+                let yes = match decision_kind {
+                    DecisionKind::StartStep => START_IT,
+                    _ => IT_IS_DONE,
+                };
+                let came_to = asks.as_ref().map(|asks| asks.once_said_yes.clone());
+                once_answered.extend(came_to.map(|says| (yes, says)));
+                About::Asks {
+                    question: match (&asks, decision_kind) {
+                        (Some(asks), _) => asks.asks.clone(),
+                        // Of a plan nobody can read, its id is what there is.
+                        (None, DecisionKind::StepDone) => format!("Is {id} done?"),
+                        (None, _) => format!("Go ahead with {id}?"),
                     },
+                    detail: asks.and_then(|asks| asks.detail).unwrap_or_default(),
                 }
             }
+            DecisionKind::Failure => match red_checks(self.from.events, node, seq) {
+                Some(checks) => About::RedChecks(words::checks_label(checks)),
+                None => {
+                    let sign = self.state.visits.sign_of_node(node);
+                    About::Failure {
+                        cause: self.failed.get(node).cloned(),
+                        again: sign.and_then(|sign| sign.failed_again()),
+                        nobody_left: self.nobody_left(node, seq),
+                    }
+                }
+            },
         };
         self.asked.push(Asked {
             place: Place { seq, order: 2 },
@@ -1665,14 +1781,28 @@ impl<'a> Teller<'a> {
             asker,
             menu: menu.clone(),
             about,
+            caution,
+            once_answered,
             recommender,
             answer: None,
         });
     }
 
+    /// The plan that the event at `accepted` brought.
+    fn plan_of(&self, accepted: Seq) -> Option<&Written> {
+        self.plans.iter().find(|plan| plan.seq == accepted.get())
+    }
+
+    /// The work on the plan `task` is a step of.
+    fn work_around(&self, task: &TaskRef) -> Option<PlanWork<'_>> {
+        let plan = &self.plan_of(task.plan)?.document;
+        let events = self.from.events;
+        Some(PlanWork::logged(plan, &task.node, task.plan, events))
+    }
+
     /// What left `node` without its agent, when that is why the question at `seq` is open.
     fn nobody_left(&self, node: &NodePath, seq: u64) -> Option<NobodyLeft> {
-        let Failure::Session { cause } = &self.failed.get(node)?.failure else {
+        let Failure::Session { cause } = self.failed.get(node)? else {
             return None;
         };
         let events = self.from.events;
@@ -1680,23 +1810,30 @@ impl<'a> Teller<'a> {
         nobody_left(events.get(..before)?, node, cause)
     }
 
-    /// Whether a question that is open tells why the work of `row` failed. A step asks about the
-    /// last failure of its last visit.
-    fn is_asked_about(&self, row: usize, work: &Work) -> bool {
-        let Some((_, End::Failed(failure))) = &work.end else {
-            return false;
-        };
-        let last = self.failed.get(&work.node);
-        let is_last = last.is_some_and(|last| last.failure == *failure)
-            && (self.current.get(&work.node)).is_some_and(|rows| rows.contains(&row));
-        let mut asked = self.asked.iter();
-        is_last
-            && !self.state.status.is_final()
-            && asked.any(|asked| {
-                asked.node == work.node
-                    && matches!(asked.kind, DecisionKind::Failure | DecisionKind::Cap)
-                    && self.state.open_decisions.contains_key(&asked.decision)
-            })
+    /// The question about the visit of its step that `row` is part of, while it is open.
+    fn question_about(&self, row: usize, work: &Work) -> Option<Question> {
+        let rows = self.current.get(&work.node)?;
+        let mut open = self.state.open_decisions.values();
+        let asked = open.find(|open| {
+            open.node == work.node
+                && rows.contains(&row)
+                && self.state.asks_about_the_last_visit(open)
+        })?;
+        // A step with several reviewers asks about the first of them that failed.
+        let tells_why = matches!(&work.end, Some((_, End::Failed(failure)))
+            if self.failed.get(&work.node) == Some(failure));
+        Some(Question {
+            kind: asked.kind,
+            tells_why,
+        })
+    }
+
+    /// Whether these are the checks judged last, and a question that is open is about them.
+    fn asks_about_the_checks(&self, judged: &Judged) -> bool {
+        let last = self.judged.last();
+        let mut open = self.state.open_decisions.values();
+        last.is_some_and(|last| last.place == judged.place)
+            && open.any(|open| self.state.checks_asked_about(open).is_some())
     }
 
     /// Keeps what the agent of a session asked, for the row its visit leaves once it is answered.
@@ -1714,8 +1851,8 @@ impl<'a> Teller<'a> {
         }
     }
 
-    /// What a gate shows and asks, and who recommends an answer to it.
-    fn gate(&self, node: &NodePath) -> (About, Option<String>) {
+    /// What the gate asked at `seq` shows, and who recommends an answer.
+    fn gate(&self, node: &NodePath, seq: Seq) -> (About, Option<String>) {
         let gate = self.gate_node(node);
         let shows = |kind: &ReadKind| {
             gate.is_some_and(|gate| gate.shows.iter().any(|read| read.kind == *kind))
@@ -1745,13 +1882,18 @@ impl<'a> Teller<'a> {
         let by = advice
             .and_then(|work| work.by.as_ref().map(|by| by.role.clone()))
             .or_else(|| adviser.as_ref().map(step_name));
+        let plan = self.plan_shown(node);
+        let before = self.from.events.partition_point(|event| event.seq < seq);
+        let before = self.from.events.get(..before).filter(|_| changes);
+        let left_out = before.and_then(|before| steps_left_out(before, self.from.read));
         (
             About::Gate {
-                question: gate_question(gate, node),
-                plan: self.plan_shown(node),
+                question: gate_question(gate, node, plan.is_some()),
+                plan,
                 changes,
                 recommended,
                 findings: findings.into_iter().flatten().collect(),
+                left_out: left_out.map(|says| self.from.clean(&says)),
                 includes: self.includes.clone().filter(|_| changes),
                 external: gate.is_some_and(|gate| gate.external.is_some()),
             },
@@ -1883,18 +2025,22 @@ impl<'a> Teller<'a> {
         let place = (Place::at(seq), format!("message:{seq}"), at);
         let person = [actor.id.as_str()];
         self.rows.push(if text.trim().is_empty() {
-            Row::new(place, person, |reads| ThreadEntryBody::Fact {
-                text: format!("{} interrupted {to}", reads.opens(actor)),
-                tone: FactTone::Neutral,
+            Row::new(place, Tells::Person, person, |reads| {
+                ThreadEntryBody::Fact {
+                    text: format!("{} interrupted {to}", reads.opens(actor)),
+                    mark: None,
+                }
             })
         } else {
-            Row::new(place, person, |reads| ThreadEntryBody::Message {
-                session: session.clone(),
-                to: to.clone(),
-                by: reads.name(actor),
-                text: text.clone(),
-                interrupts,
-                idempotency_key: key.filter(|_| reads.is(&actor.id)).cloned(),
+            Row::new(place, Tells::Person, person, |reads| {
+                ThreadEntryBody::Message {
+                    session: session.clone(),
+                    to: to.clone(),
+                    by: reads.name(actor),
+                    text: text.clone(),
+                    interrupts,
+                    idempotency_key: key.filter(|_| reads.is(&actor.id)).cloned(),
+                }
             })
         });
     }
@@ -1907,31 +2053,31 @@ impl<'a> Teller<'a> {
             yunta_domain::event::ActorKind::Person | yunta_domain::event::ActorKind::Bridge
         );
         // What a person did reads with their name, and what happened by itself does not.
-        let (theirs, text, tone) = match &event.body {
-            EventBody::RunStopped { reason } => match reason {
-                StopReason::Person => (true, "stopped the run".to_owned(), FactTone::Neutral),
-                StopReason::Cap { cap } => (
-                    false,
-                    format!(
-                        "The run stopped at its limit of {}",
-                        cap.as_str().replace('_', " ")
-                    ),
-                    FactTone::Bad,
-                ),
-                StopReason::ProviderLimit { .. } => (
-                    false,
-                    "The provider's limit was reached".to_owned(),
-                    FactTone::Neutral,
-                ),
-                StopReason::EngineFault { .. } => (
-                    false,
-                    match &self.fault {
-                        Some(detail) => format!("Yunta failed and stopped the run: {detail}"),
-                        None => "Yunta failed and stopped the run".to_owned(),
-                    },
-                    FactTone::Bad,
-                ),
-            },
+        let (theirs, text, mark) = match &event.body {
+            EventBody::RunStopped { reason } => {
+                let (theirs, text) = match reason {
+                    StopReason::Person => (true, "stopped the run".to_owned()),
+                    // Its question, in the row above, says who reached which.
+                    StopReason::Cap { .. } => (false, "The run stopped at a limit".to_owned()),
+                    StopReason::ProjectLimit(limit) => {
+                        let title = limit.title();
+                        let again = starts_again(limit);
+                        (false, format!("{title}, so the run stopped. {again}"))
+                    }
+                    StopReason::ProviderLimit { .. } => {
+                        (false, "The provider's limit was reached".to_owned())
+                    }
+                    StopReason::EngineFault { .. } => {
+                        let failed = "Yunta failed and stopped the run";
+                        let detail = self.fault.iter().map(|detail| format!(": {detail}"));
+                        (
+                            false,
+                            detail.fold(failed.to_owned(), |said, more| said + &more),
+                        )
+                    }
+                };
+                (theirs, text, Some(Mark::Stopped))
+            }
             EventBody::RunResumed {
                 runner_override,
                 step,
@@ -1946,11 +2092,20 @@ impl<'a> Teller<'a> {
                 if let Some(model) = model.or_else(starts_on) {
                     how.push_str(&format!(" with {model}"));
                 }
-                if by_person {
-                    (true, format!("resumed the run{how}"), FactTone::Good)
-                } else {
-                    (false, format!("The run went on{how}"), FactTone::Good)
+                let text = match by_person {
+                    true => format!("resumed the run{how}"),
+                    false => format!("The run went on{how}"),
+                };
+                (by_person, text, Some(Mark::Done))
+            }
+            EventBody::TaskLeftOut { task, .. } => {
+                let work = self.work_around(task);
+                let says =
+                    work.map(|work| were_left_out(work.plan(), &work.undone_without(&task.task)));
+                if let Some(says) = says {
+                    self.came_of_an_answer(&says);
                 }
+                return;
             }
             EventBody::ModelPicked { pick, asked, .. } => {
                 if self.picked.is_none() {
@@ -1962,11 +2117,11 @@ impl<'a> Teller<'a> {
             }
             EventBody::GrantRecorded { cap, amount, node } => {
                 let node = node.as_ref();
-                if self.came_of_an_answer(&granted(*cap, *amount, node)) {
+                if self.came_of_an_answer(&granted(*cap, *amount, node, self.from.prices)) {
                     return;
                 }
-                let granted = format!("granted {}", raised(*cap, *amount, node));
-                (true, granted, FactTone::Good)
+                let granted = format!("granted {}", raised(*cap, *amount, node, self.from.prices));
+                (true, granted, Some(Mark::Done))
             }
             EventBody::RunnerRebound {
                 runner,
@@ -1981,7 +2136,7 @@ impl<'a> Teller<'a> {
                 if self.came_of_an_answer(&changed) {
                     return;
                 }
-                (false, changed, FactTone::Neutral)
+                (false, changed, None)
             }
             EventBody::EngineFault { detail, .. } => {
                 self.fault = Some(detail.clone());
@@ -1990,17 +2145,17 @@ impl<'a> Teller<'a> {
             EventBody::WorkerLost { .. } => {
                 self.lost_worker = true;
                 let lost = "The worker of this run was lost".to_owned();
-                (false, lost, FactTone::Bad)
+                (false, lost, Some(Mark::Failed))
             }
             EventBody::WorkerLeased { .. } if self.lost_worker => {
                 self.lost_worker = false;
                 let went_on = "Another worker went on with the run".to_owned();
-                (false, went_on, FactTone::Good)
+                (false, went_on, Some(Mark::Done))
             }
             EventBody::BranchRebound { new_branch, .. } => (
                 false,
                 format!("The branch of the run is {new_branch} from here"),
-                FactTone::Neutral,
+                None,
             ),
             EventBody::RunFinished { .. } | EventBody::RunClosed => {
                 self.outcome(event.seq.get(), event.at);
@@ -2012,6 +2167,10 @@ impl<'a> Teller<'a> {
         let text = self.from.clean(&text);
         self.rows.push(Row::new(
             (Place::at(seq), format!("fact:{seq}"), event.at),
+            match theirs {
+                true => Tells::Person,
+                false => Tells::ByItself,
+            },
             theirs.then_some(actor.id.as_str()),
             |reads| ThreadEntryBody::Fact {
                 text: if theirs {
@@ -2019,7 +2178,7 @@ impl<'a> Teller<'a> {
                 } else {
                     text.clone()
                 },
-                tone,
+                mark,
             },
         ));
     }
@@ -2044,71 +2203,42 @@ impl<'a> Teller<'a> {
     fn outcome(&mut self, seq: u64, at: Timestamp) {
         let started = self.started.as_ref().map_or(at, |(started, _)| *started);
         let took = at.as_millis().saturating_sub(started.as_millis());
-        let headline = match (self.state.status, self.state.outcome) {
-            (RunStatus::Closed, _) => "Closed",
-            (_, Some(RunOutcome::NoChanges)) => "Finished without changes",
-            _ => "Delivered",
-        };
         let delivery: Option<DeliveryView> = self
             .judged
             .last()
             .map(|judged| delivery_of(&judged.commit, &judged.results));
         let body = ThreadEntryBody::Outcome {
-            headline: headline.to_owned(),
+            headline: capital(self.state.word()),
             delivery,
             took_ms: u64::try_from(took).unwrap_or_default(),
             decisions_by_reader: 0,
             branch: self.state.bound_branch.clone(),
             pull_request: None,
             receipt: self.state.receipt.clone(),
+            cost: None,
         };
-        let place = Place { seq, order: 3 };
+        let place = (Place { seq, order: 3 }, "outcome".to_owned(), at);
         self.rows
-            .push(Row::new((place, "outcome".to_owned(), at), [], |_| {
-                body.clone()
-            }));
+            .push(Row::new(place, Tells::Apart, [], |_| body.clone()));
     }
 
-    /// The judgment the run is in, which leaves no event until it ends.
-    fn judging(&self) -> Option<(String, String)> {
-        let mut workflows = std::iter::once(self.from.plan).chain(self.calls.values());
-        // A judgment with nothing to check says nothing, so it does not show while it goes.
-        let has_checks =
-            !self.plans.is_empty() || workflows.any(|plan| !plan.invariants.is_empty());
-        if self.state.status != RunStatus::Running
-            || !self.state.open_decisions.is_empty()
-            || !has_checks
-        {
-            return None;
-        }
-        let of_calls = self.state.active_calls.iter().flat_map(|(call, frame)| {
-            let steps = self
-                .calls
-                .get(call)
-                .map(|plan| next_for_call(&project_call_state(&self.state, call, frame), plan));
-            let steps = steps.unwrap_or_default().into_iter();
-            steps.map(|step| prefix_step(call, frame.visit, step))
-        });
-        next(&self.state, self.from.plan)
-            .into_iter()
-            .chain(of_calls)
-            .find_map(|step| match step {
-                Step::DeliveryJudge {
-                    commit,
-                    delivery_point,
-                    ..
-                } => Some((commit, delivery_point)),
-                _ => None,
-            })
-    }
-
-    fn checks(&self) -> Vec<Row> {
+    fn checks(&self, judgment: Option<&Judgment>) -> Vec<Row> {
         let promised = self.promised();
+        let tells = |target: &VisitTarget, visits: &[StepVisit]| {
+            Tells::Visit(VisitTold {
+                target: target.clone(),
+                reviewer: None,
+                reason: visits.last().and_then(|visit| visit.reason.clone()),
+            })
+        };
         let mut rows: Vec<Row> = self
             .judged
             .iter()
             .map(|judged| {
-                let id = format!("checks:{}:{}", judged.point, judged.attempt);
+                let id = format!("checks:{}:{}", judged.point, judged.visit);
+                let target = VisitTarget::checks_at(&judged.point);
+                let visits = self.state.visits.of(&target);
+                let visits = visits.get(..judged.visit).unwrap_or(visits);
                 let failures: Vec<CheckFailure> = words::failed(&judged.results)
                     .map(|failed| {
                         let (exit_code, cause) = match &failed.verdict {
@@ -2130,52 +2260,62 @@ impl<'a> Teller<'a> {
                     })
                     .collect();
                 let counts = delivery_of(&judged.commit, &judged.results);
+                let checks = judged.results.iter();
+                let nodes = checks.filter_map(|check| step_of_check(&check.name));
                 let body = ThreadEntryBody::Checks {
                     commit: judged.commit.clone(),
+                    nodes: nodes.collect(),
                     label: words::checks_label(&judged.results),
                     state: if counts.passed {
                         ChecksState::Passed
+                    } else if self.asks_about_the_checks(judged) {
+                        ChecksState::Asking
                     } else {
                         ChecksState::Failed
                     },
                     passed: counts.passed_checks,
                     failed: counts.failed_checks,
-                    attempt: judged.attempt,
+                    visit: u32::try_from(judged.visit).unwrap_or(u32::MAX),
                     failures,
+                    sign: VisitsSign::of(&target, visits),
+                    inside: Vec::new(),
+                    over: false,
                 };
-                Row::new((judged.place, id, judged.at), [], |_| body.clone())
+                let place = (judged.place, id, judged.at);
+                Row::new(place, tells(&target, visits), [], |_| body.clone())
             })
             .collect();
-        rows.extend(self.judging().map(|(commit, point)| {
-            let of_point = self.judged.iter().filter(|judged| judged.point == point);
-            let attempt = u32::try_from(of_point.count()).unwrap_or(u32::MAX) + 1;
+        rows.extend(judgment.and_then(|judgment| {
+            let target = VisitTarget::checks_at(&judgment.point);
+            let visits = judgment.visits.of(&target);
+            let now = visits.last()?;
+            let mut before = self.judged.iter();
+            let before = before.rfind(|judged| judged.point == judgment.point);
             let body = ThreadEntryBody::Checks {
-                commit,
-                label: self
-                    .judged
-                    .iter()
-                    .rfind(|judged| judged.point == point)
-                    .map_or_else(
-                        || "Checks".to_owned(),
-                        |judged| words::checks_label(&judged.results),
-                    ),
-                state: ChecksState::Working,
+                commit: judgment.commit.clone(),
+                nodes: judgment.checks.iter().cloned().collect(),
+                label: before.map_or_else(
+                    || "Checks".to_owned(),
+                    |judged| words::checks_label(&judged.results),
+                ),
+                state: ChecksState::Running,
                 passed: 0,
                 failed: 0,
-                attempt,
+                visit: now.number,
                 failures: Vec::new(),
+                sign: VisitsSign::of(&target, visits),
+                inside: Vec::new(),
+                over: false,
             };
-            let at = self
-                .from
-                .events
-                .last()
-                .map_or(Timestamp::from_millis(0), |last| last.at);
-            let id = format!("checks:{point}:{attempt}");
+            let id = format!("checks:{}:{}", judgment.point, now.number);
             let place = Place {
                 seq: self.state.last_seq,
                 order: 1,
             };
-            Row::new((place, id, at), [], |_| body.clone())
+            let place = (place, id, now.started.at);
+            Some(Row::new(place, tells(&target, visits), [], |_| {
+                body.clone()
+            }))
         }));
         rows
     }
@@ -2207,10 +2347,8 @@ impl<'a> Teller<'a> {
             head: self.state.head_commit.clone(),
             files,
         };
-        let place = Place { seq, order: 1 };
-        Some(Row::new((place, "changes".to_owned(), at), [], |_| {
-            body.clone()
-        }))
+        let place = (Place { seq, order: 1 }, "changes".to_owned(), at);
+        Some(Row::new(place, Tells::Apart, [], |_| body.clone()))
     }
 
     fn request(&self) -> Option<Row> {
@@ -2223,7 +2361,8 @@ impl<'a> Teller<'a> {
             |request| self.from.clean(request),
         );
         let place = (Place::at(0), "request".to_owned(), *at);
-        Some(Row::new(place, [actor.id.as_str()], |reads| {
+        let person = [actor.id.as_str()];
+        Some(Row::new(place, Tells::Apart, person, |reads| {
             ThreadEntryBody::Request {
                 text: text.clone(),
                 by: reads.name(actor),
@@ -2232,14 +2371,57 @@ impl<'a> Teller<'a> {
         }))
     }
 
-    fn progress<'b>(&'b self, plans: &'b BTreeMap<NodePath, PlansWritten>) -> Progress<'b> {
+    fn progress<'b>(
+        &'b self,
+        plans: &'b BTreeMap<NodePath, PlansWritten>,
+        steps: &'b BTreeMap<NodePath, PlanStepsNow>,
+    ) -> Progress<'b> {
         Progress {
             state: &self.state,
             plan: self.from.plan,
             calls: &self.calls,
             plans,
+            steps,
             red_checks: None,
         }
+    }
+
+    /// Reads where every step of the plans that somebody builds stands, now that the log is all
+    /// heard. What it leaves is of the plan each node builds now.
+    fn reads_the_steps(&mut self) -> BTreeMap<NodePath, PlanStepsNow> {
+        let mut now = BTreeMap::new();
+        let mut plans = std::mem::take(&mut self.plans);
+        for (at, plan) in plans.iter_mut().enumerate() {
+            let Ok(accepted) = Seq::new(plan.seq) else {
+                continue;
+            };
+            let events = self.from.events;
+            for (nth, building) in plan.buildings.iter_mut().enumerate() {
+                let steps =
+                    building.stands_as_logged(&plan.document, accepted, events, |decision| {
+                        self.left_out_by(decision)
+                    });
+                let current = self.building.get(&building.node);
+                if current.is_some_and(|it| it.plan == at && it.building == nth) {
+                    now.insert(building.node.clone(), steps);
+                }
+            }
+        }
+        self.plans = plans;
+        now
+    }
+
+    fn left_out_by(&self, decision: &DecisionId) -> Option<LeftOut> {
+        let mut asked = self.asked.iter();
+        let answer = asked
+            .find(|asked| asked.decision == *decision)?
+            .answer
+            .as_ref()?;
+        let words = answer.text.as_ref().and_then(|text| self.from.text(text));
+        Some(LeftOut {
+            by: answer.actor.clone(),
+            words: words.map(|words| self.from.clean(&words)),
+        })
     }
 
     /// What the run knows of `plan` where `building` builds it, or before anybody does.
@@ -2249,6 +2431,7 @@ impl<'a> Teller<'a> {
         at: usize,
         plan: &Written,
         building: Option<usize>,
+        beside: &Beside,
     ) -> PlanEntry {
         let ended = self.state.status.is_final();
         let of_plan = |asked: &&Asked| asked.plan() == Some(at);
@@ -2276,7 +2459,7 @@ impl<'a> Teller<'a> {
         let stands = match (replaced, under_way) {
             (Some(by), _) => Standing::Replaced(by),
             (None, Some(building)) => {
-                let outcome = self.outcome_of(building, gate.as_ref());
+                let outcome = self.outcome_of(building, gate.as_ref(), beside);
                 match building.built {
                     Some(_) => Standing::Built(outcome),
                     None => Standing::Building(outcome),
@@ -2291,6 +2474,7 @@ impl<'a> Teller<'a> {
             stands,
             ahead,
             approved_by: approved_by.map(|answer| answer.actor.id.clone()),
+            beside: beside.of_entry(at, building),
         }
     }
 
@@ -2307,8 +2491,8 @@ impl<'a> Teller<'a> {
         let (gate, asks) = asks.unzip();
         let steps = plan.document.steps.iter().rev();
         let at_work = building.and_then(|building| {
-            let mut by = steps.filter_map(|step| building.tasks.get(&step.id)?.by.as_ref());
-            by.next().map(ToString::to_string)
+            let mut last = steps.filter_map(|step| building.tasks.get(&step.id)?.sessions.last());
+            last.find_map(|session| self.workers.get(session).map(Worker::to_string))
         });
         let will_start = || {
             let defaults = &self.workflow_of(builder)?.workflow.defaults;
@@ -2318,26 +2502,60 @@ impl<'a> Teller<'a> {
         };
         let ahead = Ahead {
             builder: at_work.or_else(will_start),
-            at_once: self.at_once(builder),
+            at_once: self.at_once(builder, &plan.document),
             then,
             asks,
         };
         (ahead, gate)
     }
 
-    /// How many steps of a plan `builder` builds at the same time.
-    fn at_once(&self, builder: &NodePath) -> Option<NonZeroUsize> {
-        match &self.node(builder)?.kind {
-            NodeKind::Tasks(tasks) => match &tasks.plan {
-                TaskPlanSource::SelfPlan => Some(NonZeroUsize::MIN),
-                TaskPlanSource::Ref(_) => Some(max_parallel(tasks, &self.state.config.limits)),
-            },
-            _ => None,
+    /// What saying yes at `gate` means, while it is open and a step waits for the plan it shows. A
+    /// step that started since the plan was written goes by it already, whatever is answered here.
+    fn to_approve(&self, progress: &Progress<'_>, gate: &Asked) -> Option<ToApprove> {
+        self.state.open_decisions.get(&gate.decision)?;
+        let plan = self.plans.get(gate.plan()?)?;
+        let step = progress.goes_by(&plan.node)?;
+        let started = self.state.nodes.get(&step);
+        let started = started.and_then(|step| step.last_started_seq);
+        if started.is_some_and(|started| started > plan.seq) {
+            return None;
         }
+        let project_base = (self.from.project_base)();
+        let asks = progress.once_built(&step, project_base.as_deref()).asks;
+        let workflow = &self.workflow_of(&step)?.workflow;
+        let leeway = Leeway::of(&self.state, workflow, &step.leaf(), None, &[]);
+        let yes = gate.menu.iter().filter(|option| option.says_yes());
+        let yes = yes.map(|option| option.id.clone()).collect();
+        let telling = Telling {
+            proofs: plan.proofs.as_ref(),
+            existing_tests: plan.existing_tests.as_ref(),
+            ..Telling::alone(&plan.document)
+        };
+        let asks = asks.as_ref().map(|(_, asks)| asks);
+        let added = self.gate_node(&gate.node).and_then(GateNode::says);
+        Some(ToApprove {
+            approval: PlanApproval {
+                added: added.map(str::to_owned),
+                ..telling.approval(&leeway, asks, yes)
+            },
+            leeway,
+        })
+    }
+
+    /// How many steps of `plan` that `builder` builds at the same time.
+    fn at_once(&self, builder: &NodePath, plan: &PlanDocument) -> Option<NonZeroUsize> {
+        let NodeKind::Tasks(tasks) = &self.node(builder)?.kind else {
+            return None;
+        };
+        Some(match &tasks.plan {
+            // One agent, in the session that wrote it.
+            TaskPlanSource::SelfPlan if !plan.has_a_stop() => NonZeroUsize::MIN,
+            _ => max_parallel(tasks, &self.state.config.limits),
+        })
     }
 
     /// `gate` is the one that asks a person about what `building` leaves.
-    fn outcome_of(&self, building: &Building, gate: Option<&NodePath>) -> Outcome {
+    fn outcome_of(&self, building: &Building, gate: Option<&NodePath>, beside: &Beside) -> Outcome {
         let ended = self.state.status.is_final();
         let over = ended && building.built.is_none();
         let own = building.sessions();
@@ -2347,14 +2565,20 @@ impl<'a> Teller<'a> {
             let asked = asked.find(|it| it.place.seq > built.seq && Some(&it.node) == gate)?;
             Some((asked.moment, asked.answer.is_some()))
         });
-        let files = (building.built.is_some() || over)
-            .then(|| (self.from.changes)(&self.state))
-            .flatten();
+        let files = (building.built.is_some() || over).then(|| {
+            let changes = (self.from.changes)(&self.state);
+            let changes = changes.map(|files| files.len());
+            // The commits go with the branch, and what the run kept stays.
+            changes.or(beside.files_kept)
+        });
+        let sessions = self.sessions.iter();
+        let sessions =
+            sessions.filter(|(id, opened)| opened.seq >= building.since || own.contains(*id));
         Outcome {
             asked,
             over,
-            spent: self.used(|id, opened| opened.seq >= building.since || own.contains(id)),
-            files: files.map(|files| files.len()),
+            sessions: sessions.map(|(id, _)| id.clone()).collect(),
+            files: files.flatten(),
             pull_request: self.pull_request.filter(|_| building.built.is_some()),
         }
     }
@@ -2372,18 +2596,55 @@ impl<'a> Teller<'a> {
         let (until, end) = asked.map_or((u64::MAX, self.now), |it| (it.place.seq, it.moment));
         let own = building.sessions();
         let is_of_steps = |id: &SessionId| own.contains(id) || plan.proven_by.contains(id);
-        let steps = self.used(|id, _| is_of_steps(id));
+        let steps = self.priced(|id, _| is_of_steps(id));
         let after = self
-            .used(|id, opened| !is_of_steps(id) && (building.since..until).contains(&opened.seq));
+            .priced(|id, opened| !is_of_steps(id) && (building.since..until).contains(&opened.seq));
+        let cost = steps.zip(after);
+        let cost = cost.filter(|(steps, after)| !steps.plus(*after).is_zero());
         Some(forecast::Built {
-            said: Said::by(&plan.document, self.at_once(&building.node)),
+            said: Said::by(&plan.document, self.at_once(&building.node, &plan.document)),
             took: building.at_work()?,
             after: end.work_since(building.ended()?),
-            cost: steps.or(after).is_some().then(|| WorkCost {
-                steps: price(steps.unwrap_or_default()),
-                after: price(after.unwrap_or_default()),
+            cost: cost.map(|(steps, after)| WorkCost {
+                steps: steps.cost,
+                after: after.cost,
             }),
         })
+    }
+
+    /// Everything the run came to, in the order in which it first did.
+    fn visits(&self, judgment: Option<&Judgment>) -> Vec<Visited> {
+        let state = &self.state;
+        let visits = judgment.map_or(&state.visits, |judgment| &judgment.visits);
+        let mut visited: Vec<(&VisitTarget, &[StepVisit])> = visits.iter().collect();
+        visited.sort_by_key(|(_, visits)| visits.first().map(|first| first.started.seq));
+        let visited = visited.into_iter().map(|(target, visits)| {
+            let now = match target {
+                VisitTarget::Step { node } => standing_by_log(state, node).mark(),
+                VisitTarget::Task { .. } => {
+                    let asked = state.visits.waits_for(target);
+                    let asked = asked.and_then(|decision| state.open_decisions.get(decision));
+                    asked.map_or(Mark::Running, |open| open.kind.mark())
+                }
+                VisitTarget::Check { .. } | VisitTarget::Checks { .. } => Mark::Running,
+            };
+            let line = |visit: &StepVisit| VisitLine {
+                number: visit.number,
+                mark: visit.end.as_ref().map_or(now, |end| end.how.mark()),
+                went: visit.went(target, now).to_string(),
+                more: (visit.more().iter())
+                    .map(|more| self.from.clean(more))
+                    .collect(),
+                started: visit.started,
+                ended: visit.end.as_ref().map(|end| end.at),
+            };
+            Visited {
+                target: target.clone(),
+                sign: VisitsSign::of(target, visits),
+                visits: visits.iter().map(line).collect(),
+            }
+        });
+        visited.collect()
     }
 
     fn told(mut self) -> Told {
@@ -2403,39 +2664,33 @@ impl<'a> Teller<'a> {
             if !work.shows() {
                 continue;
             }
-            let is_asked_about = self.is_asked_about(at, work);
-            rows.push(Row::new(
-                (work.place, work.id(), work.at),
-                work.people(),
-                |reads| {
-                    work.entry(
-                        &self.state,
-                        &clean_findings,
-                        is_asked_about,
-                        self.from,
-                        reads,
-                    )
-                },
-            ));
+            let question = self.question_about(at, work);
+            let place = (work.place, work.id(), work.at);
+            let tells = Tells::Visit(work.told(&self.state));
+            let mut row = Row::new(place, tells, work.people(), |reads| {
+                let findings = &clean_findings;
+                work.entry(&self.state, findings, question, self.from, reads)
+            });
+            row.is_over = work.gave_way(&self.state);
+            rows.push(row);
         }
+        let steps = self.reads_the_steps();
+        self.reads_the_tests();
         let plans = BTreeMap::new();
-        let progress = self.progress(&plans);
+        let progress = self.progress(&plans, &steps);
+        let beside = self.beside(|builder| progress.is_to_be_reviewed(builder));
         let mut plan_entries = Vec::new();
         for (at_plan, plan) in self.plans.iter().enumerate() {
             let places = plan.places();
             if places.is_empty() {
-                plan_entries.push(self.plan_entry(&progress, at_plan, plan, None));
+                plan_entries.push(self.plan_entry(&progress, at_plan, plan, None, &beside));
             }
             for (id, place, at, building) in places {
-                rows.push(Row {
-                    place,
-                    id,
-                    at,
-                    says: Says::Plan(plan_entries.len()),
-                });
-                plan_entries.push(self.plan_entry(&progress, at_plan, plan, building));
+                rows.push(Row::of_plan((place, id, at), plan_entries.len()));
+                plan_entries.push(self.plan_entry(&progress, at_plan, plan, building, &beside));
             }
         }
+        let differs = beside.caution();
         for asked in &self.asked {
             let plan = match &asked.about {
                 About::Gate {
@@ -2452,20 +2707,24 @@ impl<'a> Teller<'a> {
                 .map(|answer| answer.actor.id.as_str())
                 .chain(plan.into_iter().flat_map(Written::people));
             let id = format!("decision:{}", asked.decision);
-            rows.push(Row::new((asked.place, id, asked.at), people, |reads| {
+            let place = (asked.place, id, asked.at);
+            rows.push(Row::new(place, Tells::Person, people, |reads| {
                 asked.entry(
                     &self.state,
                     plan,
                     &notes,
-                    takes.as_deref(),
+                    (takes.as_deref(), differs.as_ref()),
                     self.from,
                     reads,
                 )
             }));
         }
-        rows.extend(self.checks());
+        let judgment = Judgment::under_way(&self.state, self.from.plan, &self.calls);
+        rows.extend(self.checks(judgment.as_ref()));
         rows.extend(self.changes());
         rows.sort_by_key(|row| row.place);
+        let rows = put_inside(rows);
+        let visits = self.visits(judgment.as_ref());
 
         let open = |asked: &&Asked| self.state.open_decisions.contains_key(&asked.decision);
         let red_checks = self
@@ -2526,11 +2785,21 @@ impl<'a> Teller<'a> {
             Some((asked.decision.clone(), plan))
         });
         let shows = shows.collect();
+        let to_approve = self.asked.iter().filter_map(|asked| {
+            let to_approve = self.to_approve(&progress, asked)?;
+            Some((asked.decision.clone(), to_approve))
+        });
+        let to_approve = to_approve.collect();
+        let about_the_change = self.asked.iter().filter(|asked| asked.shows_changes());
+        let asks_about_the_change = about_the_change.map(|asked| asked.decision.clone());
+        let asks_about_the_change = asks_about_the_change.collect();
         let forecast = (!self.plans.is_empty()).then(self.from.forecast).flatten();
         Told {
+            prices: self.from.prices,
             plan: self.from.plan.clone(),
             calls: self.calls,
             plans,
+            steps,
             red_checks,
             noted_by: self.noted_by,
             started: self.started.map(|(at, _)| at),
@@ -2540,9 +2809,13 @@ impl<'a> Teller<'a> {
             written: self.plans,
             plan_entries,
             shows,
+            to_approve,
             forecast,
+            beside,
+            visits,
             answered: self.answered,
             open,
+            asks_about_the_change,
             at_work,
             state: self.state,
         }

@@ -1,4 +1,4 @@
-import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Search } from "lucide-react";
 import {
   type ReactNode,
@@ -12,7 +12,9 @@ import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
 import { type Group as ExecutionGroup, ExecutionSettings, groups } from "./ExecutionSettings";
+import { OutsidePlanSetting } from "./OutsidePlanSetting";
 import { isFoundBy, Runners } from "./Runners";
+import { linesOf, SettingRow } from "./SettingRow";
 import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
 import { displayValue } from "./settingsChoices";
 import type { RunnersOfLayer } from "./useRunnerSettings";
@@ -60,9 +62,17 @@ function executionTerms(group: ExecutionGroup, values: unknown) {
   return terms;
 }
 
-function limitSection(field: ConfigField) {
+const LIMIT_SECTIONS = [
+  "Cost and tokens",
+  "Concurrency",
+  "Execution",
+  "Timeouts",
+  "Storage",
+] as const;
+
+function limitSection(field: ConfigField): (typeof LIMIT_SECTIONS)[number] {
   const key = field.path[1] ?? "";
-  if (key.includes("token")) return "Budget";
+  if (field.row || key === "strict_budget") return "Cost and tokens";
   if (key.startsWith("parallel_") || key === "max_concurrent_runs_per_repo") return "Concurrency";
   if (
     field.rules?.quantity === "duration" ||
@@ -208,6 +218,7 @@ export function SettingsFields({
     // One control writes the provider, the model and the effort of a runner.
     const row = rowOf(path.length) ?? (path[0] === "runners" ? rowOf(2) : undefined);
     const control =
+      row?.querySelector<HTMLElement>("input[aria-invalid=true]:not(:disabled)") ??
       row?.querySelector<HTMLElement>("input:not(:disabled),select,textarea") ??
       row?.querySelector<HTMLElement>("button");
     if (control) {
@@ -219,16 +230,20 @@ export function SettingsFields({
     }
   });
   const matches = (...parts: string[]) => parts.some((part) => part.toLowerCase().includes(query));
-  const visible = fields.filter((field) =>
+  const isFound = (field: ConfigField) =>
     matches(
       field.section,
+      field.row ?? "",
       field.label,
       field.description,
       field.path.join("."),
       ...(field.section === "Limits" ? [limitSection(field)] : []),
       ...field.options.flatMap((value) => [value, displayValue(field, value)]),
-    ),
-  );
+      ...(field.leeway?.options.map(({ name }) => name) ?? []),
+    );
+  const visible = linesOf(fields)
+    .filter((line) => line.some(isFound))
+    .flat();
   const nested = (group: Group) =>
     Boolean(query) &&
     (group === "runners"
@@ -245,6 +260,17 @@ export function SettingsFields({
   });
   function renderField(field: ConfigField) {
     const key = field.path.join(".");
+    if (field.leeway) {
+      return (
+        <OutsidePlanSetting
+          key={key}
+          field={field}
+          leeway={field.leeway}
+          values={values}
+          change={change}
+        />
+      );
+    }
     const hints =
       key === "guards"
         ? form.catalog?.commands
@@ -260,6 +286,20 @@ export function SettingsFields({
         values={values}
         change={change}
         inherit
+      />
+    );
+  }
+  function renderLine(line: ConfigField[]) {
+    const name = line[0]?.row;
+    if (!name) return line.map(renderField);
+    return (
+      <SettingRow
+        key={`${line[0]?.section} ${name}`}
+        name={name}
+        fields={line}
+        all={fields}
+        values={values}
+        change={change}
       />
     );
   }
@@ -380,36 +420,34 @@ export function SettingsFields({
                       <ExtraValues values={extra} change={change} />
                     ) : section === "Limits" ? (
                       <div className="space-y-4 pt-3">
-                        {["Budget", "Concurrency", "Execution", "Timeouts", "Storage"].map(
-                          (title) => {
-                            const limits = sectionFields.filter(
-                              (field) => limitSection(field) === title,
-                            );
-                            if (!limits.length) return null;
-                            const explicit = limits.filter(
-                              (field) => at(values, field.path) !== undefined,
-                            ).length;
-                            return (
-                              <section key={title} aria-label={title}>
-                                <div className="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-2">
-                                  <h4 className="text-label font-semibold text-ink-primary">
-                                    {title}
-                                  </h4>
-                                  <span className="text-caption text-ink-muted">
-                                    {explicit} of {limits.length} set here
-                                  </span>
-                                </div>
-                                <div className="divide-y divide-border-subtle">
-                                  {limits.map(renderField)}
-                                </div>
-                              </section>
-                            );
-                          },
-                        )}
+                        {LIMIT_SECTIONS.map((title) => {
+                          const limits = linesOf(
+                            sectionFields.filter((field) => limitSection(field) === title),
+                          );
+                          if (!limits.length) return null;
+                          const explicit = limits.filter((line) =>
+                            line.some((field) => at(values, field.path) !== undefined),
+                          ).length;
+                          return (
+                            <section key={title} aria-label={title}>
+                              <div className="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-2">
+                                <h4 className="text-label font-semibold text-ink-primary">
+                                  {title}
+                                </h4>
+                                <span className="text-caption text-ink-muted">
+                                  {explicit} of {limits.length} set here
+                                </span>
+                              </div>
+                              <div className="divide-y divide-border-subtle">
+                                {limits.map(renderLine)}
+                              </div>
+                            </section>
+                          );
+                        })}
                       </div>
                     ) : (
                       <div className="divide-y divide-border-subtle">
-                        {sectionFields.map(renderField)}
+                        {linesOf(sectionFields).map(renderLine)}
                       </div>
                     )}
                   </>
@@ -418,6 +456,15 @@ export function SettingsFields({
               {section === "Workspace"
                 ? workspacePreview(template("branch"), template("worktree"))
                 : null}
+              {section === "Prices" ? (
+                <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
+                  To set the price of a model that has none, open{" "}
+                  <Link className="text-tone-accent-fg underline" to="/providers">
+                    Providers
+                  </Link>
+                  .
+                </p>
+              ) : null}
               {section === "Integrations" ? (
                 <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
                   Yunta does not accept hooks or custom MCP servers here.

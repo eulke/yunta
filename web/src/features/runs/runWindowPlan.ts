@@ -6,6 +6,7 @@ import type {
   PlanBlock,
   PlanBlockBody,
   PlanCard,
+  PlanStanding,
   PlanStepState,
   RunPlan,
   ThreadEntry,
@@ -46,10 +47,16 @@ export function stepsBlock(
   return block("steps", "Steps", { kind: "steps", key: [], ticks: [], rows });
 }
 
-/** The card with every step in `state`, under `title`. */
-function cardOfScript(state: PlanStepState, title = "Plan", says?: string): PlanCard {
+/** The card of a plan that stands so, with every step in `state`, under `title`. */
+function cardOfScript(
+  standing: PlanStanding,
+  state: PlanStepState["kind"] & ("proposed" | "running" | "done"),
+  title = "Plan",
+  says?: string,
+): PlanCard {
   return {
     title,
+    standing,
     ...(says ? { says } : {}),
     blocks: [
       block("claim", null, {
@@ -57,7 +64,7 @@ function cardOfScript(state: PlanStepState, title = "Plan", says?: string): Plan
         text: CLAIM,
         place: { part: { kind: "claim" } },
       }),
-      stepsBlock(STEPS, state),
+      stepsBlock(STEPS, { kind: state }),
       block("choices", "Choices", {
         kind: "choices",
         rows: [
@@ -93,10 +100,10 @@ function cardOfScript(state: PlanStepState, title = "Plan", says?: string): Plan
  * it, its second is being built and its third is built.
  */
 function cardOfRound(round: number, isAsked: boolean): PlanCard {
-  if (round === 2) return cardOfScript("working", "Plan in progress");
-  if (round === 3) return cardOfScript("done", "Plan done");
-  if (isAsked) return cardOfScript("proposed");
-  return { ...cardOfScript("proposed", "Plan, round 1", "replaced by round 2"), replaced_by: 2 };
+  if (round === 2) return cardOfScript("building", "running", "Plan in progress");
+  if (round === 3) return cardOfScript("built", "done", "Plan done");
+  if (isAsked) return cardOfScript("proposed", "proposed");
+  return cardOfScript("replaced", "proposed", "Plan, round 1", "replaced by round 2");
 }
 
 /** The entries of a thread as the daemon has them: each plan with its card and who works on it. */
@@ -119,7 +126,7 @@ const CODE = "const CAP: u64 = 60;";
 /** What the daemon answers about the plan beside its card. */
 export function planOfScript(): RunPlan {
   return {
-    card: cardOfScript("proposed"),
+    card: cardOfScript("proposed", "proposed"),
     panes: {
       steps: STEPS.map(({ id, number, title, path }) => ({
         step: { id, number },

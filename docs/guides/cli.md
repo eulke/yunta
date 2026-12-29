@@ -49,9 +49,23 @@ yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --model review-dire
 
 The first pick is for every step and the second for the step `review-direct`. `opus` is the newest Opus your organization allows, and an ID such as `claude-opus-5-5` is that version. A level follows the model after a colon, and each model has its own levels. When a step takes several reviewers, name one with `review-thorough@reviewer-alt`. [All the forms of a pick](../reference/cli-and-config.md#pick-the-models-of-one-run).
 
-Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt, so check the remaining credits in the provider account. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
+Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt. `yunta provider plans` shows how much of each plan is used. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
 
 To change what every run starts with, [edit the runner](#edit-one-setting) instead. To give a step another configured runner with its fallbacks, use `--runner implement=spare`.
+
+## Limit what one run may cost
+
+See what the last runs of the workflow cost, then set a limit for this one:
+
+```sh
+yunta workflow usage yunta/fragua
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --max-cost 25
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --max-cost 25 --max-tokens 40M
+```
+
+With both, the first one reached stops the run and asks you. `--max-cost none` starts it without the limit that your configuration or the workflow sets. Write `25` or `'$25'`: without the quotes, the shell reads `$25` as a variable.
+
+While the run goes on, the progress line shows what it cost and what is left. `yunta status <run-id> --full` adds the cost of each step, and `yunta stats` the total of your runs. [What a run costs, and every other limit](costs-and-limits.md)
 
 ## Edit one setting
 
@@ -82,7 +96,7 @@ With `config options`, `--tsv` prints one candidate per line. `--json` includes 
 
 ## Recover from a failed step
 
-Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
+Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed step and its exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
 
 The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 
@@ -99,6 +113,8 @@ yunta changes <run-id> src/retry.rs
 
 `--plan` prints [the plan](web.md#read-a-plan) in the words every screen shows, and then opens every step. Each part ends with its name, such as `step:cap` or `2@risks`, and that name is what `--note` takes.
 
+To be asked before a step goes [outside the plan](web.md#when-a-step-needs-something-outside-the-plan), approve it with `--outside-plan ask`. For every run you start, use `yunta config set permissions.outside_plan ask --scope person`.
+
 1. Read the question with `yunta decide <run-id> --no-tui`. It shows what the question is about, then the options and the step that each one leads to.
 2. Answer with your notes in the same command. The notes are recorded with the answer or not at all.
 
@@ -109,7 +125,7 @@ yunta decide <run-id> adjust --text "Keep the first five delays" --note step:cap
 The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.
 
 - `yunta say <run-id> "<message>"` writes to the agent at work, and `--interrupt` ends its turn. When several work at once, name one with `--session` and an ID from `yunta status <run-id> --json`.
-- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
+- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit, or what a command printed and how it ended. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
 
 ## Ask about a run
 

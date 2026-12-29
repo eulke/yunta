@@ -5,24 +5,35 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use serde_json::{json, Value};
 use surco_cli::{LiveRegion, TerminalEnv};
-use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
 use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, RunStatus, StopReason};
+use yunta_domain::id::Timestamp;
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::ModelPick;
+use yunta_domain::plan::figures::resumes;
+use yunta_domain::spend::{MeterLevel, WrittenLimit};
+use yunta_domain::visits::VisitsSign;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionResolveResult, Method, PartNote, ProviderModelsParams, RunGrantResult, RunResumeResult,
+    DecisionResolveResult, GrantAmount, Method, PartNote, ProviderModelsParams, RunGrantResult,
+    RunResumeResult,
 };
 use yunta_protocol::side_chat::{ExchangeState, SideChat};
+use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{
-    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, SessionView, VoiceMessage,
+    DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
+    VoiceMessage,
 };
-use yunta_render::plan::{applied_lines, goes_on_lines};
+use yunta_render::mark::{step_word, tone_of};
+use yunta_render::plan::{applied_lines, goes_on_lines, limit_to_raise};
 use yunta_render::relay::step_agents;
-use yunta_render::views::render_warnings;
+use yunta_render::run_window;
+use yunta_render::views::{render_run_progress, render_run_status_in_full, render_warnings};
 
 use super::{models, parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
 use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
@@ -78,8 +89,8 @@ pub(super) fn terminal_summary(
     value: &Value,
 ) -> Option<String> {
     use yunta_render::views::{
-        checks_failed, failure_summary, node_status_tone, run_outcome_label, run_scope_label,
-        run_status_tone, run_target_label, stop_reason_label,
+        checks_failed, failure_summary, render_run_usage, run_mark, run_scope_label,
+        run_target_label, run_word, what_it_cost, what_it_does,
     };
     use yunta_tui::geometry::sanitize_terminal_text as clean;
 
@@ -91,10 +102,8 @@ pub(super) fn terminal_summary(
     }
     let sep = theme.sep();
     let mut out = String::new();
-    let mut line = |tone, text: String| {
-        out.push_str(&paint.word(tone, &clean(&text)));
-        out.push('\n');
-    };
+    let painted = |tone, text: String| paint.word(tone, &clean(&text)) + "\n";
+    let mut line = |tone, text| out.push_str(&painted(tone, text));
     if method == Method::RunVerify {
         let report: yunta_protocol::views::VerifyReport =
             serde_json::from_value(value.clone()).ok()?;
@@ -107,7 +116,7 @@ pub(super) fn terminal_summary(
             Tone::Success,
             format!(
                 "{}  Receipt verified {sep} through event {}",
-                theme.node_glyph("done"),
+                theme.glyph(Mark::Done),
                 receipt.through
             ),
         );
@@ -131,14 +140,18 @@ pub(super) fn terminal_summary(
     let run = run_from_result(method, value)?;
     let id = &run.id;
     line(
-        run_status_tone(run.status),
+        tone_of(run_mark(&run)),
         format!(
             "{}  {id}  {} {sep} rev {}",
             run.workflow,
-            run.status.as_str(),
+            run_word(&run),
             run.revision
         ),
     );
+    if let Some(at) = run.resumes_at {
+        let now = Timestamp::from_millis(jiff::Timestamp::now().as_millisecond());
+        line(Tone::Info, resumes(at, now, &TimeZone::system()));
+    }
     let applied = match method {
         Method::DecisionResolve => applied_lines(&serde_json::from_value(value.clone()).ok()?),
         Method::RunResume => {
@@ -180,26 +193,20 @@ pub(super) fn terminal_summary(
     if let Some(req) = &run.request {
         line(Tone::Default, req.clone());
     }
-    for node in run.route.nodes.iter().filter(|n| {
-        n.in_walk && (n.visits > 0 || matches!(n.status.as_str(), "waiting" | "running" | "failed"))
-    }) {
-        let visit = if node.visits > 1 {
-            format!(" {sep} visit {}", node.visits)
-        } else {
-            String::new()
+    // The table that a pipe gets lists the rest of the route, and why a step is not needed.
+    let entered = |step: &&NodeRouteView| {
+        let mark = step.standing.mark();
+        !matches!(mark, Mark::NotStarted | Mark::NotNeeded)
+    };
+    for node in run.route.steps().filter(entered) {
+        let mark = node.standing.mark();
+        // The columns hold whether the sign is solid or not.
+        let glyph = match mark.asks() {
+            true => format!(" [{}] ", theme.glyph(mark)),
+            false => format!("  {}  ", theme.glyph(mark)),
         };
-        let waiting =
-            node.status != "failed" && run.decisions.iter().any(|d| d.open && d.node == node.path);
-        let state = if waiting {
-            "waiting"
-        } else {
-            node.status.as_str()
-        };
-        let glyph = if waiting {
-            "?"
-        } else {
-            theme.node_glyph(state)
-        };
+        let visits = node.sign.as_ref();
+        let visits = visits.map(|sign| format!(" {sep} {}", sign.clause()));
         let mut models: Vec<String> = Vec::new();
         for agent in step_agents(&run.sessions, node) {
             let model = theme.words(&agent.figure.to_string());
@@ -214,21 +221,19 @@ pub(super) fn terminal_summary(
             format!(" {sep} {models}")
         };
         line(
-            node_status_tone(state),
+            tone_of(mark),
             format!(
-                "  {glyph}  {:<14}  {state}{visit}{models}",
-                node.path.as_str()
+                "{glyph}{:<14}  {}{}{models}",
+                node.path.as_str(),
+                step_word(&run, &node.path, node.standing),
+                visits.unwrap_or_default()
             ),
         );
     }
-    if let Some(reason) = &run.stop_reason {
+    if run.stop_reason.is_some() {
         line(
-            Tone::Warning,
-            format!(
-                "Stopped by {} {sep} base {}",
-                stop_reason_label(reason),
-                run.base_sha
-            ),
+            tone_of(Mark::Stopped),
+            format!("{} {sep} base {}", what_it_does(&run), run.base_sha),
         );
     }
     let mut open = run.decisions.iter().filter(|held| held.open);
@@ -239,10 +244,7 @@ pub(super) fn terminal_summary(
         line(Tone::Danger, format!("Last failure  {summary}"));
     }
     if let Some(outcome) = run.outcome {
-        line(
-            Tone::Default,
-            format!("Outcome  {}", run_outcome_label(outcome)),
-        );
+        line(Tone::Default, format!("Outcome  {}", outcome.word()));
     }
     if let Some(pr) = &run.pull_request {
         line(
@@ -250,28 +252,28 @@ pub(super) fn terminal_summary(
             format!("PR #{}  {}  {}", pr.number, pr.state, pr.url),
         );
     }
-    if run.usage.weighted_tokens > 0 {
-        line(
-            Tone::Muted,
-            format!("{} weighted tokens", run.usage.weighted_tokens),
-        );
+    if method == Method::RunGet {
+        out.push_str(&ctx.draw(&render_run_usage(&run), false));
+    } else if let Some(cost) = what_it_cost(&run) {
+        out.push_str(&painted(Tone::Default, format!("Cost  {cost}")));
     }
+    let mut line = |tone, text| out.push_str(&painted(tone, text));
     let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
     if !open.is_empty() {
         if open.iter().all(|d| d.can_resolve == Some(false)) || !ctx.can(Method::DecisionResolve) {
             line(
                 Tone::Warning,
-                "Read only. Ask an authorized approver to review.".into(),
+                "Waiting for an approver. Ask one to review it.".into(),
             );
         } else if open.iter().any(|d| d.kind == DecisionKind::Failure) {
             line(
                 Tone::Warning,
-                "Review the failed attempt before retrying on the same commit.".into(),
+                "Review the failure before retrying on the same commit.".into(),
             );
         } else {
             line(
                 Tone::Warning,
-                "Waiting for a decision. Inspect the options before choosing.".into(),
+                "Needs you. Inspect the options before choosing.".into(),
             );
         }
         for d in &open {
@@ -298,7 +300,7 @@ pub(super) fn terminal_summary(
         }
     } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
         line(Tone::Accent, format!("  yunta verify {id}"));
-    } else if run.status == RunStatus::Running {
+    } else if run.status.goes_on_by_itself() {
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
@@ -332,12 +334,29 @@ pub(super) fn append_next_command(
                 }
             } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
                 out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
-            } else if run.status == RunStatus::Running {
+            } else if run.status.goes_on_by_itself() {
                 out.push_str(&format!(
                     "Follow progress with yunta status {id} --follow\n"
                 ));
             } else if run.status == RunStatus::Stopped {
                 out.push_str(&format!("Inspect the stop with yunta events {id}\n"));
+            }
+        }
+        Method::DecisionGet => {
+            let Ok(decision) = serde_json::from_value::<DecisionView>(val.clone()) else {
+                return;
+            };
+            let limit = limit_to_raise(&decision).filter(|_| decision.open);
+            // The proposal is what the option grants by itself.
+            let other = limit.and_then(|limit| {
+                let mut choices = limit.choices.iter();
+                choices.find(|choice| choice.amount != limit.amount)
+            });
+            if let Some(other) = other {
+                let (run, amount) = (&decision.run, &other.amount);
+                out.push_str(&format!(
+                    "Grant another amount with yunta decide {run} grant --text '{amount}'\n"
+                ));
             }
         }
         Method::ProjectInit if val.get("dry_run").and_then(Value::as_bool) == Some(true) => {
@@ -410,8 +429,17 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "models": args.models,
         "idempotency_key": args.idempotency_key,
     });
-    if let (Some(params), Some(earlier)) = (req.as_object_mut(), args.follows) {
-        params.insert("follows".into(), json!(earlier));
+    let limit = WrittenLimit {
+        cost: args.max_cost,
+        tokens: args.max_tokens,
+    };
+    if let Some(params) = req.as_object_mut() {
+        if let Some(earlier) = args.follows {
+            params.insert("follows".into(), json!(earlier));
+        }
+        if !limit.is_empty() {
+            params.insert("limit".into(), json!(limit));
+        }
     }
 
     if args.preflight {
@@ -537,6 +565,7 @@ pub(super) async fn handle_status(
     run: String,
     follow: bool,
     node: Option<String>,
+    full: bool,
 ) -> CliOutput {
     let initial = match ctx.invoke(Method::RunGet, json!({ "run_id": run })).await {
         Ok(v) => v,
@@ -553,7 +582,11 @@ pub(super) async fn handle_status(
     };
 
     let Some(node_filter) = node else {
-        let out = ctx.show(Method::RunGet, &current, None).await;
+        let machine = ctx.flags.json || ctx.flags.tsv;
+        let out = match run_from_result(Method::RunGet, &current).filter(|_| full && !machine) {
+            Some(view) => CliOutput::ok(ctx.draw(&render_run_status_in_full(&view), false)),
+            None => ctx.show(Method::RunGet, &current, None).await,
+        };
         return if follow {
             settled_exit(out, &current)
         } else {
@@ -593,7 +626,7 @@ pub(super) async fn handle_status(
             view.id.as_str().to_string(),
             matched.path.as_str().to_string(),
             matched.kind.clone(),
-            matched.status.clone(),
+            matched.standing.mark().word().to_string(),
             matched.visits.to_string(),
             view.revision.to_string(),
         ]));
@@ -635,26 +668,75 @@ fn engine_failed(view: &RunView) -> bool {
     view.status == RunStatus::Stopped && fault
 }
 
-fn live_progress_doc(view: &RunView) -> Document {
-    let active_node = view
-        .route
-        .nodes
-        .iter()
-        .find(|n| n.status == "running" || n.status == "waiting")
-        .map_or("running", |n| n.path.as_str());
-    let summary = format!(
-        "{}  {}  node={}  rev={}  {} tokens",
-        view.id.short_id(),
-        view.workflow,
-        active_node,
-        view.revision,
-        view.usage.weighted_tokens
-    );
-    Document::new().with(Block::Paragraph {
-        role: surco_tokens::TypeRole::Body,
-        wrap: surco_core::WrapMode::default(),
-        content: RichText::toned(Tone::Info, summary),
-    })
+/// Where a command says how the run it follows goes.
+enum Progress {
+    /// A line that a terminal rewrites.
+    Rewritten(Box<LiveRegion<io::Stderr>>),
+    /// A line for each [`Moment`], where nothing can be rewritten.
+    Printed(Option<Moment>),
+    /// Nowhere: `--json` and `--tsv` print the run that settles and nothing else.
+    Silent,
+}
+
+/// What a followed run has to change for its line to be printed again. What the turns under way
+/// use is not there: it changes all the time, and would fill a log.
+#[derive(Debug, PartialEq, Eq)]
+struct Moment {
+    steps: Vec<String>,
+    level: Option<MeterLevel>,
+    /// What settled, in words.
+    spent: Option<String>,
+}
+
+impl Moment {
+    fn of(run: &RunView) -> Self {
+        let meter = run.usage.meter.as_ref();
+        Self {
+            steps: yunta_render::views::steps_at_work(run),
+            level: meter.map(|meter| meter.level),
+            spent: meter.map(|meter| meter.measure.reading(meter.spent.of(meter.measure))),
+        }
+    }
+}
+
+impl Progress {
+    fn of(ctx: &CommandCtx<'_>) -> Self {
+        if ctx.flags.json || ctx.flags.tsv {
+            Self::Silent
+        } else {
+            let region = growing_region(ctx).map(Box::new);
+            region.map_or(Self::Printed(None), Self::Rewritten)
+        }
+    }
+
+    /// Says how `run` goes, unless nothing changed since the last time.
+    fn say(&mut self, ctx: &CommandCtx<'_>, run: &RunView) {
+        match self {
+            Self::Rewritten(region) => {
+                // best-effort: progress is cosmetic if stderr closes.
+                let _ = region.update(&render_run_progress(run));
+            }
+            Self::Printed(said) => {
+                let now = Moment::of(run);
+                if said.as_ref() != Some(&now) {
+                    let line = ctx.draw(&render_run_progress(run), true);
+                    // best-effort: a closed diagnostics stream does not stop following the run.
+                    let _ = io::stderr().write_all(line.as_bytes());
+                    *said = Some(now);
+                }
+            }
+            Self::Silent => {}
+        }
+    }
+
+    /// Clears the line a terminal rewrites, and gives its cursor back, before what comes after it
+    /// is printed.
+    fn end(&mut self) {
+        if let Self::Rewritten(region) = self {
+            // best-effort: progress is cosmetic if stderr closes.
+            let _ = region.clear();
+        }
+    }
 }
 
 /// The run `current` as it settles, or what the command ends with when it stops following first.
@@ -681,49 +763,18 @@ async fn follow_until_settled(
     let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
         return Ok(FollowResult::Settled(current));
     };
-    if initial_view.status != RunStatus::Running {
+    if !initial_view.status.goes_on_by_itself() {
         return Ok(FollowResult::Settled(current));
     }
 
-    // Register SIGINT handler eagerly BEFORE painting LiveRegion or awaiting RPCs so
-    // an early Ctrl+C always clears the region and exits cleanly with status 130.
+    // Register SIGINT handler eagerly BEFORE saying any progress or awaiting RPCs so
+    // an early Ctrl+C always clears its line and exits cleanly with status 130.
     #[cfg(unix)]
     let mut sigint_stream =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
-    let interactive_live = ctx.stream.stderr_tty && !ctx.flags.json && !ctx.flags.tsv;
-    let width = ctx
-        .stream
-        .measured_columns
-        .and_then(|c| u16::try_from(c).ok())
-        .filter(|&c| c > 0)
-        .unwrap_or(DEFAULT_LIVE_REGION_WIDTH);
-    let mut live_region = interactive_live.then(|| {
-        let glyphs_override = ctx.flags.glyphs;
-        let env = TerminalEnv::from_lookup(
-            |k| {
-                if k == super::YUNTA_ENV_NAMES.glyphs {
-                    if let Some(g) = glyphs_override {
-                        return Some(match g {
-                            surco_term::GlyphSet::Ascii => "ascii".to_string(),
-                            surco_term::GlyphSet::Unicode => "unicode".to_string(),
-                        });
-                    }
-                }
-                std::env::var(k).ok()
-            },
-            &super::YUNTA_ENV_NAMES,
-            ctx.stream.stdout_tty,
-            ctx.stream.stderr_tty,
-        );
-        let depth = env.color_depth(ctx.stream.stderr_tty, ctx.flags.color);
-        let glyphs = env.glyphs();
-        LiveRegion::new(io::stderr(), width, env.theme(), depth, glyphs, false, true)
-    });
-    if let Some(region) = &mut live_region {
-        // best-effort: live progress painting is cosmetic if stderr closes.
-        let _ = region.update(&live_progress_doc(&initial_view));
-    }
+    let mut progress = Progress::of(ctx);
+    progress.say(ctx, &initial_view);
 
     let run_id = initial_view.id.as_str().to_string();
     let topic = format!("run:{run_id}");
@@ -744,10 +795,7 @@ async fn follow_until_settled(
                     // best-effort: fallback Ctrl+C signal listener on non-Unix targets.
                     let _ = tokio::signal::ctrl_c().await;
                 } => {
-                    if let Some(region) = &mut live_region {
-                        // best-effort: restore stderr cursor before exiting 130.
-                        let _ = region.clear();
-                    }
+                    progress.end();
                     ctx.transport.unsubscribe_topic(&topic).await;
                     return Ok(FollowResult::Interrupted);
                 }
@@ -759,11 +807,8 @@ async fn follow_until_settled(
                                 let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
                                     break Some(Ok(current));
                                 };
-                                if let Some(region) = &mut live_region {
-                                    // best-effort: refresh live progress region on stderr.
-                                    let _ = region.update(&live_progress_doc(&view));
-                                }
-                                if view.status != RunStatus::Running {
+                                progress.say(ctx, &view);
+                                if !view.status.goes_on_by_itself() {
                                     break Some(Ok(current));
                                 }
                             }
@@ -779,11 +824,8 @@ async fn follow_until_settled(
                                     else {
                                         break Some(Ok(current));
                                     };
-                                    if let Some(region) = &mut live_region {
-                                        // best-effort: refresh live progress region after resync.
-                                        let _ = region.update(&live_progress_doc(&view));
-                                    }
-                                    if view.status != RunStatus::Running {
+                                    progress.say(ctx, &view);
+                                    if !view.status.goes_on_by_itself() {
                                         break Some(Ok(current));
                                     }
                                 }
@@ -798,10 +840,7 @@ async fn follow_until_settled(
             }
         };
         ctx.transport.unsubscribe_topic(&topic).await;
-        if let Some(region) = &mut live_region {
-            // best-effort: clear stderr live region before printing final receipt on stdout.
-            let _ = region.clear();
-        }
+        progress.end();
         if let Some(done) = settled {
             return done.map(FollowResult::Settled);
         }
@@ -812,21 +851,12 @@ async fn follow_until_settled(
 
     loop {
         let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
-            if let Some(region) = &mut live_region {
-                // best-effort: clear live region before exiting.
-                let _ = region.clear();
-            }
+            progress.end();
             return Ok(FollowResult::Settled(current));
         };
-        if let Some(region) = &mut live_region {
-            // best-effort: update live progress region while polling.
-            let _ = region.update(&live_progress_doc(&view));
-        }
-        if view.status != RunStatus::Running {
-            if let Some(region) = &mut live_region {
-                // best-effort: clear live region before printing final stdout receipt.
-                let _ = region.clear();
-            }
+        progress.say(ctx, &view);
+        if !view.status.goes_on_by_itself() {
+            progress.end();
             return Ok(FollowResult::Settled(current));
         }
         tokio::select! {
@@ -840,10 +870,7 @@ async fn follow_until_settled(
                 // best-effort: fallback Ctrl+C signal listener on non-Unix targets.
                 let _ = tokio::signal::ctrl_c().await;
             } => {
-                if let Some(region) = &mut live_region {
-                    // best-effort: clear live region before SIGINT exit 130.
-                    let _ = region.clear();
-                }
+                progress.end();
                 return Ok(FollowResult::Interrupted);
             }
             () = tokio::time::sleep(Duration::from_millis(FOLLOW_POLL_INTERVAL_MS)) => {}
@@ -886,7 +913,7 @@ pub(super) async fn handle_read(
 }
 
 /// A `visit` of `step`, the last one by itself. It has more than one session when a fallback took
-/// over or its tasks ran at the same time.
+/// over or its tasks ran at the same time, and none when the step is a command.
 async fn read_step(
     ctx: &CommandCtx<'_>,
     run: &str,
@@ -927,7 +954,16 @@ async fn read_step(
         let page = json!({ "items": said });
         return Ok(ctx.format_output(Method::RunVoice, &page, None));
     }
-    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions, opened);
+    let doc = if view.sessions.iter().any(opened) {
+        yunta_render::method_views::render_run_voice(&said, &view.sessions, opened)
+    } else if node.visits == 0 {
+        yunta_render::method_views::render_step_with_no_visit(&view, node)
+    } else {
+        let thread = ctx.invoke(Method::RunThread, json!({ "run_id": view.id }));
+        let thread: RunThread = decoded(thread.await?)?;
+        let visit = visit.unwrap_or(node.visits);
+        yunta_render::method_views::render_run_visit(&thread, &node.path, visit, ctx.reading())
+    };
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
 
@@ -1144,17 +1180,21 @@ pub(super) async fn handle_resume(
     }
     // The daemon refuses a runner and a model together. It answers that before anything is granted.
     let refused = runner.is_some() && model.is_some();
+    let mut carried = None;
     let mut granted = None;
     if let Some((cap, amount)) = grant.filter(|_| !refused) {
-        let params = json!({ "run_id": run, "cap": cap, "amount": amount });
-        match ctx.invoke(Method::RunGrant, params).await {
-            Ok(answer) => granted = serde_json::from_value::<RunGrantResult>(answer).ok(),
-            Err(err) => return ctx.render_error(&err),
+        if let Some(cap) = cap.measure().filter(|_| cap.belongs_to_run()) {
+            // The resume carries it, so a resume that is refused grants nothing.
+            carried = Some(GrantAmount { cap, amount });
+        } else {
+            let grant = json!({ "run_id": run, "cap": cap, "amount": amount });
+            match ctx.invoke(Method::RunGrant, grant).await {
+                Ok(answer) => granted = serde_json::from_value::<RunGrantResult>(answer).ok(),
+                Err(err) => return ctx.render_error(&err),
+            }
         }
     }
-    // `RunGrant` already recorded the cap grant above, so `grant_tokens` stays `null`
-    // to prevent double-granting tokens inside `Engine::resume_run`.
-    let params = json!({ "run_id": run, "grant_tokens": Value::Null, "runner_override": runner });
+    let params = json!({ "run_id": run, "grant": carried, "runner_override": runner });
     let answer = match go_on(ctx, Method::RunResume, params, model).await {
         Ok(answer) => answer,
         Err(mut err) => {
@@ -1173,6 +1213,43 @@ pub(super) async fn handle_resume(
     };
     let out = ctx.show(Method::RunResume, &settled, None).await;
     settled_exit(out, settled.get("run").unwrap_or(&Value::Null))
+}
+
+/// Raises a limit of `run`, or shows with `preview` what that would do. Nobody has to know which
+/// limit the run is at to look: without an amount and a cap, it is the one that stopped the run,
+/// with its step, else the one the run is closest to, as a window offers it.
+pub(super) async fn handle_grant(
+    ctx: &CommandCtx<'_>,
+    run: String,
+    amount: Option<String>,
+    cap: Option<CapKind>,
+    node: Option<String>,
+    preview: bool,
+) -> CliOutput {
+    let (cap, node) = match (cap, &amount) {
+        (Some(cap), _) => (cap, node),
+        (None, Some(amount)) => (CapKind::of_amount(amount), node),
+        (None, None) => match ctx.invoke(Method::RunGet, json!({ "run_id": run })).await {
+            Ok(value) => {
+                let run = run_from_result(Method::RunGet, &value);
+                let limit = run.as_ref().and_then(run_window::limit_to_raise);
+                let (cap, step) = limit.unwrap_or((CapKind::Cost, None));
+                (cap, node.or(step.map(|step| step.to_string())))
+            }
+            Err(err) => return ctx.render_error(&err),
+        },
+    };
+    let (method, written) = if preview {
+        (Method::RunGrantPreview, "text")
+    } else {
+        (Method::RunGrant, "amount")
+    };
+    let mut params = json!({ "run_id": run, "cap": cap });
+    if let Some(params) = params.as_object_mut() {
+        params.extend(amount.map(|amount| (written.into(), json!(amount))));
+        params.extend(node.map(|node| ("node".into(), json!(node))));
+    }
+    ctx.exec(method, params).await
 }
 
 /// Sends `method`, which takes a run on, with `model` in its `params` when a person picks one.
@@ -1322,9 +1399,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 let err = ProtocolError::invalid(
                     "ambiguous_decision",
                     format!(
-                        "run `{}` has {} open decisions; pass `--decision <id>` with one of: {}",
+                        "run `{}` has {}; pass `--decision <id>` with one of: {}",
                         args.run,
-                        page.items.len(),
+                        counted(page.items.len(), "open decision", "open decisions"),
                         ids.join(", ")
                     ),
                 );
@@ -1426,6 +1503,12 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             goes_to.push_str(&line);
             goes_to.push('\n');
         }
+        let picked = args.outside_plan.as_ref().zip(dec_view.approval.as_ref());
+        if let Some((picked, approval)) = picked {
+            let [_, how_far] = approval.lines(Some(picked));
+            goes_to.push_str(&how_far);
+            goes_to.push('\n');
+        }
     }
 
     if let Some(opt) = args.option {
@@ -1438,6 +1521,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             "text": args.text,
             "answers": answers,
             "notes": notes,
+            "outside_plan": args.outside_plan,
             "supports_criterion_scopes": true,
         });
         let mut answer = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
@@ -1557,14 +1641,16 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         && decision.previous_round.is_none()
         && decision.recommendation.is_none()
         && decision.launch_issues.is_empty()
+        && limit_to_raise(&decision).is_none()
     {
         use yunta_render::plan::format_menu_entry;
-        let visit = snapshot
+        let visits = snapshot
             .as_ref()
             .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
-            .map_or_else(String::new, |n| format!("  visit {}", n.visits));
+            .and_then(|step| step.sign.as_ref())
+            .map_or_else(String::new, |sign| format!("  {}", sign.clause()));
         let paint = ctx.stream.stream_paints(ctx.flags.color).0;
-        let heading = format!("{}{visit}  {}", decision.node, decision.id);
+        let heading = format!("{}{visits}  {}", decision.node, decision.id);
         out.stdout = format!(
             "{}\n{}\n",
             paint.word(Tone::Strong, &heading),
@@ -1612,19 +1698,18 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 "The checks failed before {} started.\n",
                 decision.node
             ));
-        } else if let Some(attempt) = snapshot
+        } else if let Some(failure) = snapshot
             .as_ref()
             .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
         {
-            let exit = attempt
+            let exit = failure
                 .exit_code
                 .map_or_else(String::new, |code| format!(", exit {code}"));
-            out.stdout.push_str(&format!(
-                "Attempt {} failed in {} ({}{exit}).\n",
-                attempt.visit,
-                attempt.node,
-                attempt.kind.as_str()
-            ));
+            let (node, kind) = (&failure.node, failure.kind.as_str());
+            let again = failure.sign.as_ref().and_then(VisitsSign::failed_again);
+            let again = again.map(|times| format!(" {times}")).unwrap_or_default();
+            out.stdout
+                .push_str(&format!("{node} failed ({kind}{exit}).{again}\n"));
         } else {
             out.stdout
                 .push_str("Details unavailable. Inspect the step before choosing.\n");
@@ -1644,7 +1729,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         }
         if may_answer && offered("stop") {
             out.stdout
-                .push_str("Stop ends this attempt and keeps its history.\n");
+                .push_str("Stop ends the run and keeps its history.\n");
             if ctx.can(Method::RunStart) {
                 if let Some(run) = snapshot.as_ref().filter(|r| {
                     !r.workflow.starts_with('-')
@@ -1665,10 +1750,15 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 entry.option, decision.id
             ));
         }
+        if let Some([yes, ..]) = decision.approval.as_ref().map(|plan| plan.yes.as_slice()) {
+            out.stdout.push_str(&format!(
+                "To pick another way only for this plan, answer {yes} with --outside-plan <value>.\n"
+            ));
+        }
     } else {
         if decision.open && summary.is_some_and(|d| d.open) {
             out.stdout
-                .push_str("Read only. Ask an authorized approver to review this decision.\n");
+                .push_str("Waiting for an approver. Ask one to review it.\n");
         }
         out.stdout
             .push_str(&format!("Inspect the run with yunta status {id}\n"));
@@ -1925,7 +2015,10 @@ fn validate_note_anchor_on_view(
         if end > total {
             return Err(ProtocolError::invalid(
                 "passage_out_of_bounds",
-                format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+                format!(
+                    "passage `{pass}` exceeds `{part}`, which holds {}",
+                    counted(total, "line", "lines")
+                ),
             ));
         }
     }
@@ -2134,8 +2227,47 @@ mod tests {
     use yunta_domain::document::{Part, Passage};
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
-    use yunta_domain::plan::PlanStep;
-    use yunta_testkit::plans;
+    use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::plan::PlanDocument;
+    use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
+    use yunta_protocol::views::StepStanding;
+
+    /// Where nothing can be rewritten, a line is printed when the run comes to another step, when
+    /// what it used settles and when it comes near its limit, and not for each thing its agents
+    /// say.
+    #[test]
+    fn a_followed_run_says_only_what_changed() {
+        let used = |cost: &str| Used {
+            cost: Usd::parse(cost).unwrap(),
+            ..Used::default()
+        };
+        let mut run = crate::commands::tests::run_that_cost(&[], RunStatus::Running);
+        let mut moment = |spent: &str, going: &str, step: &str| {
+            run.usage.meter = Meter::read(Metered {
+                spent: used(spent),
+                in_progress: used(going),
+                limit: SpendLimit::only(Measure::Cost, 25_000_000),
+                ..Metered::default()
+            });
+            for node in &mut run.route.nodes {
+                node.standing = if node.path.as_str() == step {
+                    StepStanding::Running
+                } else {
+                    StepStanding::Done
+                };
+            }
+            Moment::of(&run)
+        };
+        let first = moment("4", "0", "plan");
+        assert_eq!(moment("4", "1.20", "plan"), first, "an agent says more");
+        assert_ne!(moment("4", "1.20", "verify"), first, "another step");
+        assert_ne!(
+            moment("5.20", "0", "plan"),
+            first,
+            "what a turn used settles"
+        );
+        assert_ne!(moment("4", "17", "plan"), first, "near its limit");
+    }
 
     fn sample_decision_view() -> DecisionView {
         let mut proof_files = BTreeMap::new();
@@ -2148,16 +2280,12 @@ mod tests {
             node: NodePath::parse("review").unwrap(),
             open: true,
             question: "Review documents".into(),
+            detail: None,
             menu: vec![],
             recommendation: None,
-            plan: Some(plans::plan(
-                "beta plan",
-                vec![PlanStep {
-                    scope: vec!["src/**".into()],
-                    ..plans::step("beta", "Beta")
-                }],
-            )),
+            plan: Some(PlanDocument::example()),
             card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],
@@ -2174,6 +2302,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         }
     }
 
@@ -2181,9 +2310,9 @@ mod tests {
     fn cli_preflight_allows_qualified_shown_anchors_for_non_default_slot_and_rejects_invalid_index()
     {
         let view = sample_decision_view();
-        // Qualified slot 1 anchors referencing task `alpha` and `tests/alpha.txt` (absent from
-        // the flattened default `view.plan` / `view.proof_files` which hold `beta`) must pass
-        // CLI preflight so the server's atomic `decision.note` batch validates them per-slot.
+        // Qualified slot 1 anchors referencing step `alpha` and `tests/alpha.txt` (absent from
+        // the flattened default `view.plan` and `view.proof_files`) must pass CLI preflight so
+        // the server's atomic `decision.note` batch validates them per-slot.
         let notes = vec![
             PartNote {
                 part: Part::QualifiedShown {

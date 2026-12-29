@@ -30,6 +30,9 @@ const GIT_UNKNOWN_REVISION_EXIT_CODE: i32 = 1;
 const WORKTREE_ADD_TRIES: u32 = 50;
 
 use thiserror::Error;
+use yunta_domain::run_change::GitChange;
+
+use crate::diff::parse_raw_diff;
 
 /// Error returned by hermetic git operations or workspace management.
 #[derive(Debug, Error)]
@@ -572,6 +575,21 @@ impl HermeticGit {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// Every file that is not the same in the two commits, without its lines: a binary file, a
+    /// link, a submodule and one of any length are told alike.
+    pub fn changes_between(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<GitChange>, WorkspaceError> {
+        validate_git_rev_arg(base)?;
+        validate_git_rev_arg(head)?;
+        let how = ["diff", "--raw", "-z", "-M", "--no-abbrev", "--no-ext-diff"];
+        let out = self.run(repo, &[&how[..], &[base, head]].concat())?;
+        Ok(parse_raw_diff(&out.stdout))
     }
 
     /// Returns `git diff --stat` between `base` and working tree (or `to_rev` if supplied).
@@ -1738,6 +1756,8 @@ fn count_files(path: &Path) -> usize {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use yunta_domain::run_change::FileFate;
+
     use super::*;
 
     /// One thread serves both tasks, and `git` ends when the second has run.
@@ -1761,6 +1781,81 @@ mod tests {
         let working = tokio::spawn(async move { git.run(&repo, &["status"]) });
         tokio::spawn(async move { std::fs::write(told, "") });
         working.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn every_kind_of_file_is_told_of_two_commits() {
+        use FileFate::{Added, Changed, Removed};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path_var = yunta_testkit::host::path_var();
+        let git = HermeticGit::new(tmp.path().join("scratch"), &path_var).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        let write = |path: &str, bytes: &[u8]| std::fs::write(repo.join(path), bytes).unwrap();
+        // Git keeps a link and a submodule as an entry of its list, on every system alike.
+        let lists = |mode: &str, object: &str, path: &str| {
+            let entry = format!("{mode},{object},{path}");
+            let args = ["update-index", "--add", "--cacheinfo", &entry];
+            git.run(&repo, &args).unwrap();
+        };
+        let commit = |message: &str| {
+            git.run(&repo, &["commit", "-m", message]).unwrap();
+            git.rev_parse(&repo, "HEAD").unwrap()
+        };
+        let lines = |n: usize| (0..n).map(|n| format!("line {n}\n")).collect::<String>();
+        let long = lines(20_000);
+
+        write("gone.txt", b"gone\n");
+        write("a name \u{e9}.txt", b"one\n");
+        write("logo.png", b"\x89PNG\x00\x01");
+        write("before.txt", lines(20).as_bytes());
+        write("kept.txt", b"kept\n");
+        git.run(&repo, &["add", "."]).unwrap();
+        let object = git.rev_parse(&repo, ":kept.txt").unwrap();
+        lists("120000", &object, "link");
+        lists("160000", &"1".repeat(40), "vendor/lib");
+        let base = commit("base");
+
+        write("a name \u{e9}.txt", b"two\n");
+        write("logo.png", b"\x89PNG\x00\x02");
+        write("long.txt", long.as_bytes());
+        for gone in ["gone.txt", "before.txt"] {
+            std::fs::remove_file(repo.join(gone)).unwrap();
+        }
+        write("after.txt", format!("{}one more\n", lines(20)).as_bytes());
+        git.run(&repo, &["add", "--", "*.txt", "*.png"]).unwrap();
+        let other = git.rev_parse(&repo, ":long.txt").unwrap();
+        lists("120000", &other, "link");
+        lists("160000", &"2".repeat(40), "vendor/lib");
+        lists("100755", &object, "kept.txt");
+        let head = commit("work");
+
+        let changes = git.changes_between(&repo, &base, &head).unwrap();
+        let told = changes
+            .iter()
+            .map(|it| (it.path.as_str(), it.was.as_deref(), it.fate));
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            [
+                ("a name \u{e9}.txt", None, Changed),
+                ("after.txt", Some("before.txt"), Changed),
+                ("gone.txt", None, Removed),
+                ("kept.txt", None, Changed),
+                ("link", None, Changed),
+                ("logo.png", None, Changed),
+                ("long.txt", None, Added),
+                ("vendor/lib", None, Changed),
+            ]
+        );
+        for change in &changes {
+            let at_head = format!("{head}:{}", change.path);
+            let holds = git.run(&repo, &["rev-parse", "--verify", "--quiet", &at_head]);
+            let holds = holds.ok().map(|it| it.stdout.trim().to_owned());
+            assert_eq!(change.object, holds, "{}", change.path);
+        }
+        assert!(git.changes_between(&repo, &head, &head).unwrap().is_empty());
     }
 
     #[test]

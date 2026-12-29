@@ -125,6 +125,7 @@ pub(super) fn cards(now: i64) -> serde_json::Result<Vec<Shown>> {
     let drawings = drawings.into_iter().map(|(kind, painted)| {
         let card = serde_json::from_value(json!({
             "title": "Plan",
+            "standing": "proposed",
             "blocks": [{
                 "id": "picture",
                 "heading": "The drawing",

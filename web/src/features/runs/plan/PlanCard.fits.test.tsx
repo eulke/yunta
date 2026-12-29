@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // A plan with more of something than the recorded ones have: a place whose name its map has no room
-// for, several things that go between the same two, and more options than fit side by side. Each of
-// them is still said, apart from the others and in reach.
+// for, several things that go between the same two, more options than fit side by side, and an
+// amount of nothing. Each of them is still said, apart from the others and in reach.
 //
 // Reached by: `crates/testkit/data/plan_cards.json`.
 
@@ -51,6 +51,21 @@ it("says in the rows of a trip the place whose name has no room on its map", asy
   // The map says the name of this one, and the rows that go to the same place have its number.
   expect(rowOf("Land")).toBe("Land 1");
   expect(rowOf("The plan of the first month")).toBe("The plan of the first month · City 2");
+});
+
+it("draws no bar for an amount of nothing", async () => {
+  let rows: Drawn<"amounts">["rows"] = [];
+  await open("the drawing amounts-full", (daemon) => {
+    rows = drawingOf(daemon, "amounts").rows;
+  });
+  const block = blockOnScreen("picture");
+  const drawn = rows.map(({ what }) => {
+    const row = within(block).getByText(what).closest("tr");
+    return row?.querySelectorAll(".plan-pair > i").length;
+  });
+  const bars = rows.map((row) => [row.today_bar, row.after_bar].filter((bar) => bar > 0).length);
+  expect(drawn).toEqual(bars);
+  expect(new Set(bars)).toEqual(new Set([0, 1, 2]));
 });
 
 it("draws each thing that goes between the same places on a line of its own, and tells it apart", async () => {

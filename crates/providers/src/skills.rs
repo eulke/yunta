@@ -148,44 +148,14 @@ fn sanitize_skill_name(name: &str) -> String {
     }
 }
 
-/// Resolves `candidate` against `tree`, refuses symlink escapes outside `tree`,
-/// refuses protected paths, and requires a match against `writable_globs`.
+/// Resolves `candidate` against `tree`, refusing symlink escapes outside `tree`,
+/// literal protected paths, unconditional `protected_globs`, and `judge_globs`
+/// (unless explicitly matched by `approved_judge_globs`) before asking whether it `is_writable`,
+/// by its name from the root of `tree`.
 pub fn verify_write_target(
     tree: &Path,
     candidate: &Path,
-    writable_globs: &GlobSet,
-    protected_paths: &[PathBuf],
-) -> Result<PathBuf, String> {
-    verify_write_target_with_globs(tree, candidate, writable_globs, protected_paths, None)
-}
-
-/// Resolves `candidate` against `tree`, refusing symlink escapes outside `tree`,
-/// literal protected paths, and `protected_globs` before checking `writable_globs`.
-pub fn verify_write_target_with_globs(
-    tree: &Path,
-    candidate: &Path,
-    writable_globs: &GlobSet,
-    protected_paths: &[PathBuf],
-    protected_globs: Option<&GlobSet>,
-) -> Result<PathBuf, String> {
-    verify_write_target_full(
-        tree,
-        candidate,
-        writable_globs,
-        protected_paths,
-        protected_globs,
-        None,
-        None,
-    )
-}
-
-/// Resolves `candidate` against `tree`, refusing symlink escapes outside `tree`,
-/// literal protected paths, unconditional `protected_globs`, and `judge_globs`
-/// (unless explicitly matched by `approved_judge_globs`) before checking `writable_globs`.
-pub fn verify_write_target_full(
-    tree: &Path,
-    candidate: &Path,
-    writable_globs: &GlobSet,
+    is_writable: impl Fn(&str) -> bool,
     protected_paths: &[PathBuf],
     protected_globs: Option<&GlobSet>,
     judge_globs: Option<&GlobSet>,
@@ -237,9 +207,9 @@ pub fn verify_write_target_full(
         }
     }
 
-    if !writable_globs.is_match(rel) {
+    if !is_writable(&rel.to_string_lossy()) {
         return Err(format!(
-            "write target `{}` does not match any allowed writable glob",
+            "write target `{}` is outside what this session may write",
             rel.display()
         ));
     }
@@ -251,21 +221,6 @@ pub fn verify_write_target_full(
 /// and glob expressions using `literal_separator(true)`.
 pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<GlobSet>, ProviderError> {
     yunta_domain::config::compile_protected_globs(patterns).map_err(ProviderError::Protocol)
-}
-
-/// Builds a [`GlobSet`] using `literal_separator(true)` so `*` never crosses `/`.
-pub fn compile_writable_globs(patterns: &[String]) -> Result<GlobSet, ProviderError> {
-    let mut builder = globset::GlobSetBuilder::new();
-    for pat in patterns {
-        let glob = globset::GlobBuilder::new(pat)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| ProviderError::Protocol(format!("invalid writable glob `{pat}`: {e}")))?;
-        builder.add(glob);
-    }
-    builder
-        .build()
-        .map_err(|e| ProviderError::Protocol(format!("cannot compile writable globs: {e}")))
 }
 
 #[cfg(test)]
@@ -316,18 +271,18 @@ mod tests {
         let escape_link = tree.join("src/escape");
         std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
 
-        let globs = compile_writable_globs(&["src/**".to_string()]).unwrap();
         let protected = vec![tree.join(".yunta")];
-
-        assert!(verify_write_target(&tree, Path::new("src/lib.rs"), &globs, &protected).is_ok());
-        assert!(
-            verify_write_target(&tree, Path::new("src/escape/pwn.txt"), &globs, &protected)
-                .is_err()
-        );
-        assert!(verify_write_target(&tree, Path::new("README.md"), &globs, &protected).is_err());
-        assert!(
-            verify_write_target(&tree, Path::new(".yunta/config.yaml"), &globs, &protected)
-                .is_err()
-        );
+        let is_writable = |file: &str| file.starts_with("src/") || file.starts_with(".yunta/");
+        for (file, is_let_in) in [
+            ("src/lib.rs", true),
+            ("src/escape/pwn.txt", false),
+            ("README.md", false),
+            (".yunta/config.yaml", false),
+        ] {
+            let target = Path::new(file);
+            let answer =
+                verify_write_target(&tree, target, is_writable, &protected, None, None, None);
+            assert_eq!(answer.is_ok(), is_let_in, "{file}");
+        }
     }
 }

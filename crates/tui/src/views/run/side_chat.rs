@@ -6,9 +6,11 @@
 use std::sync::Arc;
 
 use surco_tokens::Tone;
-use yunta_render::run_window::{ChatRow, ExchangeView, SIDE_CHAT_INTRO};
+use yunta_render::run_window::{ChatCost, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
+use yunta_render::usage::surco_bar;
 
 use super::super::text_box::written_text;
+use super::super::usage;
 use super::pen::{after, indented, rows, Pen};
 use super::writing_box::whole_row;
 use crate::state::run::laid::{Piece, PieceId, Roll, Row, Stop};
@@ -19,6 +21,9 @@ const ASK_ROWS: usize = 3;
 
 /// The cells an answer starts at, under its question.
 const INSIDE: usize = 2;
+
+/// The cells of the bar of the day: the pane is narrow, and it stands after its amount.
+const DAY_BAR: usize = 10;
 
 /// The side chat before it has a height.
 #[derive(Default)]
@@ -95,10 +100,28 @@ pub(super) fn chat(screen: &RunScreen, pen: Pen<'_>, text: Pen<'_>) -> Chat {
     }
     if let Some(off) = &asks.off {
         chat.under = rows(pen.prose(off, theme.tone(Tone::Warning)));
-    } else if !asks.cost.is_empty() {
-        chat.under = rows(pen.muted(&asks.cost));
+    } else if let Some(cost) = &asks.cost {
+        chat.under = vec![used_today(pen, cost)];
     }
     chat
+}
+
+/// Who answers, and what the person used of the day's limit, or this chat where a day has none.
+fn used_today(pen: Pen<'_>, cost: &ChatCost) -> Row {
+    let theme = pen.theme;
+    let mut row = pen.row().say(pen.clean(&cost.answered_by), theme.muted());
+    if let Some(amount) = &cost.amount {
+        let used = usage::signed(cost.level, &pen.clean(amount), theme.body(), theme);
+        let apart = format!(" {} ", theme.sep());
+        row = row.say(apart, theme.muted()).all(used);
+    }
+    let room = pen.cells.saturating_sub(row.used + usage::GAP);
+    let bar = cost.bar.as_ref().map(surco_bar);
+    let bar = bar.map(|bar| usage::drawn(&bar, cost.level, room.min(DAY_BAR), theme));
+    match bar.filter(|bar| !bar.is_empty()) {
+        Some(bar) => pen.end(row.gap(usage::GAP).all(bar)),
+        None => pen.end(row),
+    }
 }
 
 /// The rows of one thing to press: its first row is where the cursor stands.

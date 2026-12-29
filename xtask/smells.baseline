@@ -8,10 +8,12 @@ http_client_outside_owner 0
 let_underscore_in_prod 0
 numeric_const_without_reason 0
 parenthesized_plural_in_prod_strings 0
+plural_by_hand 0
 real_home_in_tests 0
 sleep_in_tests 0
 space_runs_in_prod_strings 0
 spanish_prose_lines 0
+state_painted_by_hand 0
 surco_shadow_type 0
 sync_fs_in_async 0
 tense_markers 0

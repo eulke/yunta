@@ -11,7 +11,10 @@
 //!   keys that take it: a pill's list opens with `Enter`, `Down` goes to the row, `Enter` takes
 //!   it. A list stays open when the screen leaves it open, and `Esc` closes it before the next
 //!   step that needs what is under it.
-//! - `leave_field` presses `Tab`, or `Esc` in the text of an option, which goes back to the list.
+//! - `leave_field` presses `Tab`, or `Esc` in the text of an option, which goes back to the list,
+//!   and in the limit, which closes. `Tab` goes from one amount of the limit to the other.
+//! - A plan that is nearly used is a warning like the others on a terminal, after them, so each of
+//!   `warnings_show` and `low_plans_show` reads its own part.
 //! - The arrows pick each model they pass, so `pick_model` goes the short way from the one picked,
 //!   and `fold_older` comes back to it from the fold.
 //! - A list covers every other place, so a step that leaves the models closes them first. That
@@ -37,7 +40,7 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::{NodePath, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ModelRefresh, PreflightMode, RunIdParams, RunPreflightParams, RunRequest, RunStartParams,
+    PreflightMode, Refresh, RunIdParams, RunPreflightParams, RunRequest, RunStartParams,
     RunStartResult,
 };
 use yunta_protocol::thread::{Addressee, AddresseeKind, Outlook, RunThread};
@@ -46,8 +49,9 @@ use yunta_render::new_run::{ListedProject, PillKind, Question};
 use yunta_render::run_window::Call;
 use yunta_testkit::model_picker::{CaseLists, ListChange, ShownList};
 use yunta_testkit::new_run::{
-    NewRunScript, ScriptCase, ShownPill, ShownPillState, ShownRun, ShownStepModels, ShownStepRow,
-    Step, Verdict, REQUEST_FIELD,
+    NewRunScript, ScriptCase, ShownLowPlan, ShownOnLine, ShownPastRuns, ShownPill, ShownPillState,
+    ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, COST_LIMIT_FIELD, REQUEST_FIELD,
+    TOKEN_LIMIT_FIELD,
 };
 
 use super::*;
@@ -60,6 +64,7 @@ use crate::views::tests::painted::{
 };
 
 mod screen;
+mod usage_pictures;
 
 /// The grid every case runs on: what each of them looks at fits at once.
 const WIDE: (u16, u16) = (99, 60);
@@ -188,9 +193,9 @@ struct Driver<'a> {
     /// Every `run.preflight`, oldest first.
     asked: Vec<(NewRunId, Question, RunRequest)>,
     /// The `provider.models` no `models_asked` step took yet, oldest first.
-    models_asked: VecDeque<ModelRefresh>,
+    models_asked: VecDeque<Refresh>,
     /// The newest `provider.models`, until it is answered.
-    listing: Option<ModelRefresh>,
+    listing: Option<Refresh>,
     starting: Option<(NewRunId, RunRequest)>,
     /// Whether the case wrote in a text and stated no question since.
     wrote: bool,
@@ -285,6 +290,16 @@ impl<'a> Driver<'a> {
                     refresh,
                     lists: self.script.listed(&self.lists, &BTreeMap::new()),
                 },
+                Effect::ReadWorkflowUsage { screen, params } => {
+                    let workflow = self.script.workflow(&params.workflow);
+                    let usage = workflow.and_then(|workflow| workflow.usage.clone());
+                    News::WorkflowUsageRead {
+                        screen,
+                        answer: usage
+                            .ok_or_else(|| ProtocolError::invalid("unread", "it has no usage")),
+                        workflow: params.workflow,
+                    }
+                }
                 Effect::ListProjects => {
                     News::ProjectsLoaded(vec![ListedProject::parse(&self.script.project.name)])
                 }
@@ -413,6 +428,7 @@ impl<'a> Driver<'a> {
             PillKind::Workflow => &["Choose a workflow"],
             PillKind::Model => &["Models", "Model"],
             PillKind::Decisions => &["Decisions"],
+            PillKind::Limit => &["Limit for this run"],
             PillKind::Options => &["Options"],
         };
         let is_open = |seen: &Painted| {
@@ -455,6 +471,13 @@ impl<'a> Driver<'a> {
                 self.press(KeyCode::Enter);
             }
             return self.reach(|seen| seen.focus == Some(Focused::Text));
+        }
+        if let Some(at) = limit_field(field) {
+            self.open_pill(PillKind::Limit)?;
+            return self.press_until(KeyCode::Tab, |seen| {
+                let limit = seen.limit.as_ref();
+                limit.is_some_and(|limit| limit.fields.get(at).is_some_and(|field| field.on))
+            });
         }
         if let Some(option) = self.option(field) {
             let there = |seen: &Painted| {
@@ -502,20 +525,32 @@ impl<'a> Driver<'a> {
             }
             Step::Type { field, text } => {
                 self.wrote = true;
+                // A limit that opens on an amount has it selected, so the first key takes its place.
+                let writes_over =
+                    limit_field(field).is_some() && self.look().limit.is_none() && !text.is_empty();
                 self.reach_field(field)?;
                 let option = self.option(field);
-                let writes = self.paint().list.is_none_or(|list| {
-                    let label = option.as_ref().map(|option| &option.label);
-                    label == Some(&list.heading)
-                });
+                let seen = self.paint();
+                let writes = seen.limit.is_some()
+                    || seen.list.is_none_or(|list| {
+                        let label = option.as_ref().map(|option| &option.label);
+                        label == Some(&list.heading)
+                    });
                 if !writes {
                     self.press(KeyCode::Enter);
                 }
-                self.write(text);
+                if writes_over {
+                    for letter in text.chars() {
+                        self.press(KeyCode::Char(letter));
+                    }
+                } else {
+                    self.write(text);
+                }
             }
             Step::LeaveField { field } => {
                 let key = match self.option(field) {
                     Some(_) => KeyCode::Esc,
+                    None if limit_field(field).is_some() => KeyCode::Esc,
                     None => KeyCode::Tab,
                 };
                 self.press(key);
@@ -537,6 +572,7 @@ impl<'a> Driver<'a> {
                 }
             }
             Step::CloseModels {} => self.close_lists(),
+            Step::OpenLimit {} => self.open_pill(PillKind::Limit)?,
             Step::EnterModels { row } => {
                 self.press_until(KeyCode::Down, |seen| {
                     let on = seen.steps.as_ref().and_then(|steps| steps.on.as_ref());
@@ -705,6 +741,7 @@ impl<'a> Driver<'a> {
             },
             moment: String::new(),
             entries: Vec::new(),
+            visits: Vec::new(),
             addressees: takes,
         };
         for (call, answer) in [
@@ -791,6 +828,11 @@ impl<'a> Driver<'a> {
             }
             Step::FieldFocused { field } => {
                 let seen = self.paint();
+                if let Some(at) = limit_field(field) {
+                    let limit = seen.limit.ok_or("the limit is not open")?;
+                    let on = limit.fields.get(at).is_some_and(|field| field.on);
+                    return same(&(on, seen.cursor.is_some()), &(true, true));
+                }
                 if let Some(option) = self.option(field) {
                     let list = seen.list.map(|list| (list.heading, seen.cursor.is_some()));
                     return same(&list, &Some((option.label, true)));
@@ -856,6 +898,35 @@ impl<'a> Driver<'a> {
                     &(self.theme.words(&words), stated.state),
                 )
             }
+            // A terminal has no other words for the pill than the ones it paints.
+            Step::LimitReads { spoken } => {
+                let mut pills = self.app.new_runs.current().run.pills().into_iter();
+                let pill = pills.find(|pill| pill.kind == PillKind::Limit);
+                same(&pill.map(|pill| pill.spoken).as_ref(), &Some(spoken))
+            }
+            Step::LimitSetBy { cost, tokens } => {
+                let fields = self.limit()?.fields.into_iter();
+                let set_by: Vec<_> = fields.map(|field| field.set_by).collect();
+                same(&set_by, &vec![cost.clone(), tokens.clone()])
+            }
+            Step::PastRunsShow { past } => self.past_runs_show(past.as_ref()),
+            // Going back from the models asks the daemon again, so this looks at the screen as it is.
+            Step::LowPlansShow { plans, text } => {
+                let shown = self.app.new_runs.current().run.low_plans(self.script.now);
+                let held = shown.iter().flat_map(|low| &low.plans);
+                let held = held.map(|plan| ShownLowPlan {
+                    says: plan.says.clone(),
+                    resets_at: plan.resets_at,
+                });
+                same(&held.collect::<Vec<_>>(), plans)?;
+                same(&shown.map(|low| low.text), text)?;
+                let warnings = self.look().warnings.join(" ");
+                let says = plans.iter().map(|plan| &plan.says).chain(text);
+                let missing: Vec<_> = says
+                    .filter(|words| !warnings.contains(&self.plain(words)))
+                    .collect();
+                same(&missing, &Vec::new())
+            }
             Step::ModelsOpen { open } => same(&self.paint().picks_models(), open),
             Step::StepModelsShow(stated) => {
                 let rows = stated.rows.iter().map(|row| ShownStepRow {
@@ -913,8 +984,13 @@ impl<'a> Driver<'a> {
             }
             Step::WarningsShow { words } => {
                 self.close_lists();
-                let words = words.iter().map(|words| self.plain(words)).collect();
-                same(&self.look().warnings, &words)
+                let words: Vec<_> = words.iter().map(|words| self.plain(words)).collect();
+                // A plan that is nearly used stands among them, and has a step of its own.
+                let low = self.app.new_runs.current().run.low_plans(self.script.now);
+                let low = low.map_or(0, |low| low.plans.len());
+                let mut warnings = self.look().warnings;
+                warnings.truncate(warnings.len() - low.min(warnings.len()));
+                same(&warnings, &words)
             }
             Step::NoticeSays { words } => {
                 self.close_lists();
@@ -964,8 +1040,55 @@ impl<'a> Driver<'a> {
         self.theme.words(&words.replace('`', ""))
     }
 
+    /// The limit as it is painted, opened if it was not.
+    fn limit(&mut self) -> Result<PaintedLimit, String> {
+        self.open_pill(PillKind::Limit)?;
+        let limit = self.look().limit;
+        limit.ok_or_else(|| "the limit is not open".to_string())
+    }
+
+    fn past_runs_show(&mut self, stated: Option<&ShownPastRuns>) -> Outcome {
+        let picker = self.app.new_runs.current().run.limit_picker();
+        let on_line = |at: u64, says: String| ShownOnLine { at, says };
+        let held = picker.and_then(|picker| picker.past);
+        let held = held.map(|past| ShownPastRuns {
+            says: past.says,
+            runs: (past.runs.into_iter())
+                .map(|run| on_line(run.amount, run.says))
+                .collect(),
+            limit: past.limit.map(|limit| on_line(limit.amount, limit.says)),
+            of: past.of,
+            reader: past.reader,
+        });
+        same(&held.as_ref(), &stated)?;
+        // Enter keeps an amount and closes the limit, so what it says beside it is a tap away.
+        let limit = match (self.look().limit, stated) {
+            (None, None) => return Ok(()),
+            (None, Some(_)) => self.limit()?,
+            (Some(limit), _) => limit,
+        };
+        let seen = limit.past.join(" ");
+        let mut rest = seen.as_str();
+        let words = stated.iter().flat_map(|past| {
+            let runs = past.runs.iter().map(|run| run.says.clone());
+            let limit = past.limit.iter().map(|it| format!("Limit {}", it.says));
+            [past.says.clone()].into_iter().chain(runs).chain(limit)
+        });
+        for words in words {
+            let at = rest.find(&words);
+            let at = at.ok_or_else(|| format!("it does not say {words:?} there: {seen:?}"))?;
+            rest = rest.get(at + words.len()..).unwrap_or_default();
+        }
+        same(&seen.is_empty(), &stated.is_none())
+    }
+
     /// The text of `field` and the words at it, as the grid shows them.
     fn at(&mut self, field: &str) -> Result<(String, Option<String>), String> {
+        if let Some(at) = limit_field(field) {
+            let mut fields = self.limit()?.fields.into_iter();
+            let field = fields.nth(at).ok_or("the limit has no such field")?;
+            return Ok((field.text, field.words));
+        }
         let Some(option) = self.option(field) else {
             self.close_lists();
             let seen = self.look();
@@ -1085,6 +1208,29 @@ struct PaintedRow {
     warns: bool,
 }
 
+/// An amount of the limit.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PaintedAmount {
+    text: String,
+    set_by: Option<String>,
+    words: Option<String>,
+    on: bool,
+}
+
+/// The two amounts of the limit, the cost first, and what stands under them.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PaintedLimit {
+    fields: Vec<PaintedAmount>,
+    past: Vec<String>,
+}
+
+/// Which amount of the limit the script calls `field`.
+fn limit_field(field: &str) -> Option<usize> {
+    [COST_LIMIT_FIELD, TOKEN_LIMIT_FIELD]
+        .iter()
+        .position(|name| *name == field)
+}
+
 /// The rows of the run with the model of each.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct PaintedSteps {
@@ -1146,6 +1292,7 @@ struct Painted {
     list: Option<PaintedList>,
     steps: Option<PaintedSteps>,
     models: Option<PaintedPicker>,
+    limit: Option<PaintedLimit>,
 }
 
 impl Painted {
@@ -1187,6 +1334,7 @@ impl Painted {
         if let Some(popup) = PaintedPopup::read(grid, 2) {
             self.steps = PaintedSteps::read(grid, &popup);
             self.models = PaintedPicker::read(grid, &popup);
+            self.limit = PaintedLimit::read(grid, &popup);
             self.list = Some(PaintedList::read(grid, &popup));
         }
 
@@ -1401,7 +1549,7 @@ impl Painted {
         }
     }
 
-    /// The stops of one row of the route, without the signs of their marks.
+    /// The stops of one row of the route, without the icon of a gate.
     fn read_stops(&mut self, grid: &Grid<'_>, row: &str) {
         let link = grid.theme.route_link();
         for stop in row
@@ -1410,8 +1558,8 @@ impl Painted {
             .filter(|stop| !stop.is_empty())
         {
             let inner = stop.strip_prefix("( ").and_then(|at| at.strip_suffix(" )"));
-            let waits = format!("{} ", grid.theme.node_glyph("waiting"));
-            let label = inner.or_else(|| stop.strip_prefix(waits.as_str()));
+            let gate = format!("{} ", grid.theme.gate_glyph());
+            let label = inner.or_else(|| stop.strip_prefix(gate.as_str()));
             self.stops.push(label.unwrap_or(stop).to_string());
         }
     }
@@ -1461,6 +1609,55 @@ impl PaintedList {
             heading: popup.heading.clone(),
             rows: rows.collect(),
         }
+    }
+}
+
+impl PaintedLimit {
+    fn read(grid: &Grid<'_>, popup: &PaintedPopup) -> Option<Self> {
+        if popup.heading != "Limit for this run" {
+            return None;
+        }
+        let (start, end) = (popup.columns.start, popup.columns.end);
+        // The sign of the cursor and a space go before a label.
+        let label = start + 2..start + 2 + LIMIT_LABEL_CELLS;
+        let amount = label.end + LABEL_GAP..label.end + LABEL_GAP + AMOUNT_CELLS;
+        let mut seen = Self::default();
+        let mut rows = popup.rows();
+        for y in rows.by_ref() {
+            let row = grid.text(y, start..end);
+            if row.trim().is_empty() {
+                break;
+            }
+            let said = |cells: Range<usize>| {
+                let words = grid.text(y, cells).trim().to_string();
+                (!words.is_empty()).then_some(words)
+            };
+            if said(label.clone()).is_some() {
+                let written = grid.ink(amount.start, y) != Ink::Muted;
+                let text = said(amount.clone()).filter(|_| written);
+                seen.fields.push(PaintedAmount {
+                    text: text.unwrap_or_default(),
+                    set_by: said(amount.end + LABEL_GAP..end),
+                    words: None,
+                    on: row.starts_with(grid.theme.cursor_glyph()),
+                });
+            } else if let Some(field) = seen.fields.last_mut() {
+                let warns = grid.ink(amount.start, y) == Ink::Warning;
+                let under = if warns {
+                    &mut field.words
+                } else {
+                    &mut field.set_by
+                };
+                let more = said(amount.start..end).unwrap_or_default();
+                *under = Some(match under.take() {
+                    Some(words) => format!("{words} {more}"),
+                    None => more,
+                });
+            }
+        }
+        let past = rows.map(|y| grid.text(y, start..end).trim().to_string());
+        seen.past = past.filter(|row| !row.is_empty()).collect();
+        Some(seen)
     }
 }
 

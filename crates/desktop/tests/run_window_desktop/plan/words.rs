@@ -11,9 +11,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use serde_json::Value;
+use yunta_domain::breakdown::BreakdownPart;
 use yunta_domain::id::Timestamp;
 use yunta_domain::plan::card;
 use yunta_render::run_window::due;
+use yunta_render::views::built_so_far;
 
 use super::{block_of, has, painted_in, picture_of, plain, says, shows, PLAN, WHOLE};
 use crate::cards::{card, cards};
@@ -124,6 +126,11 @@ impl Default for Told {
 impl Told {
     fn walk(&mut self, field: &str, value: &Value) {
         match value {
+            Value::Object(state) if field == "state" => {
+                if state["kind"] == DONE {
+                    *self.flags.entry(DONE).or_default() += 1;
+                }
+            }
             Value::Object(fields) => {
                 if NOT_FOR_READING.contains(&field) {
                     return;
@@ -142,9 +149,6 @@ impl Told {
                 }
             }
             Value::Array(all) => all.iter().for_each(|one| self.walk(field, one)),
-            Value::String(state) if field == "state" && state == "done" => {
-                *self.flags.entry(DONE).or_default() += 1;
-            }
             Value::String(text) if !NOT_FOR_READING.contains(&field) => {
                 self.texts.push(plain(text));
             }
@@ -300,6 +304,17 @@ fn a_card_says_the_same_in_a_narrow_window() -> Outcome {
     says_what_is_worded(430.)
 }
 
+/// What the header says of a plan that is being built, in place of the words of the card: it draws
+/// how much of it is.
+fn built_says(seen: &Seen, card: &card::PlanCard) -> Option<String> {
+    let run = seen.desk.daemon.served().at.run.clone();
+    let of = built_so_far(Some(&run), card)?;
+    let done = format!("{}/{} steps done", of.done(), of.total());
+    let beside = of.exceptions().map(BreakdownPart::said);
+    let says: Vec<String> = std::iter::once(done).chain(beside).collect();
+    Some(says.join(", "))
+}
+
 fn says_what_is_worded(width: f32) -> Outcome {
     let mut seen = shows("fix/proposed", WHOLE)?;
     seen.desk.is_this_big(width, 3. * WHOLE)?;
@@ -343,10 +358,11 @@ fn says_what_is_worded(width: f32) -> Outcome {
             index,
             "{name}"
         );
-        let own = [Some(&held.card.title), held.card.says.as_ref()];
-        let own = own.into_iter().flatten().map(String::as_str);
+        let mut texts = vec![held.card.title.clone()];
+        texts.extend(built_says(&seen, &held.card).or_else(|| held.card.says.clone()));
+        texts.extend(index.into_iter().map(str::to_string));
         let told = Told {
-            texts: own.chain(index).map(str::to_string).collect(),
+            texts,
             ..Told::default()
         };
         let says = told.compared_with(&read_of(&header), now);

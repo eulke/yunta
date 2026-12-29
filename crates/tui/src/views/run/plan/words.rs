@@ -10,7 +10,9 @@
 
 use ratatui::style::{Modifier, Style};
 use surco_tokens::Tone;
+use yunta_domain::mark::Mark;
 use yunta_render::columns::{columns, plain_spaces, wrapped, Styled};
+use yunta_render::mark::tone_of;
 use yunta_render::plan::card::sign;
 use yunta_render::plan::drawing::{Ink, Runs};
 
@@ -230,7 +232,7 @@ fn ink(theme: &TuiTheme, ink: Ink) -> Style {
         Ink::Quiet => theme.muted(),
         Ink::Faint => theme.border(false),
         Ink::Plan | Ink::Number => theme.tone(Tone::Accent),
-        Ink::Working => theme.tone(Tone::Info),
+        Ink::Working => theme.tone(tone_of(Mark::Running)),
         Ink::You => theme.tone(Tone::Warning),
         Ink::Worse => theme.tone(Tone::Danger),
         Ink::Free => theme.tone(Tone::Success),

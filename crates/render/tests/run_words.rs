@@ -11,22 +11,38 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::code_folds::{self, LineKind};
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::{DecisionKind, RunStatus};
-use yunta_domain::id::{NodePath, TaskId};
+use yunta_domain::id::{NodePath, TaskId, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::outline::BaseStatus;
-use yunta_protocol::thread::{ChangedLine, ChangedLineKind, RunPlan, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{
-    DecisionView, NoteAnswerView, NoteState, PartDiffState, RunTargetView, RunView,
+use yunta_domain::plan::figures::resumes;
+use yunta_domain::spend::{SpendLimit, TokenTotals, Used};
+use yunta_protocol::methods::Role;
+use yunta_protocol::thread::{
+    ChangedLine, ChangedLineKind, RunPlan, RunThread, ThreadEntryBody, VisitLine,
 };
+use yunta_protocol::usage::UsageView;
+use yunta_protocol::views::{
+    DecisionView, NodeRouteView, NoteAnswerView, NoteState, PartDiffState, RunTargetView, RunView,
+    SessionAccounting, StepStanding,
+};
+use yunta_render::mark::tone_of;
 use yunta_render::plan::card::sign;
 use yunta_render::relay::step_agents;
 use yunta_render::run_window::evidence::{self, heading, RoundBefore};
-use yunta_render::run_window::record::{self, Count, Fact, ReceiptStanding};
-use yunta_render::run_window::{LineTone, NoteOn, TonedLine};
-use yunta_render::views::checks_failed;
+use yunta_render::run_window::record::{self, Fact, FactValue, ReceiptStanding};
+use yunta_render::run_window::{
+    visits_say, Asks, EarlierRow, LineTone, MessageState, NoteOn, NoteStanding, RunWindow,
+    Standing, TonedLine,
+};
+use yunta_render::usage::{TokenKind, UNCERTAIN};
+use yunta_render::views::{checks_failed, run_mark, run_word, RunGroup};
+use yunta_render::voice::CallStatus;
 use yunta_testkit::run_thread::RecordedRun;
 
 /// Set it to write the file instead of comparing with it.
@@ -46,7 +62,7 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
         "locations": locations(),
         "proof_files": proof_files(),
         "rounds": rounds(),
-        "costs": costs(),
+        "usage": usage(),
         "steps": steps(),
         "receipts": ReceiptStanding::ALL.map(|standing| json!({
             "standing": key_of(standing),
@@ -65,6 +81,13 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
             "in_the_box": NoteOn::Held.says(""),
         },
         "code": code(),
+        "resumes": resumes_when(),
+        "marks": Mark::ALL.map(|mark| json!({
+            "mark": mark,
+            "word": mark.word(),
+            "tone": format!("{:?}", tone_of(mark)).to_lowercase(),
+        })),
+        "states": states(),
     });
     if std::env::var_os(RECORDS).is_some() {
         let text = serde_json::to_string_pretty(&words).unwrap();
@@ -85,6 +108,48 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
 
 // What is said of a recorded run.
 
+/// A run that waits for a day, as it reads on a Tuesday at 14:20 in Buenos Aires.
+fn resumes_when() -> Value {
+    let zone = "America/Argentina/Buenos_Aires";
+    let there = jiff::tz::TimeZone::get(zone).unwrap();
+    let millis = |local: &str| {
+        let local: jiff::civil::DateTime = local.parse().unwrap();
+        there.to_timestamp(local).unwrap().as_millisecond()
+    };
+    let now = millis("2026-12-29T14:20");
+    let days = [
+        "2026-12-29T14:19",
+        "2026-12-29T14:20",
+        "2026-12-29T23:59",
+        "2026-12-30T00:00",
+        "2026-12-30T09:05",
+        "2027-01-01T09:30",
+        "2027-01-04T00:00",
+        "2027-01-05T00:00",
+        "2027-01-05T14:20",
+        "2028-02-29T07:00",
+    ];
+    let says = days.map(|day| {
+        let at = millis(day);
+        let says = resumes(
+            Timestamp::from_millis(at),
+            Timestamp::from_millis(now),
+            &there,
+        );
+        json!({ "at": at, "now": now, "zone": zone, "says": says })
+    });
+    // The same moment is another day somewhere else.
+    let at = millis("2026-12-29T23:30");
+    let madrid = jiff::tz::TimeZone::get("Europe/Madrid").unwrap();
+    let far = resumes(
+        Timestamp::from_millis(at),
+        Timestamp::from_millis(now),
+        &madrid,
+    );
+    let far = json!({ "at": at, "now": now, "zone": "Europe/Madrid", "says": far });
+    says.into_iter().chain([far]).collect()
+}
+
 fn run_says(state: &RecordedRun) -> Value {
     let RecordedRun {
         state,
@@ -96,7 +161,7 @@ fn run_says(state: &RecordedRun) -> Value {
     } = state;
     let entries = &thread.entries;
     let bodies = || entries.iter().map(|entry| &entry.body);
-    let findings = evidence::findings_of(entries).into_iter().map(|finding| {
+    let findings = evidence::findings_of(thread).into_iter().map(|finding| {
         let place = evidence::place_in_a_change(entries, finding);
         json!({
             "id": finding.id,
@@ -114,22 +179,20 @@ fn run_says(state: &RecordedRun) -> Value {
     let recovery = bodies()
         .map(evidence::recovery_says)
         .find(|says| !says.is_empty());
-    let attempts = run.failures.iter().map(|failure| {
-        json!({
-            "title": record::failed_attempt(failure),
-            "says": record::how_it_failed(failure),
-        })
-    });
     json!({
         "state": state,
-        "plan": plan.as_ref().map(|plan| plan_says(plan, entries)),
+        "plan": plan.as_ref().map(|plan| plan_says(plan, thread)),
         "findings": findings.collect::<Vec<_>>(),
         "round": round.map(round_says),
         "recovery": recovery.unwrap_or_default(),
         "failures": failures_of(run),
         "usage": usage_says(run),
-        "steps": steps_say(run, entries),
-        "failed_attempts": attempts.collect::<Vec<_>>(),
+        "progress": facts(&record::steps_facts(run)),
+        "stops": stops_go_to(run, thread),
+        "visits": rows_say(thread),
+        "steps": steps_say(run, thread),
+        "tasks": run.tasks.iter().map(|task| record::task_says(run, task)).collect::<Vec<_>>(),
+        "listed": listed(run),
         "details": {
             "writes": facts(&record::details_facts(run, false)),
             "reads": facts(&record::details_facts(run, true)),
@@ -137,8 +200,43 @@ fn run_says(state: &RecordedRun) -> Value {
     })
 }
 
-fn plan_says(read: &RunPlan, entries: &[ThreadEntry]) -> Value {
-    let open = evidence::findings_of(entries);
+/// What a list of runs says of this one, and the decision it is named by.
+fn listed(run: &RunView) -> Value {
+    json!({
+        "group": RunGroup::of(run).says(),
+        "mark": run_mark(run),
+        "word": run_word(run),
+        "named_by": run.named_decision().map(|held| &held.id),
+    })
+}
+
+/// Where each step of the rail goes: its last row, and the entry that shows it.
+fn stops_go_to(run: &RunView, thread: &RunThread) -> Value {
+    let mut window = RunWindow::new(run.id.clone(), Role::Approver, "screen".to_owned());
+    let _ = window.run_read(run.clone(), Timestamp::from_millis(0));
+    let _ = window.thread_read(thread.clone());
+    let goes_to = |node: &NodeRouteView| {
+        let to = json!({ "row": window.row_of(&node.path), "in": window.entry_of(&node.path) });
+        (node.path.to_string(), to)
+    };
+    run.route.nodes.iter().map(goes_to).collect()
+}
+
+/// What each row says of the visits before it, and the rows it opens.
+fn rows_say(thread: &RunThread) -> Value {
+    let rows = thread.entries.iter().filter_map(|row| {
+        let says = visits_say(&row.body)?;
+        let inside = row.inside().iter().map(|held| {
+            let line = EarlierRow::of(&held.body, &row.body);
+            json!({ "row": held.id, "nth": line.nth, "says": line.says, "came": line.came })
+        });
+        Some(json!({ "row": row.id, "says": says, "inside": inside.collect::<Vec<_>>() }))
+    });
+    rows.collect()
+}
+
+fn plan_says(read: &RunPlan, thread: &RunThread) -> Value {
+    let open = evidence::findings_of(thread);
     let open: Vec<_> = open
         .into_iter()
         .filter(|finding| !finding.settled)
@@ -181,41 +279,41 @@ fn round_says(round: RoundBefore) -> Value {
 }
 
 fn usage_says(run: &RunView) -> Value {
-    let spent = record::spent_by_session(run);
-    let sessions = spent.iter().map(|spent| {
+    let sessions = record::by_session(run).into_iter().map(|spent| {
         json!({
             "session": spent.session.id,
             "about": spent.about(),
             "marks": spent.marks(),
             "figure": spent.figure().to_string(),
-            "counts": Count::ALL.map(|count| json!({
-                "name": count.name(),
-                "value": spent.count(count),
+            "cost": spent.cost(),
+            "counts": TokenKind::ALL.map(|kind| json!({
+                "name": kind.name(),
+                "tokens": spent.count(kind),
             })),
-            "prompt": spent.prompt_says(),
+            "title": spent.title(),
+            "lines": spent.lines(),
         })
     });
-    json!({
-        "facts": facts(&record::usage_facts(run, Some(true))),
-        "uncertain": spent.iter().any(record::Spent::is_uncertain),
-        "sessions": sessions.collect::<Vec<_>>(),
-    })
+    let sessions: Vec<_> = sessions.collect();
+    json!({ "show_all": record::show_all(sessions.len()), "sessions": sessions })
 }
 
-fn steps_say(run: &RunView, entries: &[ThreadEntry]) -> Value {
+fn steps_say(run: &RunView, thread: &RunThread) -> Value {
     let steps = record::steps_in_order(run).into_iter().map(|node| {
+        let visits = record::visits_of(thread, &node.path).iter();
         let agents = step_agents(&run.sessions, node).into_iter();
         let decisions = run.decisions.iter().filter(|held| held.node == node.path);
         json!({
             "step": node.path,
             "says": record::step_says(run, node),
+            "visits": visits.map(VisitLine::line).collect::<Vec<_>>(),
             "agents": agents.map(|agent| json!({
                 "role": agent.role,
                 "figure": agent.figure.to_string(),
             })).collect::<Vec<_>>(),
             "decisions": decisions.map(|held| json!({
                 "decision": held.id,
-                "says": record::decision_came(held, entries),
+                "says": record::decision_came(held, &thread.entries),
             })).collect::<Vec<_>>(),
         })
     });
@@ -234,14 +332,20 @@ fn failures_of(run: &RunView) -> Value {
 }
 
 fn facts(facts: &[Fact]) -> Value {
-    let facts = facts.iter().map(|fact| {
-        json!({
-            "name": fact.name,
-            "value": fact.value,
-            "code": fact.code,
-        })
+    let facts = facts.iter().map(|fact| match &fact.value {
+        FactValue::Words(words) => json!({ "name": fact.name, "words": words }),
+        FactValue::Code(code) => json!({ "name": fact.name, "code": code }),
+        FactValue::Filled(total) => json!({ "name": fact.name, "filled": parts_of(total) }),
     });
     facts.collect()
+}
+
+fn parts_of(total: &Breakdown) -> Value {
+    let parts = total
+        .parts()
+        .iter()
+        .map(|part| json!({ "mark": part.mark, "count": part.count, "word": part.word }));
+    parts.collect()
 }
 
 fn toned(line: &TonedLine) -> Value {
@@ -252,6 +356,39 @@ fn toned(line: &TonedLine) -> Value {
         LineTone::Bad => "bad",
     };
     json!({ "tone": tone, "text": line.text })
+}
+
+/// The mark and the word of each state that a screen works out for itself, by the name of its type.
+/// The web has those of the others from the protocol.
+fn states() -> Value {
+    fn marks_of<S: Marked>() -> Value {
+        let own_word = |of: &str| S::WORDS.iter().find(|(value, _)| *value == of);
+        let states = S::MARKS.iter().map(|(value, mark)| {
+            let word = own_word(value).map_or(mark.word(), |(_, word)| word);
+            (snake_case(value), json!({ "mark": mark, "word": word }))
+        });
+        states.collect()
+    }
+    json!({
+        "Asks": marks_of::<Asks>(),
+        "CallStatus": marks_of::<CallStatus>(),
+        "MessageState": marks_of::<MessageState>(),
+        "NoteStanding": marks_of::<NoteStanding>(),
+        "ReceiptStanding": marks_of::<ReceiptStanding>(),
+        "Standing": marks_of::<Standing>(),
+    })
+}
+
+/// `NeedsYou` as the web names it: `needs_you`.
+fn snake_case(name: &str) -> String {
+    let mut snake = String::new();
+    for letter in name.chars() {
+        if letter.is_uppercase() && !snake.is_empty() {
+            snake.push('_');
+        }
+        snake.extend(letter.to_lowercase());
+    }
+    snake
 }
 
 const fn key_of(standing: ReceiptStanding) -> &'static str {
@@ -312,7 +449,7 @@ fn locations() -> Value {
         " src/retry.rs ",
         "",
     ];
-    let mut finding = evidence::findings_of(&recorded("ship").thread.entries)[0].clone();
+    let mut finding = evidence::findings_of(&recorded("ship").thread)[0].clone();
     let at = places.map(|place| {
         finding.location = Some(place.to_string());
         json!({ "location": place, "is_of_it": evidence::finding_is_about(&finding, &task) })
@@ -408,19 +545,110 @@ fn rounds() -> Value {
     cases.into_iter().collect()
 }
 
-fn costs() -> Value {
-    let cases = [
-        (None, 5),
-        (Some(false), 5),
-        (Some(true), 0),
-        (Some(true), 1),
-        (Some(true), 1_234_567),
-        (Some(true), 912_345_678_901),
+/// Six sessions, one more than the ones shown first: what a turn under way used, a limit of its
+/// own, a turn whose provider did not say what it used, and a model nobody publishes a price for.
+fn usage() -> Value {
+    let dollars = |cost: &str, tokens| Used {
+        cost: serde_json::from_value(json!(cost)).unwrap(),
+        tokens,
+        unpriced_tokens: 0,
+    };
+    let of_one = SpendLimit {
+        cost: serde_json::from_value(json!("5")).unwrap(),
+        tokens: None,
+    };
+    let ended = TokenTotals {
+        uncached_input: 48,
+        cache_write: 79_555,
+        cache_read: 1_614_413,
+        output: 22_087,
+        ..TokenTotals::default()
+    };
+    let nothing = SessionAccounting::default();
+    let sessions = [
+        (Metered::default(), nothing.clone()),
+        (
+            Metered {
+                spent: dollars("2.479627", 1_716_103),
+                limit: of_one,
+                ..Metered::default()
+            },
+            SessionAccounting {
+                task: Some("overflow".to_string()),
+                tokens: ended,
+                turns: 3,
+                repair_turns: 1,
+                tool_calls: 84,
+                tool_errors: 2,
+                reasoning: Some(9_120),
+                prompt_bytes: 5_052,
+                prompt_parts: [("context", 2_245), ("plan", 2_577)]
+                    .map(|(part, bytes)| (part.to_string(), bytes))
+                    .into(),
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                in_progress: dollars("1.04822", 2_650_446),
+                reserved: dollars("0.5", 0),
+                limit: of_one,
+                ..Metered::default()
+            },
+            nothing.clone(),
+        ),
+        (
+            Metered {
+                spent: dollars("1.566338", 709_171),
+                in_progress: dollars("0.31", 90_000),
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 1,
+                tokens: ended,
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                spent: dollars("0.428985", 39_867),
+                at_least: true,
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 2,
+                uncertain: true,
+                tokens: ended,
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                spent: Used {
+                    unpriced_tokens: 1_716_103,
+                    ..dollars("0", 1_716_103)
+                },
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 1,
+                tokens: ended,
+                ..nothing
+            },
+        ),
     ];
-    let cases = cases.map(|(shows, tokens)| {
-        json!({ "shows": shows, "tokens": tokens, "says": record::cost_says(shows, tokens) })
-    });
-    cases.into_iter().collect()
+    let mut run = recorded("ship").run;
+    run.tasks.clear();
+    run.decisions.clear();
+    run.usage = UsageView::default();
+    run.sessions.truncate(sessions.len());
+    for (session, (metered, counts)) in run.sessions.iter_mut().zip(sessions) {
+        session.accounting = Some(SessionAccounting {
+            meter: Meter::read(metered),
+            ..counts
+        });
+    }
+    json!([{ "usage": usage_says(&run), "run": run }])
 }
 
 fn steps() -> Value {
@@ -455,24 +683,26 @@ fn steps() -> Value {
         decision.open = false;
     }
     let node = ended.route.nodes[0].clone();
-    let step = |path: &str| {
+    let step = |path: &str, standing| {
         let mut node = node.clone();
         node.path = NodePath::parse(path).unwrap();
         node.parked_by = None;
-        node.visits = 0;
+        node.standing = standing;
         node
     };
-    let mut halted = step("halted");
-    halted.visits = 1;
-    halted.status = "stopped".to_string();
-    let mut aside = step("aside");
+    let mut aside = step("aside", StepStanding::LeftOut);
     aside.in_walk = false;
     aside.excluded_reason = Some("the plan has no docs".to_string());
-    let mut failed = node.clone();
-    failed.parked_by = None;
-    failed.status = "failed".to_string();
-    ended.route.nodes = vec![aside, step("later"), halted, failed];
-    let cases = [apart, ended].map(|run| json!({ "steps": steps_say(&run, &[]), "run": run }));
+    ended.route.nodes = vec![
+        aside,
+        step("later", StepStanding::LeftOut),
+        step("halted", StepStanding::Stopped),
+        step("failed", StepStanding::Failed),
+    ];
+    let mut thread = recorded("ship").thread;
+    thread.entries.clear();
+    thread.visits.clear();
+    let cases = [apart, ended].map(|run| json!({ "steps": steps_say(&run, &thread), "run": run }));
     cases.into_iter().collect()
 }
 
@@ -537,6 +767,7 @@ fn failures() -> Value {
     for decision in &mut run.decisions {
         decision.kind = DecisionKind::Failure;
         decision.about_the_checks = true;
+        decision.limit_reached = None;
     }
     let says = checks_failed(&run.decisions[0].node, true);
     json!([{ "run": run, "says": says }])
@@ -550,7 +781,8 @@ fn sentences() -> Value {
         "no_plan": evidence::NO_PLAN,
         "no_change": evidence::NO_CHANGE,
         "no_lines": evidence::NO_LINES,
-        "uncertain": record::UNCERTAIN,
+        "uncertain": UNCERTAIN,
+        "nothing_used": record::NOTHING_USED,
         "output_counts_reasoning": record::OUTPUT_COUNTS_REASONING,
         "record": record::RECORD,
         "verifying": record::VERIFYING,

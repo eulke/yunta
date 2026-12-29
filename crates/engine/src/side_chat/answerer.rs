@@ -146,17 +146,22 @@ impl Engine {
                 |issue| launch_refusal(&issue.into(), remote),
             )
         })?;
-        if self
-            .check_turn_spend_ceiling(&run.id, project_of(&state))
-            .is_err()
-        {
-            return Err(refusal(
-                "side_chat_project_ceiling",
-                "The project has spent what it may spend.",
-                "Ask when its period ends, or raise its ceiling in the server's policy.",
-            ));
+        let refused = |what: &str, fix: &str| Err(refusal("side_chat_project_limit", what, fix));
+        match self.project_limit_reached(&run.id, project_of(&state)) {
+            Ok(None) => Ok(answerer),
+            Ok(Some(limit)) => refused(
+                &format!("{}.", limit.title()),
+                &format!(
+                    "Ask when the {} ends, in UTC, or raise that limit in the server's policy.",
+                    limit.period.noun()
+                ),
+            ),
+            // It may have reached one.
+            Err(_) => refused(
+                "Yunta could not read what the project used of its limit.",
+                "Ask again in a moment.",
+            ),
         }
-        Ok(answerer)
     }
 
     /// What the launch of an answer asks of its provider: the login and nothing else of the

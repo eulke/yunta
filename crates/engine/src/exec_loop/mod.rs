@@ -7,10 +7,13 @@ pub mod closing;
 pub mod confinement;
 mod cut;
 pub mod gateway;
+mod integration;
 pub mod judge;
+mod own_plan;
 pub mod prompt;
 pub mod session;
 pub(crate) mod session_policy;
+pub(crate) mod steps;
 pub mod tasks;
 mod tool_calls;
 pub(crate) mod witness;
@@ -31,7 +34,7 @@ use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::traits::EventStore;
 use yunta_workspace::manager::WorktreeManager;
 
-use crate::engine::Clock;
+use crate::engine::{refuse_while_shutting_down, Clock};
 
 /// Maximum blob size stored for receipts, outputs, and tool payloads (4 MiB).
 pub(crate) const MAX_STORED_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
@@ -1289,6 +1292,8 @@ pub struct EngineRuntimeHandle {
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
     pub run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
+    pub(crate) run_wakes: Arc<crate::run_wake::RunWakes>,
+    pub(crate) gaps: Arc<crate::gap::Gaps>,
     pub run_environments: Arc<
         Mutex<
             BTreeMap<
@@ -1399,16 +1404,7 @@ impl EngineRuntimeHandle {
         actor: Actor,
         body: EventBody,
     ) -> Result<u64, ProtocolError> {
-        if self
-            .shutting_down
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ProtocolError::new(
-                yunta_protocol::error::ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.shutting_down.load(Ordering::Acquire))?;
         let at = (self.clock)();
         let Some(appended) = self
             .store
@@ -1418,11 +1414,38 @@ impl EngineRuntimeHandle {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         };
         let seq = appended.last().map_or(0, |ev| ev.seq.get());
+        self.tell_of(run_id);
+        Ok(seq)
+    }
+
+    /// Appends `batch` right after the event `seen`. `false`, with nothing written, when something
+    /// else was written since.
+    pub(crate) fn append_right_after(
+        &self,
+        run_id: &RunId,
+        seen: u64,
+        batch: Vec<(Actor, EventBody)>,
+    ) -> Result<bool, ProtocolError> {
+        refuse_while_shutting_down(self.shutting_down.load(Ordering::Acquire))?;
+        let now = (self.clock)();
+        match (self.store).append_checked_batch(run_id, seen, now, batch) {
+            Ok(Some(_)) => {
+                self.tell_of(run_id);
+                Ok(true)
+            }
+            Ok(None) => Err(ProtocolError::not_found("run", run_id.as_str())),
+            Err(yunta_store::traits::StoreError::SequenceMismatch { .. }) => Ok(false),
+            Err(error) => Err(crate::engine::store_error_to_protocol(error)),
+        }
+    }
+
+    /// Tells whoever follows the run that something was written on it.
+    fn tell_of(&self, run_id: &RunId) {
+        self.run_wakes.wake(run_id);
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
         }
-        Ok(seq)
     }
 }
 
@@ -1471,6 +1494,7 @@ nodes:
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         };
         let replace = EventBody::DocumentAccepted {
             node: NodePath::parse("plan").unwrap(),
@@ -1496,6 +1520,7 @@ nodes:
                 text: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
                 checked_revision: None,
+                outside_plan: None,
             },
         );
         let approved = [event(1, open.clone()), base, event(3, reply.clone())];
@@ -1606,6 +1631,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -1776,6 +1802,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -1814,6 +1841,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -1940,6 +1968,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -2014,6 +2043,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -2171,6 +2201,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -2208,6 +2239,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
         ];
@@ -2362,6 +2394,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -2399,6 +2432,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(
@@ -2570,6 +2604,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             event(

@@ -26,7 +26,7 @@ mod unix_cli_runtime_contract {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use tempfile::TempDir;
     use yunta_domain::event::{Actor, Surface};
     use yunta_domain::id::{RunId, Timestamp};
@@ -540,6 +540,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             })
             .unwrap();
@@ -981,12 +982,13 @@ nodes:
 
     /// `yunta decide <run> grant` on a cap decision says what the engine granted, in the sentence
     /// `yunta grant` answers with: the proposal when no amount is given, the typed amount as the
-    /// engine read it otherwise.
+    /// engine read it otherwise. `yunta grant <run> --preview` says that proposal before, of the
+    /// limit the run waits at and with no `--cap`.
     ///
-    /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/method_views/core.rs`
+    /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/method_views/core.rs`, `crates/render/src/run_window/confirming.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deciding_grant_says_what_the_engine_granted() {
-        use yunta_domain::event::CapKind;
+        use yunta_domain::event::{CapKind, LimitStop};
         use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
         use yunta_providers::port::SessionFailureCause;
         use yunta_testkit::agent_double::{
@@ -1003,11 +1005,11 @@ nodes:
         engine.set_provider_factory(ProtocolTestProvider::factory(
             ProtocolTestMode::RefusedBy {
                 provider: "claude".into(),
-                cause: SessionFailureCause::CapExceeded {
-                    cap: CapKind::WallTime,
-                    used: 1_800_400,
-                    limit: 1_800_000,
-                },
+                cause: SessionFailureCause::CapExceeded(LimitStop::at(
+                    CapKind::WallTime,
+                    1_800_400,
+                    1_800_000,
+                )),
             },
             TestProviderTrace::new(),
         ));
@@ -1037,6 +1039,10 @@ nodes:
 
         for (args, granted) in [
             (
+                vec!["grant", run.as_str(), "--preview"],
+                "You can grant 7m 30s.",
+            ),
+            (
                 vec!["decide", run.as_str(), "grant"],
                 "Granted draft 7m 30s more of wall time",
             ),
@@ -1060,6 +1066,91 @@ nodes:
         }
 
         daemon.stop().await;
+    }
+
+    /// What a step does with a file outside its plan is written, read and refused in one text:
+    /// `config set` keeps the comments of the file and writes the shortest form, `config get`
+    /// gives it back, `config options` lists each way with its value and what it does, a looser
+    /// choice than the organization's is refused with whose it is, and `check` points at the value of
+    /// a workflow that says something else.
+    ///
+    /// Reached by: `crates/domain/src/outside_plan.rs`, `crates/domain/src/settings.rs`,
+    /// `crates/domain/src/workflow.rs`, `crates/mcp/src/config.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_choice_outside_the_plan_is_written_read_and_refused_from_the_command_line() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let floor = "version: 1\npermissions: { outside_plan: { ask_in: [migrations/**] } }\n";
+        std::fs::write(data.join("org-config.yaml"), floor).unwrap();
+        let config = "# ours\nversion: 1\nproject: { base: main }\npermissions:\n  read: { mode: open } # all of it\n";
+        let (daemon, _engine, proj) = setup_daemon_with_config(tmp.path(), config).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let envs = [("NO_COLOR", "1")];
+        let says = |out: &std::process::Output| {
+            let both = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+            String::from_utf8(both).unwrap()
+        };
+        let source = || std::fs::read_to_string(proj.join(".yunta/config.yaml")).unwrap();
+        let set = |value: &'static str| {
+            let (sock, proj) = (sock.clone(), proj.clone());
+            async move {
+                let args = ["--json", "config", "set", "permissions.outside_plan", value];
+                run_bin_async(&sock, &proj, &args, &envs).await
+            }
+        };
+
+        let written = set("{ask_after_files: 4, ask_in: [migrations/**]}").await;
+        assert_eq!(written.status.code(), Some(0), "{}", says(&written));
+        let shortest = "{ ask_in: [migrations/**], ask_after_files: 4 }";
+        assert_eq!(source(), format!("{config}  outside_plan: {shortest}\n"));
+        let args = ["--json", "config", "get", "permissions.outside_plan"];
+        let read = run_bin_async(&sock, &proj, &args, &envs).await;
+        let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+        let both = json!({ "ask_in": ["migrations/**"], "ask_after_files": 4 });
+        assert_eq!(read["value"], both);
+        assert_eq!(
+            read["effective"], shortest,
+            "it holds what the organization asks"
+        );
+
+        let args = ["config", "options", "permissions.outside_plan"];
+        let listed = says(&run_bin_async(&sock, &proj, &args, &envs).await);
+        for line in [
+            "For every run of this project.",
+            "Set here",
+            &format!(
+                "{shortest} · Ask first in some cases (now) · It goes on in the rest."
+            ),
+            "never · Stay inside the plan · The step does without it and says so.",
+            "Go on and say so · Blocked · Your organization picked “Ask first in some cases”. Here \
+             you can only be stricter.",
+        ] {
+            assert!(listed.contains(line), "{line}\n{listed}");
+        }
+
+        for (value, reason) in [
+            (
+                "go_on",
+                "Your organization picked “Ask first in some cases”. Here you can only be stricter.",
+            ),
+            ("{ask_in: [../x]}", "`../x` leaves the project"),
+        ] {
+            let before = source();
+            let refused = set(value).await;
+            assert_ne!(refused.status.code(), Some(0), "{value}");
+            let told = says(&refused);
+            assert!(told.contains(reason), "{value}: {told}");
+            assert_eq!(source(), before);
+        }
+
+        let wrong = GATED_WF.replacen("defaults:\n", "defaults:\n  outside_plan: sometimes\n", 1);
+        std::fs::write(proj.join(".yunta/workflows/gated.yaml"), &wrong).unwrap();
+        let args = ["--json", "check", "gated"];
+        let checked = run_bin_async(&sock, &proj, &args, &envs).await;
+        assert_ne!(checked.status.code(), Some(0));
+        let at_the_value = "line 4:17: `outside_plan` has no choice `sometimes`";
+        assert!(says(&checked).contains(at_the_value), "{}", says(&checked));
     }
 
     /// `yunta grant` takes the amount in the notation the configuration takes for the cap's
@@ -1185,14 +1276,21 @@ nodes:
         let unknown = String::from_utf8_lossy(&unknown.stderr);
         assert!(
             unknown.contains(
-                "expected one of tokens, session_tokens, wall_time, visits, memory, processes, disk"
+                "expected one of cost, tokens, session_cost, session_tokens, wall_time, visits, memory, processes, disk"
             ),
             "a refused cap names the canonical caps: {unknown}"
         );
 
         let help = run_bin_async(&sock, &proj, &["grant", "--help"], &envs).await;
         let help = String::from_utf8_lossy(&help.stdout);
-        for example in ["`20000`", "`10m`", "`512MiB`", "wall_time"] {
+        for example in [
+            "`$7`",
+            "`10M`",
+            "`600,000`",
+            "`1h 30m`",
+            "`512MiB`",
+            "wall_time",
+        ] {
             assert!(help.contains(example), "help shows {example}: {help}");
         }
         assert!(
@@ -1252,7 +1350,7 @@ nodes:
         assert!(!tsv.contains("\x1b["), "TSV must never contain ANSI");
         let cols: Vec<&str> = tsv.trim_end_matches('\n').split('\t').collect();
         assert_eq!(cols[0], run_id);
-        assert_eq!(cols[1], "waiting");
+        assert_eq!(cols[1], "needs you");
         assert_eq!(cols[2], "gated");
 
         // 3. `NO_COLOR=1` & `YUNTA_GLYPHS=ascii` emit strictly plain ASCII without ANSI escapes.
@@ -1346,10 +1444,10 @@ nodes:
         assert_eq!(graph_mermaid.status.code(), Some(0));
         let mmd = String::from_utf8(graph_mermaid.stdout).unwrap();
         assert!(mmd.contains("flowchart TD"));
-        assert!(mmd.contains("(waiting)"));
+        assert!(mmd.contains("(waiting for an answer)"), "{mmd}");
         assert!(
-            mmd.contains("class n_plan_gate waiting"),
-            "expected waiting status class in Mermaid:\n{mmd}"
+            mmd.contains("class n_plan_gate needs_you"),
+            "expected the class of a gate that waits in Mermaid:\n{mmd}"
         );
 
         let sock_c = sock.clone();
@@ -1535,6 +1633,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1568,7 +1667,10 @@ nodes:
         );
         let immut_json: Value = serde_json::from_slice(&immut_graph.stdout).unwrap();
         assert_eq!(immut_json["workflow"], "gated");
-        assert_eq!(immut_json["nodes"][0]["status"], "waiting");
+        assert_eq!(
+            immut_json["nodes"][0]["standing"],
+            serde_json::json!({ "kind": "waiting", "on": "gate" })
+        );
 
         // `status <run> --follow --node plan-gate` on waiting run exits 3.
         let follow_node = tokio::task::spawn_blocking({
@@ -1786,6 +1888,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1851,8 +1954,9 @@ nodes:
         assert_eq!(tsv_node_out.status.code(), Some(0));
         let tsv_node_stdout = String::from_utf8_lossy(&tsv_node_out.stdout);
         assert!(!tsv_node_stdout.contains('\x1b'));
+        // Somebody closed the run while it waited at that gate.
         assert!(
-            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\t")),
+            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\tgate\tstopped\t1\t")),
             "expected headerless TSV node row, got: {tsv_node_stdout:?}"
         );
 
@@ -1925,6 +2029,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -1986,6 +2091,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -2059,16 +2165,16 @@ nodes:
                 }
             });
 
-            // Wait until LiveRegion renders initial progress (`node=wait-step` / `tokens`) before SIGINT.
+            // Wait until LiveRegion says the step the run works on before SIGINT.
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut seen = String::new();
-            while Instant::now() < deadline && !seen.contains("tokens") {
+            while Instant::now() < deadline && !seen.contains("  wait-step") {
                 if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
                     seen.push_str(&String::from_utf8_lossy(&chunk));
                 }
             }
             assert!(
-                seen.contains("tokens"),
+                seen.contains("  wait-step"),
                 "expected LiveRegion progress output before SIGINT: {seen:?}"
             );
 

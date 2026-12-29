@@ -102,7 +102,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
     {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
+        yunta_testkit::host::stay_offline(&home);
         let sock = tmp.path().join("contract.sock");
         let sock_str = sock.to_str().unwrap();
         let _guard = DaemonGuard {
@@ -265,16 +265,35 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (&["init", "--help"], vec!["--dry-run", "--force"]),
         (
             &["provider", "--help"],
-            vec![provider_usage.as_str(), "models"],
+            vec![provider_usage.as_str(), "models", "prices", "plans"],
         ),
         (
             &["provider", "models", "--help"],
             vec![provider_models_usage.as_str(), "--refresh"],
         ),
+        (&["provider", "prices", "--help"], vec!["--refresh"]),
+        (
+            &["workflow", "usage", "--help"],
+            vec!["<WORKFLOW>", "--project"],
+        ),
         (
             &["run", "--help"],
-            vec!["--model", "opus:high", "@builder=opus"],
+            vec![
+                "--model",
+                "opus:high",
+                "@builder=opus",
+                "--max-cost",
+                "`'$25'`",
+                "--max-tokens",
+                "`40M`",
+                "`none`",
+            ],
         ),
+        (
+            &["grant", "--help"],
+            vec!["--preview", "`$7`", "`10M`", "session_cost"],
+        ),
+        (&["status", "--help"], vec!["--full", "--follow"]),
         (
             &["resume", "--help"],
             vec!["--runner", "--model", "codex/gpt-6.3-astra"],

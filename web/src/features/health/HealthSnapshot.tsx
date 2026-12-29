@@ -1,17 +1,24 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
+import {
+  formatCount,
+  formatDollars,
+  formatTokens,
+  goesOnByItself,
+  microsOf,
+} from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { Breakdown } from "./HealthOverview";
 import type { Inspection } from "./HealthRuns";
 import { TableButton } from "./HealthTrends";
 import {
   formatDurationMs,
-  formatUsdFromCents,
   type HealthDerivedData,
   isDeliveredRun,
   isFinishedRun,
 } from "./healthData";
-import { extraVisits } from "./healthHistory";
+import { cacheSays, unpricedNote } from "./healthHistory";
+import { RepeatVisits } from "./RepeatVisits";
 
 export function HealthSnapshot({
   data,
@@ -24,6 +31,7 @@ export function HealthSnapshot({
 }) {
   const [table, setTable] = useState(false);
   const { flow, quality, harness, economics, denied, contributors, flakyTests } = data;
+  const unpriced = unpricedNote(economics?.unpriced_tokens);
   const count = (title: string, value: number | undefined, match: (r: RunView) => boolean) => {
     if (!value) return value;
     const rows = contributors.filter(match);
@@ -43,8 +51,12 @@ export function HealthSnapshot({
   const groups = {
     Flow: {
       "Total runs": count("Total runs", flow?.total_runs, () => true),
-      Running: count("Running", flow?.running_runs, (r) => r.status === "running"),
-      Waiting: count("Waiting", flow?.waiting_runs, (r) => r.status === "waiting"),
+      Running: count("Running", flow?.running_runs, (r) => goesOnByItself(r.status)),
+      "Waiting for an answer": count(
+        "Waiting for an answer",
+        flow?.waiting_runs,
+        (r) => r.status === "waiting",
+      ),
       Finished: count("Finished", flow?.finished_runs, isFinishedRun),
       Delivered: count("Delivered", flow?.delivered_runs, isDeliveredRun),
       "Median duration": flow?.finished_runs ? formatDurationMs(flow.median_duration_ms) : null,
@@ -54,7 +66,7 @@ export function HealthSnapshot({
         quality && flow?.finished_runs !== 0
           ? `${(quality.clean_delivery_rate_bps / 100).toFixed(1)}%`
           : null,
-      Reroutes: count("Reroutes", quality?.total_reroutes, (r) => extraVisits(r) > 0),
+      "Repeat visits": quality && <RepeatVisits of={quality.repeat_visits} />,
       "Open findings": count("Open findings", quality?.open_findings, (r) =>
         r.findings.some((f) => !f.settled),
       ),
@@ -71,10 +83,12 @@ export function HealthSnapshot({
       ),
     },
     "Cost & economics": {
-      "Weighted tokens": economics?.total_weighted_tokens.toLocaleString(),
-      "Cache reads": economics?.total_cache_read_tokens.toLocaleString(),
-      "Tokens / run": economics?.avg_weighted_tokens_per_run.toLocaleString(),
-      "Estimated cost": economics ? formatUsdFromCents(economics.estimated_cost_cents) : null,
+      Cost: economics && formatDollars(microsOf(economics.cost)),
+      "Cost / run": economics && formatDollars(microsOf(economics.avg_cost_per_run)),
+      Tokens: economics && formatTokens(economics.tokens),
+      "Tokens / run":
+        economics && flow?.total_runs ? formatTokens(economics.tokens / flow.total_runs) : null,
+      "Cache reads": economics && cacheSays(economics.cache_read_tokens, economics.input_tokens),
     },
   };
   const available = Object.entries(groups).filter(([, group]) =>
@@ -100,7 +114,8 @@ export function HealthSnapshot({
                 <th scope="col">Scope</th>
                 <th scope="col">Runs</th>
                 <th scope="col">Delivered</th>
-                <th scope="col">Weighted tokens</th>
+                <th scope="col">Cost</th>
+                <th scope="col">Tokens</th>
               </tr>
             </thead>
             <tbody>
@@ -108,7 +123,8 @@ export function HealthSnapshot({
                 <th scope="row">{data.selectedRepo ?? "Workspace total"}</th>
                 <td>{flow?.total_runs ?? "—"}</td>
                 <td>{flow?.delivered_runs ?? "—"}</td>
-                <td>{economics?.total_weighted_tokens.toLocaleString() ?? "—"}</td>
+                <td>{economics ? formatDollars(microsOf(economics.cost)) : "—"}</td>
+                <td>{economics ? formatCount(economics.tokens) : "—"}</td>
               </tr>
             </tbody>
           </table>
@@ -138,6 +154,7 @@ export function HealthSnapshot({
           ))}
         </div>
       )}
+      {unpriced ? <p>{unpriced}</p> : null}
       {!denied.has("quality_rework") && (
         <>
           <h2>Flaky tests · last 7 days</h2>

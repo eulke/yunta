@@ -4,6 +4,14 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 const AT_THE_END = 24;
 /** What stays over an entry the thread goes to, in pixels: the gap that parts two entries. */
 const OVER_AN_ENTRY = 14;
+/** What finds each entry of the thread in its pane. */
+const ENTRY = ":scope > :first-child > [data-row]";
+/** What finds each thing that an agent says while the person has it on screen. */
+const SAID_NOW = "[data-news] > [data-row]";
+/** What finds the talk of each session at work. */
+const AT_WORK = "[data-live]";
+/** The room that the list keeps under its last line, for its style. */
+const ROOM = "--run-room";
 
 /** What a person reads and where on the screen it stands. */
 interface Held {
@@ -21,9 +29,10 @@ const COVERS = "[data-covers]";
  *
  * What they read stays where it is on the screen, whatever grows, shrinks or arrives around it, and
  * whatever the header and the box do. When the thread gets too short for that, it keeps the room it
- * lacks under its last line. At the end of the pane they follow what arrives, up to the first line
- * of it: a card taller than the pane shows its beginning. Only their own scroll takes them to the
- * end: a browser that has no more to show also scrolls, and nobody asked for that.
+ * lacks under its last line. At the end of the pane they follow what arrives, and what they open
+ * there, up to the first line of it: a card taller than the pane shows its beginning. Only their own
+ * scroll takes them to the end: a browser that has no more to show also scrolls, and nobody asked
+ * for that.
  *
  * The browser's own scroll anchoring does not hold a line when the pane itself moves, and Safari
  * has none, so it is off and this does it.
@@ -38,9 +47,12 @@ class SteadyScroll {
    */
   private held: readonly Held[] = [];
   private follows = false;
-  /** How many rows there were when the person left the end. */
-  private read = 0;
-  private last: Element | null = null;
+  /** Every row there was, by its name. */
+  private readonly seen = new Set<string>();
+  /** The ones that came since the person left the end. */
+  private readonly came = new Set<string>();
+  /** The line that the person pressed last, while what it opened can still be on its way. */
+  private opened: Element | null = null;
   /**
    * `held` is what the thread was taken to. It keeps the place it was given until the person
    * scrolls, because the entries around it take their real height only once they are in sight.
@@ -84,22 +96,30 @@ class SteadyScroll {
     const { pane } = this;
     if (!pane) return;
     const arrived = this.arrived(pane);
+    this.note(pane);
     const held = this.held.find(({ element }) => element.isConnected);
     if ((arrived && this.follows) || !held) this.shows = false;
     if (this.follows && !this.shows) {
-      const start = arrived ? this.topOf(arrived, pane) - OVER_AN_ENTRY : Number.POSITIVE_INFINITY;
-      // What comes fills the room there is under the last line before anything moves.
-      const at = this.spare > 0 ? pane.scrollTop : 0;
-      this.stay(pane, Math.max(at, Math.min(start, this.endOf(pane))));
-      if (!this.isAtTheEnd(pane)) this.leaveTheEnd(pane);
+      this.follow(pane, arrived);
     } else if (held) {
       const to = pane.scrollTop + this.movedBy(held);
       if (this.shows) this.goTo(pane, to);
       else this.stay(pane, to);
-      if (this.shows) this.setFollows(pane, this.isAtTheEnd(pane));
-      if (!this.follows) this.count(pane);
+      if (this.shows) this.follows = this.isAtTheEnd(pane);
     }
     if (!this.shows) this.hold(pane);
+    this.say(pane);
+  }
+
+  /** Goes down with what `arrived`, or with what the person opened, as far as its first line. */
+  private follow(pane: HTMLElement, arrived: Element | null): void {
+    if (arrived || !this.opened?.isConnected) this.opened = null;
+    const first = arrived ?? this.opened;
+    const start = first ? this.topOf(first, pane) - OVER_AN_ENTRY : Number.POSITIVE_INFINITY;
+    // What comes in sight fills the room there is under the last line before anything moves.
+    const at = this.spare > 0 && start >= pane.scrollTop ? pane.scrollTop : 0;
+    this.stay(pane, Math.max(at, Math.min(start, this.endOf(pane))));
+    this.follows = this.isAtTheEnd(pane);
   }
 
   /** Goes to `element`, an entry or a part of one with `covered` pixels over it, and holds it. */
@@ -115,8 +135,10 @@ class SteadyScroll {
   private showing(pane: HTMLElement, held: Held): void {
     this.held = [held];
     this.shows = true;
-    this.last = this.lastEntry(pane);
-    this.setFollows(pane, this.isAtTheEnd(pane));
+    this.opened = null;
+    this.follows = this.isAtTheEnd(pane);
+    this.note(pane);
+    this.say(pane);
   }
 
   /** What the person has in sight, for `putBack`: something that has a name on the page. */
@@ -137,83 +159,80 @@ class SteadyScroll {
   toTheEnd(): void {
     const { pane } = this;
     if (!pane) return;
-    this.last = this.lastEntry(pane);
     this.shows = false;
+    this.opened = null;
     this.goTo(pane, this.endOf(pane));
-    this.setFollows(pane, true);
+    this.follows = true;
+    this.note(pane);
     this.hold(pane);
+    this.say(pane);
   }
 
   /**
-   * The person opens or closes `row`: it stays under their hand while `change` paints, and what it
-   * opened comes into sight.
+   * The person presses `line`, which opens what it stands for or closes it: it stays under their
+   * hand while `change` paints, and what it opened comes into sight.
    */
-  fold(row: Element, change: () => void): void {
+  fold(line: Element, opens: boolean, change: () => void): void {
     const { pane } = this;
-    const held = { element: row, top: row.getBoundingClientRect().top };
+    const held = { element: line, top: line.getBoundingClientRect().top };
     this.held = [held];
-    if (pane) this.setFollows(pane, false);
+    this.follows = false;
     this.shows = false;
-    const { fresh } = this;
     change();
     if (!pane) return;
     requestAnimationFrame(() => {
       this.stay(pane, pane.scrollTop + this.movedBy(held));
-      const opened = row.nextElementSibling?.getBoundingClientRect();
+      const opened = line.nextElementSibling;
       const { top, bottom } = pane.getBoundingClientRect();
-      const hidden = opened ? opened.bottom - bottom + OVER_AN_ENTRY : 0;
-      const room = row.getBoundingClientRect().top - top;
+      const hidden = opened ? opened.getBoundingClientRect().bottom - bottom + OVER_AN_ENTRY : 0;
+      const room = line.getBoundingClientRect().top - top;
       if (hidden > 0 && room > 0) pane.scrollTop += Math.min(hidden, room);
-      // What the row shows did not come: it was there to open.
-      this.read = this.rows(pane) - fresh;
       this.taken(pane);
-      if (!this.follows) this.count(pane);
+      // An agent at work goes on saying things, and the person opened it to follow them.
+      this.opened = opens && !opened?.querySelector(AT_WORK) ? line : null;
     });
   }
 
   /** The person left the pane where it is. */
   private taken(pane: HTMLElement): void {
     this.shows = false;
+    this.opened = null;
     this.stay(pane, pane.scrollTop);
-    this.setFollows(pane, this.isAtTheEnd(pane));
+    this.follows = this.isAtTheEnd(pane);
     this.hold(pane);
+    this.say(pane);
   }
 
-  private setFollows(pane: HTMLElement, follows: boolean): void {
-    if (this.follows && !follows) this.leaveTheEnd(pane);
-    this.follows = follows;
-    if (follows) this.say(0);
-  }
-
-  private leaveTheEnd(pane: HTMLElement): void {
-    this.follows = false;
-    this.read = this.rows(pane);
-  }
-
-  private count(pane: HTMLElement): void {
-    this.say(Math.max(0, this.rows(pane) - this.read));
-  }
-
-  private say(fresh: number): void {
-    if (fresh === this.fresh) return;
-    this.fresh = fresh;
+  /** Says how much came under what the person sees, which is nothing at the end. */
+  private say(pane: HTMLElement): void {
+    if (this.isAtTheEnd(pane)) this.came.clear();
+    const { size } = this.came;
+    if (size === this.fresh) return;
+    this.fresh = size;
     for (const paint of this.painters) paint();
   }
 
-  private rows(pane: HTMLElement): number {
-    return pane.querySelectorAll("[data-row]").length;
+  /**
+   * Takes note of the rows there are. For a person over the end, the ones nobody saw are news: each
+   * entry, and what an agent says now. What it had said, and what shows in a row that they opened,
+   * was there and only took its time.
+   */
+  private note(pane: HTMLElement): void {
+    const isFirst = this.seen.size === 0;
+    const rows = namesIn(pane, `${ENTRY}, ${SAID_NOW}`);
+    const news = rows.filter((row) => !this.seen.has(row));
+    for (const row of rows) this.seen.add(row);
+    if (this.follows || isFirst) return;
+    for (const row of news) this.came.add(row);
   }
 
-  /** The first entry after the last one there was, or `null` when none came. */
+  /** The first of the entries that came at the end since the last look, or `null`. */
   private arrived(pane: HTMLElement): Element | null {
-    const before = this.last;
-    this.last = this.lastEntry(pane);
-    if (!before?.isConnected || before === this.last) return null;
-    return before.nextElementSibling;
-  }
-
-  private lastEntry(pane: HTMLElement): Element | null {
-    return pane.firstElementChild?.lastElementChild ?? null;
+    const entries = pane.querySelectorAll<HTMLElement>(ENTRY);
+    const last = Array.from(entries).findLastIndex(({ dataset }) =>
+      this.seen.has(dataset.row ?? ""),
+    );
+    return entries[last + 1] ?? null;
   }
 
   private topOf(entry: Element, pane: HTMLElement): number {
@@ -227,18 +246,21 @@ class SteadyScroll {
   /** The scroll that shows the last line at the bottom of the pane, with no room kept under it. */
   private endOf(pane: HTMLElement): number {
     const { firstElementChild: list } = pane;
-    if (this.spare > 0 && list instanceof HTMLElement) list.style.minHeight = "";
+    if (this.spare > 0 && list instanceof HTMLElement) list.style.removeProperty(ROOM);
     this.spare = 0;
     return pane.scrollHeight - pane.clientHeight;
   }
 
-  /** Leaves the pane at `top`, with the room a shorter thread lacks for it. */
+  /**
+   * Leaves the pane at `top`, with the room a shorter thread lacks for it. The room goes around
+   * the entries: a height of the list would keep from its observer that they changed.
+   */
   private stay(pane: HTMLElement, top: number): void {
     const { firstElementChild: list } = pane;
     const lacks = top - this.endOf(pane);
     if (lacks >= 1 && list instanceof HTMLElement) {
       this.spare = lacks;
-      list.style.minHeight = `${top + pane.clientHeight}px`;
+      list.style.setProperty(ROOM, `${lacks}px`);
     }
     this.goTo(pane, top);
   }
@@ -286,6 +308,12 @@ function partsRead(entry: Element, top: number): readonly Element[] {
     if (part.getBoundingClientRect().bottom > line) read.unshift(part);
   }
   return read;
+}
+
+/** The names of the rows that `selector` finds in `of`. */
+function namesIn(of: Element, selector: string): string[] {
+  const rows = of.querySelectorAll<HTMLElement>(selector);
+  return Array.from(rows, ({ dataset }) => dataset.row ?? "");
 }
 
 export function useSteadyScroll(): SteadyScroll {

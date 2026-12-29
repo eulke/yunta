@@ -10,12 +10,14 @@ description = "Native Ratatui terminal cockpit over surco-tty, surco-tokens, and
 [dependencies]
 futures-util.workspace = true
 getrandom.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 nucleo-matcher.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 surco-cli.workspace = true
+surco-core.workspace = true
 surco-term.workspace = true
 surco-tokens.workspace = true
 surco-tty.workspace = true

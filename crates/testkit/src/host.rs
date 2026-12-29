@@ -16,7 +16,10 @@
 //! test of a missing login removes the file.
 //!
 //! A test that starts the `yunta` program gives it the same home as `HOME`: a program whose daemon
-//! went away starts another, on the store of that home.
+//! went away starts another, on the store of that home. That daemon reads the person's own
+//! configuration there, and asks the network for the public price list unless it says not to, so
+//! the test calls [`stay_offline`] first. One that listens for other machines reads none of a
+//! person, so its test says the same in the file that `YUNTA_ORG_CONFIG` names.
 
 use std::path::{Path, PathBuf};
 
@@ -57,6 +60,24 @@ pub fn host_paths(home: impl Into<PathBuf>) -> HostPaths {
         path_var,
         administrator_uid: 0,
     }
+}
+
+/// Writes the configuration of the account `home` (created if absent), under which the daemon that
+/// the `yunta` program starts for a person opens no connection of its own.
+///
+/// # Panics
+///
+/// When the account has a configuration, or it cannot be written.
+pub fn stay_offline(home: &Path) {
+    let config = home.join(".yunta/config.yaml");
+    assert!(!config.exists(), "`{}` is written", config.display());
+    let written = std::fs::create_dir_all(home.join(".yunta"))
+        .and_then(|()| std::fs::write(&config, "version: 1\nprices: { source: off }\n"));
+    assert!(
+        written.is_ok(),
+        "cannot write `{}`: {written:?}",
+        config.display()
+    );
 }
 
 /// The test process's `PATH`, empty when unset.

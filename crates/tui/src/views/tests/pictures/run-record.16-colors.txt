@@ -1,0 +1,51 @@
+== 100 columns, its usage
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m        ^[[0;33m! ^[[0;1m$22.31^[[0;90m of $25^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;1mRecord^[[0m ^[[0;90m3 of 5^[[0m                                                                            ^[[0;94mEsc^[[0m Close
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+^[[0;96m▸^[[0;90mThe run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.^[[0m
+
+ ^[[0;90mEvents^[[0m  ^[[0;90mReceipt^[[0m  ^[[0;1mUsage^[[0m  ^[[0;90mSteps^[[0m  ^[[0;90mDetails^[[0m
+
+ ^[[0;1m$22.31^[[0;90m of $25^[[0m                                               ^[[0;33m! $2.69 left^[[0m
+ ^[[0;33m████████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓^[[0;2m░░░░░░░░^[[0m
+ ^[[0;90mAt API prices, not billed by your plans.^[[0m
+
+ ^[[0;94mCompare in Health^[[0m
+
+ ^[[0;1mBy provider^[[0m
+ ^[[0;90m█ Cache read^[[0m   ^[[0;36m▒^[[0;90m New input^[[0m   ^[[0;94m░^[[0;90m Cache write^[[0m   ^[[0;1m▓^[[0;90m Output^[[0m
+ Claude Code  Fable 5.2^[[0;90m  15 sessions^[[0m
+   tokens  ^[[0;90m███████████████████^[[0;94m░^[[0;1m▓^[[0m                                    ^[[0;1m8.68M^[[0m
+   cost    ^[[0;90m███^[[0;94m░░░░░░░░░░░░░░░░░░^[[0;1m▓▓▓▓▓▓▓▓▓^[[0m                          ^[[0;1m$16.75^[[0m
+ Antigravity  Gemini 4 Neon^[[0;90m  2 sessions · in progress^[[0m
+   tokens  ^[[0;90m███████████████████^[[0m                                      ^[[0;1m8.19M^[[0m
+   cost    ^[[0;94m██████████^[[0m                                               ^[[0;1m$5.56^[[0m
+
+ ^[[0;1mBy step^[[0m
+ build  ^[[0;94m████████████████████████████████████████^[[0m                   ^[[0;1m$18.46^[[0m
+ plan   ^[[0;94m████████^[[0m                                                    ^[[0;1m$3.85^[[0m
+
+ ^[[0;1mBy session^[[0m
+ ^[[0;90mThe output of a finished turn counts its reasoning too.^[[0m
+ overflow · Gemini 4 Neon · visit 1                                                           ^[[0;1m$4.51^[[0m
+ cap · Gemini 4 Neon · visit 1                                                                ^[[0;1m$1.05^[[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+^[[0;1m  ↑↓^[[0m Move^[[0;1m  ] →^[[0m Next^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys

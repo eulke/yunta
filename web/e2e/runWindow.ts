@@ -1,5 +1,5 @@
 import { AxeBuilder } from "@axe-core/playwright";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 /** The window of a run, for the walks that go through it. */
 export function runWindow(page: Page) {
@@ -63,6 +63,38 @@ export function runWindow(page: Page) {
 /** How far the page is wider than the screen, in pixels. */
 export function overflowOf(page: Page): Promise<number> {
   return page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+}
+
+/**
+ * What nobody can tell from the page, or read whole, of the steps of a run and of `card`: a sign or
+ * a line in the color behind it, a card with no edge, a text that leaves its box.
+ */
+export function lostOnScreen(card: Locator): Promise<string[]> {
+  return card.evaluate((element) => {
+    const behind = getComputedStyle(document.body).backgroundColor;
+    const drawsLine = (style: CSSStyleDeclaration) =>
+      Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== behind;
+    const isWhole = (one: Element) => {
+      const text = document.createRange();
+      text.selectNodeContents(one);
+      const [inside, box] = [text.getBoundingClientRect(), one.getBoundingClientRect()];
+      return inside.right <= box.right + 1 && inside.bottom <= box.bottom + 1;
+    };
+    const steps = [...document.querySelectorAll(".route-rail li")];
+    const lost = [
+      ...steps.flatMap((step) => [...step.querySelectorAll("svg")]),
+      ...element.querySelectorAll("svg"),
+    ].flatMap((sign) =>
+      getComputedStyle(sign).stroke === behind ? [`sign ${sign.outerHTML}`] : [],
+    );
+    for (const step of steps.slice(0, -1))
+      if (!drawsLine(getComputedStyle(step, "::after")))
+        lost.push(`line after ${step.textContent}`);
+    if (!drawsLine(getComputedStyle(element))) lost.push("edge of the card");
+    for (const box of [element, ...document.querySelectorAll(".route-rail .visits-pill")])
+      if (!isWhole(box)) lost.push(`text of ${box.textContent}`);
+    return lost;
+  });
 }
 
 /**

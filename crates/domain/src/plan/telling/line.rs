@@ -13,6 +13,10 @@ use crate::id::{SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE};
 const TICKS: u64 = 5;
 /// How near the present a mark is left out, in shares of the line: its name would run into `now`.
 const NEAR_NOW: u16 = 1_200;
+/// The least of the line that what went by takes: a twentieth, which is one cell of the narrowest
+/// lane of a terminal. With less, a step done in a moment has no room before the present, and
+/// reads as still to come.
+const LEAST_BEHIND: Share = Share(500);
 
 /// When everything of a plan happens.
 pub(super) struct Line {
@@ -96,8 +100,19 @@ impl Line {
         }
     }
 
+    /// Where a moment is on the line, by its time. While what went by is shorter than
+    /// [`LEAST_BEHIND`] it takes that much, and what is to come shares the rest.
     pub(super) fn at(&self, seconds: u64) -> Share {
-        Share::of(seconds, self.long)
+        let by_time = |seconds| Share::of(seconds, self.long);
+        let now = self.now.filter(|now| *now > 0);
+        let Some(now) = now.filter(|now| by_time(*now) < LEAST_BEHIND) else {
+            return by_time(seconds);
+        };
+        if seconds <= now {
+            return Share::of(seconds, now).within(Share(0), LEAST_BEHIND);
+        }
+        let to_come = Share::of(seconds - now, self.long - now);
+        to_come.within(LEAST_BEHIND, Share::WHOLE)
     }
 
     pub(super) fn now(&self) -> Option<Share> {
@@ -203,23 +218,22 @@ impl Line {
     fn dates(&self, first: Date) -> Vec<Tick> {
         /// A month whose first day is nearer the start than this leaves its name to the start.
         const NEAR: u16 = 1_500;
-        let days = self.long.div_ceil(SECS_PER_DAY);
-        let weeks = days <= TICKS * DAYS_OF_A_WEEK;
-        let marks = (1..days).map(|day| (day, day_after(first, day)));
-        let marks = marks.filter(|(day, date)| match weeks {
-            true => day.is_multiple_of(DAYS_OF_A_WEEK),
-            false => date.day() == 1,
-        });
-        let marks: Vec<(u64, Date)> = marks.collect();
-        let room = usize::try_from(TICKS - 1).unwrap_or(1);
-        let every = marks.len().div_ceil(room).max(1);
-        let tick = |day: u64, date: Date| Tick {
+        let tick = |day: u64| Tick {
             at: self.at(day * SECS_PER_DAY),
-            label: figures::day(date, first.year()),
+            label: figures::day(day_after(first, day), first.year()),
         };
-        let marks = marks.into_iter().step_by(every);
-        let marks = marks.map(|(day, date)| tick(day, date));
-        let marks = marks.filter(|tick| weeks || tick.at.0 >= NEAR);
-        std::iter::once(tick(0, first)).chain(marks).collect()
+        let days = self.long.div_ceil(SECS_PER_DAY);
+        let marks: Vec<Tick> = if days <= TICKS * DAYS_OF_A_WEEK {
+            let weeks = (1..=TICKS).map(|nth| nth * DAYS_OF_A_WEEK);
+            weeks.filter(|day| *day < days).map(tick).collect()
+        } else {
+            let last = day_after(first, days.saturating_sub(1));
+            let months = figures::months_between(first, last);
+            let every = months.div_ceil(TICKS - 1).max(1);
+            let firsts = (1..=months).step_by(usize::try_from(every).unwrap_or(1));
+            let firsts = firsts.map(|month| tick(figures::days_to_month(first, month)));
+            firsts.filter(|tick| tick.at.0 >= NEAR).collect()
+        };
+        std::iter::once(tick(0)).chain(marks).collect()
     }
 }

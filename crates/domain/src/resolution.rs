@@ -108,10 +108,7 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
                 if records_grant && applied.grant.is_none() =>
             {
                 applied.grant = Some(Grant {
-                    scope: GrantScope {
-                        cap: *cap,
-                        node: node.clone(),
-                    },
+                    scope: GrantScope::of(*cap, node.as_ref()),
                     amount: *amount,
                 });
             }
@@ -230,6 +227,7 @@ mod tests {
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             })
         }
 
@@ -240,6 +238,7 @@ mod tests {
                 text: None,
                 how: DecisionResolutionHow::Person,
                 checked_revision: None,
+                outside_plan: None,
             })
         }
 
@@ -255,9 +254,9 @@ mod tests {
             })
         }
 
-        fn granted(&mut self, amount: u64) -> &mut Self {
+        fn granted(&mut self, cap: CapKind, amount: u64) -> &mut Self {
             self.push(EventBody::GrantRecorded {
-                cap: CapKind::WallTime,
+                cap,
                 amount,
                 node: Some(NodePath::parse("draft").unwrap()),
             })
@@ -270,7 +269,6 @@ mod tests {
                 visit: 2,
                 base_commit: "a".repeat(40),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             })
         }
@@ -334,30 +332,31 @@ mod tests {
         );
     }
 
-    /// A cap decision answered `grant` reads the amount it recorded and the node it raised; a
-    /// later grant appended right after it, as `run.grant` does, is not that answer's.
+    /// A cap decision answered `grant` reads the amount it recorded and the node it raised, or the
+    /// run for a limit that only the run has, whatever node an older log names. A later grant
+    /// appended right after it, as `run.grant` does, is not that answer's.
     #[test]
     fn a_grant_reads_the_amount_and_scope_it_recorded() {
-        let cap = decision("01ARZ3NDEKTSV4RRFFQ69G5FD1");
-        let mut log = Log::started();
-        log.opened(&cap, DecisionKind::Cap)
-            .answered(&cap, "grant")
-            .granted(450_000)
-            .granted(60_000)
-            .ran_again();
-        assert_eq!(
-            applied(&log.0, &cap),
-            Applied {
-                grant: Some(Grant {
-                    scope: GrantScope {
-                        cap: CapKind::WallTime,
-                        node: Some(NodePath::parse("draft").unwrap()),
-                    },
-                    amount: 450_000,
-                }),
-                ..Applied::default()
-            }
-        );
+        let answered = decision("01ARZ3NDEKTSV4RRFFQ69G5FD1");
+        let draft = NodePath::parse("draft").unwrap();
+        for (cap, node) in [(CapKind::WallTime, Some(draft)), (CapKind::Visits, None)] {
+            let mut log = Log::started();
+            log.opened(&answered, DecisionKind::Cap)
+                .answered(&answered, "grant")
+                .granted(cap, 450_000)
+                .granted(cap, 60_000)
+                .ran_again();
+            assert_eq!(
+                applied(&log.0, &answered),
+                Applied {
+                    grant: Some(Grant {
+                        scope: GrantScope { cap, node },
+                        amount: 450_000,
+                    }),
+                    ..Applied::default()
+                }
+            );
+        }
     }
 
     /// An answer that applies nothing reads nothing, even when a grant or a runner event follows
@@ -377,7 +376,7 @@ mod tests {
             .ran_again()
             .opened(&asked, DecisionKind::Questions)
             .answered(&asked, "answer")
-            .granted(450_000)
+            .granted(CapKind::WallTime, 450_000)
             .opened(&gate, DecisionKind::Gate)
             .answered(&gate, "rebind")
             .rebound("builder", runner("codex", "gpt-5.3-codex"))

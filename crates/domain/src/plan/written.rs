@@ -4,11 +4,14 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use jiff::civil::Date;
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::PlanPlace;
 use crate::grant::grouped;
+use crate::id::DurationSpec;
 
 /// Hundredths in one unit of money, the finest amount a plan writes.
 const HUNDREDTHS: f64 = 100.0;
@@ -135,6 +138,40 @@ impl JsonSchema for Degrees {
         json_schema!({ "type": "number", "minimum": -180, "maximum": 180 })
     }
 }
+
+/// Declares the type a schema names where a plan writes a text with rules of its own, and what
+/// reads that text.
+macro_rules! text_of_a_plan {
+    ($(#[$doc:meta])* $name:ident, $read:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, JsonSchema)]
+        pub(crate) struct $name(#[allow(dead_code)] String);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+                let written = String::deserialize(from)?;
+                $read(&written).map_err(D::Error::custom)?;
+                Ok(Self(written))
+            }
+        }
+    };
+}
+
+text_of_a_plan!(
+    /// A length of time: `9m`, `2h 30m`, `5d`.
+    Length,
+    DurationSpec::parse
+);
+text_of_a_plan!(
+    /// A day: `2027-01-04`.
+    Day,
+    str::parse::<Date>
+);
+text_of_a_plan!(
+    /// A part of the plan, or some items of one that is a list: `choice:dead-address`, `2@risks`.
+    Address,
+    PlanPlace::parse
+);
 
 /// A length of time as text: `9m`, `2h 30m`, `5d`.
 pub(super) mod duration {

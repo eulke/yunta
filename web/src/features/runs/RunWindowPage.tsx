@@ -9,6 +9,7 @@ import type { LiveRun } from "./liveRun";
 import { type LiveRuns, liveRunsOf } from "./liveRuns";
 import { RunWindowScreen } from "./RunWindowScreen";
 import "./run-window.css";
+import "./usage.css";
 
 /**
  * The window of one run. It finds who looks at it and what they may do here, and holds the window
@@ -18,11 +19,14 @@ export function RunWindowPage({
   runId,
   decisionId = null,
   search,
+  raisesLimit = false,
 }: {
   runId: string;
   /** The decision the address names. */
   decisionId?: string | null;
   search: EvidenceSearch;
+  /** Whether the address asks for the form that raises the limit of the run. */
+  raisesLimit?: boolean;
 }) {
   const queries = useQueryClient();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
@@ -47,6 +51,7 @@ export function RunWindowPage({
         runs={held.runs}
         decision={decisionId}
         search={search}
+        raisesLimit={raisesLimit}
       />
     );
   }

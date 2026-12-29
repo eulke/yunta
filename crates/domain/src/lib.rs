@@ -7,6 +7,9 @@
 //! Its map:
 //!
 //! - `graph`: Workflow links for editor canvases.
+//! - `mark`: The one sign of each state (`Mark`), and the tables that give it to every closed set of states (`marks!`).
+//! - `breakdown`: What a total is made of (`Breakdown`), and a count with its noun (`counted`).
+//! - `visits`: Each time the run entered a step, a task or a delivery check, why and how it ended (`Visits`), and what a screen says once it had to come back (`VisitsSign`).
 //! - `code_folds`: What rests folded of a proof and of a change, and what each line of a plan's code is.
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
@@ -25,6 +28,8 @@
 //! - `ingestion`: Normalized work-item envelopes, server routing rules, Ed25519 pack signature verification, untrusted-input policy modes, and gradual adoption levels.
 //! - `knowledge`: Federated knowledge source merging, anti-hijack rules, frontmatter parsing, RBAC filtering, and deterministic byte-budget compilation.
 //! - `learning`: Continuous learning signals, deterministic pre-clustering, Draft PR proposals, and anti-weakening guards.
+//! - `limit_keys`: The keys a file writes a limit of cost or tokens with (`LimitKeys`), the one reader of their amounts, and the keys that have another name.
+//! - `meter`: What was used of a limit as every screen shows it: its words, its bar and how close it is (`Meter`).
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
@@ -33,13 +38,22 @@
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
-//! - `plan`: What an agent proposes to do (`PlanDocument`), what is wrong with it (`check`), when its steps happen (`schedule`), what building it takes by what earlier runs took (`forecast`), what moved between two rounds (`rounds`) and how a person reads it on every screen (`telling` words the `card`).
+//! - `outside_plan`: What a step does with a file its plan does not name (`OutsidePlan`), who said so (`InForce`) and what that gives for a file (`Leeway`).
+//! - `path_pattern`: Places of the tree written as patterns (`PathPattern`) and which files are in one.
+//! - `plan`: What an agent proposes to do (`PlanDocument`), what is wrong with it (`check`), when its steps happen (`schedule`), what building it takes by what earlier runs took (`forecast`), what moved between two rounds (`rounds`), which tests from before the run it changes (`existing_tests`), what the work did beside it (`difference`) and how a person reads it on every screen (`telling` words the `card`).
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
+//! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
+//! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
 //! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
+//! - `quota`: What is left of the plan a person has with a provider, by the windows its CLI names (`QuotaWindow`).
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
+//! - `shape`: What keeps a JSON document from being the one its type reads, told all at once (`read`).
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
+//! - `spend`: Dollars and tokens: what each model used and who prices it (`Spend`), and how much may be used (`SpendLimit`).
+//! - `run_change`: Which files a run changed against the commit it started from, without their lines (`RunChange`).
+//! - `test_files`: Which files of a tree are tests, by the places the project says or by the usual names (`is_test`).
 //! - `workspaces`: Projects, members, rules and operations of a team, and the requests made to it.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
@@ -50,6 +64,7 @@
 //! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
+pub mod breakdown;
 pub mod bridges;
 pub mod check;
 #[cfg(feature = "full")]
@@ -73,7 +88,10 @@ pub mod initiative;
 pub mod knowledge;
 pub mod launch;
 pub mod learning;
+pub mod limit_keys;
+pub mod mark;
 pub mod merge_queue;
+pub mod meter;
 pub mod metrics;
 pub mod model;
 pub mod naming;
@@ -81,18 +99,29 @@ pub mod network;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;
+pub mod outside_plan;
+pub mod path_pattern;
 pub mod plan;
 pub mod policy;
+pub mod prices;
+pub mod project_limit;
 pub mod protected;
+pub mod quota;
 pub mod rag;
 pub mod relay;
 pub mod resolution;
 pub mod routing;
+pub mod run_change;
 pub mod scheduler;
 pub mod session_model;
 pub mod settings;
 #[cfg(feature = "full")]
+pub mod shape;
+#[cfg(feature = "full")]
 pub mod shell;
+pub mod spend;
+pub mod test_files;
+pub mod visits;
 pub mod workflow;
 pub mod workspaces;
 pub mod yaml;

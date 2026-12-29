@@ -43,6 +43,13 @@
   font-weight: 400;
   color: var(--s-ink-muted);
 }
+.plan-card > header > .count-filled {
+  color: var(--s-ink-body);
+}
+.plan-card > header .count-signed {
+  font-size: 13px;
+  font-weight: 600;
+}
 .plan-card h2 > button {
   display: flex;
   align-items: center;
@@ -241,7 +248,7 @@
 }
 .plan-chip:hover > .plan-number,
 [data-lit] > .plan-number,
-.plan-step[data-lit]:not([data-state="done"], [data-state="needs_you"]) .plan-number {
+.plan-step[data-lit]:not([data-mark="needs_you"]) .plan-number {
   background: var(--data);
   color: var(--on-data);
 }
@@ -569,14 +576,10 @@ button.plan-checked:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.plan-checked > svg {
-  width: 13px;
-  height: 13px;
-  margin-top: 2.5px;
-  color: var(--s-tone-success-fg);
+.plan-checked > .sign {
+  margin-top: 2px;
 }
-[data-stands="fails"] .plan-checked,
-[data-stands="fails"] .plan-checked > svg {
+[data-stands="fails"] .plan-checked {
   color: var(--s-tone-danger-fg);
 }
 .plan-table-note {
@@ -773,35 +776,31 @@ button.plan-checked:hover {
   height: 15px;
 }
 .plan-sign > .plan-number {
+  position: relative;
   min-width: 20px;
   height: 20px;
   padding: 0;
   border-radius: 10px;
 }
-.plan-sign > .plan-number > svg {
-  width: 12px;
-  height: 12px;
+/* A sign is as wide as the number whose place it takes, or that it goes around: its drawing leaves
+   a twelfth of it empty at each end. */
+.plan-step .sign {
+  width: 22px;
+  height: 22px;
 }
-.plan-step[data-state="done"] .plan-number {
-  background: var(--s-tone-success-fg);
-  color: var(--on-data);
+.plan-number > .sign {
+  position: absolute;
+  inset: -1px;
 }
-.plan-step[data-state="working"] .plan-number {
-  background: var(--data);
-  color: var(--on-data);
+.plan-step[data-mark="running"]:not([data-lit]) .plan-number {
+  background: none;
 }
-.plan-step[data-state="needs_you"] .plan-number {
+.plan-step[data-lit] .plan-number > .sign {
+  display: none;
+}
+.plan-step[data-mark="needs_you"] .plan-number {
   background: var(--s-tone-warning-fg);
   color: var(--on-data);
-}
-.plan-step[data-state="failed"] .plan-number {
-  background: var(--s-tone-danger-fg);
-  color: var(--on-data);
-}
-.plan-step[data-state="left_out"] .plan-number {
-  background: none;
-  box-shadow: inset 0 0 0 1px var(--s-border-default);
-  color: var(--s-ink-muted);
 }
 .plan-step-says > strong {
   display: block;
@@ -810,7 +809,7 @@ button.plan-checked:hover {
   text-wrap: pretty;
   overflow-wrap: anywhere;
 }
-.plan-step[data-state="left_out"] strong {
+.plan-step[data-mark="not_needed"] strong {
   color: var(--s-ink-muted);
 }
 .plan-step > button:hover strong {
@@ -834,13 +833,6 @@ button.plan-checked:hover {
 .plan-step-says em {
   font-style: normal;
   font-weight: 600;
-  color: var(--s-tone-accent-fg);
-}
-.plan-step[data-state="needs_you"] em {
-  color: var(--s-tone-warning-fg);
-}
-.plan-step[data-state="failed"] em {
-  color: var(--s-tone-danger-fg);
 }
 /* The lanes draw it: here it is to be heard. */
 .plan-steps[data-lanes="true"] .plan-in-lanes {
@@ -871,9 +863,6 @@ button.plan-checked:hover {
 .plan-between[data-kind="person"] b {
   font-weight: 600;
   color: var(--s-tone-warning-fg);
-}
-.plan-between[data-past="true"] > .plan-sign {
-  color: var(--s-tone-success-fg);
 }
 .plan-between[data-past="true"] b {
   color: var(--s-ink-primary);
@@ -1146,7 +1135,7 @@ button.plan-checked:hover {
 }
 .plan-unprotected {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 4px;
   margin-left: 6px;
   font-size: 12.5px;
@@ -1155,6 +1144,8 @@ button.plan-checked:hover {
   color: var(--s-tone-warning-fg);
 }
 .plan-unprotected > svg {
+  position: relative;
+  top: 1.5px;
   width: 12px;
   height: 12px;
 }
@@ -2318,14 +2309,14 @@ button.plan-checked:hover {
   }
 
   /* The name of a column goes over each of its cells. */
-  .plan-table:is(.plan-outcomes, .plan-risks) > thead {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > thead {
     position: absolute;
     width: 1px;
     height: 1px;
     overflow: hidden;
     clip-path: inset(50%);
   }
-  .plan-table:is(.plan-outcomes, .plan-risks) td::before {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) td::before {
     content: attr(data-head);
     display: block;
     font-size: 12px;
@@ -2333,23 +2324,23 @@ button.plan-checked:hover {
     line-height: 17px;
     color: var(--s-ink-muted);
   }
-  .plan-table:is(.plan-outcomes, .plan-risks),
-  .plan-table:is(.plan-outcomes, .plan-risks) > tbody {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long),
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody {
     display: block;
   }
-  .plan-table:is(.plan-outcomes, .plan-risks) > tbody > tr {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr {
     display: grid;
     gap: 3px 14px;
     padding: 9px 0;
   }
-  .plan-table:is(.plan-outcomes, .plan-risks) > tbody > tr:first-child {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr:first-child {
     padding-top: 0;
     border-top: 0;
   }
-  .plan-table:is(.plan-outcomes, .plan-risks):last-child > tbody > tr:last-child {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long):last-child > tbody > tr:last-child {
     padding-bottom: 0;
   }
-  .plan-table:is(.plan-outcomes, .plan-risks) > tbody > tr > * {
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr > * {
     padding: 0;
   }
   .plan-outcomes > tbody > tr {
@@ -2530,6 +2521,33 @@ button.plan-checked:hover {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px 0;
   }
+  /* Long amounts leave the names no room beside them, so they go under, each with its color. */
+  .plan-moved.plan-moved-long > tfoot {
+    display: block;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 14px;
+    padding: 9px 0;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr > th {
+    flex: 1 0 100%;
+    padding: 0;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr > td {
+    flex: 1 0 45%;
+    min-width: auto;
+    padding: 0;
+    text-align: left;
+  }
+  .plan-moved-long td::before {
+    padding-left: 19px;
+    background: linear-gradient(var(--faint) 0 0) 0 / 14px 8px no-repeat;
+  }
+  .plan-moved-long td:last-child::before {
+    background-image: linear-gradient(var(--data) 0 0);
+  }
 }
 @media (pointer: coarse) {
   .plan-note-link {
@@ -2537,5 +2555,72 @@ button.plan-checked:hover {
   }
   .plan-cases > button {
     min-height: 36px;
+  }
+}
+
+/* Where a person picks the colours, the browser takes every background away, and here some of
+   them are the drawing. Those stay, in the colours that person picked. */
+@media (forced-colors: active) {
+  .plan-card,
+  .run-side-body {
+    --data: Highlight;
+    --data-soft: Canvas;
+    --data-line: Highlight;
+    --faint: GrayText;
+    --on-data: HighlightText;
+  }
+  .plan-bar,
+  :is(.plan-cap, .plan-amounts, .plan-moved) i,
+  .plan-route dd > .plan-pin,
+  .plan-chip:hover > .plan-number,
+  [data-lit] > .plan-number,
+  .plan-step[data-lit] .plan-number {
+    forced-color-adjust: none;
+  }
+  .plan-bar[data-mark="left"] {
+    box-shadow: inset 0 0 0 1px var(--data-line);
+  }
+  .plan-bar[data-mark="held"] {
+    background: linear-gradient(90deg, var(--data) 60%, CanvasText 60%);
+  }
+  .plan-bar[data-mark="failed"],
+  .plan-now,
+  .plan-tick,
+  .plan-index > button[aria-current]::after,
+  .plan-items > li::before,
+  .plan-steps li:is(.plan-step, .plan-between)::before,
+  .plan-tree > ol > li::before,
+  .plan-tree > ol > li::after,
+  .plan-fork > ul > li::before,
+  .plan-fork > ul > li::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .plan-number,
+  .plan-band,
+  .plan-cap > i,
+  .plan-words > b {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .plan-step[data-mark="running"]:not([data-lit]) .plan-number {
+    outline: 0;
+  }
+  .plan-step[data-mark="needs_you"] .plan-number {
+    forced-color-adjust: none;
+    background: CanvasText;
+    color: Canvas;
+  }
+  .plan-you {
+    fill: Canvas;
+    color: CanvasText;
+  }
+  [data-past="true"] .plan-you {
+    fill: CanvasText;
+    color: CanvasText;
+  }
+  .plan-route [data-shade="light"] {
+    --shade: color-mix(in srgb, Highlight 45%, Canvas);
+    --on-shade: CanvasText;
   }
 }

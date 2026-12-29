@@ -18,18 +18,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::task::JoinHandle;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::event::{EventBody, RunStatus};
-use yunta_domain::fold::OpenDecision;
+use yunta_domain::fold::{OpenDecision, RunState};
 use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
 use yunta_domain::outline::Stage;
-use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::card::{DiffersRow, NotInThePlan, PlanCard, PlanPanes};
+use yunta_domain::plan::difference::ChangedTest;
 use yunta_domain::plan::forecast::{self, Built, Forecast};
+use yunta_domain::spend::Prices;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{ChangedFile, RunThread};
 use yunta_store::backend::ControlStore;
 use yunta_store::traits::{EventStore, StoreError};
 
-use super::{what_building_took, Around, ReaderNow, Sources, Told};
+use super::{what_building_took, Around, ReaderNow, Sources, ToApprove, Told};
 use crate::engine::{store_error_to_protocol, Engine};
 use crate::follow::NextStart;
 use crate::working_time::WorkingTime;
@@ -56,6 +58,8 @@ pub struct RunReader {
     pub groups: Vec<String>,
     /// Whether they are on another machine.
     pub remote: bool,
+    /// Whether the organization lets them see what things cost.
+    pub prices: Prices,
     /// A decision, before what its gate says of who approves.
     pub may_answer: bool,
     /// An agent of the run.
@@ -80,11 +84,23 @@ type LastWords = BTreeMap<(SessionId, u64), Option<String>>;
 /// once.
 type Slot = Arc<Mutex<Option<Kept>>>;
 
-/// A thread tells less to readers on another machine, so a run has one for them.
+/// The thread of a run for the readers it tells the same to: one on another machine reads less,
+/// and one who may not see prices reads no dollars.
 #[derive(Clone, PartialEq, Eq)]
 struct ThreadOf {
     run: RunId,
     remote: bool,
+    prices: Prices,
+}
+
+impl ThreadOf {
+    fn read_by(run: &RunId, reader: &RunReader) -> Self {
+        Self {
+            run: run.clone(),
+            remote: reader.remote,
+            prices: reader.prices,
+        }
+    }
 }
 
 /// The runs before one that has a plan, while nobody read the log of some of them.
@@ -170,19 +186,10 @@ impl Engine {
         run: &RunId,
         reader: &RunReader,
     ) -> Result<(RunThread, Stage, WorkingTime), ProtocolError> {
-        let told = self.told(run, reader.remote)?;
+        let under_way = self.budgets.under_way(run);
+        let told = self.told(ThreadOf::read_by(run, reader))?;
         let state = told.state();
-        let may_answer = |open: &&OpenDecision| {
-            self.verify_open_decision_gate_approvers(run, open, &reader.actor, &reader.groups)
-                .is_ok()
-        };
-        let answers = state
-            .open_decisions
-            .values()
-            .filter(|_| reader.may_answer)
-            .filter(may_answer)
-            .map(|open| open.decision.clone())
-            .collect();
+        let answers = self.answers_of(run, state, reader);
         let messages = if reader.may_message {
             self.sessions_taking_messages(run, state)
         } else {
@@ -192,7 +199,8 @@ impl Engine {
             names: &reader.names,
             now: self.now(),
             zone: &self.time_zone(),
-            prices: self.shows_prices(),
+            live: &under_way.still_open_in(state),
+            organization: self.limit_for_any_run(),
             answers: &answers,
             messages: &messages,
             may_message: reader.may_message,
@@ -231,20 +239,89 @@ impl Engine {
         })
     }
 
-    /// Hands `read` the thread of `run` and what `reader` sees now, with nothing they may do there.
+    /// What saying yes to the plan `decision` shows means. `None` when it asks about no plan, or no
+    /// step waits to go by it.
+    pub(crate) fn to_approve(
+        &self,
+        run: &RunId,
+        decision: &DecisionId,
+        remote: bool,
+    ) -> Result<Option<ToApprove>, ProtocolError> {
+        let told = self.told(ThreadOf {
+            run: run.clone(),
+            remote,
+            prices: self.prices(),
+        })?;
+        Ok(told.to_approve(decision).cloned())
+    }
+
+    /// The thread of `run` as anybody reads it, for what the run itself does with it.
+    fn told_to_anybody(&self, run: &RunId) -> Result<Arc<Told>, ProtocolError> {
+        self.told(ThreadOf {
+            run: run.clone(),
+            remote: false,
+            prices: self.prices(),
+        })
+    }
+
+    /// The tests that were there before `run` and are not as it found them, which a review answers
+    /// for. None while no plan of the run is built.
+    pub(crate) fn changed_tests(&self, run: &RunId) -> Result<Vec<ChangedTest>, ProtocolError> {
+        Ok(self.told_to_anybody(run)?.changed_tests().to_vec())
+    }
+
+    /// What to look at before the change that `decision` asks about leaves the branch.
+    pub(crate) fn caution_at(&self, run: &RunId, decision: &DecisionId) -> Option<NotInThePlan> {
+        self.told_to_anybody(run).ok()?.caution_at(decision)
+    }
+
+    /// The files no plan of `run` names, each with who changed it and why, for whoever reads the
+    /// change where the run is not.
+    pub(crate) fn not_in_the_plan(&self, run: &RunId) -> Vec<DiffersRow> {
+        let nobody = RunReader {
+            prices: self.prices(),
+            ..RunReader::default()
+        };
+        let rows = self.sees(run, &nobody, |told, now| Some(told.not_in_the_plan(now)));
+        rows.unwrap_or_default()
+    }
+
+    /// The open questions of `run` that wait for `reader`. A plan says of each of its steps whether
+    /// its reader is who must answer, so whoever tells one asks this first.
+    fn answers_of(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        reader: &RunReader,
+    ) -> BTreeSet<DecisionId> {
+        let RunReader { actor, groups, .. } = reader;
+        let waits_for_them = |open: &&OpenDecision| {
+            reader.may_answer
+                && self
+                    .verify_open_decision_gate_approvers(run, open, actor, groups)
+                    .is_ok()
+        };
+        let open = state.open_decisions.values().filter(waits_for_them);
+        open.map(|open| open.decision.clone()).collect()
+    }
+
+    /// Hands `read` the thread of `run` and what `reader` sees now, with nothing else they may do
+    /// there.
     fn sees<T>(
         &self,
         run: &RunId,
         reader: &RunReader,
         read: impl FnOnce(&Told, &ReaderNow<'_>) -> Option<T>,
     ) -> Option<T> {
-        let told = self.told(run, reader.remote).ok()?;
+        let under_way = self.budgets.under_way(run);
+        let told = self.told(ThreadOf::read_by(run, reader)).ok()?;
         let now = ReaderNow {
             names: &reader.names,
             now: self.now(),
             zone: &self.time_zone(),
-            prices: self.shows_prices(),
-            answers: &BTreeSet::new(),
+            live: &under_way.still_open_in(told.state()),
+            organization: self.limit_for_any_run(),
+            answers: &self.answers_of(run, told.state(), reader),
             messages: &BTreeSet::new(),
             may_message: false,
             may_start: false,
@@ -252,30 +329,20 @@ impl Engine {
         read(&told, &now)
     }
 
-    /// Whether the policy of this machine shows what tokens cost.
-    pub(crate) fn shows_prices(&self) -> bool {
-        self.active_policy().is_none_or(|policy| {
-            policy.metrics_allowed
-                && yunta_domain::metrics::shows_prices(&policy.metrics_groups_deny)
-        })
-    }
-
-    fn told(&self, run: &RunId, remote: bool) -> Result<Arc<Told>, ProtocolError> {
+    fn told(&self, thread: ThreadOf) -> Result<Arc<Told>, ProtocolError> {
+        let run = &thread.run;
         let last = self
             .reads(|store| store.last_seq_for_run(run))?
             .ok_or_else(|| ProtocolError::not_found("run", run.as_str()))?
             .get();
-        let slot = self.threads.slot(ThreadOf {
-            run: run.clone(),
-            remote,
-        });
+        let slot = self.threads.slot(thread.clone());
         let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
         // Another reader may have built it from a longer log meanwhile.
         if let Some(kept) = kept.as_ref().filter(|kept| kept.upto >= Some(last)) {
             return Ok(Arc::clone(&kept.told));
         }
         let said = kept.take().map(|kept| kept.said).unwrap_or_default();
-        let built = self.tell(run, remote, said)?;
+        let built = self.tell(&thread, said)?;
         let told = Arc::clone(&built.told);
         *kept = Some(built);
         Ok(told)
@@ -294,9 +361,14 @@ impl Engine {
         read(&self.store_arc()).map_err(store_error_to_protocol)
     }
 
-    /// Reads the log of `run` once and tells it. `said` is what the closed sessions said last, as
-    /// the revision before knew it.
-    fn tell(&self, run: &RunId, remote: bool, said: LastWords) -> Result<Kept, ProtocolError> {
+    /// Reads the log of the run once and tells it. `said` is what the closed sessions said last,
+    /// as the revision before knew it.
+    fn tell(&self, thread: &ThreadOf, said: LastWords) -> Result<Kept, ProtocolError> {
+        let ThreadOf {
+            run,
+            remote,
+            prices,
+        } = thread;
         let mut events = self.reads(|store| store.events_for_run(run))?;
         let Some(upto) = events.last().map(|last| last.seq.get()) else {
             return Err(ProtocolError::not_found("run", run.as_str()));
@@ -308,7 +380,7 @@ impl Engine {
             )
         })?;
         let request = self.request_of(run, &events);
-        if remote {
+        if *remote {
             for event in &mut events {
                 event.body.redact_launch_for_remote();
             }
@@ -355,7 +427,10 @@ impl Engine {
             redact: &redact,
             forecast: &|| self.how_plans_go(run, &plan),
             project_base: &|| self.project_base(),
-            remote,
+            found: &|state| self.found_by(run, state),
+            text_found: &|state, path| self.text_found_by(run, state, path),
+            remote: *remote,
+            prices: *prices,
         });
         Ok(Kept {
             upto: Some(upto),
@@ -430,7 +505,10 @@ impl Engine {
                 redact: &str::to_owned,
                 forecast: &|| None,
                 project_base: &|| None,
+                found: &|_| None,
+                text_found: &|_, _| None,
                 remote: false,
+                prices: Prices::Shown,
             })
         });
         built().insert(run.clone(), took);
@@ -490,12 +568,14 @@ impl Engine {
                 RunStatus::Stopped | RunStatus::Finished => {
                     self.next_start(run, state, pull_request.as_ref())
                 }
-                RunStatus::Running | RunStatus::Waiting | RunStatus::Closed => NextStart::default(),
+                RunStatus::Running | RunStatus::Waiting | RunStatus::Held | RunStatus::Closed => {
+                    NextStart::default()
+                }
             },
             pull_request,
             // Nobody follows a run that goes on.
             followed_by: match state.status {
-                RunStatus::Running | RunStatus::Waiting => Vec::new(),
+                RunStatus::Running | RunStatus::Waiting | RunStatus::Held => Vec::new(),
                 RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed => {
                     self.runs_that_follow(run, told)?
                 }
@@ -570,13 +650,13 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use yunta_domain::document::TokenTotals;
     use yunta_domain::event::{Actor, DecisionKind, DecisionResolutionHow, RunOutcome, Surface};
     use yunta_domain::id::{NodePath, OptionId, StepId, TaskId};
     use yunta_domain::launch::SessionLaunch;
     use yunta_domain::plan::card::PlanBlockBody;
     use yunta_domain::plan::telling::Approval;
     use yunta_domain::plan::PlanDocument;
+    use yunta_domain::spend::Spend;
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
     use yunta_protocol::thread::ThreadEntryBody;
@@ -678,6 +758,7 @@ nodes:
                 text: None,
                 how: DecisionResolutionHow::Person,
                 checked_revision: None,
+                outside_plan: None,
             };
             let ready = self.engine.get_run(run).unwrap().decisions.remove(0).id;
             self.writes(run, vec![(person("ana"), yes(ready))]);
@@ -705,6 +786,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             };
             self.writes(run, vec![by_engine(opened)]);
             self.writes(run, vec![(person("ben"), yes(gate(1)))]);
@@ -714,7 +796,7 @@ nodes:
                 binding_seq: None,
                 node: work.clone(),
                 task: plan.steps[0].id.clone(),
-                attempt: 1,
+                visit: 1,
                 base_commit: "a".repeat(40),
             };
             let mut events = visit(&work, 1, Some(&plan.steps[0].id));
@@ -737,6 +819,7 @@ nodes:
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: yunta_domain::event::TaskCloser::Engine,
                 },
                 EventBody::NodeFinished {
                     node: work,
@@ -799,7 +882,6 @@ nodes:
                 visit: nth,
                 base_commit: "a".repeat(40),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             },
             EventBody::SessionOpened {
@@ -828,7 +910,7 @@ nodes:
             });
             events.push(EventBody::TurnFinished {
                 session: session.clone(),
-                usage: TokenTotals::default(),
+                spent: Spend::default(),
                 stop_reason: "end_turn".to_owned(),
                 metrics: None,
             });
@@ -877,7 +959,7 @@ nodes:
         let agents = VISITS as usize;
         let (thread, first) = read();
         assert_eq!(thread.revision, long);
-        assert!(thread.entries.len() > agents);
+        assert!(thread.every_row().count() > agents);
         assert_eq!(
             first,
             2 + agents,
@@ -896,7 +978,7 @@ nodes:
             )
             .unwrap();
         let (moved, third) = read();
-        assert_eq!(moved.entries.len(), thread.entries.len() + 1);
+        assert_eq!(moved.every_row().count(), thread.every_row().count() + 1);
         assert_eq!(
             third, 3,
             "its length, its log, and the words of the agent that ended"

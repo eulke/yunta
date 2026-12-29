@@ -1,0 +1,176 @@
+/* How a thing stands and how many of them there are: the sign of a mark, the parts of a total, the
+   visits of a step and the card that says what a count is made of. */
+
+/* The color of each mark, wherever a component says that what it paints has one. */
+[data-toned="true"][data-mark] {
+  color: var(--s-ink-muted);
+}
+[data-toned="true"]:is([data-mark="failed_needs_you"], [data-mark="failed"]) {
+  color: var(--s-tone-danger-fg);
+}
+[data-toned="true"][data-mark="needs_you"] {
+  color: var(--s-tone-warning-fg);
+}
+[data-toned="true"][data-mark="running"] {
+  color: var(--s-tone-accent-fg);
+}
+[data-toned="true"][data-mark="done"] {
+  color: var(--s-tone-success-fg);
+}
+
+/* The ground of the one a person is looking at among several, in the color of its mark. */
+[data-ground="true"][data-mark] {
+  background: var(--s-surface-subtle);
+}
+[data-ground="true"]:is([data-mark="failed_needs_you"], [data-mark="failed"]) {
+  background: var(--s-tone-danger-bg);
+}
+[data-ground="true"][data-mark="needs_you"] {
+  background: var(--s-tone-warning-bg);
+}
+
+.sign {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sign .sign-full {
+  fill: currentColor;
+  stroke: none;
+}
+
+/* The arc stands still for who asks for less motion, of the system or of the app. */
+@media (prefers-reduced-motion: no-preference) {
+  .sign[data-mark="running"] {
+    animation: sign-turns 900ms linear infinite;
+  }
+}
+@keyframes sign-turns {
+  to {
+    transform: rotate(1turn);
+  }
+}
+[data-reduced-motion="true"] .sign {
+  animation: none;
+}
+/* A drawing keeps its own color where the text beside it takes the one of the system. */
+@media (forced-colors: active) {
+  .sign[data-toned="true"][data-mark] {
+    color: CanvasText;
+  }
+}
+
+.count-stands {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.count-stands:is([data-mark="failed_needs_you"], [data-mark="failed"]) {
+  color: var(--s-tone-danger-fg);
+}
+.count-stands[data-mark="needs_you"] {
+  color: var(--s-tone-warning-fg);
+}
+
+.count-signed {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+/* In the middle of the first line, however many there are. */
+.count-signed > .sign {
+  align-self: start;
+  margin-top: calc((1lh - 14px) / 2);
+}
+.count-part {
+  white-space: nowrap;
+}
+
+/* The tick of a total that fills up is muted until nothing is missing. */
+.count-filled {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--s-ink-body);
+}
+.count-filled > button {
+  color: inherit;
+  font: inherit;
+}
+.count-filled > [data-full="false"] > .sign {
+  color: var(--s-ink-muted);
+}
+
+.visits-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 7px 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--s-ink-primary) 8%, transparent);
+  color: var(--s-ink-body);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.visits-pill > svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+/* Eighteen pixels are too few for a finger. The room to press is of twenty-six, and what stands
+   beside the count does not move for it. */
+.count-alone {
+  margin: -4px;
+  padding: 4px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  cursor: default;
+}
+.count-alone:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: -2px;
+}
+.visits-within,
+.count-alone:has(> .visits-pill) {
+  display: inline-flex;
+  position: relative;
+  top: -0.5px;
+  vertical-align: middle;
+}
+
+.count-card {
+  z-index: 60;
+  max-width: 300px;
+  padding: 8px 12px 9px;
+  border-radius: var(--s-radius-md);
+  background: var(--s-ink-primary);
+  color: var(--s-surface-base);
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 20px;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+}
+.count-card b {
+  display: block;
+  font-weight: 640;
+}
+.count-card b ~ span {
+  display: grid;
+  grid-template-columns: 14px auto;
+  align-items: center;
+  gap: 8px;
+}
+@media (forced-colors: active) {
+  .count-card {
+    border: 1px solid CanvasText;
+  }
+}

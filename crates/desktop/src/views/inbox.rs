@@ -5,24 +5,38 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    div, prelude::*, relative, App, ClipboardItem, Div, Entity, FontWeight, ScrollAnchor,
+    div, prelude::*, relative, App, ClipboardItem, Div, Entity, FontWeight, Hsla, ScrollAnchor,
     ScrollHandle, SharedString, Stateful, Window,
 };
 use surco_tokens::Space;
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::id::RunId;
+use yunta_domain::mark::{Answerer, Marked};
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{DecisionSummaryView, DecisionView, PartDiffState, RunView};
-use yunta_render::views::checks_failed;
+use yunta_protocol::usage::LimitReachedView;
+use yunta_protocol::views::{
+    DecisionSummaryView, DecisionView, NodeFailureView, PartDiffState, RunView,
+};
+use yunta_render::run_window::record::ReceiptStanding;
+use yunta_render::views::{checks_failed, run_word};
 
-use super::components::{badge, heading, plural, run_identity, stage_name, stages, Icon};
+use super::components::{
+    current_step, failed_step, heading, run_identity, stage_name, stages, Icon,
+};
 use super::factory_views::{run_destination, small_btn};
+use super::signs::{beside_needs_you, said, sign};
+use super::usage_meter::{beside_its_meter, measured, LimitBar, MeterSize};
 use crate::connection::DaemonConnection;
-use crate::inbox::{attempt_summary, stop_summary, Case, Group, InboxTarget, ReceiptCheck};
+use crate::inbox::{limit_summary, stop_summary, Case, Group, InboxTarget};
 use crate::theme::DesktopTheme;
 use crate::workspace::{role_label, short_decision_id, DesktopStore, FactorySection, StatusNotice};
 
 /// Enough of a request to tell it from another, with its question and its actions still in sight.
 const TITLE_ROWS: usize = 3;
+
+/// The bar of a limit is read beside its sentence, so it is no wider than one.
+const LIMIT_BAR_WIDTH: f32 = 260.;
 
 #[derive(Default)]
 pub(crate) struct InboxScroll {
@@ -161,25 +175,49 @@ impl Desk<'_> {
     fn header(&self, compact: bool) -> Div {
         let s = self.state;
         let t = self.theme;
-        let count = s.pending_decision_count();
-        let status = if !s.online() {
-            s.inbox.last_sync.map_or_else(
-                || "Waiting for the daemon".to_owned(),
-                |sync| {
-                    format!(
-                        "Last known · {count} pending · Refreshed {}s ago",
-                        sync.elapsed().as_secs()
-                    )
-                },
-            )
-        } else {
-            match count {
-                0 if s.runs.is_empty() => "Start a workflow or connect a project.".into(),
-                0 => "Nothing needs your action.".into(),
-                1 => "One item needs your attention.".into(),
-                n => format!("{n} items need your attention."),
+        let needs_you = s.needs_you();
+        let cases = usize::try_from(needs_you.total()).unwrap_or(usize::MAX);
+        let cases = counted(cases, "case needs", "cases need");
+        let cases = format!("{cases} your attention");
+        let status = match (s.online(), needs_you.total(), s.inbox.last_sync) {
+            (false, _, None) => "Waiting for the daemon".to_owned(),
+            (false, _, Some(sync)) => {
+                let ago = sync.elapsed().as_secs();
+                format!("Last known {ago}s ago · {cases}")
             }
+            (true, 0, _) if s.runs.is_empty() => "Start a workflow or connect a project.".into(),
+            (true, 0, _) => "Nothing needs your action.".into(),
+            (true, _, _) => cases,
         };
+        // What a person stopped waits for nobody, so it is counted apart.
+        let stopped = s.inbox_cases();
+        let stopped = stopped.iter().filter(|case| case.group == Group::Stopped);
+        let stopped = stopped.count();
+        let by_a_person = (stopped > 0).then(|| {
+            let runs = counted(stopped, "run", "runs");
+            div().child(format!("{runs} stopped by a person"))
+        });
+        let beside = beside_needs_you(&needs_you, t);
+        let status = div()
+            .id("inbox-status")
+            .debug_selector(|| "inbox-status".into())
+            .role(gpui::Role::Status)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(t.scaled(20.))
+            .text_color(t.ink_body())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(t.scaled(6.))
+                    .child(status)
+                    .children((!beside.is_empty()).then_some("·"))
+                    .children(beside),
+            )
+            .children(by_a_person);
         let store = self.store.clone();
         let role = s.connected_role.map(role_label).unwrap_or("Connection");
         div()
@@ -194,7 +232,7 @@ impl Desk<'_> {
                         heading("Inbox", if compact { 28. } else { 36. }, t)
                             .font_weight(FontWeight::BOLD),
                     )
-                    .child(div().text_color(t.ink_body()).child(status)),
+                    .child(status),
             )
             .child(
                 div()
@@ -428,6 +466,7 @@ impl Desk<'_> {
             .get(&summary.id)
             .filter(|d| d.run == run.id && d.open && !s.stale_decisions.contains(&summary.id));
         let read_only = case.group == Group::ReadOnly;
+        let (mark, answers) = (case.mark(), Answerer::of(Some(!read_only)));
         let mut card = column(t, if compact { 9. } else { 15. })
             .p(t.scaled(if compact { 13. } else { 20. }))
             .child(
@@ -441,12 +480,7 @@ impl Desk<'_> {
                     .when_some(deadline(summary), |row, due| {
                         row.child(div().text_color(t.tone_warning_fg()).child(due))
                     })
-                    .child(badge(
-                        if read_only { "View only" } else { "Waiting" },
-                        t.tone_warning_fg(),
-                        t.tone_warning_bg(),
-                        t,
-                    )),
+                    .child(said(mark, answers.word(mark), t)),
             )
             // A request can be a page long, and it is read whole in its run.
             .child(
@@ -508,7 +542,7 @@ impl Desk<'_> {
                         .text_size(t.scaled(12.))
                         .hover(|st| st.text_color(t.tone_accent_fg()))
                         .child(Icon::Note.draw(t, 15., t.ink_muted()))
-                        .child(plural(notes, "note"))
+                        .child(counted(notes, "note", "notes"))
                         .on_click(self.open(&case.target, None)),
                 )
                 .when(unsent > 0, |row| {
@@ -519,7 +553,7 @@ impl Desk<'_> {
                             .debug_selector(|| "inbox-unsent".into())
                             .cursor_pointer()
                             .text_color(t.tone_accent_fg())
-                            .child(plural(unsent, "unsent draft"))
+                            .child(counted(unsent, "unsent draft", "unsent drafts"))
                             .on_click(self.open(&case.target, None)),
                     )
                 })
@@ -555,13 +589,13 @@ impl Desk<'_> {
                 .values()
                 .filter(|s| !matches!(s, PartDiffState::Stands))
                 .count();
-            facts.push(plural(changes, "changed part"));
+            facts.push(counted(changes, "changed part", "changed parts"));
         }
         if !d.diff_files.is_empty() {
-            facts.push(plural(d.diff_files.len(), "file"));
+            facts.push(counted(d.diff_files.len(), "file", "files"));
         }
         if let Some(plan) = &d.plan {
-            facts.push(plural(plan.steps.len(), "step"));
+            facts.push(counted(plan.steps.len(), "step", "steps"));
         }
         if facts.is_empty() {
             facts.push(format!("{} · d/{}", d.node, short_decision_id(&d.id)));
@@ -621,12 +655,12 @@ impl Desk<'_> {
         } else if !d.proof_files.is_empty() || !d.base_criteria.is_empty() {
             Some(Detail {
                 id: "proof",
-                icon: Icon::Done,
+                icon: Icon::Check,
                 title: "Inspect proof".into(),
                 description: format!(
                     "{} · {}",
-                    plural(d.proof_files.len(), "proof file"),
-                    plural(d.base_criteria.len(), "check")
+                    counted(d.proof_files.len(), "proof file", "proof files"),
+                    counted(d.base_criteria.len(), "check", "checks")
                 ),
                 place: proven.map(|task| format!("step:{}", task.id)),
             })
@@ -646,41 +680,12 @@ impl Desk<'_> {
         let run = case.run;
         let mut meta = vec![context(run)];
         let (_, mut title) = run_identity(run);
-        let (icon, label, color, bg) = match case.group {
-            Group::Intervention => (
-                Icon::Alert,
-                "Needs you",
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Group::Review => (
-                Icon::Waiting,
-                "Waiting",
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Group::ReadOnly => (Icon::Waiting, "View only", t.ink_body(), t.surface_subtle()),
-            Group::Stopped => (
-                Icon::Alert,
-                if self.state.can_control_run(&run.id) {
-                    "Stopped"
-                } else {
-                    "View only"
-                },
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Group::History => (Icon::History, "", t.ink_muted(), t.surface_subtle()),
-            Group::Progress => (
-                Icon::Activity,
-                if run.status == RunStatus::Running {
-                    "Running"
-                } else {
-                    run.status.as_str()
-                },
-                t.tone_accent_fg(),
-                t.control_selected(),
-            ),
+        let limit = case.limit();
+        let last_failure = run.failures.last();
+        let mut failed: Option<Div> = None;
+        let how = |failure: &NodeFailureView| {
+            let id = format!("inbox-{}-{}-{}", run.id, failure.node, failure.visit);
+            failed_step(&id, failure, t)
         };
         if let Some(summary) = case.decision {
             if summary.kind != DecisionKind::Failure {
@@ -697,55 +702,70 @@ impl Desk<'_> {
                 .get(&summary.id)
                 .filter(|_| !self.state.stale_decisions.contains(&summary.id))
             {
-                title = d.question.clone();
+                title.clone_from(&d.question);
             }
             if summary.kind == DecisionKind::Failure {
-                let checks = checks_failed(&summary.node, summary.about_the_checks);
-                let mut attempts = run.failures.iter().rev();
-                if let Some(checks) = checks {
-                    meta.push(checks);
-                } else if let Some(f) = attempts.find(|f| f.node == summary.node) {
-                    meta.push(attempt_summary(f));
-                } else {
-                    meta.push(format!("{} failed", summary.node));
-                }
+                let mut last_first = run.failures.iter().rev();
+                let failure = last_first.find(|failure| failure.node == summary.node);
+                failed = Some(
+                    match checks_failed(&summary.node, summary.about_the_checks) {
+                        Some(checks) => div().child(checks),
+                        None => failure.map_or_else(
+                            || div().child(format!("{} · Details unavailable", summary.node)),
+                            how,
+                        ),
+                    },
+                );
             }
             let drafts = self.state.unsent_for(&run.id, &summary.id);
             if drafts > 0 {
-                meta.push(plural(drafts, "unsent draft"));
-            }
-            if summary.kind == DecisionKind::Cap {
-                meta.push("Limit reached".into());
+                meta.push(counted(drafts, "unsent draft", "unsent drafts"));
             }
         } else if run.status == RunStatus::Stopped {
-            meta.push(stop_summary(run.stop_reason.as_ref()));
-            if let Some(f) = run.failures.last() {
-                meta.push(attempt_summary(f));
+            if limit.is_none() {
+                meta.push(stop_summary(run));
             }
-        } else if case.group == Group::History {
-            meta.push(run.status.as_str().to_owned());
-            let visits = run
-                .route
-                .nodes
-                .iter()
-                .map(|node| node.visits as usize)
-                .sum();
-            if visits > 0 {
-                meta.push(plural(visits, "visit"));
-            }
+            failed = last_failure.map(how);
         } else {
-            if let Some(node) = run
-                .route
-                .nodes
-                .iter()
-                .find(|n| n.status == "running" || n.status == "waiting")
-            {
-                meta.push(stage_name(&node.path));
-            }
-            if let Some(f) = run.failures.last() {
-                meta.push(format!("Last failure · {}", attempt_summary(f)));
+            meta.push(run_word(run).to_owned());
+            if case.group == Group::Progress {
+                meta.extend(current_step(run).map(|step| stage_name(&step.path)));
+                failed = last_failure.map(|failure| {
+                    let row = div().flex().flex_wrap().gap_x(t.scaled(5.));
+                    row.child("Last failure ·").child(how(failure))
+                });
             }
         }
+        if let Some(limit) = limit {
+            title.clone_from(&limit.title);
+        }
+        let words = column(t, 2.)
+            .child(heading(title, 13., t))
+            .children(failed.map(|failed| {
+                failed
+                    .text_size(t.scaled(12.))
+                    .text_color(if case.group.needs_you() {
+                        t.ink_body()
+                    } else {
+                        t.ink_muted()
+                    })
+            }))
+            .child(
+                div()
+                    .text_size(t.scaled(12.))
+                    .text_color(t.ink_muted())
+                    .child(meta.join(" · ")),
+            );
+        let surface = t.surface_base();
+        let words = match limit {
+            Some(limit) => words
+                .flex_1()
+                .children(self.where_it_stands(&run.id, limit, surface)),
+            None => {
+                let id = format!("inbox-usage-{}", run.id);
+                beside_its_meter(words, id, run.usage.meter.as_ref(), surface, t)
+            }
+        };
         div()
             .flex()
             .items_center()
@@ -753,19 +773,27 @@ impl Desk<'_> {
             .min_h(t.scaled(if self.compact { 55. } else { 69. }))
             .px(t.scaled(15.))
             .py(t.scaled(12.))
-            .child(icon.draw(t, 17., color))
-            .child(
-                column(t, 2.).flex_1().child(heading(title, 13., t)).child(
-                    div()
-                        .text_size(t.scaled(12.))
-                        .text_color(t.ink_muted())
-                        .child(meta.join(" · ")),
-                ),
-            )
-            .when(!label.is_empty(), |row| {
-                row.child(badge(label, color, bg, t))
-            })
+            .child(sign(case.mark(), 17., t))
+            .child(words)
             .child(Icon::Next.draw(t, 15., t.ink_primary()))
+    }
+
+    /// How far a run got in the limit it reached, in words and as a bar that says nothing else.
+    fn where_it_stands(&self, run: &RunId, limit: &LimitReachedView, surface: Hsla) -> [Div; 2] {
+        let t = self.theme;
+        let says = div()
+            .text_color(t.ink_body())
+            .child(limit_summary(limit, self.state.clock.now()));
+        let bar = limit.meter.as_ref().and_then(|meter| {
+            let id = format!("inbox-limit-{run}");
+            let bar = LimitBar::of(meter)?.draw_of(&id, MeterSize::Cell, surface, t);
+            Some(measured(id, "Used", meter).child(bar))
+        });
+        let bar = div()
+            .max_w(t.scaled(LIMIT_BAR_WIDTH))
+            .when(bar.is_some(), |room| room.py(t.scaled(6.)))
+            .children(bar);
+        [says, bar]
     }
 
     fn card(&self, case: &Case<'_>, priority: bool, anchor: ScrollAnchor) -> Stateful<Div> {
@@ -874,37 +902,30 @@ pub(crate) fn render(
         let card = desk.card(case, priority == Some(&case.target), anchor);
         if case.group == Group::History {
             if !history {
-                side = side.child(heading("Recent history", 15., t));
+                side = side.child(heading(case.group.title(), 15., t));
                 history = true;
             }
             side = side.child(card);
             continue;
         }
-        if previous != Some(case.group) {
-            let title = match case.group {
-                Group::Review => Some("Needs review"),
-                Group::ReadOnly => Some("For your information"),
-                Group::Stopped => Some("Stopped"),
-                Group::Progress => Some("In progress"),
-                _ => None,
-            };
-            if let Some(title) = title {
-                main = main.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(heading(title, 15., t))
-                        .when(case.group == Group::Review, |row| {
-                            row.child(
-                                desk.link("inbox-all-runs", "Runs")
-                                    .on_click(desk.open_section(FactorySection::Runs)),
-                            )
-                        }),
-                );
-            }
+        // The two groups that need the reader have one title.
+        let title = case.group.title();
+        if previous != Some(title) {
+            main = main.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(heading(title, 15., t))
+                    .when(case.group.needs_you(), |row| {
+                        row.child(
+                            desk.link("inbox-all-runs", "All runs")
+                                .on_click(desk.open_section(FactorySection::Runs)),
+                        )
+                    }),
+            );
         }
-        previous = Some(case.group);
+        previous = Some(title);
         main = main.child(card);
     }
     if cases.is_empty() {
@@ -918,7 +939,7 @@ pub(crate) fn render(
             );
         }
         if !history {
-            side = side.child(heading("Recent history", 15., t)).child(
+            side = side.child(heading(Group::History.title(), 15., t)).child(
                 column(t, 4.)
                     .p(t.scaled(16.))
                     .rounded(t.scaled(9.))
@@ -935,9 +956,9 @@ pub(crate) fn render(
         }
         side = side.child(desk.help(false));
     }
-    if !cases.iter().any(|c| c.group == Group::Review) && !cases.is_empty() {
+    if !cases.iter().any(|case| case.group.needs_you()) && !cases.is_empty() {
         main = main.child(
-            desk.link("inbox-all-runs", "Runs")
+            desk.link("inbox-all-runs", "All runs")
                 .on_click(desk.open_section(FactorySection::Runs)),
         );
     }
@@ -1039,21 +1060,12 @@ pub fn receipt(
     connection: &Entity<DaemonConnection>,
 ) -> gpui::Div {
     let t = &s.theme;
-    let check = s.inbox.check(run);
-    let (label, color, issue) = match check {
-        Some(ReceiptCheck::Verified) => ("Receipt verified", t.tone_success_fg(), None),
-        Some(ReceiptCheck::Checking) => ("Checking receipt…", t.ink_muted(), None),
-        Some(ReceiptCheck::Unavailable(reason)) => (
-            "Verification unavailable",
-            t.tone_warning_fg(),
-            Some((reason, "Check the connection, refresh the run and verify the current receipt again.")),
-        ),
-        Some(ReceiptCheck::Failed(reason)) => (
-            "Verification failed",
-            t.tone_danger_fg(),
-            Some((reason, "Keep the original receipt and share the diagnostic with the project owner. A log mismatch can also come from a change in format.")),
-        ),
-        None => ("Receipt ready · Unverified", t.ink_body(), None),
+    let (standing, reasons) = s.inbox.receipt_of(run);
+    let label = standing.says();
+    let verdict = if standing == ReceiptStanding::NotVerified {
+        div().text_color(t.ink_body()).child(label)
+    } else {
+        said(standing.mark(), label, t)
     };
     let conn = connection.clone();
     let id = run.id.clone();
@@ -1062,16 +1074,11 @@ pub fn receipt(
         .items_center()
         .flex_wrap()
         .gap(t.space(Space::Sm))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
-                .child(label),
-        );
-    if check.is_none() || issue.is_some() {
+        .child(verdict.font_weight(FontWeight::SEMIBOLD));
+    if let Some(verifies) = standing.button() {
         actions = actions.child(small_btn(
             &format!("verify-{id}"),
-            "Verify receipt",
+            verifies,
             s.online()
                 && !s.active_daemon.is_preview
                 && s.connected_role
@@ -1115,18 +1122,22 @@ pub fn receipt(
             .child(text)
     };
     let mut panel = column(t, 6.).w_full().child(actions);
-    if let Some((reason, guidance)) = issue {
+    if let Some(reason) = reasons {
         let diagnostic = format!("Run {} · {label}\n{reason}", run.id);
         let summary = if expanded {
-            reason.as_str()
+            reason
         } else {
             reason
                 .split_once(": recorded `")
-                .map_or(reason.as_str(), |(message, _)| message)
+                .map_or(reason, |(message, _)| message)
         };
         panel = panel
             .child(detail(readable_diagnostic(summary)))
-            .child(div().w_full().text_color(t.ink_body()).child(guidance))
+            .children(
+                standing
+                    .explains()
+                    .map(|line| div().w_full().text_color(t.ink_body()).child(line.text)),
+            )
             .child(small_btn(
                 &format!("receipt-details-{}", run.id),
                 "Copy diagnostic",

@@ -40,7 +40,7 @@ impl Grammar {
             "note" => (&[RUN_FLAG, "--decision"], &[], 1),
             "resume" => (&[RUN_FLAG, "--runner", "--model"], &[], 0),
             "grant" => (&[RUN_FLAG, "--cap", "--node"], &[], 1),
-            "stop" | "close" => (&[RUN_FLAG], &[], 0),
+            "status" | "stop" | "close" => (&[RUN_FLAG], &[], 0),
             _ => return None,
         };
         Some(Self {

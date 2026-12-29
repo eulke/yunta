@@ -210,18 +210,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -237,18 +227,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -265,18 +245,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -293,18 +263,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -321,18 +281,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -349,18 +299,8 @@
       "decisions": [],
       "findings": [],
       "sessions": [],
-      "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 0,
-        "cache_hit_rate": 0.0
-      },
+      "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     }
@@ -402,19 +342,19 @@
       "outline": {
         "summary": "Edits in its own worktree, runs tests and asks you before opening a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["reviewer"] },
-          { "kind": "gate", "label": "depth", "mark": "ahead" },
-          { "kind": "undecided", "label": "steps depend on depth", "mark": "ahead" },
-          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "gate", "label": "depth", "standing": { "kind": "ahead" } },
+          { "kind": "undecided", "label": "steps depend on depth", "standing": { "kind": "ahead" } },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer-alt"]
           },
-          { "kind": "command", "label": "tests", "mark": "ahead" },
-          { "kind": "gate", "label": "ship", "mark": "asks" },
-          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+          { "kind": "command", "label": "tests", "standing": { "kind": "ahead" } },
+          { "kind": "gate", "label": "ship", "standing": { "kind": "asks" } },
+          { "kind": "pull_request", "label": "pr", "standing": { "kind": "ahead" } }
         ],
         "decisions": [
           {
@@ -437,6 +377,65 @@
             ]
           }
         ]
+      },
+      "usage": {
+        "runs": [
+          {
+            "run": "01J000000000000000000RVN40",
+            "started_at": 1790000000000,
+            "status": "waiting",
+            "meter": {
+              "spent": { "cost": "26.445347", "tokens": 27122000 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "32" },
+              "measure": "cost",
+              "level": "near",
+              "percent": 82,
+              "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+              "left": "$5.55 left",
+              "amount": "$26.45 of $32",
+              "reader": "$26.45 of $32, $5.55 left"
+            }
+          },
+          {
+            "run": "01J000000000000000000RVN13",
+            "started_at": 1789827200000,
+            "status": "waiting",
+            "meter": {
+              "spent": { "cost": "3.154528", "tokens": 8895760 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "3" },
+              "measure": "cost",
+              "level": "reached",
+              "percent": 105,
+              "bar": { "spent": 3154528, "in_progress": 0, "reserved": 0, "limit": 3000000 },
+              "left": "$0.15 over",
+              "amount": "$3.15 of $3",
+              "reader": "$3.15 of $3, $0.15 over"
+            }
+          },
+          {
+            "run": "01J000000000000000000RVN06",
+            "started_at": 1789654400000,
+            "status": "waiting",
+            "meter": {
+              "spent": { "cost": "3.945178", "tokens": 2102696 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "25" },
+              "measure": "cost",
+              "level": "clear",
+              "percent": 15,
+              "bar": { "spent": 3945178, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+              "left": "$21.05 left",
+              "amount": "$3.95 of $25",
+              "reader": "$3.95 of $25, $21.05 left"
+            }
+          }
+        ],
+        "steps": []
       }
     },
     {
@@ -476,8 +475,8 @@
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "pull_request", "label": "pr", "standing": { "kind": "ahead" } }
         ]
       }
     },
@@ -511,7 +510,28 @@
       ],
       "outline": {
         "summary": "Edits in its own worktree.",
-        "stops": [{ "kind": "agent", "label": "tidy", "mark": "ahead", "runners": ["reviewer"] }]
+          "stops": [{ "kind": "agent", "label": "tidy", "standing": { "kind": "ahead" }, "runners": ["reviewer"] }]
+        },
+        "usage": {
+          "runs": [
+            {
+              "run": "01J000000000000000000FREE1",
+              "started_at": 1789913600000,
+              "status": "finished",
+              "meter": {
+                "spent": { "cost": "0", "tokens": 4100000, "unpriced_tokens": 4100000 },
+                "in_progress": { "cost": "0", "tokens": 0 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "tokens",
+                "level": "clear",
+                "amount": "4.10M tokens",
+                "aside": "no price",
+                "reader": "4.10M tokens, no price"
+              }
+            }
+          ],
+          "steps": []
       }
     },
     {
@@ -525,8 +545,8 @@
       "outline": {
         "summary": "Reads only, runs one command and asks you to accept the result.",
         "stops": [
-          { "kind": "command", "label": "check", "mark": "ahead" },
-          { "kind": "gate", "label": "review", "mark": "asks" }
+          { "kind": "command", "label": "check", "standing": { "kind": "ahead" } },
+          { "kind": "gate", "label": "review", "standing": { "kind": "asks" } }
         ]
       }
     },
@@ -553,8 +573,8 @@
       "outline": {
         "summary": "Edits in its own worktree and runs the acme/publish workflow.",
         "stops": [
-          { "kind": "agent", "label": "notes", "mark": "ahead", "runners": ["reviewer"] },
-          { "kind": "call", "label": "publish", "mark": "ahead" }
+          { "kind": "agent", "label": "notes", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "call", "label": "publish", "standing": { "kind": "ahead" } }
         ]
       }
     },
@@ -587,13 +607,13 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "agent", "label": "fix", "mark": "ahead", "runners": ["fixer"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "fix", "standing": { "kind": "ahead" }, "runners": ["fixer"] },
           {
             "kind": "agent",
             "label": "audit",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer-alt"]
           }
         ]
@@ -621,11 +641,11 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer"]
           }
         ]
@@ -659,7 +679,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         {
@@ -829,6 +850,7 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "problem" }
           ]
         },
@@ -865,6 +887,7 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "changed" }
           ]
         }
@@ -1022,6 +1045,7 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         }
@@ -1127,6 +1151,7 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         },
@@ -1176,6 +1201,7 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         }
@@ -2266,7 +2292,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
+            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "decide", "gate": "ship", "answer": "local" },
@@ -2281,7 +2308,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "2 decided", "state": "changed" }
+            { "name": "Decisions", "label": "2 decided", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "ask_at_every_gate", "on": true },
@@ -2292,7 +2320,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
+            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "ask_at_every_gate", "on": false },
@@ -2307,7 +2336,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "2 decided", "state": "changed" }
+            { "name": "Decisions", "label": "2 decided", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "decide", "gate": "depth" },
@@ -2318,7 +2348,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "1 decided", "state": "changed" }
+            { "name": "Decisions", "label": "1 decided", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -2436,6 +2467,7 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         },
@@ -2502,7 +2534,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
+            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "start" },
@@ -2522,7 +2555,8 @@
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "pick_workflow", "workflow": "tidy" },
@@ -2550,6 +2584,7 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "1 option off", "state": "changed" }
           ]
         },
@@ -2566,6 +2601,7 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "2 options changed", "state": "changed" }
           ]
         },
@@ -2578,9 +2614,525 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "changed" }
           ]
         }
+      ]
+    },
+    {
+      "name": "the_limit_says_what_holds_and_who_set_it",
+      "rule": "No run has a limit unless somebody sets it, and the control says which one holds and whose it is.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "limit_reads", "spoken": "Limit: No limit" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
+          ]
+        },
+        { "step": "leave" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report", "limit": { "cost": "25" }, "limit_from": { "cost": "workflow" } },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "$25 limit", "state": "default" }
+          ]
+        },
+        { "step": "limit_reads", "spoken": "Limit: $25 limit, set by the workflow" },
+        { "step": "leave" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "limit": { "tokens": 40000000 },
+          "limit_from": { "tokens": "configuration" }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "40M tokens limit", "state": "default" }
+          ]
+        },
+        { "step": "limit_reads", "spoken": "Limit: 40M tokens limit, set in Settings" },
+        { "step": "leave" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "limit": { "cost": "25", "tokens": 40000000 },
+          "limit_from": { "cost": "organization", "tokens": "workflow" }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "$25 or 40M tokens", "state": "default" }
+          ]
+        },
+        {
+          "step": "limit_reads",
+          "spoken": "Limit: $25 or 40M tokens, set by your organization and by the workflow"
+        },
+        {
+          "step": "limit_set_by",
+          "cost": "Set by your organization",
+          "tokens": "Set by the workflow"
+        },
+        { "step": "field_shows", "field": "cost limit", "text": "$25" },
+        { "step": "field_shows", "field": "token limit", "text": "40M" },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "the_limit_opens_beside_what_the_last_runs_used",
+      "rule": "They stand from the least to the most, on one line with the limit, in the measure the limit has.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "past_runs_show", "past": null },
+        { "step": "open_limit" },
+        { "step": "nothing_sent" },
+        {
+          "step": "past_runs_show",
+          "past": {
+            "says": "What the last 3 runs of acme/build cost. None of them finished yet.",
+            "runs": [
+              { "at": 3154528, "says": "$3.15" },
+              { "at": 3945178, "says": "$3.95" },
+              { "at": 26445347, "says": "$26.45" }
+            ],
+            "of": 26445347,
+            "reader": "What the last 3 runs of acme/build cost: $3.15, $3.95 and $26.45. None of them finished yet."
+          }
+        },
+        { "step": "type", "field": "cost limit", "text": "$15" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$15" } },
+        { "step": "report", "limit": { "cost": "15" }, "limit_from": { "cost": "person" } },
+        {
+          "step": "past_runs_show",
+          "past": {
+            "says": "What the last 3 runs of acme/build cost. None of them finished yet.",
+            "runs": [
+              { "at": 3154528, "says": "$3.15" },
+              { "at": 3945178, "says": "$3.95" },
+              { "at": 26445347, "says": "$26.45" }
+            ],
+            "limit": { "at": 15000000, "says": "$15" },
+            "of": 26445347,
+            "reader": "What the last 3 runs of acme/build cost: $3.15, $3.95 and $26.45. None of them finished yet. The limit is $15."
+          }
+        },
+        { "step": "type", "field": "cost limit", "text": "" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "none" } },
+        { "step": "report" },
+        { "step": "type", "field": "token limit", "text": "40M" },
+        { "step": "leave_field", "field": "token limit" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "limit": { "cost": "none", "tokens": "40M" }
+        },
+        { "step": "report", "limit": { "tokens": 40000000 }, "limit_from": { "tokens": "person" } },
+        {
+          "step": "past_runs_show",
+          "past": {
+            "says": "What the last 3 runs of acme/build used. None of them finished yet.",
+            "runs": [
+              { "at": 2102696, "says": "2.10M tokens" },
+              { "at": 8895760, "says": "8.90M tokens" },
+              { "at": 27122000, "says": "27.1M tokens" }
+            ],
+            "limit": { "at": 40000000, "says": "40M tokens" },
+            "of": 40000000,
+            "reader": "What the last 3 runs of acme/build used: 2.10M tokens, 8.90M tokens and 27.1M tokens. None of them finished yet. The limit is 40M tokens."
+          }
+        }
+      ]
+    },
+    {
+      "name": "runs_with_no_price_show_their_tokens",
+      "rule": "An amount in dollars would say that they were free.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_limit" },
+        {
+          "step": "past_runs_show",
+          "past": {
+            "says": "What the last run of tidy used.",
+            "runs": [{ "at": 4100000, "says": "4.10M tokens" }],
+            "of": 4100000,
+            "reader": "What the last run of tidy used: 4.10M tokens."
+          }
+        }
+      ]
+    },
+    {
+      "name": "a_workflow_nobody_ran_has_nothing_to_compare_with",
+      "rule": "The fields stand alone.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "open_limit" },
+        { "step": "past_runs_show", "past": null }
+      ]
+    },
+    {
+      "name": "a_person_limits_a_run_by_cost_by_tokens_or_by_both",
+      "rule": "What they write travels as they wrote it, and a measure they never wrote in is not there.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "cost limit", "text": " $15 " },
+        { "step": "nothing_sent" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$15" } },
+        { "step": "report", "limit": { "cost": "15" }, "limit_from": { "cost": "person" } },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "$15 limit", "state": "changed" }
+          ]
+        },
+        { "step": "limit_reads", "spoken": "Limit: $15 limit" },
+        { "step": "limit_set_by" },
+        { "step": "type", "field": "token limit", "text": "40M" },
+        { "step": "leave_field", "field": "token limit" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "limit": { "cost": "$15", "tokens": "40M" }
+        },
+        {
+          "step": "report",
+          "limit": { "cost": "15", "tokens": 40000000 },
+          "limit_from": { "cost": "person", "tokens": "person" }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "$15 or 40M tokens", "state": "changed" }
+          ]
+        },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "limit": { "cost": "$15", "tokens": "40M" }
+        },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_field_left_empty_is_no_limit",
+      "rule": "Whoever empties it says so, and the request says `none`. A blank would leave the limit that is configured.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report", "limit": { "cost": "25" }, "limit_from": { "cost": "configuration" } },
+        { "step": "field_shows", "field": "cost limit", "text": "$25" },
+        { "step": "limit_set_by", "cost": "Set in Settings" },
+        { "step": "type", "field": "cost limit", "text": "" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "none" } },
+        { "step": "report", "limit_from": { "cost": "person" } },
+        { "step": "field_shows", "field": "cost limit", "text": "" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "changed" }
+          ]
+        },
+        { "step": "limit_set_by" },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "limit": { "cost": "none" }
+        },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "an_amount_is_written_over_the_one_it_held",
+      "rule": "Whoever opens a limit writes another amount, with no key before it, and does not add digits to the one that holds.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report", "limit": { "cost": "25" }, "limit_from": { "cost": "workflow" } },
+        { "step": "type", "field": "cost limit", "text": "$40" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$40" } },
+        { "step": "report", "limit": { "cost": "40" }, "limit_from": { "cost": "person" } },
+        { "step": "limit_reads", "spoken": "Limit: $40 limit" }
+      ]
+    },
+    {
+      "name": "an_amount_the_daemon_refuses_stays_with_its_words",
+      "rule": "The words are at its field, the control is marked, and a start refused for it goes there.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "cost limit", "text": "soon" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "soon" } },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "limit_invalid", "measure": "cost" },
+              "message": "`soon` is not an amount of dollars.",
+              "fix": "Write it as $25 or 0.50, or `none` for no limit."
+            }
+          ]
+        },
+        { "step": "field_shows", "field": "cost limit", "text": "soon" },
+        {
+          "step": "field_says",
+          "field": "cost limit",
+          "words": "`soon` is not an amount of dollars. Write it as $25 or 0.50, or `none` for no limit."
+        },
+        { "step": "field_says", "field": "token limit", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "Limit", "state": "problem" }
+          ]
+        },
+        { "step": "limit_reads", "spoken": "Limit" },
+        { "step": "notice_says", "words": null },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "limit": { "cost": "soon" }
+        },
+        {
+          "step": "refuse_start",
+          "issues": [
+            {
+              "kind": { "code": "limit_invalid", "measure": "cost" },
+              "message": "`soon` is not an amount of dollars.",
+              "fix": "Write it as $25 or 0.50, or `none` for no limit."
+            }
+          ]
+        },
+        { "step": "field_focused", "field": "cost limit" },
+        { "step": "type", "field": "cost limit", "text": "$5" },
+        { "step": "field_says", "field": "cost limit", "words": null }
+      ]
+    },
+    {
+      "name": "an_organization_that_allows_less_says_how_much",
+      "rule": "The field keeps what the person wrote, and the line under it says what holds.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "cost limit", "text": "$100" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$100" } },
+        { "step": "report", "limit": { "cost": "50" }, "limit_from": { "cost": "organization" } },
+        { "step": "field_shows", "field": "cost limit", "text": "$100" },
+        { "step": "limit_set_by", "cost": "Your organization allows $50 at most." },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "$50 limit", "state": "changed" }
+          ]
+        },
+        { "step": "limit_reads", "spoken": "Limit: $50 limit, set by your organization" }
+      ]
+    },
+    {
+      "name": "a_limit_stays_with_its_workflow",
+      "rule": "It is kept with everything else a person set, and goes with the run that starts.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "cost limit", "text": "$15" },
+        { "step": "leave_field", "field": "cost limit" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$15" } },
+        { "step": "report", "limit": { "cost": "15" }, "limit_from": { "cost": "person" } },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "cost limit", "text": "" },
+        { "step": "leave" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "pick_workflow", "workflow": "acme/build" },
+        { "step": "preflight_sent", "workflow": "acme/build", "limit": { "cost": "$15" } },
+        { "step": "report", "limit": { "cost": "15" }, "limit_from": { "cost": "person" } },
+        { "step": "field_shows", "field": "cost limit", "text": "$15" },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "limit": { "cost": "$15" }
+        },
+        { "step": "run_started" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "cost limit", "text": "" }
+      ]
+    },
+    {
+      "name": "a_workflow_with_no_agents_has_no_limit_to_set",
+      "rule": "It uses nothing that a limit counts.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "check" },
+        { "step": "preflight_sent", "workflow": "check" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [{ "name": "Workflow", "label": "check", "state": "default" }]
+        }
+      ]
+    },
+    {
+      "name": "a_plan_that_is_nearly_used_holds_nothing_back",
+      "rule": "The notice names the plan, how much of it is used and when it starts again, and a person can start all the same. A window that started again says nothing.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "low_quotas": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "window": {
+                "id": "seven_day_fable",
+                "name": "Week, Fable",
+                "models": ["fable"],
+                "used_percent": 84,
+                "resets_at": 1790172800000
+              }
+            },
+            {
+              "provider": "codex",
+              "provider_name": "Codex",
+              "cli": "codex",
+              "window": { "id": "primary", "name": "5 hours", "used_percent": 91 }
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "window": {
+                "id": "gemini-weekly",
+                "name": "Week",
+                "used_percent": 97,
+                "resets_at": 1789999999000
+              }
+            }
+          ]
+        },
+        {
+          "step": "low_plans_show",
+          "plans": [
+            {
+              "says": "84% of the week of Fable is used in Claude Code.",
+              "resets_at": 1790172800000
+            },
+            { "says": "91% of the 5 hours is used in Codex." }
+          ],
+          "text": "A run like the last one may not fit. You can start anyway, or pick another model."
+        },
+        { "step": "notice_says", "words": null },
+        { "step": "warnings_show", "words": [] },
+        { "step": "start_says", "words": "Start run" },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "acme/build", "request": "Ship it" },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_plan_of_a_model_that_was_changed_says_nothing_until_it_is_checked",
+      "rule": "Another model may not be under the plan.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        {
+          "step": "report",
+          "low_quotas": [
+            {
+              "provider": "codex",
+              "provider_name": "Codex",
+              "cli": "codex",
+              "window": { "id": "primary", "name": "5 hours", "used_percent": 91 }
+            }
+          ]
+        },
+        {
+          "step": "low_plans_show",
+          "plans": [{ "says": "91% of the 5 hours is used in Codex." }],
+          "text": "This run may not fit. You can start anyway, or pick another model."
+        },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Opus 5.6" },
+        { "step": "low_plans_show", "plans": [], "text": null }
       ]
     },
     {
@@ -2878,7 +3430,8 @@
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "problem" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         {
@@ -3349,7 +3902,8 @@
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
+            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "ask_at_every_gate", "on": false },
@@ -3360,7 +3914,8 @@
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -3585,6 +4140,38 @@
       ]
     },
     {
+      "name": "models_that_come_before_a_report_that_lacks_them_name_the_version",
+      "rule": "The lists can arrive while the daemon still checks the run, and its report can be from before it had them. A report that lacks the version the lists say is asked for once more. One asked for after the lists arrived is taken as it comes, so nothing asks for ever.",
+      "lists": { "by_step": true },
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "models_asked", "refresh": "never" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "models_listed" },
+        { "step": "models_asked", "refresh": "when_old" },
+        { "step": "models_listed" },
+        { "step": "nothing_sent" },
+        { "step": "report", "stands_for": { "reviewer": null } },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "nothing_sent" },
+        {
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report", "stands_for": { "builder": null } },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
       "name": "looking_for_new_models_moves_a_runner_to_the_newest",
       "rule": "Looking for new models asks every CLI once, however many times it is pressed. A runner that follows a family moves to the version that came out, which is checked, and a screen a person comes back to asks only for the lists that are old.",
       "lists": { "by_step": true },
@@ -3775,6 +4362,7 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "problem" }
           ]
         }

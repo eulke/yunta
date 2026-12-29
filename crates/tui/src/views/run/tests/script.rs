@@ -30,6 +30,10 @@
 //! - The daemon answers the reads of what a terminal opens beside the thread at once, in every
 //!   case. The thread has the card of the plan its decision holds, and the changed file a case
 //!   quotes, as the daemon would tell them.
+//! - The card of the header's meter opens with `$`, and what it offers is pressed by the key its
+//!   last row names. An amount is chosen with the arrows, from the one the field holds.
+//! - The ways a run can go open and close with `o`, and the arrows go to the one `Enter` sets. Why
+//!   one cannot be picked is read with the cursor on it, in a copy of the terminal.
 //! - The picker of models is opened from the pill, on its cursor, and read from the grid. The
 //!   arrows pick each model they pass, so a pick is made on the way to its row, and it is left
 //!   open: what the box shows under it is read once `Esc` closes it.
@@ -37,10 +41,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use surco_term::GlyphSet;
 use yunta_domain::document::Part;
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::meter::Meter;
 use yunta_domain::plan::telling::{Around, Telling};
 use yunta_domain::plan::PlanDocument;
+use yunta_domain::spend::MeterLevel;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
     RunIdParams, RunResumeResult, RunStartResult, RunSyncParams, SideChatGetParams,
@@ -55,19 +63,23 @@ use yunta_render::plan::format_operation_input_entry;
 use yunta_render::relay::{Along, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    Asks, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl, Said,
-    TalkLine, Ticket, TonedLine, Writing, WritingBox,
+    AmountChoice, AmountField, Asks, Call, ChatRow, Confirmation, ExchangeView, Granted, LeewayRow,
+    OutgoingMessage, QuestionControl, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageCard,
+    Writing, WritingBox, OPEN_USAGE, RAISE_THE_LIMIT, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
-    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow,
-    ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote,
-    ShownOpens, ShownQuestion, ShownSaid, ShownWaiting, Step,
+    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatCost,
+    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLeeway, ShownLimit,
+    ShownMessage, ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan,
+    ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
 };
 
+use super::states::{checks_words, plan_words};
 use super::*;
 use crate::intent::{Effect, NewRunId, News};
 use crate::run_calls::RunCall;
+use crate::state::run::evidence::{About, Section};
 use crate::state::run::laid::RelayAt;
 use crate::state::run::step_words;
 use crate::state::{InitialView, ScreenId};
@@ -175,6 +187,22 @@ fn run(script: &RunWindowScript, case: &ScriptCase, size: (u16, u16), theme: &Tu
         .map_err(|why| format!("at the end: {why}"))
 }
 
+/// The key that takes the cursor nearer to the way the run can go of that name: an arrow, from
+/// another one of them.
+fn key_to_the_way(at: &Terminal, name: &str) -> Result<Option<KeyCode>, String> {
+    let screen = at.screen()?;
+    let ways = screen.ways();
+    let place = |is: &dyn Fn(&LeewayRow) -> bool| ways.iter().position(is);
+    let there = place(&|way| way.name == name).ok_or_else(|| format!("no way is {name}"))?;
+    let on = place(&|way| screen.on == Some(Stop::Way(way.choice)));
+    Ok(match on {
+        Some(on) if on == there => None,
+        Some(on) if on > there => Some(KeyCode::Up),
+        Some(_) => Some(KeyCode::Down),
+        None => Some(KeyCode::Tab),
+    })
+}
+
 /// A field a step states. One it leaves out may read anything.
 fn stated<T: PartialEq + Debug>(name: &str, seen: T, stated: Option<&T>) -> Outcome {
     match stated {
@@ -187,10 +215,10 @@ fn texts(lines: &[TonedLine]) -> Vec<String> {
     lines.iter().map(|line| line.text.clone()).collect()
 }
 
-struct Driver<'a> {
+pub(super) struct Driver<'a> {
     script: &'a RunWindowScript,
-    at: Terminal,
-    here: Moment,
+    pub(super) at: Terminal,
+    pub(super) here: Moment,
     /// The case quotes a changed file, so the run has one.
     changed: bool,
     keeps: BTreeMap<SessionId, String>,
@@ -247,7 +275,7 @@ impl PressesPicker for Driver<'_> {
 }
 
 impl<'a> Driver<'a> {
-    fn new(
+    pub(super) fn new(
         script: &'a RunWindowScript,
         case: &ScriptCase,
         size: (u16, u16),
@@ -393,6 +421,7 @@ impl<'a> Driver<'a> {
             Call::ReadDecision(_, params) => self.decision(params),
             Call::ReadModels(_) => Ok(value(&self.here.models)),
             Call::ReadProviders => Ok(json!([])),
+            Call::ReadQuotas(_) => Ok(value(&self.script.quotas)),
             Call::ReadVoice(params) => {
                 let kept = self.keeps.get(&params.session_id).map(String::as_str);
                 let page = params.before.as_deref().or(kept).unwrap_or("nothing");
@@ -590,12 +619,37 @@ impl<'a> Driver<'a> {
 
     // What a person does.
 
+    /// Opens the ways the run can go with their key, or closes them. The cursor goes with them.
+    fn show_the_ways(&mut self, open: bool) -> Outcome {
+        self.go_to_the_thread()?;
+        if self.at.screen()?.ways().is_empty() == open {
+            self.press(KeyCode::Char('o'))?;
+        }
+        same(&self.at.screen()?.ways().is_empty(), &!open)?;
+        let leeway = self.writing()?.leeway.clone();
+        let leeway = leeway.ok_or("the box does not say how far the run goes")?;
+        let picked = self.at.screen()?.ways().iter().find(|way| way.picked);
+        let words = picked.map_or(leeway.line.opens, |way| way.name.clone());
+        self.stands_on(&words)
+    }
+
+    fn pick_the_way(&mut self, name: &str) -> Outcome {
+        for _ in 0..MOST_KEYS {
+            let Some(key) = key_to_the_way(&self.at, name)? else {
+                break;
+            };
+            self.press(key)?;
+        }
+        self.stands_on(name)?;
+        self.press(KeyCode::Enter)
+    }
+
     /// Closes the picker of models, which has every key while it is open.
     fn leave_the_picker(&mut self) -> Outcome {
         self.press_until(KeyCode::Esc, "the pill", |screen| screen.models().is_none())
     }
 
-    fn take(&mut self, step: &Step) -> Outcome {
+    pub(super) fn take(&mut self, step: &Step) -> Outcome {
         match step {
             Step::BeganWith { warnings } => self.began_with = Some(warnings.clone()),
             Step::Open {} => self.open()?,
@@ -653,6 +707,8 @@ impl<'a> Driver<'a> {
                 question, answer, ..
             } => self.answer_question(question, answer.as_deref())?,
             Step::SetAmount { amount } => self.set_amount(amount)?,
+            Step::ShowLeeway { open } => self.show_the_ways(*open)?,
+            Step::PickLeeway { option } => self.pick_the_way(option)?,
             Step::Press { button } => {
                 self.leave_the_picker()?;
                 self.go_to_the_run()?;
@@ -690,6 +746,24 @@ impl<'a> Driver<'a> {
                 self.go_to_reading()?;
                 self.press(KeyCode::Char('u'))?;
             }
+            Step::OpenUsage {} => {
+                self.go_to_reading()?;
+                self.press(KeyCode::Char('$'))?;
+                same(&self.at.screen()?.usage_card().is_some(), &true)?;
+            }
+            Step::CloseUsage {} => {
+                self.the_card()?;
+                self.press(KeyCode::Esc)?;
+            }
+            Step::RaiseTheLimit {} => {
+                self.card_offers(RAISE_THE_LIMIT, 'g')?;
+                self.press(KeyCode::Char('g'))?;
+            }
+            Step::OpenUsageInTheRecord {} => {
+                self.the_card()?;
+                self.press(KeyCode::Enter)?;
+            }
+            Step::TapAmount { amount } => self.tap_amount(amount)?,
             Step::SetLimit { cap, node } => {
                 let form = self.confirmation()?.limit.clone();
                 let form = form.ok_or("no limit is raised here")?;
@@ -933,15 +1007,13 @@ impl<'a> Driver<'a> {
             _ => None,
         });
         let (row, label) = steps.next().ok_or("no step has the session")?;
-        self.walk(&label, &|stop| *stop == Stop::Step(row.clone()))?;
+        self.walk(&label, &|stop| *stop == Stop::Row(row.clone()))?;
         Ok(row)
     }
 
     fn is_open(&self, row: &str) -> Result<bool, String> {
         let screen = self.at.screen()?;
-        let mut entries = screen.entries().iter();
-        let entry = entries.find(|entry| entry.id == row);
-        Ok(screen.is_step_open(entry.ok_or("the row is gone")?))
+        screen.is_row_open(row).ok_or("the row is gone".to_string())
     }
 
     fn open_place(&mut self, part: &Part) -> Outcome {
@@ -1063,13 +1135,54 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    fn set_amount(&mut self, amount: &str) -> Outcome {
-        self.go_to_the_run()?;
-        let field = if self.at.screen()?.confirmation().is_some() {
+    // The usage of the run.
+
+    fn the_card(&self) -> Result<UsageCard, String> {
+        let card = self.at.screen()?.usage_card();
+        card.ok_or_else(|| "the card is closed".to_string())
+    }
+
+    /// The last row of the card names `key` for what `words` does, and so does the row of keys.
+    fn card_offers(&self, words: &str, key: char) -> Outcome {
+        self.the_card()?;
+        let seen = self.at.clone().look();
+        let named = format!("{key} {words}");
+        seen.says(&seen.grid(), &named)?;
+        seen.says(seen.keys(), &named)
+    }
+
+    /// The field of the amount, in the box or in what is confirmed.
+    fn amount_field(&self) -> Result<Stop, String> {
+        Ok(if self.at.screen()?.confirmation().is_some() {
             Stop::LimitAmount
         } else {
             Stop::Amount
+        })
+    }
+
+    /// Moves through the amounts with the arrows until the field holds `amount`.
+    fn tap_amount(&mut self, amount: &str) -> Outcome {
+        self.go_to_the_run()?;
+        let field = self.amount_field()?;
+        self.walk("", &|stop| *stop == field)?;
+        let choices = self.at.screen()?.amounts().to_vec();
+        let place = |is: &dyn Fn(&AmountChoice) -> bool| choices.iter().position(is);
+        let sought = place(&|choice| choice.amount == amount);
+        let sought = sought.ok_or_else(|| format!("the field offers {choices:?}"))?;
+        // An amount a person wrote is none of them, and the arrow for more goes to the first.
+        let key = match place(&|choice| choice.chosen) {
+            Some(at) if at > sought => KeyCode::Down,
+            _ => KeyCode::Up,
         };
+        self.press_until(key, amount, |screen| {
+            let mut chosen = screen.amounts().iter().filter(|choice| choice.chosen);
+            chosen.any(|choice| choice.amount == amount)
+        })
+    }
+
+    fn set_amount(&mut self, amount: &str) -> Outcome {
+        self.go_to_the_run()?;
+        let field = self.amount_field()?;
         if self.at.screen()?.field().as_ref() != Some(&field) {
             self.walk("", &|stop| *stop == field).or_else(|why| {
                 match self.at.screen()?.field() {
@@ -1162,6 +1275,11 @@ impl<'a> Driver<'a> {
                 };
                 let view = self.here.read_with_words(&params.decision_id, words)?;
                 self.tell_answer(read.into(), Ok(value(view)))
+            }
+            Step::GrantWouldDo { preview } => {
+                let call = self.next(|call| matches!(call, Call::PreviewGrant(..)))?;
+                let preview = self.script.preview(preview)?;
+                self.tell_answer(call.into(), Ok(value(preview)))
             }
             Step::AcceptMessage {} => {
                 let call = self.next(|call| matches!(call, Call::Steer(..)))?;
@@ -1328,6 +1446,17 @@ impl<'a> Driver<'a> {
         taken.ok_or_else(|| "the screen sent nothing".to_string())
     }
 
+    /// The request a chain of previews ends in. Every key of an amount asks, and so does the limit
+    /// before the step it belongs to, and each one takes the place of the one before it.
+    fn last_preview(&mut self) -> Result<Call, String> {
+        let mut last = self.taken()?;
+        while matches!(self.sent.front(), Some(Call::PreviewGrant(..))) {
+            let before = std::mem::replace(&mut last, self.taken()?);
+            self.unanswered.retain(|call| *call != before);
+        }
+        Ok(last)
+    }
+
     fn nothing_sent(&self) -> Outcome {
         same(&self.sent, &VecDeque::new())
     }
@@ -1346,6 +1475,13 @@ impl<'a> Driver<'a> {
                 Call::ReadDecision(_, params) => {
                     same(&(&params.text, &params.notes), &(text, notes))
                 }
+                call => took(&call),
+            },
+            Step::GrantRead { cap, node, text } => match self.last_preview()? {
+                Call::PreviewGrant(_, params) => same(
+                    &(params.cap, &params.node, &params.text),
+                    &(*cap, node, text),
+                ),
                 call => took(&call),
             },
             Step::MessageSent {
@@ -1390,6 +1526,7 @@ impl<'a> Driver<'a> {
                         notes: params.notes,
                         answers: params.answers,
                         model: params.model,
+                        outside_plan: params.outside_plan,
                         revision: params.expected_revision.unwrap_or_default(),
                     },
                     answer,
@@ -1553,6 +1690,13 @@ impl<'a> Driver<'a> {
                 seen.says(&seen.grid(), request)
             }
             ShownOpens::Runs => same(&self.at.app.screen, &ScreenId::Runs),
+            ShownOpens::Usage => {
+                let open = self.at.screen()?.evidence.as_ref();
+                let about = open.map(|open| open.about.clone());
+                same(&about, &Some(About::Record(Section::Usage)))?;
+                let seen = self.at.look();
+                seen.says(&seen.thread(), "Usage")
+            }
         }
     }
 
@@ -1592,6 +1736,26 @@ impl<'a> Driver<'a> {
     fn shows(&self, step: &Step) -> Outcome {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
+            Step::MeterShows(shown) => {
+                let header = self.at.screen()?.header().ok_or("no header shows")?;
+                let meter = header.meter.ok_or("the header has no meter")?;
+                meter_is(&meter, shown)?;
+                let (here, _) = self.at.the_run();
+                here.says(&here.header(), &amount_says(&meter))
+            }
+            Step::NoMeter {} => {
+                let header = self.at.screen()?.header().ok_or("no header shows")?;
+                same(&header.meter, &None)?;
+                // Nothing opens where there is nothing to say.
+                let mut other = self.at.uncovered();
+                other.press(KeyCode::Esc);
+                other.press(KeyCode::Char('$'));
+                let shown = other.app.run_screens.shown();
+                same(&shown.is_some_and(|it| it.usage_card().is_some()), &false)
+            }
+            Step::UsageCardShows(shown) => self.usage_card_shows(shown),
+            Step::NoUsageCard {} => same(&self.at.screen()?.usage_card(), &None),
+            Step::StepAmount { entry, says, level } => self.step_amount(entry, says, *level),
             Step::BoxShows(shown) => self.box_shows(shown),
             Step::ModelsOpen { open } => {
                 let holds = self.at.screen()?.models().is_some();
@@ -1635,7 +1799,8 @@ impl<'a> Driver<'a> {
             } => {
                 let card = self.at.screen()?.window.questions(decision);
                 let card = card.ok_or("it asks nothing")?;
-                same(&card.answered, answered)?;
+                let fraction = format!("{}/{}", card.answered.done(), card.answered.total());
+                same(&fraction, answered)?;
                 let shown = card.rows.into_iter().map(|row| ShownQuestion {
                     text: row.text,
                     answer: row.answer,
@@ -1643,7 +1808,13 @@ impl<'a> Driver<'a> {
                 });
                 same(&shown.collect(), rows)?;
                 let (_, whole) = self.at.the_run();
-                whole.says(&whole.thread(), &format!("Questions {answered}"))?;
+                let title = match whole.theme.glyphs {
+                    GlyphSet::Unicode => {
+                        format!("Questions {} {answered}", whole.theme.glyph(Mark::Done))
+                    }
+                    GlyphSet::Ascii => format!("Questions {answered} done"),
+                };
+                whole.says(&whole.thread(), &title)?;
                 let words = rows
                     .iter()
                     .flat_map(|row| [row.text.as_str(), row.says.as_str()]);
@@ -1693,12 +1864,16 @@ impl<'a> Driver<'a> {
                 same(&entry_lines(&entry.body), lines)?;
                 let (_, whole) = self.at.the_run();
                 let thread = whole.thread();
-                let says = |line: &String| match &entry.body {
-                    // What a plan says of itself stands apart from its title.
-                    ThreadEntryBody::Plan { .. } => whole.says_in_order(&thread, line.split(" · ")),
-                    _ => whole.says(&thread, line),
+                let (title, rest) = match &entry.body {
+                    ThreadEntryBody::Plan { card, .. } => (plan_words(card), 1),
+                    body => {
+                        let title = checks_words(body);
+                        let is_said = usize::from(!title.is_empty());
+                        (title, is_said)
+                    }
                 };
-                lines.iter().try_for_each(says)
+                let rest = lines.iter().skip(rest).cloned();
+                whole.says_each(&thread, title.into_iter().chain(rest))
             }
             Step::SessionSays {
                 session,
@@ -1732,15 +1907,15 @@ impl<'a> Driver<'a> {
             lines,
         } = shown;
         let screen = self.at.screen()?;
-        let held = screen.window.header(screen.now).ok_or("no header shows")?;
+        let held = screen.header().ok_or("no header shows")?;
         stated("title", held.title.clone(), title.as_ref())?;
-        let words = held.standing.words().to_string();
+        let words = held.says.clone();
         stated("standing", words, standing.as_ref())?;
         stated("calm", held.calm.clone(), calm.as_ref())?;
         stated("lines", texts(&held.lines), lines.as_ref())?;
         let (here, whole) = self.at.the_run();
         whole.says(&whole.header(), &held.title)?;
-        let standing = format!("{} {}", held.standing.words(), held.calm);
+        let standing = format!("{} {}", held.says, held.calm);
         whole.says(&whole.header(), &standing)?;
         here.says_in_order(
             &here.over_the_keys(),
@@ -1753,6 +1928,104 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    fn usage_card_shows(&self, shown: &ShownUsageCard) -> Outcome {
+        let ShownUsageCard {
+            meter,
+            parts,
+            models,
+            plans,
+            who_pays,
+            raises_the_limit,
+        } = shown;
+        let held = self.the_card()?;
+        let mut whole = self.at.clone();
+        whole.size.1 = PICKER_ROWS;
+        let seen = whole.look();
+        if let Some(meter) = meter {
+            meter_is(&held.meter, meter)?;
+        }
+        let mut words = vec!["Usage".to_string(), held.meter.amount.clone()];
+        words.extend(held.meter.left.clone());
+        let named = held.parts.iter();
+        let named: Vec<String> = named
+            .map(|part| format!("{} {}", part.name.words(), part.says))
+            .collect();
+        words.extend(named.iter().cloned());
+        stated("parts", named, parts.as_ref())?;
+        for model in &held.models {
+            words.push(format!("{}{}", model.provider_name, model.model_name));
+            words.push(model.tokens.says.clone());
+            words.extend(model.cost.as_ref().map(|cost| cost.says.clone()));
+            words.extend(model.in_progress.clone());
+        }
+        let used = held.models.into_iter().map(|model| ShownModelUse {
+            provider: model.provider_name,
+            model: model.model_name,
+            used: model.used,
+            in_progress: model.in_progress.unwrap_or_default(),
+        });
+        stated("models", used.collect(), models.as_ref())?;
+        for window in &held.plans {
+            words.push(format!("{}{}", window.provider_name, window.name));
+            words.push(window.used.clone());
+        }
+        let windows = held.plans.into_iter().map(|window| ShownPlan {
+            provider: window.provider_name,
+            name: window.name,
+            used: window.used,
+            level: window.level,
+            resets_at: window.resets_at,
+        });
+        stated("plans", windows.collect(), plans.as_ref())?;
+        let pays = held.who_pays.unwrap_or_default().to_string();
+        words.push(pays.clone());
+        stated("who_pays", pays, who_pays.as_ref())?;
+        words.push(OPEN_USAGE.to_string());
+        let raises = held.raises_the_limit;
+        words.extend(raises.then(|| RAISE_THE_LIMIT.to_string()));
+        stated("raises_the_limit", raises, raises_the_limit.as_ref())?;
+        seen.says_in_order(&seen.grid(), words.iter().map(String::as_str))
+    }
+
+    /// The row of the step `entry` has its amount after its name.
+    fn step_amount(&self, entry: &str, says: &str, level: Option<MeterLevel>) -> Outcome {
+        let screen = self.at.screen()?;
+        let mut entries = screen.entries().iter();
+        let entry = entries.find(|held| held.id == *entry);
+        let body = &entry.ok_or("no row is it")?.body;
+        let (seen, close) = match screen.window.step_amount(body) {
+            None => ("", None),
+            Some(StepAmount::Cost(cost)) => (cost, None),
+            Some(StepAmount::OfItsLimit(meter)) => (meter.amount.as_str(), Some(meter.level)),
+        };
+        same(&(seen, close), &(says, level))?;
+        let ThreadEntryBody::Step { label, .. } = body else {
+            return Err("the row is no step".to_string());
+        };
+        let (_, whole) = self.at.uncovered().the_run();
+        let thread = whole.thread();
+        // In few cells it is the amount alone. The request can say the name of a step too.
+        let figure = says.split(" of ").next().unwrap_or(says);
+        let mut rows = thread.lines();
+        let is_there = rows.any(|row| whole.says_in_order(row, [label.as_str(), figure]).is_ok());
+        same(&is_there, &true).map_err(|_| format!("no row says {label} and {figure}:\n{thread}"))
+    }
+
+    /// The amounts a person can choose, the one the field holds and where it leaves the limit.
+    fn amounts_show(&self, field: &AmountField) -> Outcome {
+        let (here, _) = self.at.the_run();
+        let amounts = field.choices.iter().map(|choice| {
+            if choice.chosen {
+                format!("[{}]", choice.amount)
+            } else {
+                choice.amount.clone()
+            }
+        });
+        let line = field.granted.iter().map(|granted| granted.line.clone());
+        let words: Vec<String> = amounts.chain(line).collect();
+        here.says_in_order(&here.the_box(), words.iter().map(String::as_str))
+    }
+
     fn box_shows(&self, shown: &ShownBox) -> Outcome {
         let ShownBox {
             to,
@@ -1760,10 +2033,16 @@ impl<'a> Driver<'a> {
             asks,
             done,
             heading,
+            leeway,
+            leeway_options,
             details,
             unchecked_inputs,
             which,
             amount,
+            amounts,
+            chosen,
+            new_limit,
+            may_not_fit,
             notes,
             quote,
             text,
@@ -1805,6 +2084,7 @@ impl<'a> Driver<'a> {
         let title = held.heading.clone().unwrap_or_default();
         stays(&title)?;
         stated("heading", title, heading.as_ref())?;
+        self.how_far_shows(&whole, leeway.as_ref(), leeway_options.as_ref())?;
         for (key, value) in &held.unchecked_inputs {
             scrolls(&[&format_operation_input_entry(key, value)])?;
         }
@@ -1813,9 +2093,26 @@ impl<'a> Driver<'a> {
         let words = held.which.map(|(words, _)| words).unwrap_or_default();
         stays(&words)?;
         stated("which", words, which.as_ref())?;
+        let (offered, taken) = held.amount.as_ref().map(shown_amounts).unwrap_or_default();
+        stated("amounts", offered, amounts.as_ref())?;
+        stated("chosen", taken, chosen.as_ref())?;
+        let granted = held.amount.as_ref().and_then(|it| it.granted.as_ref());
+        stated("new_limit", shown_new_limit(granted), new_limit.as_ref())?;
+        if let Some(field) = &held.amount {
+            self.amounts_show(field)?;
+        }
         let written = held.amount.map(|amount| amount.text).unwrap_or_default();
         stays(&written)?;
         stated("amount", written, amount.as_ref())?;
+        let fits = held.may_not_fit.as_ref().map(|fit| ShownPlanFit {
+            title: fit.title.to_string(),
+            line: fit.line.clone(),
+            amount: fit.meter.amount.clone(),
+            expected: fit.expected,
+        });
+        let fits = fits.unwrap_or_default();
+        scrolls(&[&fits.title, &fits.line])?;
+        stated("may_not_fit", fits, may_not_fit.as_ref())?;
 
         let kept = held.notes.iter().map(|note| ShownNote {
             place: note.place.clone(),
@@ -1883,6 +2180,73 @@ impl<'a> Driver<'a> {
         stated("off", why, off.as_ref())
     }
 
+    /// The box says how far the run goes by itself, and under it the ways it can go while they are
+    /// open. Its words are the ones of the model, with the signs of the terminal among them.
+    fn how_far_shows(
+        &self,
+        whole: &Seen,
+        says: Option<&String>,
+        options: Option<&Vec<ShownLeeway>>,
+    ) -> Outcome {
+        let (theme, all) = (&whole.theme, whole.the_box());
+        let Some(field) = self.writing()?.leeway.clone() else {
+            stated("leeway", String::new(), says)?;
+            return stated("leeway_options", Vec::new(), options);
+        };
+        stated("leeway", field.line.to_string(), says)?;
+        let open = field.options.is_some();
+        let sign = if open {
+            theme.closes_glyph()
+        } else {
+            theme.opens_glyph()
+        };
+        let line = &field.line;
+        let only_here = line.only_here.as_deref().unwrap_or_default();
+        whole.says(
+            &all,
+            &[&line.before, &line.opens, sign, &line.after, only_here].concat(),
+        )?;
+
+        let ways = field.options.iter().flat_map(|options| &options.rows);
+        let ways: Vec<ShownLeeway> = ways
+            .map(|way| ShownLeeway {
+                name: way.name.clone(),
+                says: way.says.clone(),
+                picked: way.picked,
+                blocked: way.blocked.clone(),
+            })
+            .collect();
+        let title = field.options.iter().map(|options| options.title.clone());
+        let painted = ways.iter().map(|way| {
+            let sign = if way.picked {
+                theme.in_force_glyph()
+            } else {
+                theme.not_in_force_glyph()
+            };
+            [sign, &way.name, &way.says].concat()
+        });
+        let words: Vec<String> = title.chain(painted).collect();
+        whole.says_in_order(&all, words.iter().map(String::as_str))?;
+        for way in &ways {
+            let Some(why) = &way.blocked else {
+                continue;
+            };
+            let mut there = self.at.uncovered();
+            for _ in 0..MOST_KEYS {
+                let Some(key) = key_to_the_way(&there, &way.name)? else {
+                    break;
+                };
+                there.press(key);
+            }
+            let seen = there.taller().look();
+            seen.says(
+                &seen.the_box(),
+                &[&way.says, why].map(String::as_str).concat(),
+            )?;
+        }
+        stated("leeway_options", ways, options)
+    }
+
     /// The list of whom to write to has every one of them.
     fn lists_its_recipients(&self) -> Outcome {
         let writing = self.writing()?;
@@ -1915,6 +2279,7 @@ impl<'a> Driver<'a> {
             notes,
             unopened,
             accepted,
+            new_limit,
             limit,
             signs,
             confirm,
@@ -1971,28 +2336,37 @@ impl<'a> Driver<'a> {
         });
         stated("unopened", places, left.as_ref())?;
         stated("accepted", taken, accepted.as_ref())?;
+        let grants = shown_new_limit(held.granted.as_ref());
+        scrolls(vec![&grants.line])?;
+        stated("new_limit", grants, new_limit.as_ref())?;
         let form = held.limit.map(|form| {
-            let caps = form.caps.iter().find(|(cap, _)| *cap == form.cap);
-            let words = caps
-                .map(|(_, words)| (*words).to_string())
-                .unwrap_or_default();
-            let shown = ShownLimit {
+            let mut named = form.caps.iter().filter(|(cap, _)| *cap == form.cap);
+            let cap = named.next().map(|(_, words)| *words).unwrap_or_default();
+            let amount = match (&form.amount.text, &form.amount.proposed) {
+                (written, _) if !written.is_empty() => written.as_str(),
+                (_, proposed) if !proposed.is_empty() => proposed.as_str(),
+                _ => form.placeholder,
+            };
+            let mut words = vec!["Limit", cap, "Add", amount];
+            let choices = form.amount.choices.iter();
+            words.extend(choices.map(|choice| choice.amount.as_str()));
+            words.extend(form.amount.granted.iter().map(|it| it.line.as_str()));
+            scrolls(words)?;
+            let caps = limit.as_ref().and_then(|limit| limit.caps.as_ref());
+            let named = form.caps.iter().map(|(_, name)| (*name).to_string());
+            let (amounts, chosen) = shown_amounts(&form.amount);
+            Ok::<_, String>(ShownLimit {
                 cap: form.cap,
-                amount: form.amount,
+                caps: caps.map(|_| named.collect()),
+                amounts,
+                chosen,
+                new_limit: shown_new_limit(form.amount.granted.as_ref()),
+                amount: form.amount.text,
                 placeholder: form.placeholder.to_string(),
                 nodes: form.nodes,
-            };
-            (words, shown)
+            })
         });
-        if let Some((cap, form)) = &form {
-            let amount = if form.amount.is_empty() {
-                &form.placeholder
-            } else {
-                &form.amount
-            };
-            scrolls(vec!["Limit", cap, "Add", amount])?;
-        }
-        let form = form.map(|(_, form)| form);
+        let form = form.transpose()?;
         stated("limit", form.as_ref(), limit.as_ref().map(Some).as_ref())?;
 
         stays(&held.signs)?;
@@ -2176,7 +2550,7 @@ impl<'a> Driver<'a> {
             suggestions,
             off,
             can_ask,
-            cost,
+            cost: shown_cost,
         } = shown;
         let held = self.at.screen()?.window.chat_box();
         let seen = self.the_chat()?;
@@ -2191,15 +2565,66 @@ impl<'a> Driver<'a> {
         } else {
             &held.text
         });
-        words.push(held.off.as_deref().unwrap_or(&held.cost));
+        let cost = held.cost.map(|cost| ShownChatCost {
+            answered_by: cost.answered_by,
+            amount: cost.amount.unwrap_or_default(),
+            level: cost.level,
+        });
+        let cost = cost.unwrap_or_default();
+        words.extend(match &held.off {
+            Some(off) => [off.as_str(), ""],
+            None => [cost.answered_by.as_str(), cost.amount.as_str()],
+        });
         seen.says_in_order(&seen.grid(), words)?;
         stated("about", held.about.unwrap_or_default(), about.as_ref())?;
         stated("text", held.text, text.as_ref())?;
         stated("suggestions", held.suggestions, suggestions.as_ref())?;
         stated("off", held.off.unwrap_or_default(), off.as_ref())?;
         stated("can_ask", held.can_ask, can_ask.as_ref())?;
-        stated("cost", held.cost, cost.as_ref())
+        stated("cost", cost, shown_cost.as_ref())
     }
+}
+
+/// `meter` as the header of the grid says it.
+fn amount_says(meter: &Meter) -> String {
+    let sign = match meter.level {
+        MeterLevel::Clear => "",
+        MeterLevel::Near | MeterLevel::Reached => "! ",
+    };
+    format!("{sign}{}", meter.amount)
+}
+
+/// Whether `held` is what a step states. What only who hears it needs is on no terminal.
+fn meter_is(held: &Meter, shown: &ShownMeter) -> Outcome {
+    let ShownMeter {
+        amount,
+        level,
+        aside,
+        left,
+        reader,
+    } = shown;
+    same(&(&held.amount, held.level), &(amount, *level))?;
+    let said = |words: &Option<String>| words.clone().unwrap_or_default();
+    stated("aside", said(&held.aside), aside.as_ref())?;
+    stated("left", said(&held.left), left.as_ref())?;
+    stated("reader", held.reader.clone(), reader.as_ref())
+}
+
+/// The amounts to choose from, and the one the field holds.
+fn shown_amounts(field: &AmountField) -> (Vec<String>, String) {
+    let amounts = field.choices.iter().map(|choice| choice.amount.clone());
+    let chosen = field.choices.iter().find(|choice| choice.chosen);
+    let chosen = chosen.map(|choice| choice.amount.clone());
+    (amounts.collect(), chosen.unwrap_or_default())
+}
+
+fn shown_new_limit(granted: Option<&Granted>) -> ShownNewLimit {
+    let shown = granted.map(|granted| ShownNewLimit {
+        line: granted.line.clone(),
+        amount: (granted.meter.as_ref()).map_or_else(String::new, |meter| meter.amount.clone()),
+        was: granted.was,
+    });
+    shown.unwrap_or_default()
 }
 
 /// The method of a call the driver answers by itself.
@@ -2214,6 +2639,7 @@ fn read_method(call: &Call) -> Option<&'static str> {
         Call::ReadChat(params) if params.after.is_none() => Some("side_chat.get"),
         Call::ReadModels(_) => Some("provider.models"),
         Call::ReadProviders => Some("provider.status"),
+        Call::ReadQuotas(_) => Some("provider.quotas"),
         _ => None,
     }
 }
@@ -2303,14 +2729,12 @@ pub(super) fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             label,
             state,
             passed,
-            attempt,
+            failed,
             failures,
             ..
         } => {
-            let failed = failures.iter();
-            let failed = failed.map(|it| format!("{} {}", it.name, failure_says(it, *attempt)));
-            let mut lines = vec![checks_say(label, *state, *passed)];
-            lines.extend(failed);
+            let mut lines = vec![checks_say(label, *state, *passed, *failed)];
+            lines.extend((failures.iter()).map(|it| format!("{} {}", it.name, failure_says(it))));
             lines
         }
         ThreadEntryBody::Message { to, interrupts, .. } => vec![message_says(to, *interrupts)],
@@ -2351,12 +2775,14 @@ fn shown_said(line: TalkLine) -> ShownSaid {
         Said::Output { text, .. } => ShownSaid::Output { text, along },
         Said::Tools(group) => ShownSaid::Tools {
             along,
-            summary: group.summary().unwrap_or_default(),
+            summary: (group.count())
+                .map(|calls| calls.total_says(TOOLS))
+                .unwrap_or_default(),
             folded: group.rests_folded(),
             calls: (group.calls.into_iter())
                 .map(|call| ShownCall {
                     about: call.about,
-                    status: call.status.words().to_string(),
+                    status: call.status.word().to_string(),
                     took: call.took,
                 })
                 .collect(),

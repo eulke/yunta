@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use yunta_domain::model::ModelPick;
+use yunta_domain::outside_plan::OutsidePlan;
 
 use super::args::{parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue};
 
@@ -84,6 +85,14 @@ pub struct RunArgs {
     /// Repeat for more. See `yunta provider models`.
     #[arg(long = "model", value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]")]
     pub models: Vec<ModelPick>,
+    /// Stop this run when it has cost this much, as `25`, `0.50` or `'$25'`: without the quotes
+    /// the shell reads `$25` as a variable. `none` lifts the limit the configuration sets.
+    #[arg(long, value_name = "AMOUNT")]
+    pub max_cost: Option<String>,
+    /// Stop this run when it has used this many tokens, as `40M` or `600,000`. `none` lifts the
+    /// limit the configuration sets. With both, the first one reached stops it.
+    #[arg(long, value_name = "AMOUNT")]
+    pub max_tokens: Option<String>,
     /// Check the exact launch request, target, and blockers without starting a run.
     #[arg(long, conflicts_with = "detach")]
     pub preflight: bool,
@@ -93,6 +102,19 @@ pub struct RunArgs {
     /// Idempotency key for deduplicating retries.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+}
+
+/// Subcommands under `yunta workflow`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WorkflowAction {
+    /// Show what the last runs of a workflow and the sessions of its steps used.
+    Usage {
+        /// Workflow name or `publisher/workflow` ref.
+        workflow: String,
+        /// Read from another registered project.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+    },
 }
 
 /// Arguments for `yunta decide`.
@@ -105,7 +127,8 @@ pub struct DecideArgs {
     /// Explicit decision id when several are open.
     #[arg(long, value_name = "ID")]
     pub decision: Option<String>,
-    /// What you say with the chosen option. An option that sends work back takes it to the agent.
+    /// What you say with the chosen option. An option that sends work back takes it to the agent,
+    /// and one that raises a limit takes it as the amount: `$7`, `10M`.
     #[arg(short, long, value_name = "TEXT", requires = "option")]
     pub text: Option<String>,
     /// JSON file containing structured question answers.
@@ -118,6 +141,10 @@ pub struct DecideArgs {
         requires = "option"
     )]
     pub model: Option<ModelPick>,
+    /// With the yes to a plan, what a step does when it needs something outside it, only for this
+    /// plan: `go_on`, `'{ ask_in: [migrations/**], ask_after_files: 4 }'`, `ask` or `never`.
+    #[arg(long, value_name = "VALUE", requires = "option")]
+    pub outside_plan: Option<OutsidePlan>,
     /// Attach a note to a plan part (`[lines@]part text`). With an option it goes in the answer.
     #[arg(
         short = 'n',

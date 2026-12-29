@@ -16,7 +16,7 @@ use yunta_domain::ingestion::{
     WorkItemSource, WorkItemTarget,
 };
 use yunta_domain::initiative::{
-    InitiativeSpec, InitiativeState, InitiativeView, INITIAL_STAGE_ATTEMPT,
+    InitiativeSpec, InitiativeState, InitiativeView, FIRST_STAGE_VISIT,
 };
 use yunta_domain::workspaces::*;
 use yunta_engine::engine::{OperationContractCheck, WorkToAdmit};
@@ -50,8 +50,8 @@ pub(super) struct StoredHistoryEvent {
     pub(super) operation: Option<String>,
     #[serde(default)]
     pub(super) stage_id: Option<String>,
-    #[serde(default)]
-    pub(super) attempt: Option<u32>,
+    #[serde(default, alias = "attempt")]
+    pub(super) visit: Option<u32>,
     #[serde(default)]
     pub(super) run_id: Option<RunId>,
     #[serde(default)]
@@ -71,7 +71,7 @@ pub(super) struct NewHistoryEvent {
     pub(super) workflow: Option<String>,
     pub(super) operation: Option<String>,
     pub(super) stage_id: Option<String>,
-    pub(super) attempt: Option<u32>,
+    pub(super) visit: Option<u32>,
     pub(super) run_id: Option<RunId>,
     pub(super) initiative_id: Option<String>,
     pub(super) catalog_revision: i64,
@@ -96,7 +96,7 @@ impl NewHistoryEvent {
             workflow: None,
             operation: None,
             stage_id: None,
-            attempt: None,
+            visit: None,
             run_id: None,
             initiative_id: None,
             catalog_revision,
@@ -110,7 +110,7 @@ struct LaunchOptions<'a> {
     /// people know of the item is theirs, and the contract of the operation says all that is told.
     submitted: Option<&'a WorkSubmitParams>,
     input_map: &'a BTreeMap<String, String>,
-    attempt: Option<u32>,
+    visit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,8 +121,8 @@ pub(super) struct RelatedRunLink {
     pub(super) relation: String,
     #[serde(default)]
     pub(super) stage_id: Option<String>,
-    #[serde(default)]
-    pub(super) attempt: Option<u32>,
+    #[serde(default, alias = "attempt")]
+    pub(super) visit: Option<u32>,
     pub(super) audience: HistoryAudience,
 }
 
@@ -143,8 +143,8 @@ pub(super) struct Handoff {
     pub(super) initiative_id: Option<String>,
     #[serde(default)]
     pub(super) stage_id: Option<String>,
-    #[serde(default)]
-    pub(super) attempt: u32,
+    #[serde(default, alias = "attempt")]
+    pub(super) visit: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,7 +227,7 @@ impl Record {
             workflow: event.workflow,
             operation: event.operation,
             stage_id: event.stage_id,
-            attempt: event.attempt,
+            visit: event.visit,
             run_id: event.run_id,
             initiative_id: event.initiative_id,
             catalog_revision: Some(event.catalog_revision.unsigned_abs()),
@@ -235,7 +235,7 @@ impl Record {
     }
 
     pub(super) fn has_event_identity(&self, event: &NewHistoryEvent) -> bool {
-        let target_attempt = event.attempt.unwrap_or(INITIAL_STAGE_ATTEMPT);
+        let target_visit = event.visit.unwrap_or(FIRST_STAGE_VISIT);
         self.events.iter().any(|existing| {
             existing.audience == event.audience
                 && existing.kind == event.kind
@@ -243,7 +243,7 @@ impl Record {
                 && existing.operation == event.operation
                 && existing.run_id == event.run_id
                 && existing.initiative_id == event.initiative_id
-                && existing.attempt.unwrap_or(INITIAL_STAGE_ATTEMPT) == target_attempt
+                && existing.visit.unwrap_or(FIRST_STAGE_VISIT) == target_visit
         })
     }
 
@@ -296,7 +296,7 @@ impl Record {
                 workflow,
                 operation: None,
                 stage_id: None,
-                attempt: None,
+                visit: None,
                 run_id: self.item.run_id.clone(),
                 initiative_id: None,
                 catalog_revision,
@@ -318,7 +318,7 @@ impl Record {
                 workflow: None,
                 operation: None,
                 stage_id: None,
-                attempt: None,
+                visit: None,
                 run_id: None,
                 initiative_id: self.item.initiative_id.clone(),
                 catalog_revision,
@@ -340,7 +340,7 @@ impl Record {
                 workflow,
                 operation: None,
                 stage_id: None,
-                attempt: None,
+                visit: None,
                 run_id: self.item.run_id.clone(),
                 initiative_id: None,
                 catalog_revision,
@@ -395,7 +395,7 @@ impl Record {
                 workflow,
                 operation: self.item.operation.clone(),
                 stage_id: None,
-                attempt: None,
+                visit: None,
                 run_id: None,
                 initiative_id: None,
                 catalog_revision,
@@ -419,7 +419,7 @@ impl Record {
                 workflow: Some(h.workflow.clone()),
                 operation: self.item.operation.clone(),
                 stage_id: None,
-                attempt: Some(h.attempt.max(INITIAL_STAGE_ATTEMPT)),
+                visit: Some(h.visit.max(FIRST_STAGE_VISIT)),
                 run_id: None,
                 initiative_id: None,
                 catalog_revision,
@@ -661,7 +661,7 @@ impl Dispatcher {
                     workflow: req.workflow.clone(),
                     relation: "primary".to_string(),
                     stage_id: None,
-                    attempt: Some(INITIAL_STAGE_ATTEMPT),
+                    visit: Some(FIRST_STAGE_VISIT),
                     audience: HistoryAudience::Requester,
                 }]
             })
@@ -894,7 +894,7 @@ impl Dispatcher {
         &self,
         spec: &InitiativeSpec,
         stage: &str,
-        attempt: u32,
+        visit: u32,
         req: &mut RunRequest,
         actor: &mut Actor,
     ) -> Result<Option<RunId>, ProtocolError> {
@@ -922,7 +922,7 @@ impl Dispatcher {
         req.workspace = Some(workspace.clone());
         req.work_item = Some(id);
         req.idempotency_key = None;
-        let key = stage_reservation_key(stage, attempt);
+        let key = stage_reservation_key(stage, visit);
         admission
             .reserved
             .get(&key)
@@ -983,7 +983,7 @@ impl Dispatcher {
                 workflow: run.workflow.clone(),
                 relation: "primary".to_string(),
                 stage_id: None,
-                attempt: Some(INITIAL_STAGE_ATTEMPT),
+                visit: Some(FIRST_STAGE_VISIT),
                 audience: HistoryAudience::Requester,
             }],
         };
@@ -1017,7 +1017,7 @@ impl Dispatcher {
         match self.engine.get_run(id).map(|r| r.status) {
             Ok(RunStatus::Finished) => WorkStatus::Finished,
             Ok(RunStatus::Stopped) => WorkStatus::Stopped,
-            Ok(RunStatus::Running | RunStatus::Waiting) => WorkStatus::Running,
+            Ok(RunStatus::Running | RunStatus::Waiting | RunStatus::Held) => WorkStatus::Running,
             Ok(RunStatus::Closed) | Err(_) => WorkStatus::Closed,
         }
     }
@@ -1150,7 +1150,7 @@ impl Dispatcher {
         &self,
         p: WorkListParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         if catalog.revision == 0 {
             return to_val(Page::<WorkItem> {
@@ -1246,7 +1246,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn work_response(&self, mut item: WorkItem) -> Result<Value, ProtocolError> {
+    fn work_response(&self, mut item: WorkItem) -> Result<Answer, ProtocolError> {
         self.preview_work(&mut item)?;
         to_val(item)
     }
@@ -1255,7 +1255,7 @@ impl Dispatcher {
         &self,
         p: WorkSubmitParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.managed_catalog()?;
         if p.request.trim().is_empty() || p.idempotency_key.trim().is_empty() {
             return Err(ProtocolError::invalid(
@@ -1329,7 +1329,7 @@ impl Dispatcher {
                     outputs: BTreeMap::new(),
                     initiative_id: None,
                     stage_id: None,
-                    attempt: INITIAL_STAGE_ATTEMPT,
+                    visit: FIRST_STAGE_VISIT,
                 })
             })
             .transpose()?;
@@ -1422,7 +1422,7 @@ impl Dispatcher {
                 project: Some(owner_project),
                 workflow: Some(owner_workflow),
                 operation: p.operation.clone(),
-                attempt: Some(INITIAL_STAGE_ATTEMPT),
+                visit: Some(FIRST_STAGE_VISIT),
                 ..NewHistoryEvent::new(
                     now_ms,
                     WorkStatus::Requested,
@@ -1446,7 +1446,7 @@ impl Dispatcher {
         p: WorkRespondParams,
         auth: &AuthContext,
         surface: Surface,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         if matches!(p.action, WorkAction::Accept | WorkAction::Decline) {
             auth.authorize_approval()?;
         }
@@ -1497,7 +1497,7 @@ impl Dispatcher {
             }
             WorkAction::Decline if owner && view.can_respond => {
                 r.seed_legacy_initial_events();
-                let (owner_project, owner_workflow, stage_id, attempt) = {
+                let (owner_project, owner_workflow, stage_id, visit) = {
                     let h = r.handoff.as_mut().ok_or_else(denied)?;
                     if h.responder.is_some() {
                         return Err(conflict());
@@ -1507,7 +1507,7 @@ impl Dispatcher {
                         h.project.clone(),
                         h.workflow.clone(),
                         h.stage_id.clone(),
-                        h.attempt.max(INITIAL_STAGE_ATTEMPT),
+                        h.visit.max(FIRST_STAGE_VISIT),
                     )
                 };
                 r.item.status = WorkStatus::Declined;
@@ -1519,7 +1519,7 @@ impl Dispatcher {
                     project: r.item.project.clone(),
                     operation: r.item.operation.clone(),
                     stage_id,
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     initiative_id: r.item.initiative_id.clone(),
                     ..NewHistoryEvent::new(
                         now_ms,
@@ -1535,7 +1535,7 @@ impl Dispatcher {
                     project: Some(owner_project),
                     workflow: Some(owner_workflow),
                     operation: r.item.operation.clone(),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     ..NewHistoryEvent::new(
                         now_ms,
                         WorkStatus::Declined,
@@ -1548,7 +1548,7 @@ impl Dispatcher {
             WorkAction::Accept if owner && view.can_respond => {
                 let op_name = r.item.operation.as_deref().ok_or_else(denied)?;
                 let (owner_ws, live_op) = catalog.operation(&r.item.workspace, op_name)?;
-                let (handoff_inputs, attempt) = {
+                let (handoff_inputs, visit) = {
                     let h = r.handoff.as_ref().ok_or_else(denied)?;
                     if owner_ws.id != h.workspace
                         || live_op.project != h.project
@@ -1590,7 +1590,7 @@ impl Dispatcher {
                             allow_person: !auth.remote,
                         })
                         .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
-                    (validated_inputs, h.attempt.max(INITIAL_STAGE_ATTEMPT))
+                    (validated_inputs, h.visit.max(FIRST_STAGE_VISIT))
                 };
                 r.seed_legacy_initial_events();
                 {
@@ -1608,7 +1608,7 @@ impl Dispatcher {
                             surface,
                             submitted: None,
                             input_map: &handoff_inputs,
-                            attempt: Some(attempt),
+                            visit: Some(visit),
                         },
                     )
                     .await?;
@@ -1624,7 +1624,7 @@ impl Dispatcher {
                     workflow: owner_workflow.clone(),
                     relation: "handoff".to_string(),
                     stage_id: None,
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     audience: HistoryAudience::Owner,
                 });
                 r.push_event_once(NewHistoryEvent {
@@ -1635,7 +1635,7 @@ impl Dispatcher {
                     project: r.item.project.clone(),
                     operation: r.item.operation.clone(),
                     stage_id,
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     initiative_id: r.item.initiative_id.clone(),
                     ..NewHistoryEvent::new(
                         now_ms,
@@ -1651,7 +1651,7 @@ impl Dispatcher {
                     project: Some(owner_project),
                     workflow: Some(owner_workflow),
                     operation: r.item.operation.clone(),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     run_id: Some(run),
                     ..NewHistoryEvent::new(
                         now_ms,
@@ -1693,7 +1693,7 @@ impl Dispatcher {
                             surface,
                             submitted: Some(&r.submitted),
                             input_map: &empty_inputs,
-                            attempt: None,
+                            visit: None,
                         },
                     )
                     .await?;
@@ -1722,19 +1722,19 @@ impl Dispatcher {
                             h.project.clone(),
                             h.workflow.clone(),
                             h.run.clone(),
-                            h.attempt.max(INITIAL_STAGE_ATTEMPT),
+                            h.visit.max(FIRST_STAGE_VISIT),
                         )
                     });
                     r.item.outputs = outputs;
-                    let attempt = owner_meta
+                    let visit = owner_meta
                         .as_ref()
                         .map(|(_, _, _, _, a)| *a)
-                        .unwrap_or(INITIAL_STAGE_ATTEMPT);
+                        .unwrap_or(FIRST_STAGE_VISIT);
                     r.push_event_once(NewHistoryEvent {
                         summary: Some(exported_summary.clone()),
                         project: r.item.project.clone(),
                         operation: Some(op_name.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         ..NewHistoryEvent::new(
                             op_at_ms,
                             WorkStatus::Ready,
@@ -1743,7 +1743,7 @@ impl Dispatcher {
                             catalog.revision,
                         )
                     });
-                    if let Some((responder, owner_project, owner_workflow, owner_run, attempt)) =
+                    if let Some((responder, owner_project, owner_workflow, owner_run, visit)) =
                         owner_meta
                     {
                         r.push_event_once(NewHistoryEvent {
@@ -1752,7 +1752,7 @@ impl Dispatcher {
                             project: Some(owner_project),
                             workflow: Some(owner_workflow),
                             operation: Some(op_name),
-                            attempt: Some(attempt),
+                            visit: Some(visit),
                             run_id: owner_run,
                             ..NewHistoryEvent::new(
                                 op_at_ms,
@@ -1773,7 +1773,7 @@ impl Dispatcher {
                         workflow: r.item.workflow.clone(),
                         relation: "primary".to_string(),
                         stage_id: None,
-                        attempt: Some(INITIAL_STAGE_ATTEMPT),
+                        visit: Some(FIRST_STAGE_VISIT),
                         audience: HistoryAudience::Requester,
                     });
                     r.push_event_once(NewHistoryEvent {
@@ -1825,7 +1825,7 @@ impl Dispatcher {
             surface,
             submitted,
             input_map,
-            attempt,
+            visit,
         } = opts;
         let project = item.project.as_deref().ok_or_else(denied)?;
         let target = self.engine_for_project(project)?;
@@ -1846,9 +1846,11 @@ impl Dispatcher {
         let actor = auth.actor(surface);
         let source = item.source.clone().unwrap_or(WorkItemSource::Workspace);
         let external = submitted.is_none() || source.bridge().is_some();
-        let key = match attempt {
-            Some(a) if a > INITIAL_STAGE_ATTEMPT => {
-                format!("workspace:{}:{}:attempt:{a}", item.id, item.workspace)
+        // The key says `attempt`, as every daemon wrote it, so what an older one launched is found
+        // and not launched again.
+        let key = match visit {
+            Some(visit) if visit > FIRST_STAGE_VISIT => {
+                format!("workspace:{}:{}:attempt:{visit}", item.id, item.workspace)
             }
             _ => format!("workspace:{}:{}", item.id, item.workspace),
         };

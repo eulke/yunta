@@ -1,22 +1,18 @@
- yunta / Runs / 4K6MM8                                                                              Connected
+ yunta / Runs / PWSYYC                                                                              Connected
       report
       Needs you  The run waits for your answer                                     r Record  a Side chat
-      ◆ report
+      ? report ↻ 3
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Run report
 
-      ✕ report exit 3 · attempt 1                                                                  0 s ▴
-        no such table: deliveries
-
+      ✕ report exit 3                                                                              0 s ▾
+      ✓ Retry step · you chose it
+      ✕ report exit 3                                                                              0 s ▾
       ✓ Retry step · you chose it
 
-      ✕ report exit 3 · attempt 2                                                                  0 s ▴
+      ✕ report ↻ 3 exit 3                                                                          0 s ▴
         no such table: deliveries
-
-      ✓ Retry step · you chose it
-
-      ✕ report exit 3 · attempt 3                                                                  0 s ▴
-        no such table: deliveries
+        Visited 3 times: failed every time
 
       ✓ Retry step · you chose it
 
@@ -25,10 +21,14 @@
 
 
 
-     ┌ ◆ report reached a limit. How should the run go on? ─────────────────────────────────────────────┐
-     │   3 visits, at its limit of 3.                                                                   │
+
+
+
+
+     ┌ ? The run reached its limit of visits. How should it go on? ─────────────────────────────────────┐
+     │   3 visits, at the run's limit of 3: 3 to report.                                                │
      │ Amount to add  1                                                                                 │
      │ Add a note to your answer…                                                                       │
-     │                                                             2 [Stop run]  1 [Grant 1 more visit] │
+     │                                                     2 [Stop run]  1 [Grant the run 1 more visit] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
   1 2 Answer  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

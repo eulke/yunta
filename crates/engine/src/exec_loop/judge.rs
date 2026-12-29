@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use globset::GlobBuilder;
+use yunta_domain::breakdown::counted;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{
@@ -23,6 +24,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::ingestion::facts_in;
 use yunta_domain::launch::LaunchIssue;
+use yunta_domain::meter::Meter;
 use yunta_domain::naming::{
     BranchNamingConfig, NamingContext, WorkspaceNamingConfig, WorkspaceVarSpec,
     WorktreeNamingConfig,
@@ -31,11 +33,14 @@ use yunta_domain::network::NetworkSpec;
 use yunta_domain::plan::PlanDocument;
 use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
+use yunta_domain::spend::Prices;
+use yunta_domain::visits::asks_about_the_checks_at;
 use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::usage::amount_alone;
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
@@ -43,7 +48,7 @@ use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 use yunta_workspace::run_tree::ClaimError;
 
-use crate::engine::Engine;
+use crate::engine::{refuse_while_shutting_down, Engine};
 use crate::exec_loop::confinement::{
     bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
     unconditional_protected_patterns, CommandConfinementInput, ProxyBindError,
@@ -53,6 +58,7 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::left_out::{files_not_in_the_plan, steps_left_out};
 use crate::model_views::{models_run, sessions_that_went_on};
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
@@ -292,15 +298,13 @@ pub async fn execute_run_command(
             (String::new(), Vec::new())
         };
 
-    engine.append_next_event(
+    engine.append_node_start(
         run_id,
-        Actor::engine(),
         EventBody::NodeStarted {
             node: node.clone(),
             visit,
             base_commit,
             reads: read_bindings,
-            owed_by_route: None,
             run_changed_digest: None,
         },
     )?;
@@ -332,7 +336,6 @@ pub async fn execute_run_command(
                 node: node.clone(),
                 visit,
                 failure: Failure::LaunchRefused { issues },
-                retry_at: None,
             },
         )
     };
@@ -454,6 +457,7 @@ pub async fn execute_run_command(
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree: &tree,
             project_root: engine.project_root(),
+            git_folder: engine.workspace().git_folder(),
             data_dir: engine.data_dir(),
             session_dir: &sess_dir,
             process_mark: &process_mark,
@@ -588,6 +592,7 @@ pub async fn execute_run_command(
                     Actor::engine(),
                     EventBody::TreeAudited {
                         node: node.clone(),
+                        task: None,
                         changed_paths: changed,
                         out_of_scope: out_of_scope.clone(),
                         silencers: Vec::new(),
@@ -606,7 +611,6 @@ pub async fn execute_run_command(
                                     .map(|p| (p, "protected path".to_string()))
                                     .collect(),
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -620,7 +624,6 @@ pub async fn execute_run_command(
                             failure: Failure::Scope {
                                 paths: out_of_scope,
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -679,7 +682,6 @@ pub async fn execute_run_command(
                                 output,
                                 problems: vec![detail],
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -707,7 +709,6 @@ pub async fn execute_run_command(
                     exit_code: outcome.exit_code,
                     output: output_digest,
                 },
-                retry_at: None,
             },
         )
     }
@@ -752,7 +753,6 @@ pub(crate) fn build_open_gate_events(
             visit,
             base_commit: base_commit.clone(),
             reads: Vec::new(),
-            owed_by_route: None,
             run_changed_digest: diff_digest,
         },
     ));
@@ -768,6 +768,7 @@ pub(crate) fn build_open_gate_events(
             parked_session: None,
             discarded_auto,
             allowed_approvers,
+            about: None,
         },
     ));
     let waited = if let Some((opt, how)) = auto_answer {
@@ -779,6 +780,7 @@ pub(crate) fn build_open_gate_events(
                 text: None,
                 checked_revision: None,
                 how,
+                outside_plan: None,
             },
         ));
         batch.push((
@@ -951,7 +953,6 @@ pub async fn execute_delivery_judge(
         run_id,
         state,
         delivery_point: &delivery_point,
-        call_path,
     };
     let launch_config = match engine.run_launch_config(state) {
         Ok(config) => config,
@@ -1440,19 +1441,12 @@ pub async fn execute_delivery_judge(
             engine,
             run_id,
             state,
-            delivery_node(&delivery_point, call_path),
+            asks_about_the_checks_at(&delivery_point),
         )?;
         return Ok(true);
     }
 
     Ok(false)
-}
-
-/// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
-/// `delivery`) when the point is no node path.
-fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
-    NodePath::parse(delivery_point)
-        .unwrap_or_else(|_| call_path.cloned().unwrap_or_else(NodePath::delivery))
 }
 
 /// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,
@@ -1491,6 +1485,7 @@ fn open_delivery_failure_decision(
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         },
     )?;
     Ok(())
@@ -1504,7 +1499,6 @@ struct RefusedDelivery<'a> {
     run_id: &'a RunId,
     state: &'a RunState,
     delivery_point: &'a str,
-    call_path: Option<&'a NodePath>,
 }
 
 impl RefusedDelivery<'_> {
@@ -1513,7 +1507,7 @@ impl RefusedDelivery<'_> {
             LaunchFailure::Refused(issue) => issue,
             LaunchFailure::Engine(err) => return Err(err),
         };
-        let node = delivery_node(self.delivery_point, self.call_path);
+        let node = asks_about_the_checks_at(self.delivery_point);
         let local = self
             .delivery_point
             .rsplit_once('/')
@@ -1531,7 +1525,6 @@ impl RefusedDelivery<'_> {
                 failure: Failure::LaunchRefused {
                     issues: vec![issue],
                 },
-                retry_at: None,
             },
         )?;
         open_delivery_failure_decision(self.engine, self.run_id, self.state, node)?;
@@ -1562,15 +1555,13 @@ pub async fn execute_open_pull_request(
     visit: u32,
 ) -> Result<(), ProtocolError> {
     let head_commit = state.head_commit.clone();
-    engine.append_next_event(
+    engine.append_node_start(
         run_id,
-        Actor::engine(),
         EventBody::NodeStarted {
             node: node.clone(),
             visit,
             base_commit: head_commit.clone(),
             reads: Vec::new(),
-            owed_by_route: None,
             run_changed_digest: None,
         },
     )?;
@@ -1587,7 +1578,6 @@ pub async fn execute_open_pull_request(
                     response: "run has no committed changes to open a pull request".to_string(),
                     no_changes: true,
                 },
-                retry_at: None,
             },
         )?;
         return Ok(());
@@ -1644,7 +1634,6 @@ pub async fn execute_open_pull_request(
                         response: err,
                         no_changes: false,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(());
@@ -1684,7 +1673,6 @@ pub async fn execute_open_pull_request(
                                 response: msg,
                                 no_changes: false,
                             },
-                            retry_at: None,
                         },
                     )?;
                     return Ok(());
@@ -1797,7 +1785,6 @@ pub async fn execute_open_pull_request(
                             response: err.to_string(),
                             no_changes: false,
                         },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(());
@@ -1817,11 +1804,21 @@ pub async fn execute_open_pull_request(
     let fresh_events = engine.events_for_run(run_id)?;
     let (pr_receipt, receipt_obj) =
         build_and_store_receipt(engine, run_id, root_state, &fresh_events, true)?;
+    // The body leaves for the forge, where anybody who opens the pull request reads it.
+    let receipt_read = match engine.prices() {
+        Prices::Shown => receipt_obj,
+        Prices::Hidden => receipt_obj.without_prices(),
+    };
     let body = engine
-        .render_receipt_pr_body(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+        .render_receipt_pr_body(&receipt_read, &pr_receipt, &wf_name, &fresh_events)
         .unwrap_or_else(|| {
-            render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+            render_receipt_markdown(&receipt_read, &pr_receipt, &wf_name, &fresh_events)
         });
+    let read = |digest: &Digest| engine.blobs().get(digest).ok();
+    let not_in_the_plan = files_not_in_the_plan(&engine.not_in_the_plan(run_id));
+    let left_out = steps_left_out(&fresh_events, &read);
+    let parts = left_out.into_iter().chain(not_in_the_plan).chain([body]);
+    let body = parts.collect::<Vec<_>>().join("\n\n");
 
     let forge = engine.forge_arc();
     let head_commit_for_pr = head_commit.clone();
@@ -1870,7 +1867,6 @@ pub async fn execute_open_pull_request(
                         response: err.to_string(),
                         no_changes: false,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(());
@@ -2223,12 +2219,13 @@ fn render_receipt_markdown(
     if !receipt.pending_usage.is_empty() {
         out.push_str("### Unsettled provider usage\n\n");
         for (start, pending) in &receipt.pending_usage {
-            let observed = pending
-                .reported
-                .map_or_else(|| "unknown".to_owned(), |u| u.weighted_tokens.to_string());
+            let used = amount_alone(pending.reported.used(), true);
             out.push_str(&format!(
-                "- Turn {start} has {observed} reported and {} reserved weighted tokens.\n",
-                pending.reserved_weighted
+                "- Turn {start} did not say what it used in all. {}\n",
+                used.map_or_else(
+                    || "Nothing is known of it.".to_owned(),
+                    |used| format!("It used {}.", used.reader)
+                )
             ));
         }
     }
@@ -2390,8 +2387,9 @@ fn render_receipt_markdown(
     if !resolved_decisions.is_empty() {
         out.push_str("\n### Decisions & Notes\n");
         for (node, opt, how, actor, notes) in &resolved_decisions {
+            let notes = counted(*notes, "note", "notes");
             out.push_str(&format!(
-                "- `{node}`: `{opt}` ({how}, by `{actor}`, {notes} notes)\n"
+                "- `{node}`: `{opt}` ({how}, by `{actor}`, {notes})\n"
             ));
         }
         if dec_answers > 0 {
@@ -2404,8 +2402,10 @@ fn render_receipt_markdown(
         for pin in &receipt.knowledge_pins {
             let sha = pin.pinned_sha.as_deref().unwrap_or("local");
             out.push_str(&format!(
-                "- `{}` (`{}`): `{sha}` ({} docs)\n",
-                pin.source_id, pin.kind, pin.doc_count
+                "- `{}` (`{}`): `{sha}` ({})\n",
+                pin.source_id,
+                pin.kind,
+                counted(pin.doc_count, "doc", "docs")
             ));
         }
     }
@@ -2425,24 +2425,28 @@ fn render_receipt_markdown(
             ));
         }
     }
-    let total_input = receipt
-        .tokens
-        .uncached_input
-        .saturating_add(receipt.tokens.cache_write)
-        .saturating_add(receipt.tokens.cache_read);
-    let cache_hit_pct = if total_input == 0 {
-        0.0
-    } else {
-        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
+    out.push_str(&cost_section(receipt));
+    out
+}
+
+/// What the run cost by model, for the body of its pull request: its tokens when nothing has a
+/// price, or its readers may not see any.
+fn cost_section(receipt: &Receipt) -> String {
+    let known = receipt.known_use();
+    let used = known.used();
+    let Some(total) = amount_alone(used, receipt.used_at_least()) else {
+        return String::new();
     };
-    out.push_str(&format!(
-        "\n### Usage\n- Weighted tokens: {} (uncached: {}, cache_write: {}, cache_read: {}, output: {})\n- KV cache hit rate: {cache_hit_pct:.1}%\n",
-        receipt.tokens.weighted_tokens,
-        receipt.tokens.uncached_input,
-        receipt.tokens.cache_write,
-        receipt.tokens.cache_read,
-        receipt.tokens.output,
-    ));
+    let priced = !used.has_no_price();
+    let says = |meter: Meter| if priced { meter.reader } else { meter.amount };
+    let title = if priced { "Cost" } else { "Usage" };
+    let mut out = format!("\n### {title}\n\n{}\n\n", says(total));
+    for of_model in known.iter() {
+        let model = of_model.model.as_deref().unwrap_or("unknown model");
+        if let Some(meter) = amount_alone(of_model.used(), false) {
+            out.push_str(&format!("- `{model}`: {}\n", says(meter)));
+        }
+    }
     out
 }
 
@@ -2704,7 +2708,8 @@ fn build_and_store_receipt(
         delivered_commit: delivered.then(|| state.head_commit.clone()),
         accepted_without_evidence,
         sessions,
-        tokens: state.tokens,
+        spent: state.spent(),
+        at_least: state.sessions.values().any(|session| session.at_least),
         pending_usage: state.pending_usage(),
         cited_objects: cited_set.into_iter().collect(),
         knowledge_pins,
@@ -3563,13 +3568,7 @@ pub fn emit_run_stopped(
     run_id: &RunId,
     reason: StopReason,
 ) -> Result<(), ProtocolError> {
-    if engine.is_shutting_down() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_shutting_down"),
-            "daemon is shutting down",
-        ));
-    }
+    refuse_while_shutting_down(engine.is_shutting_down())?;
     engine.release_all_leases_for_run(run_id);
     engine.stop_and_fence_workers(run_id, &Actor::engine().into(), reason)
 }
@@ -3671,6 +3670,7 @@ async fn run_single_base_flake_pass(
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use yunta_domain::event::TaskCloser;
     use yunta_testkit::plans;
 
     /// A receipt labels each session's box from what its launch recorded, so a read mode, a
@@ -4532,6 +4532,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
         ];
@@ -4822,6 +4823,7 @@ mod tests {
                         plan_origin: None,
                         spec_digest: None,
                         spec_origin: None,
+                        closed_by: TaskCloser::Engine,
                     },
                 ),
                 mk_ev(
@@ -4852,6 +4854,7 @@ mod tests {
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                 ),
                 mk_ev(
@@ -5149,6 +5152,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5179,6 +5183,7 @@ mod tests {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -5274,6 +5279,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5304,6 +5310,7 @@ mod tests {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -5392,6 +5399,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
         ]);
@@ -5448,6 +5456,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5541,6 +5550,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5582,6 +5592,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5661,6 +5672,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             // Call re-enters (visit 2) and accepts a brand-new spec `spec2_digest`.

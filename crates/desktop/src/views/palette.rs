@@ -14,6 +14,7 @@ use surco_tokens::{RadiusStep, Space, TypeRole};
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
 use crate::theme::mono_font_family;
+use crate::views::signs::{ink_of, sign, SIGN};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
     DesktopStore, OperationalState, PaletteCommand, PaletteItem, PaletteTarget, WindowOrigin,
@@ -492,9 +493,17 @@ impl Render for PaletteOverlay {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme.scaled(5.))
                                 .font_family(mono_font_family())
                                 .text_size(theme.type_px(TypeRole::Caption))
-                                .text_color(theme.ink_muted())
+                                .text_color(match item.mark {
+                                    Some(mark) => ink_of(mark, &theme),
+                                    None => theme.ink_muted(),
+                                })
+                                .children(item.mark.map(|mark| sign(mark, SIGN, &theme)))
                                 .child(SharedString::from(item.accessory.clone())),
                         ),
                 );

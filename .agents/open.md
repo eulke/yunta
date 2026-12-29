@@ -3,32 +3,32 @@
 ### A command a worker runs reads no grant
 Paths: `crates/worker/src/executor.rs`, `crates/domain/src/fold.rs`
 
-Its box takes memory, processes and wall time from the workspace's configuration and the worker defaults, so a grant of `memory`, `processes` or `wall_time` raises the limit of a step the daemon runs and not of a command a worker runs. The worker box honors grants once the lease carries the run's grants for the node it runs.
+Its box takes memory, processes and wall time from the workspace's configuration and the worker defaults, so a grant of one of them raises the limit of a step the daemon runs and not of a command a worker runs. The worker box honors grants once the lease carries the run's grants for the node it runs.
 
 ### Runs the daemon starts itself skip the launch report
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
-A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage are admitted with no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They take the report a person's start takes once one start path serves all of them.
+A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage are admitted with no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They build it once one start path serves them all.
 
 ### A start reads its files again after its launch report passes
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
-`run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a file edited between the two is judged by the start's own checks alone: a fault only the launch check sees fails its node with `launch_refused` when it launches, instead of refusing the start. One read decides a start once the report and the admission take the same loaded configuration and workflow.
+`run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a fault that only the launch check sees, in a file edited between the two, fails its node with `launch_refused` instead of refusing the start. One read decides a start once both take what it loaded.
 
 ### Two control planes can drive one run
 Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 
-`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same `Running` runs (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
+`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same runs at work (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
 
 ### A retried start key lives only in memory
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
 
-The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
+The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding the two. The key outlives the daemon once a store keeps it with its run.
 
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
-`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback, and a request flagged as unsafe from that protocol alone. The other causes follow once their driver reads one; the variant no driver produces is deleted.
+`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. They come from each CLI's own protocol, as a refused model and a flagged request do, once its driver reads them; the variant no driver produces is deleted.
 
 ### A stop leaves the command of a step running
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -38,7 +38,7 @@ Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
 ### A run resumed right after its stop can fail a step
 Paths: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
 
-A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. The drive tells the two apart once the state counts the stops and the drive compares that count with the one it began with.
+A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. It tells the two apart once the state counts the stops and it compares that count with the one it began with.
 
 ### A run stopped by a provider's rate limit waits for a person
 Paths: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`
@@ -65,6 +65,11 @@ Paths: `crates/sandbox/src/confinement.rs`
 
 A fault in the kernel opens every box. A small virtual machine for each is a third form of `Confinement`, once somebody measures what it costs a command.
 
+### A box shows the main checkout of a project outside the home
+Paths: `crates/engine/src/exec_loop/confinement.rs`
+
+There a box hides the project's folder alone. It hides the checkout a linked worktree comes from too.
+
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`
 
@@ -88,22 +93,22 @@ The runner of a node that names none is the first runner by name. A fallback tha
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI and the desktop app run the scripts of New run, of the model picker and of a run's window on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
+The terminal and Desktop run them on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
 
 ### No second layer of the organization's policy exists
 Paths: `crates/server/src/policy.rs`, `crates/domain/src/policy.rs`
 
-Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::clamp_lower` runs in tests alone. The method, its field and the clamp are deleted, unless a trusted layer of the configuration comes to hold a ceiling.
+Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::clamp_lower` runs in tests alone. The method, its field and the clamp are deleted, unless a trusted layer comes to hold a ceiling.
 
 ### A crashed daemon leaves its processes and a panicked drive tells no one
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`
 
-`sweep_marked_processes` runs only when a launch ends, so the processes of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
+`sweep_marked_processes` runs only when a launch ends, so those of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
 
 ### A secret a document quotes is hidden in some answers only
 Paths: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`
 
-`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. The secret is replaced once, when the document enters the log, and every answer reads it replaced.
+`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. It is replaced once, when the document enters the log.
 
 ### `read.allow` under `read.mode: open` is dropped without a word
 Paths: `crates/engine/src/exec_loop/confinement.rs`, `crates/providers/src/launch/resolve.rs`
@@ -115,7 +120,17 @@ Paths: `crates/providers/src/launch/resolve.rs`, `crates/engine/src/exec_loop/co
 
 `upstream_proxy_invalid` refuses a provider's launch, while a command box takes the raw `network.upstream_proxy` string. A command's launch refuses it too.
 
+### The checks at the end of a called workflow fail as its call
+Paths: `crates/domain/src/visits.rs`, `crates/engine/src/exec_loop/judge.rs`
+
+The question names the call and not the checks that failed, and a retry after a judgment that cannot launch runs every step of the call again. Both end once the question opens at that end, as the run's own opens at `delivery`.
+
 ### A receipt can fail verification when the stored event format changes
 Paths: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
 
-`verify_run_receipt` computes the log digest by serializing typed events again. A stored `RunCreated` with the full project configuration can read back with a narrower `RunConfig`. A practice log reproduces the mismatch even though its original event prefix matches the receipt. Verification needs to preserve the recorded representation and still reject modified events.
+`verify_run_receipt` computes the log digest by serializing typed events again, so an event the current types write in another way changes the digest of a log nobody touched. It needs to keep the recorded form and still reject modified events. SQLite keeps the recorded text; PostgreSQL keeps JSONB, which orders the keys anew, so there the digest needs its own definition.
+
+### A rule on a path holds only in the letters Git has
+Paths: `crates/domain/src/path_pattern.rs`
+
+A judge or a `permissions.paths.deny` written in other letters protects nothing, and where the disk opens the file all the same the judge runs. The check of the configuration says so once it looks for them in the tree.

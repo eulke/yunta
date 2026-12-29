@@ -16,6 +16,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { isLive } from "../lib/format";
 import { useActiveProject } from "../lib/project";
 import { resolveProjectAccess, resolveWorkspacePermissions } from "../lib/workspaceAccess";
 import {
@@ -29,6 +30,7 @@ import type {
   AdoptionPromoteParams,
   ConfigCheckParams,
   ConfigSaveParams,
+  ConfigSourceView,
   DecisionGetParams,
   InitiativeDefineParams,
   InitiativeStartParams,
@@ -50,9 +52,13 @@ import type {
   PackParams,
   PolicySaveParams,
   ProjectInitParams,
+  ProviderPricesView,
   ProviderProbeParams,
+  Rate,
+  Refresh,
   RunDeleteParams,
   RunGrantParams,
+  RunGrantPreviewParams,
   RunIdParams,
   RunPruneParams,
   RunRequest,
@@ -119,12 +125,18 @@ export const queryKeys = {
       ? (["packs", { global, project }] as const)
       : (["packs", { global }] as const),
   providers: ["providers"] as const,
+  prices: (project?: string | null) => ["providerPrices", project ?? null] as const,
+  quotas: (project?: string | null) => ["providerQuotas", project ?? null] as const,
+  workflowUsage: (workflow: string, project?: string | null) =>
+    ["workflowUsage", workflow, project ?? null] as const,
+  grantPreview: (params: RunGrantPreviewParams) => ["grantPreview", params] as const,
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
   config: (scope?: string, project?: string | null) =>
     project && scope !== "person"
       ? (["config", scope ?? "effective", { project }] as const)
       : (["config", scope ?? "effective"] as const),
+  outsidePlanWays: (project: string | null) => ["outsidePlanWays", project] as const,
   preflight: (run: RunRequest) => ["preflight", run] as const,
   projectInitPreview: ["projectInitPreview"] as const,
   projectInitPreviewFor: (project?: string | null) =>
@@ -189,7 +201,7 @@ function upsertRunInList(
   const held = old.items[idx];
   if (held && isOlder(run, held)) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
-  const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
+  const isActive = isLive(run.status) || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
     return dropRunFromList(old, run.id);
   }
@@ -266,6 +278,9 @@ function invalidateAllRealtimeCaches(
   void queryClient.invalidateQueries({ queryKey: ["packs"] });
   void queryClient.invalidateQueries({ queryKey: ["config"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
+  void queryClient.invalidateQueries({ queryKey: ["providerPrices"] });
+  void queryClient.invalidateQueries({ queryKey: ["providerQuotas"] });
+  void queryClient.invalidateQueries({ queryKey: ["workflowUsage"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeSources });
   void queryClient.invalidateQueries({ queryKey: ["knowledgeSearch"] });
   void queryClient.invalidateQueries({ queryKey: ["knowledgeDoc"] });
@@ -669,6 +684,18 @@ export function useDecision(params: DecisionGetParams, enabled = true) {
   });
 }
 
+/** What granting an amount of a limit would do, before anybody signs it. */
+export function useGrantPreview(params: RunGrantPreviewParams, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.grantPreview(params),
+    queryFn: () => yuntaClient.call("run.grant_preview", params),
+    enabled,
+    // A run that works uses more by the second, so what a grant leaves is never kept.
+    gcTime: 0,
+    retry: false,
+  });
+}
+
 /**
  * Makes the browser window gaining focus count as regaining focus for the queries that read
  * again on it, beside the tab turning visible: a person who edits a file in another window and
@@ -691,6 +718,17 @@ export function useWorkflows(enabled = true, project?: string | null) {
     queryKey: queryKeys.workflowsFor(project),
     queryFn: () => yuntaClient.call("workflow.list", project ? { project } : {}),
     enabled,
+    staleTime: 30_000,
+  });
+}
+
+/** What the last runs of a workflow used, and the last sessions of each of its steps. */
+export function useWorkflowUsage(workflow: string, project?: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.workflowUsage(workflow, project),
+    queryFn: () =>
+      yuntaClient.call("workflow.usage", { workflow, ...(project ? { project } : {}) }),
+    enabled: enabled && workflow.length > 0,
     staleTime: 30_000,
   });
 }
@@ -774,6 +812,50 @@ export function useProviders(enabled = true) {
   });
 }
 
+/**
+ * A list the daemon keeps of its providers: what it has at once, and then what it reads again
+ * because that one was old. It asks each time a screen that shows it comes up.
+ */
+function useKeptList<T>(key: readonly unknown[], ask: (refresh: Refresh) => Promise<T>) {
+  const kept = useQuery({
+    queryKey: [...key, "kept"],
+    queryFn: () => ask("never"),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const read = useQuery({
+    queryKey: [...key, "read"],
+    queryFn: () => ask("when_old"),
+    refetchOnMount: "always",
+  });
+  const data = read.data ?? kept.data;
+  return { data, error: data ? null : read.error, isLoading: !data && read.isLoading };
+}
+
+/** The dollars each model costs here, and where each price comes from. */
+export function useProviderPrices(project?: string | null) {
+  return useKeptList(queryKeys.prices(project), (refresh) =>
+    yuntaClient.call("provider.prices", { ...(project ? { project } : {}), refresh }),
+  );
+}
+
+/** Downloads the published prices again, for a person who asked for it. */
+export function useUpdatePricesMutation(project?: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      yuntaClient.call("provider.prices", { ...(project ? { project } : {}), refresh: "now" }),
+    onSuccess: (prices) =>
+      qc.setQueryData<ProviderPricesView>([...queryKeys.prices(project), "read"], prices),
+  });
+}
+
+/** How much of the plan of each account is used. */
+export function useProviderQuotas(project?: string | null) {
+  return useKeptList(queryKeys.quotas(project), (refresh) =>
+    yuntaClient.call("provider.quotas", { ...(project ? { project } : {}), refresh }),
+  );
+}
+
 /** Proves how one provider would launch on the daemon's machine; sends a turn only when asked. */
 export function useProviderProbeMutation() {
   return useMutation({
@@ -813,6 +895,26 @@ export function useConfig(scope?: "project" | "person", enabled = true, project?
       }),
     enabled,
     staleTime: 30_000,
+  });
+}
+
+/**
+ * The ways a step can go outside its plan, in the words of the settings of `project`. The form is of
+ * a file that says nothing, so none of them is what the project picked.
+ */
+export function useOutsidePlanWays(project: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.outsidePlanWays(project),
+    queryFn: async () => {
+      const { fields } = await yuntaClient.call("config.edit", {
+        scope: "project",
+        source: "",
+        ...(project ? { project } : {}),
+      });
+      return fields?.find(({ leeway }) => leeway)?.leeway ?? null;
+    },
+    enabled,
+    staleTime: Number.POSITIVE_INFINITY,
   });
 }
 
@@ -1357,6 +1459,27 @@ export function useKnowledgeMutations() {
   };
 }
 
+/** Writes the price a person gives a model in their own configuration, whatever else is there. */
+export function useSetPriceMutation() {
+  const { saveConfig } = useSettingsMutations();
+  return useMutation({
+    mutationFn: async ({ model, rate }: { model: string; rate: Partial<Rate> }) => {
+      const scope = "person";
+      const file = (await yuntaClient.call("config.get", { scope })) as ConfigSourceView;
+      const edited = await yuntaClient.call("config.edit", {
+        scope,
+        source: file.source,
+        edits: [{ op: "set", path: ["prices", "models", model], value: rate }],
+      });
+      return saveConfig.mutateAsync({
+        scope,
+        source: edited.source,
+        expected: file.revision ? { kind: "revision", sha256: file.revision } : { kind: "absent" },
+      });
+    },
+  });
+}
+
 export function useSettingsMutations() {
   const qc = useQueryClient();
   return {
@@ -1369,6 +1492,7 @@ export function useSettingsMutations() {
         void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
         void qc.invalidateQueries({ queryKey: queryKeys.providers });
+        void qc.invalidateQueries({ queryKey: ["providerPrices"] });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
       },

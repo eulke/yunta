@@ -7,10 +7,12 @@
 
 use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_bridge::domain::grant::who_reached;
+use yunta_bridge::domain::mark::Answerer;
 use yunta_bridge::protocol::views::{DecisionView, RunView};
-use yunta_bridge::render::plan::review_brief;
+use yunta_bridge::render::plan::{limit_to_raise, review_brief};
 use yunta_bridge::render::views::{
-    checks_failed, failure_summary, render_receipt, stop_reason_label,
+    checks_failed, failure_with_visits, render_receipt_comment, what_it_does,
 };
 use yunta_bridge::written_command::{code_items, run_name};
 
@@ -24,21 +26,23 @@ pub(crate) fn jira_review(
     review_link: Option<&str>,
 ) -> String {
     let failure = decision.kind == DecisionKind::Failure;
-    let title = if failure {
-        "Yunta check failed at"
+    let node = &decision.node;
+    let title = if let Some(grant) = limit_to_raise(decision) {
+        who_reached(grant.cap, node.as_str())
+    } else if failure {
+        format!("Yunta check failed at `{node}`")
     } else {
-        "Yunta gate waiting at"
+        format!("Yunta waits for an answer at `{node}`")
     };
     let mut md = format!(
-        "### {title} `{}`\n\n- **Run** {}\n- **Decision** `{}`\n- **Run revision:** r{}\n",
-        decision.node,
+        "### {title}\n\n- **Run** {}\n- **Decision** `{}`\n- **Run revision:** r{}\n",
         run_name(run),
         decision.id,
         run.revision
     );
     if failure {
         let checks = checks_failed(&decision.node, decision.about_the_checks);
-        let step = || failure_summary(run, Some(&decision.node));
+        let step = || failure_with_visits(run, Some(&decision.node));
         if let Some(summary) = checks.or_else(step) {
             md.push_str(&format!("- {summary}\n"));
         }
@@ -56,7 +60,12 @@ pub(crate) fn jira_review(
     md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
+        md.push_str(&code_items(&brief.approval));
         md.push_str(&code_items(&brief.choices));
+    }
+    if !brief.amounts.is_empty() {
+        md.push_str("\n**You can grant**, with the amount after `grant`\n\n");
+        md.push_str(&code_items(&brief.amounts));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
@@ -162,7 +171,7 @@ fn open_jira_code_fence_closer(md: &str) -> Option<String> {
 }
 
 pub(crate) fn receipt_markdown(receipt: &Receipt) -> String {
-    surco_markdown::description(&render_receipt(receipt), JIRA_COMMENT_LIMIT)
+    surco_markdown::description(&render_receipt_comment(receipt), JIRA_COMMENT_LIMIT)
 }
 
 /// Why an issue is not done although a run of it is: the other runs that are not over.
@@ -172,7 +181,10 @@ pub(crate) fn still_going(others: &[RunView]) -> String {
     }
     let runs: Vec<String> = others
         .iter()
-        .map(|run| format!("run {} is {}", run_name(run), run.status.as_str()))
+        .map(|run| {
+            let state = Answerer::Unknown.word_of(&run.status);
+            format!("run {} is {state}", run_name(run))
+        })
         .collect();
     format!("\n\nThis issue has more work open: {}.", runs.join(", "))
 }
@@ -190,10 +202,10 @@ pub(crate) fn jira_status(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut text = format!(
-                "### Yunta run stopped\n\nRun {name} stopped because of {}.",
-                stop_reason_label(reason)
+                "### Yunta run stopped\n\nRun {name} · {}.",
+                what_it_does(run)
             );
-            if let Some(detail) = failure_summary(run, None) {
+            if let Some(detail) = failure_with_visits(run, None) {
                 text.push_str(&format!("\n\nLast failed step · {detail}"));
             }
             text.push_str("\n\nA reviewer with access can inspect this run and check the available recovery actions.");
@@ -220,15 +232,18 @@ mod tests {
     use serde_json::json;
     use yunta_bridge::domain::document::QuestionsDocument;
     use yunta_bridge::domain::id::RunId;
-    use yunta_bridge::protocol::views::UsageView;
-    use yunta_bridge::render::stories::sample_plan_review_decision;
+    use yunta_bridge::domain::visits::RepeatVisits;
+    use yunta_bridge::protocol::usage::UsageView;
+    use yunta_bridge::render::stories::{
+        sample_limit_decision, sample_plan_review_decision, sample_second_failure,
+    };
 
     fn run_of_an_issue() -> RunView {
         serde_json::from_value(json!({
             "id": RunId::example(), "revision": 5, "workflow": "fix", "status": "finished",
             "base_sha": "abc1234", "head_commit": "def5678", "route": {"nodes": []},
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
-            "usage": UsageView::default(),
+            "usage": UsageView::default(), "repeat_visits": RepeatVisits::default(),
             "delivery": [], "external_refs": ["jira:acme:PAY-10"],
         }))
         .unwrap()
@@ -239,8 +254,8 @@ mod tests {
         markdown_to_adf(&jira_review(decision, &run_of_an_issue(), None)).to_string()
     }
 
-    /// The review shows the plan, the outstanding risk, the proof boundary and the route each
-    /// choice takes.
+    /// The review shows the plan, the outstanding risk, the proof boundary, what a yes starts and how
+    /// far the run goes then, and the route each choice takes.
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn review_card_shows_the_consequences_without_sharing_private_content() {
@@ -259,6 +274,8 @@ mod tests {
         ] {
             assert!(body.contains(line), "{body}");
         }
+        let approval = review.approval.as_ref().unwrap().lines(None);
+        assert!(approval.iter().all(|line| body.contains(line)), "{body}");
         assert!(!body.contains("PRIVATE_NOTE"));
         assert!(!body.contains("/yunta decide"));
         let private = "PRIVATE_INPUT";
@@ -267,9 +284,32 @@ mod tests {
         assert!(!restricted.contains(private));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
         assert!(!restricted.contains("Support global pack flag"));
+        assert!(!approval.iter().any(|line| restricted.contains(line)));
         review.kind = DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         assert!(!asked(&review).contains("PRIVATE_ERROR"));
+    }
+
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_says_so_with_the_amounts_to_grant() {
+        let decision = sample_limit_decision();
+        let comment = jira_review(&decision, &run_of_an_issue(), None);
+        let says = [
+            "### The run reached its limit\n",
+            "$26.45, over the run's limit of $25.",
+            "- `1. Grant the run $7 more (grant) · New limit $32, $5.55 left`\n",
+            "**You can grant**, with the amount after `grant`\n\n- `$5: New limit $30, $3.55 left`\n",
+            "- `$25: New limit $50, $23.55 left`\n",
+            &format!("`/yunta decide --decision {} <option>`", decision.id),
+        ];
+        let mut rest = comment.as_str();
+        for words in says {
+            let Some((_, after)) = rest.split_once(words) else {
+                panic!("`{words}` is not next in:\n{comment}");
+            };
+            rest = after;
+        }
     }
 
     /// A linked failure exposes typed facts only and goes quiet on recovery.
@@ -281,13 +321,14 @@ mod tests {
         decision.run = run.id.clone();
         decision.kind = DecisionKind::Failure;
         decision.question = "private command output".into();
-        let failure = json!({
-            "node": decision.node, "kind": "command", "visit": 2, "exit_code": 7, "at": 0,
-        });
-        run.failures.push(serde_json::from_value(failure).unwrap());
+        run.failures.push(sample_second_failure(&decision.node));
         let address = "https://review.example/case";
         let review = markdown_to_adf(&jira_review(&decision, &run, Some(address))).to_string();
-        for required in ["visit 2", "exit 7", "command", "reviewer", address] {
+        for required in [
+            "command · exit 7 · visited 2 times: failed both times",
+            "reviewer",
+            address,
+        ] {
             assert!(review.contains(required), "{review}");
         }
         assert!(!review.contains("private command output"));

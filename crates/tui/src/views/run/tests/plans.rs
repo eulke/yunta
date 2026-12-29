@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use ratatui::style::Modifier;
+use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
 use surco_tokens::Theme;
 use yunta_domain::id::{Digest, TaskId};
+use yunta_domain::mark::Mark;
 use yunta_domain::plan::card::{
-    Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanPanes, PlanStepState,
-    PlanTarget, StepRow,
+    Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanPanes, PlanStanding,
+    PlanStepState, PlanTarget, StepRow,
 };
 use yunta_domain::plan::PlanPlace;
 use yunta_protocol::side_chat::ReferenceTarget;
@@ -21,6 +23,7 @@ use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
 use yunta_render::plan::drawing::WIDE as SIDE_BY_SIDE;
 use yunta_render::run_window::evidence::heading;
 use yunta_render::run_window::Call;
+use yunta_render::views::built_so_far;
 use yunta_testkit::plans;
 use yunta_testkit::run_thread::RecordedRun;
 
@@ -34,6 +37,7 @@ use crate::state::run::evidence::About;
 use crate::state::run::laid::{Piece, PieceId};
 use crate::views::run::pen::Pen;
 use crate::views::run::plan;
+use crate::views::totals::filled;
 
 /// The cells a card is painted in: the thread of a window split in two, and terminals of 60, 80,
 /// 100 and 140 columns.
@@ -175,17 +179,6 @@ const ONLY_ON_A_MAP: [&str; 3] = [
 /// test`. Its number once more would say it twice.
 const NAMES_ITS_STEP: &str = "differs.rows";
 
-/// The sign of how a step ended stands in the place of its number.
-fn has_a_sign_for_its_number(row: &Value) -> bool {
-    let ended = [
-        PlanStepState::Done,
-        PlanStepState::Failed,
-        PlanStepState::Stopped,
-    ];
-    let mut ended = ended.into_iter().map(|state| json!(state));
-    row["kind"] == "step" && ended.any(|state| row["state"] == state)
-}
-
 /// What `value` has to say, each text with where it is: `steps.rows.step.title.text`.
 fn texts_in(value: &Value, at: &str, field: &str, texts: &mut Vec<(String, String)>) {
     if NOT_FOR_READING.contains(&field) {
@@ -213,8 +206,7 @@ fn texts_in(value: &Value, at: &str, field: &str, texts: &mut Vec<(String, Strin
                 None => at.to_string(),
             };
             for (name, held) in fields {
-                let says_it_already = at == NAMES_ITS_STEP || has_a_sign_for_its_number(value);
-                if name == "step" && says_it_already {
+                if name == "step" && at == NAMES_ITS_STEP {
                     continue;
                 }
                 let at = if name == "body" {
@@ -407,8 +399,11 @@ fn a_card_says_what_the_daemon_gives_and_only_that() {
                 .blocks
                 .iter()
                 .filter_map(|block| block.index.as_deref());
-            let says = [Some(card.title.as_str()), card.says.as_deref()];
-            let says = says.into_iter().flatten().chain(names);
+            let built = built_so_far(Some(&watched.run.run), card);
+            let built = built.map(|built| Line::from(filled(&built, &plain())).to_string());
+            let beside = built.as_deref().or(card.says.as_deref());
+            let says = std::iter::once(card.title.as_str()).chain(beside);
+            let says = says.chain(names);
             let says: String = says.map(joined).collect();
             assert_eq!(joined(&over.concat()), says, "{name} in {cells} cells");
         }
@@ -509,7 +504,8 @@ fn a_step_that_was_cut_looks_stopped() {
     let cut = "Copy the 4.2 million old invoices";
     let row = rows.iter().find(|row| row.contains(cut));
     let row = row.expect("the step is there");
-    assert!(row.starts_with(plain().node_glyph("stopped")), "{row}");
+    let begins = format!("4 {}", plain().glyph(Mark::Stopped));
+    assert!(row.starts_with(&begins), "{row}");
 }
 
 /// An arrow goes from what the round before said to what this one says, for the terminals that
@@ -673,7 +669,8 @@ fn follow(stop: &Stop, watched: &Watched) {
             to: PlanTarget::Note { text, .. },
             ..
         } => {
-            assert_eq!(lit(&mut watched), joined("In your note"));
+            let on = lit(&mut watched);
+            assert!(on.contains(&joined("In your note")), "the keys are on {on}");
             let seen = watched.at.look();
             assert_eq!(seen.says(&seen.the_box(), text), Ok(()));
             watched.press(KeyCode::Enter);
@@ -1039,7 +1036,7 @@ fn a_step_that_ends_leaves_what_is_open_as_it_was() {
     let changed: Vec<&str> = changed.map(|((_, row), _)| row.trim()).collect();
     assert_eq!(after.len(), steps.len());
     assert!(
-        changed.iter().any(|row| row.starts_with('✓')),
+        changed.iter().any(|row| row.starts_with("2 ✓")),
         "{changed:?}"
     );
 }
@@ -1121,14 +1118,14 @@ fn a_card_that_says_the_same_is_not_painted_again() {
 fn a_choice_of_a_replaced_round_opens_where_it_is() {
     let mut run = RecordedRun::in_state("plan_gate_round_2").expect("the run is recorded");
     let mut first = CARDS["fix/proposed"].card.clone();
-    (first.title, first.replaced_by) = ("Plan, round 1".to_string(), Some(2));
+    (first.title, first.standing) = ("Plan, round 1".to_string(), PlanStanding::Replaced);
     let plans = run.thread.entries.iter_mut();
     let mut plans = plans.filter_map(|entry| match &mut entry.body {
         ThreadEntryBody::Plan { card, document, .. } => Some((card, document)),
         _ => None,
     });
     let (card, document) = plans.next().expect("the run has a first round");
-    assert_eq!(card.replaced_by, Some(2), "nobody replaced it");
+    assert_eq!(card.standing, PlanStanding::Replaced, "nobody replaced it");
     *card = first;
     *document = Digest::parse(format!("sha256:{}", "b2".repeat(32))).expect("it is a digest");
     let to = ReferenceTarget::Choice {
@@ -1160,8 +1157,8 @@ fn a_choice_of_a_replaced_round_opens_where_it_is() {
     assert_eq!(screen.position.unread(pane), 0, "{grid}");
 }
 
-/// A round that another one replaces stays open while somebody reads it. Once they go on it is one
-/// line, which opens again when it is pressed.
+/// A round that another one replaces stays open while somebody reads it. It is a line when something
+/// else comes after they went on, and opens again when it is pressed.
 #[test]
 fn a_replaced_round_stays_open_while_it_is_read() {
     let mut watched = open("fix/proposed", WIDE);
@@ -1177,7 +1174,7 @@ fn a_replaced_round_stays_open_while_it_is_read() {
     let first = last_card(&mut run);
     first.title = "Plan, round 1".to_string();
     first.says = Some("replaced by round 2".to_string());
-    first.replaced_by = Some(2);
+    first.standing = PlanStanding::Replaced;
     let is_plan = |entry: &&ThreadEntry| matches!(entry.body, ThreadEntryBody::Plan { .. });
     let mut second = (run.thread.entries.iter().rev().find(is_plan))
         .expect("the run has a plan")
@@ -1207,6 +1204,10 @@ fn a_replaced_round_stays_open_while_it_is_read() {
     };
     assert!(rows(&watched) > read.len());
     watched.letter('G');
+    let mut goes_on = watched.run.clone();
+    goes_on.run.revision += 1;
+    goes_on.thread.revision += 1;
+    watched.moves_to(goes_on);
     assert_eq!(rows(&watched), 1, "{}", watched.at.look().grid());
     let seen = watched.at.taller().look();
     let line = "Plan, round 1 · replaced by round 2";

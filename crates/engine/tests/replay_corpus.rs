@@ -11,7 +11,10 @@ use yunta_domain::config::Config;
 use yunta_domain::event::{Event, RunOutcome, RunStatus};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::NodePath;
+use yunta_domain::plan::card::PlanStepState;
+use yunta_domain::spend::{Cost, Measure, ModelSpend, Spend, SpendLimit, TokenTotals, Usd, Used};
 use yunta_domain::workflow::parse_workflow;
+use yunta_protocol::views::RunView;
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
 
@@ -38,6 +41,7 @@ fn canonical_replay_corpus_folds_and_rebuilds_projections_deterministically() {
         ("one_line_fix.jsonl", 10u64, Some("yunta/fix-0001")),
         ("gated_feature.jsonl", 8u64, None),
         ("resumed_rebound.jsonl", 9u64, Some("yunta/cleanup-2")),
+        (IN_DOLLARS, 10u64, Some("yunta/fix-0004")),
     ];
 
     let tmp = TempDir::new().unwrap();
@@ -75,8 +79,21 @@ fn canonical_replay_corpus_folds_and_rebuilds_projections_deterministically() {
 
     // Specific domain invariants per fixture.
     let fix_state = fold_all(&load_fixture_events("one_line_fix.jsonl"));
-    assert_eq!(fix_state.tokens.uncached_input, 1200);
-    assert_eq!(fix_state.tokens.output, 340);
+    let tokens = TokenTotals {
+        uncached_input: 1_200,
+        cache_read: 600,
+        output: 340,
+        ..TokenTotals::default()
+    };
+    // Its log says neither which model used them nor what they cost.
+    let used = Used {
+        cost: Usd::ZERO,
+        tokens: 2_140,
+        unpriced_tokens: 2_140,
+    };
+    assert_eq!(fix_state.spent().tokens(), tokens);
+    assert_eq!(fix_state.spent().used(), used);
+    assert!(fix_state.run_limit().is_none(), "its limit weighed tokens");
     assert_eq!(
         fix_state
             .nodes
@@ -96,8 +113,43 @@ fn canonical_replay_corpus_folds_and_rebuilds_projections_deterministically() {
     // Rebuild SQLite projections purely from the append-only log and verify all runs survive.
     store.rebuild_projections().expect("rebuild projections");
     let summaries = store.list_runs().expect("list rebuilt runs");
-    assert_eq!(summaries.len(), 3);
+    assert_eq!(summaries.len(), 4);
     assert!(summaries.iter().all(|s| s.status == RunStatus::Finished));
+}
+
+/// The run of `one_line_fix.jsonl`, in the log of an engine that prices what it counts.
+const IN_DOLLARS: &str = "one_line_fix_in_dollars.jsonl";
+
+/// Its log keeps the limits of the run and the price of each model, so a later list of prices
+/// leaves it as it was. Receipts hash what an event serializes to, so every event reads back to
+/// the bytes it was written with.
+///
+/// Reached by: `crates/domain/src/event.rs`, `crates/domain/src/spend.rs`, `crates/domain/src/config.rs`
+#[test]
+fn a_run_counted_in_dollars_replays_to_the_same_cost_and_the_same_bytes() {
+    let events = load_fixture_events(IN_DOLLARS);
+    let written: Vec<_> = events
+        .iter()
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect();
+    let kept = std::fs::read_to_string(corpus_dir().join(IN_DOLLARS)).unwrap();
+    assert_eq!(written, kept.lines().collect::<Vec<_>>());
+
+    let state = fold_all(&events);
+    let limit = SpendLimit {
+        cost: Some(Usd::parse("$25").unwrap()),
+        tokens: Some(40_000_000),
+    };
+    assert_eq!(state.run_limit(), limit);
+    let used = Used {
+        // 1,200 at $3, 600 at $0.30 and 340 at $15 for a million, and what Claude Code says that
+        // its own requests cost.
+        cost: Usd::parse("0.00888").unwrap().saturating_add(Usd::CENT),
+        tokens: 2_640,
+        unpriced_tokens: 0,
+    };
+    assert_eq!(state.spent().used(), used);
+    assert!(state.allocations.is_empty());
 }
 
 #[test]
@@ -210,7 +262,7 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
         task: None,
         role: None,
         implementation: false,
-        tokens: 100,
+        reserved: SpendLimit::only(Measure::Tokens, 100),
     };
     let opened = event(
         2,
@@ -222,24 +274,29 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
         },
     );
     let mut state = fold_all(&[seed.clone(), opened.clone()]);
-    assert_eq!(
-        state.committed_and_reserved(&[(session.clone(), 35)].into()),
-        100
-    );
-    assert_eq!(
-        state.committed_and_reserved(&[(session.clone(), 120)].into()),
-        120
-    );
+    let spent = |count| -> Spend {
+        std::iter::once(ModelSpend {
+            model: None,
+            tokens: TokenTotals {
+                uncached_input: count,
+                ..TokenTotals::default()
+            },
+            cost: Cost::Unpriced,
+        })
+        .collect()
+    };
+    let occupied = |state: &RunState, live: Option<u64>| {
+        let live = live.map(|count| (session.clone(), spent(count).used()));
+        state.occupied(&live.into_iter().collect()).tokens
+    };
+    assert_eq!(occupied(&state, Some(35)), 100);
+    assert_eq!(occupied(&state, Some(120)), 120);
     let finish = |seq, count, unsettled| {
         event(
             seq,
             EventBody::TurnFinished {
                 session: session.clone(),
-                usage: yunta_domain::document::TokenTotals {
-                    weighted_tokens: count,
-                    uncached_input: count,
-                    ..Default::default()
-                },
+                spent: spent(count),
                 stop_reason: "interrupted".into(),
                 metrics: Some(TurnMetrics {
                     start: Some(2),
@@ -257,18 +314,18 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
         },
     );
     state = fold(fold(state, &partial), &stopped);
-    assert_eq!(state.tokens.weighted_tokens, 0);
+    assert!(state.spent().is_empty());
     let snapshot = serde_json::to_vec(&state).unwrap();
     let restored: RunState = serde_json::from_slice(&snapshot).unwrap();
-    assert_eq!(restored.committed_and_reserved(&Default::default()), 100);
+    assert_eq!(occupied(&restored, None), 100);
     let exposure = restored.pending_usage();
-    assert_eq!(exposure["2"].reported.unwrap().weighted_tokens, 35);
-    assert_eq!(exposure["2"].reserved_weighted, 65);
+    assert_eq!(exposure["2"].reported, spent(35));
+    assert_eq!(exposure["2"].reserved.tokens, Some(65));
     let confirmed = finish(5, 50, false);
     let duplicate = finish(6, 50, false);
     let actual = fold(fold(restored, &confirmed), &duplicate);
-    assert_eq!(actual.committed_and_reserved(&Default::default()), 50);
-    assert_eq!(actual.tokens.weighted_tokens, 50);
+    assert_eq!(occupied(&actual, None), 50);
+    assert_eq!(actual.spent(), spent(50));
     assert!(actual.allocations.is_empty());
     assert!(actual.pending_usage().is_empty());
     let events = [seed, opened, partial, stopped, confirmed, duplicate];
@@ -284,7 +341,7 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
             .unwrap()
             .economics
             .unwrap()
-            .total_weighted_tokens
+            .tokens
     };
     assert_eq!(summary(), 50);
     store.rebuild_projections().unwrap();
@@ -299,7 +356,7 @@ fn eight_assignments_and_one_report_keep_the_pre_review_shortfall_separate() {
     use yunta_domain::id::{Digest, OutputName, ProviderId, RunnerName, Seq, SessionId, TaskId};
     let mut first = load_fixture_events("one_line_fix.jsonl")[0].clone();
     if let EventBody::RunCreated { config, .. } = &mut first.body {
-        config.limits.weighted_tokens_per_run = 6_000_000;
+        config.limits.run = SpendLimit::only(Measure::Tokens, 6_000_000);
     }
     let run = first.run.clone();
     let mut events = vec![first.clone()];
@@ -336,9 +393,19 @@ nodes:
         view(&events)
             .tasks
             .iter()
-            .filter(|t| t.status == "pending")
+            .filter(|t| t.state == PlanStepState::Proposed)
             .count(),
         8
+    );
+    push(
+        &mut events,
+        EventBody::NodeStarted {
+            node: NodePath::parse("build").unwrap(),
+            visit: 1,
+            base_commit: "abc123".into(),
+            reads: Vec::new(),
+            run_changed_digest: None,
+        },
     );
     for id in ids {
         push(
@@ -352,21 +419,30 @@ nodes:
                 task: TaskId::parse(id).unwrap(),
                 passed: true,
                 commit: None,
+                closed_by: yunta_domain::event::TaskCloser::Engine,
             },
         );
     }
     let charge = |session, count| EventBody::TurnFinished {
         session,
-        usage: yunta_domain::document::TokenTotals {
-            weighted_tokens: count,
-            uncached_input: count,
-            ..Default::default()
-        },
+        spent: std::iter::once(ModelSpend {
+            model: None,
+            tokens: TokenTotals {
+                uncached_input: count,
+                ..TokenTotals::default()
+            },
+            cost: Cost::Unpriced,
+        })
+        .collect(),
         metrics: Some(TurnMetrics::default()),
         stop_reason: "end_turn".into(),
     };
     push(&mut events, charge(SessionId::from_parts(1, 0), 4_905_222));
-    assert_eq!(view(&events).available_tokens(), Some(1_094_778));
+    let allowed_and_used = |view: &RunView| {
+        let meter = view.usage.meter.as_ref().unwrap();
+        (meter.limit.tokens.unwrap(), meter.spent.tokens)
+    };
+    assert_eq!(allowed_and_used(&view(&events)), (6_000_000, 4_905_222));
     let node = NodePath::parse("review").unwrap();
     for (index, role, amount) in [(1, "logic", 602_117), (2, "compatibility", 825_370)] {
         let role = RunnerName::parse(role).unwrap();
@@ -411,14 +487,11 @@ nodes:
         final_view
             .tasks
             .iter()
-            .filter(|t| t.status == "passed")
+            .filter(|t| t.state == PlanStepState::Done)
             .count(),
         8
     );
-    assert_eq!(
-        final_view.usage.weighted_tokens - final_view.usage.cap,
-        332_709
-    );
+    assert_eq!(allowed_and_used(&final_view), (6_000_000, 6_332_709));
     assert_eq!(
         final_view
             .sessions

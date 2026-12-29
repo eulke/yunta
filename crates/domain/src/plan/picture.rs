@@ -41,7 +41,7 @@ pub enum Drawing {
     /// What happens along a stretch of time, today and after.
     Lanes(Lanes),
     /// The steps over their dates.
-    Calendar,
+    Calendar(Calendar),
     /// Places on a map, day by day.
     Route(Route),
     /// Amounts that go up or down.
@@ -64,7 +64,7 @@ impl Drawing {
             Self::Parts(_) => "parts",
             Self::Stages(_) => "stages",
             Self::Lanes(_) => "lanes",
-            Self::Calendar => "calendar",
+            Self::Calendar(_) => "calendar",
             Self::Route(_) => "route",
             Self::Amounts(_) => "amounts",
             Self::Tree(_) => "tree",
@@ -73,6 +73,12 @@ impl Drawing {
         }
     }
 }
+
+/// It says nothing of its own: the plan has the steps and their dates. A type with no fields, and
+/// not a variant with nothing in it, because `serde` takes any field there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Calendar {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

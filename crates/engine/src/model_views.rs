@@ -518,9 +518,11 @@ pub(crate) fn stopped_step(events: &[Event], state: &RunState) -> Option<NodePat
         StopReason::ProviderLimit { .. } => limited_step(events),
         // It needs a grant to go on, whatever its model.
         StopReason::Cap { .. } => failed_step(events, state).filter(answered),
-        StopReason::Person | StopReason::EngineFault { .. } => failed_step(events, state)
-            .filter(answered)
-            .or_else(|| cut_step(events, state).filter(answered)),
+        StopReason::Person | StopReason::ProjectLimit(_) | StopReason::EngineFault { .. } => {
+            failed_step(events, state)
+                .filter(answered)
+                .or_else(|| cut_step(events, state).filter(answered))
+        }
     }
 }
 

@@ -2,39 +2,52 @@
 //! of each, and which model works in it.
 
 use yunta_domain::event::{Event, EventBody};
+use yunta_domain::visits::ordinal;
+use yunta_protocol::thread::VisitLine;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed, step_says,
-    steps_in_order, task_says, tasks_title, visits_say,
+    at_event, decision_came, step_says, steps_facts, steps_in_order, task_says, visits_of,
+    PLAN_STEPS,
 };
 use yunta_render::run_window::{Action, LineTone};
+use yunta_render::views::tasks_of;
 
-use super::on_the_clock;
+use super::{named, on_the_clock};
 use crate::views::run_window::paint::relay::heard;
-use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, Who, SECTION};
+use crate::views::run_window::paint::{FILLED, VISITED};
+use crate::views::run_window::piece::{
+    Aside, Does, Piece, Stands, Telling, VisitOfStep, Voice, Who, SECTION,
+};
+use crate::views::signs;
 
 pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     let events = &tell.screen.shelf.events.held;
     let map = Does::OpenWorkflow;
     tell.buttons("map", 10., vec![("Open the workflow".into(), map)]);
+    let facts = steps_facts(run);
+    if !facts.is_empty() {
+        tell.values("facts", 10., named(facts));
+    }
     for node in steps_in_order(run) {
         one_step(tell, run, node, events);
     }
-    if let Some(title) = tasks_title(run) {
-        tell.heading("tasks", SECTION, title);
+    if !run.tasks.is_empty() {
+        let stands = Stands::Filled {
+            of: tasks_of(run),
+            things: signs::STEPS,
+        };
+        let title = Piece::Heading {
+            words: PLAN_STEPS.into(),
+            stands: Some(stands),
+        };
+        let title = tell.row("tasks", SECTION, title);
+        let counts = format!("{}/{FILLED}", title.key);
+        tell.add(title.control(counts));
     }
     for task in &run.tasks {
         let name = format!("tasks/{}", task.id);
-        listed(tell, &name, &task.title, &task_says(task));
-    }
-    if let Some(title) = failed_attempts_title(run) {
-        tell.heading("failures", SECTION, title);
-    }
-    for (at, failure) in run.failures.iter().enumerate() {
-        let title = failed_attempt(failure);
-        let says = format!("{} · {}", on_the_clock(failure.at), how_it_failed(failure));
-        listed(tell, &format!("failures/{at}"), &title, &says);
+        listed(tell, &name, &task.title, &task_says(run, task));
     }
 }
 
@@ -46,14 +59,23 @@ fn listed(tell: &mut Telling, name: &str, title: &str, says: &str) {
 fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[Event]) {
     let path = node.path.as_str();
     let name = format!("step:{path}");
-    match tell.screen.window.entry_of(&node.path) {
-        Some(entry) => {
-            let label = path.to_string().into();
-            let does = Does::GoTo(entry.to_string().into());
-            tell.press(&name, 10., Piece::Link { label, does });
-        }
-        None => tell.say(&name, 10., Voice::Strong, path.to_string()),
+    let row = tell.screen.window.row_of(&node.path);
+    let does = row.map(|row| Does::GoTo(row.to_string().into()));
+    let goes = does.is_some();
+    let step = Piece::StepOfRecord {
+        label: path.to_string().into(),
+        does,
+        visits: node.sign.clone(),
+    };
+    let mut row = tell.row(&name, 10., step);
+    let controls = [
+        (row.key.to_string(), goes),
+        (format!("{}/{VISITED}", row.key), node.sign.is_some()),
+    ];
+    for (id, _) in controls.into_iter().filter(|(_, is_there)| *is_there) {
+        row = row.control(id);
     }
+    tell.add(row);
     let says = step_says(run, node);
     tell.say(&format!("{name}/state"), 0., Voice::Soft, says);
     let agents = step_agents(&run.sessions, node).into_iter();
@@ -69,18 +91,26 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
         };
         tell.put(&format!("{name}/model/{at}"), 0., Piece::Who(Box::new(who)));
     }
-    let began = events.iter().filter_map(|event| match &event.body {
-        EventBody::NodeStarted {
-            node: held, visit, ..
-        } if *held == node.path => Some((u64::from(*visit), event.seq.get())),
-        _ => None,
-    });
-    if let Some(says) = visits_say(&began.collect::<Vec<_>>()) {
-        tell.say(&format!("{name}/began"), 0., Voice::Soft, says);
+    let thread = tell.screen.window.thread();
+    let visits = thread.map_or(&[][..], |thread| visits_of(thread, &node.path));
+    for visit in visits {
+        let of = format!("{name}/visit:{}", visit.number);
+        tell.put(&of, 0., Piece::VisitOfStep(one_visit(visit)));
     }
     let of_it = run.decisions.iter().filter(|held| held.node == node.path);
     for decision in of_it {
         one_decision(tell, &name, decision, events);
+    }
+}
+
+fn one_visit(visit: &VisitLine) -> VisitOfStep {
+    let rest = visit.more.iter().map(|more| format!(" · {more}"));
+    let at = on_the_clock(visit.started.at);
+    VisitOfStep {
+        nth: ordinal(visit.number).into(),
+        ended: visit.went.clone().into(),
+        rest: rest.collect::<String>().into(),
+        at: format!("{at} · event {}", visit.started.seq.get()).into(),
     }
 }
 

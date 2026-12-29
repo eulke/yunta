@@ -31,7 +31,7 @@ By default (`policy.merge_queue_direct_push_allowed: false`), Yunta never execut
 - **`external` and `manual_pr_merge`**: delegate serialization to native forge merge queues or human merges while keeping `yunta/verified` up to date.
 - **Unavailable checks** pause the queue item and leave verification unsuccessful. Correct the check environment or deadline, then use `yunta merge-queue resume <item-id>`. A pause consumes no repair allowance.
 - **Guarded `yunta/merge-repair`**: on sync conflict or red rejudgment, the reconciler starts a child `yunta/merge-repair` run from the pull request's commit, judged against `guard-baseline-sha`. The item shows as `repairing` while that run goes on, and the queues of other projects go on meanwhile. Once the run delivers a commit, a later round of the queue pushes it to the pull request's branch (`branch-name`). Approving the child run's `approve-repair` gate records durable human approval on the repaired SHA before the PR can merge. An item whose repair delivers nothing goes back to the queue; exhausting `max_repairs` evicts it and posts diagnostics.
-- **Adoption Level 2 (`full_evidence`)**: prohibits `unproven` on tasks touching files outside documentation (`**/*.md`, `docs/**`) while permitting inherited criteria on `merge_repair`.
+- **Adoption Level 2 (`full_evidence`)**: prohibits `unproven` on steps that touch files outside documentation (`**/*.md`, `docs/**`) while permitting inherited criteria on `merge_repair`.
 
 CLI commands:
 

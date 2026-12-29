@@ -438,6 +438,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -473,6 +474,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -640,6 +642,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -795,6 +798,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await

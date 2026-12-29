@@ -42,6 +42,7 @@ function cardWith(drawing: object): PlanCard {
   } as PlanBlock["body"];
   return {
     title: "Plan",
+    standing: "proposed",
     blocks: [{ id: "picture", heading: "The drawing", body: picture }],
   };
 }
@@ -98,8 +99,8 @@ export class CardDaemon extends RunDaemon {
    * it is another document, and the open gate is about it.
    */
   isReplacedBy(name: string): void {
-    const says = { title: "Plan, round 1", says: "replaced by round 2", replaced_by: 2 };
-    this.card = { ...this.card, ...says };
+    const says = { title: "Plan, round 1", says: "replaced by round 2" };
+    this.card = { ...this.card, ...says, standing: "replaced" };
     this.nextRound = { ...besideCard(name), card: cardCalled(name) };
   }
 

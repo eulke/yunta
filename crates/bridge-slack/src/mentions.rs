@@ -33,7 +33,7 @@ pub(super) fn format_workflows_private(result: &WorkspaceWorkflowsResult) -> Str
         );
     }
     let mut lines = vec![format!(
-        "Workspace {} available workflows:",
+        "Available workflows of workspace {}:",
         result.workspace
     )];
     for item in &result.items {
@@ -133,7 +133,7 @@ pub(super) async fn handle_workspace_mention(
 
     let delivered = if let Some(ref api) = state.api {
         match api
-            .post_ephemeral(place.channel(), user, place.thread(), &reply_text)
+            .post_ephemeral(place.channel(), user, place.thread(), &reply_text, &[])
             .await
         {
             Ok(_) => true,

@@ -11,8 +11,7 @@ use yunta_domain::id::Digest;
 use yunta_domain::model::{Fallback, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
 use yunta_protocol::methods::{
-    ConfigEditParams, ConfigSaveParams, Method, ModelRefresh, ProviderModelsParams,
-    ProviderProbeParams,
+    ConfigEditParams, ConfigSaveParams, Method, ProviderModelsParams, ProviderProbeParams, Refresh,
 };
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
 
@@ -155,7 +154,7 @@ async fn preview_settings<T: McpTransport>(
     let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
     let lists = if touches_runners(&draft, before) {
         let known = json!(ProviderModelsParams {
-            refresh: ModelRefresh::Never
+            refresh: Refresh::Never
         });
         // Without the lists, an effort is checked against what its CLI takes.
         let lists = transport.invoke(Method::ProviderModels, known).await;
@@ -316,11 +315,7 @@ pub fn review_settings(
                 return Err(format!("{} falls outside the allowed range.", field.label));
             }
         }
-        let option = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        if let Some(reason) = rules.blocked.get(&option) {
+        if let Some(reason) = rules.blocked.get(&field.option_of(value)) {
             return Err(format!("{} is blocked. {reason}", field.label));
         }
         if rules.impact.is_some() {

@@ -1,6 +1,10 @@
 // What a recorded text says and what the page says, put in the same form for the suites that compare
 // them word by word.
 
+import { doneOf, exceptionsOf, partSays, STEPS, totalOf } from "../../../lib/breakdown";
+import type { PlanCard, RunView } from "../../../protocol/generated";
+import { builtSoFar } from "../runView";
+
 /** The fields a painter goes by, whole. No other one holds back a text from who reads. */
 const NOT_FOR_READING: ReadonlySet<string> = new Set([
   // Which painter a value is for.
@@ -10,6 +14,8 @@ const NOT_FOR_READING: ReadonlySet<string> = new Set([
   "block",
   "place",
   "to",
+  // How a step goes, which its line says in words.
+  "state",
 ]);
 
 /** The words that say how something is drawn. The ones beside them say the same to who reads. */
@@ -19,7 +25,6 @@ const LOOKS: ReadonlySet<string> = new Set([
   "mark",
   "shade",
   "stands",
-  "state",
   "touch",
   "undo",
   // The picture itself: its `says` tells it.
@@ -41,6 +46,17 @@ export function textsIn(value: unknown, field = ""): string[] {
   if (Array.isArray(value)) return value.flatMap((one) => textsIn(one, field));
   if (value === null || typeof value !== "object") return [];
   return Object.entries(value).flatMap(([name, one]) => textsIn(one, name));
+}
+
+/** What the header of `card` says after its title: how many of its steps are done while somebody
+ *  builds them, with the numbers painted beside it, and otherwise the words of the card. */
+export function saidByTheTitle(card: PlanCard, run: RunView | null = null): string {
+  const built = builtSoFar(run, card);
+  if (!built) return card.says ?? "";
+  const rest = built.filter(({ mark }) => mark !== "done").map((part) => `, ${partSays(part)}`);
+  const steps = STEPS[totalOf(built) === 1 ? 0 : 1];
+  const painted = exceptionsOf(built).map(({ count }) => count);
+  return `${doneOf(built)}/${totalOf(built)} ${steps} done${rest.join("")}${painted.join("")}`;
 }
 
 /** A text without the marks of its code, which the page paints and does not show. */

@@ -1,5 +1,6 @@
-import { Check, X } from "lucide-react";
-import type { OutcomeRow, OutcomeStands } from "../../../protocol/generated";
+import { Sign } from "../../../components/count/Sign";
+import { markOf } from "../../../lib/marks";
+import type { OutcomeRow } from "../../../protocol/generated";
 import { PlainText } from "../PlainText";
 import { placeKey, SIGNS } from "./card";
 import { PlaceActs } from "./Place";
@@ -65,15 +66,13 @@ export function Outcomes({
   );
 }
 
-const JUDGED: Partial<Record<OutcomeStands, typeof Check>> = { holds: Check, fails: X };
-
 /** How it is checked, or what came of it. The words say it: the sign only finds it sooner. */
 function Checked({ row: { checked, stands, evidence } }: { row: OutcomeRow }) {
   const follow = useFollow();
-  const Sign = JUDGED[stands];
+  const isJudged = stands === "holds" || stands === "fails";
   const says = (
     <>
-      {Sign ? <Sign aria-hidden /> : null}
+      {isJudged ? <Sign of={markOf("OutcomeStands", stands)} /> : null}
       <span>
         <PlainText text={checked} />
       </span>

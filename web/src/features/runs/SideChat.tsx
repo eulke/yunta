@@ -1,4 +1,4 @@
-import { ArrowRightLeft, ArrowUp, Check, CornerUpLeft, LoaderCircle, X } from "lucide-react";
+import { ArrowRightLeft, ArrowUp, Check, CornerUpLeft, X } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -9,7 +9,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { Sign } from "../../components/count/Sign";
+import { LevelMark, LimitBar, MeterAmount } from "../../components/UsageMeter";
 import { GrowingText } from "../../components/WritingBox";
+import { markOf } from "../../lib/marks";
 import type { RunReference } from "../../protocol/generated";
 import { CopyValue } from "./CopyValue";
 import { evidenceCited } from "./evidence/evidence";
@@ -18,7 +21,7 @@ import { PlainText } from "./PlainText";
 import { cardPartAt } from "./places";
 import { keepFocus } from "./presses";
 import { useRunScreen } from "./runScreen";
-import { type ChatAct, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
+import { type ChatAct, type ChatCost, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
 import { useClock, useWindow } from "./useLiveRun";
 
 /** The id of the text a question is written in. */
@@ -68,7 +71,7 @@ function RunStrip() {
   const header = useWindow(live).header(useClock(live));
   return header ? (
     <p className="run-strip">
-      <Status standing={header.standing} calm={header.calm} />
+      <Status {...header} />
     </p>
   ) : null;
 }
@@ -134,7 +137,7 @@ function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAc
       ) : null}
       {reading ? (
         <p className="run-reading">
-          <LoaderCircle aria-hidden />
+          <Sign of={markOf("ExchangeState", "answering")} />
           {reading}
         </p>
       ) : null}
@@ -304,8 +307,22 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
         </button>
       </div>
       <p id={why} className="run-cost" data-off={off !== null}>
-        {off ?? box.cost}
+        {off ?? (box.cost ? <Cost of={box.cost} /> : null)}
       </p>
+    </>
+  );
+}
+
+function Cost({ of: { answeredBy, amount, level, bar, reader } }: { of: ChatCost }) {
+  return (
+    <>
+      <span aria-hidden="true" className="run-cost-says">
+        <span>{answeredBy}</span>
+        {bar ? <LimitBar parts={bar} limit={bar.limit} level={level} size="line" /> : null}
+        <LevelMark level={level} />
+        {amount === null ? null : <MeterAmount of={{ amount }} />}
+      </span>
+      <span className="sr-only">{reader}</span>
     </>
   );
 }

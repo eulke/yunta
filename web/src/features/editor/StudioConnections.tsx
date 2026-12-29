@@ -2,6 +2,7 @@ import { Network, PanelsTopLeft } from "lucide-react";
 import { useState } from "react";
 import { ModalDialog } from "../../components/ui";
 import type { WasmGraphEdge } from "../../lib/domainWasm";
+import { counted } from "../../lib/words";
 
 export function connectionsFor(edges: readonly WasmGraphEdge[], id: string) {
   const incident = edges.filter((e) => e.from === id || e.to === id);
@@ -142,7 +143,7 @@ export function StudioConnections({
           </>
         ) : (
           <span>
-            {nodes} nodes · {edges} connections
+            {counted(nodes, "node", "nodes")} · {counted(edges, "connection", "connections")}
           </span>
         )}
       </div>

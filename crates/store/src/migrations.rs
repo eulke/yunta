@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use rusqlite_migration::{Migrations, M};
 use sha2::{Digest as _, Sha256};
+use yunta_domain::breakdown::counted;
 
 use crate::traits::StoreError;
 
@@ -27,12 +28,13 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 17;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Four, because
-/// a run is found by its names outside Yunta in `run_external_refs`, and only a rebuild from the
-/// logs puts there the runs a store already has.
-pub const PROJECTION_VERSION: u32 = 4;
+/// Current derived-projection format version stored in `meta.projection_version`. Eight, because a
+/// stored run snapshot says what each node does, also while its plan waits for a person or a day,
+/// and which question holds a whole step. A store without them must be rebuilt from the log, or a
+/// run would forget what it waits for.
+pub const PROJECTION_VERSION: u32 = 8;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -698,6 +700,87 @@ const RUNS_STATUS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_runs_status
 /// Drops a table nobody reads: the log of a run says its branch.
 pub(crate) const DROP_ACTIVE_BRANCHES_SQL: &str = "DROP TABLE IF EXISTS active_branches;";
 
+/// Real tokens and dollars in place of a weighted count and of cents at an invented price.
+///
+/// No row keeps a figure of the old units, because none turns into the new ones. The runs are
+/// filled from their log by the rebuild that [`PROJECTION_VERSION`] asks for. A day and a month
+/// start again from zero. So does what a person asked on the side, which counts for one day: its
+/// dollars were what the whole conversation had cost by each question, so kept they would refuse
+/// the day too soon. The gateway raises its count to what the log of the run says before it admits
+/// a request.
+pub(crate) const REAL_SPEND_SQL: &str = "ALTER TABLE runs DROP COLUMN weighted_tokens;
+ALTER TABLE runs DROP COLUMN estimated_cost_cents;
+ALTER TABLE runs ADD COLUMN cost_micros BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN unpriced_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN input_tokens BIGINT NOT NULL DEFAULT 0;
+
+DROP TABLE IF EXISTS spend_totals;
+CREATE TABLE spend_totals (
+    project_id TEXT NOT NULL,
+    bucket_kind TEXT NOT NULL,
+    bucket_key TEXT NOT NULL,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    unpriced_tokens BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, bucket_kind, bucket_key)
+);
+
+DROP TABLE IF EXISTS gateway_run_usage;
+CREATE TABLE gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    reserved_tokens BIGINT NOT NULL DEFAULT 0,
+    updated_at_ms BIGINT NOT NULL
+);
+
+DROP TABLE IF EXISTS side_chat_spending;
+CREATE TABLE side_chat_spending (
+    run_id TEXT NOT NULL,
+    person TEXT NOT NULL,
+    id BIGINT NOT NULL,
+    at BIGINT NOT NULL,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    unpriced_tokens BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, person, id)
+);
+CREATE INDEX idx_side_chat_spending_day ON side_chat_spending(person, at);";
+
+/// What a run's turns say so far, for the next one to be charged from. PostgreSQL reads it in the
+/// state it folds with each event.
+const RUN_TURNS_SQL: &str = "ALTER TABLE runs ADD COLUMN turns_json TEXT;";
+
+const VISITS_AFTER_FAILURE_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN repeat_visits_after_failure INTEGER NOT NULL DEFAULT 0;";
+const VISITS_SENT_BACK_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN repeat_visits_sent_back INTEGER NOT NULL DEFAULT 0;";
+const DROP_REROUTES_SQL: &str = "ALTER TABLE runs DROP COLUMN reroutes;";
+
+pub(crate) const HELD_TASKS_SQL: &str = "CREATE TABLE IF NOT EXISTS held_tasks (
+    run_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    node_path TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    plan_seq BIGINT NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_held_tasks_until
+    ON held_tasks(until_ms);";
+
+/// How each run goes on, and whether one of its steps waits.
+const HOW_A_RUN_GOES_ON_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN holds_place BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE runs ADD COLUMN step_waits BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE runs SET holds_place = TRUE WHERE status = 'running';";
+
+/// Finds the runs that hold a place among all that ended, which each run that starts has to count.
+pub(crate) const PLACES_INDEX_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_runs_holds_place
+    ON runs(run_id) WHERE holds_place;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -739,6 +822,20 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         DROP_ACTIVE_BRANCHES_SQL,
     ],
+    &[REAL_SPEND_SQL, RUN_TURNS_SQL],
+    &[
+        VISITS_AFTER_FAILURE_SQL,
+        "\n",
+        VISITS_SENT_BACK_SQL,
+        "\n",
+        DROP_REROUTES_SQL,
+    ],
+    &[
+        HELD_TASKS_SQL,
+        "\n",
+        HOW_A_RUN_GOES_ON_SQL,
+        PLACES_INDEX_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -762,7 +859,18 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(RUN_VOICE_SQL),
         M::up(SIDE_CHAT_SQL),
         M::up_with_hook("", keep_incidents_by_work),
+        M::up_with_hook("", keep_real_spend),
+        M::up_with_hook("", count_repeat_visits),
+        M::up_with_hook(HELD_TASKS_SQL, say_how_each_run_goes_on),
     ])
+}
+
+fn say_how_each_run_goes_on(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "runs", "holds_place")? {
+        tx.execute_batch(HOW_A_RUN_GOES_ON_SQL)?;
+    }
+    tx.execute_batch(PLACES_INDEX_SQL)?;
+    Ok(())
 }
 
 // Restoring an older schema marker can leave the physical column in place.
@@ -786,6 +894,33 @@ fn keep_incidents_by_work(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration:
     tx.execute_batch(RUN_EXTERNAL_REFS_SQL)?;
     tx.execute_batch(RUNS_STATUS_INDEX_SQL)?;
     tx.execute_batch(DROP_ACTIVE_BRANCHES_SQL)?;
+    Ok(())
+}
+
+// Restoring an older schema marker can leave the new shape in place. Reapplying the migration
+// must not drop what it holds.
+fn keep_real_spend(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if table_has_column(tx, "runs", "weighted_tokens")? {
+        tx.execute_batch(REAL_SPEND_SQL)?;
+    }
+    if !table_has_column(tx, "runs", "turns_json")? {
+        tx.execute_batch(RUN_TURNS_SQL)?;
+    }
+    Ok(())
+}
+
+/// The columns start at zero. The log has the visits of each run, and
+/// [`crate::sqlite::rebuild_projections_on_conn`] writes them.
+fn count_repeat_visits(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "runs", "repeat_visits_after_failure")? {
+        tx.execute_batch(VISITS_AFTER_FAILURE_SQL)?;
+    }
+    if !table_has_column(tx, "runs", "repeat_visits_sent_back")? {
+        tx.execute_batch(VISITS_SENT_BACK_SQL)?;
+    }
+    if table_has_column(tx, "runs", "reroutes")? {
+        tx.execute_batch(DROP_REROUTES_SQL)?;
+    }
     Ok(())
 }
 
@@ -847,7 +982,8 @@ fn schema_8_repair_and_backfills_hook(
     // 4. Backfill `audit.allowed = 0` where `allowed = 1` and `detail_json` parses cleanly with `"allowed": false`.
     backfill_audit_allowed_from_detail_json(tx)?;
 
-    // 5. Non-destructively backfill pre-schema-6 zeroed `runs` metrics from existing `events`.
+    // 5. Non-destructively backfill pre-schema-6 zeroed `runs` metrics from existing `events`. Not
+    // the weighted tokens: `REAL_SPEND_SQL` drops them, and a replay meets a store without them.
     backfill_pre_schema_6_run_metrics(tx)?;
 
     Ok(())
@@ -976,6 +1112,10 @@ fn backfill_audit_allowed_from_detail_json(
 fn backfill_pre_schema_6_run_metrics(
     tx: &rusqlite::Transaction<'_>,
 ) -> Result<(), rusqlite::Error> {
+    // Restoring an older schema marker leaves a store without the column of the routes.
+    if !table_has_column(tx, "runs", "reroutes")? {
+        return Ok(());
+    }
     let run_ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT r.run_id
@@ -985,7 +1125,6 @@ fn backfill_pre_schema_6_run_metrics(
                AND r.open_findings = 0
                AND r.untrusted_gated = 0
                AND r.engine_faults = 0
-               AND r.weighted_tokens = 0
                AND r.cache_read_tokens = 0",
         )?;
         let iter = stmt.query_map([], |r| r.get(0))?;
@@ -1000,8 +1139,7 @@ fn backfill_pre_schema_6_run_metrics(
              confined = ?4,
              untrusted_gated = ?5,
              engine_faults = ?6,
-             weighted_tokens = ?7,
-             cache_read_tokens = ?8
+             cache_read_tokens = ?7
          WHERE run_id = ?1",
     )?;
     for run_id in run_ids {
@@ -1010,7 +1148,6 @@ fn backfill_pre_schema_6_run_metrics(
         let mut confined: i64 = 1;
         let mut untrusted_gated: i64 = 0;
         let mut engine_faults: i64 = 0;
-        let mut weighted_tokens: i64 = 0;
         let mut cache_read_tokens: i64 = 0;
 
         let ev_rows = ev_stmt.query_map([&run_id], |r| {
@@ -1066,17 +1203,11 @@ fn backfill_pre_schema_6_run_metrics(
                 }
                 "turn_finished" => {
                     if let Some(usage) = val.as_ref().and_then(|v| v.get("usage")) {
-                        let wt = usage
-                            .get("weighted_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .and_then(|u| i64::try_from(u).ok())
-                            .unwrap_or(0);
                         let cr = usage
                             .get("cache_read")
                             .and_then(serde_json::Value::as_u64)
                             .and_then(|u| i64::try_from(u).ok())
                             .unwrap_or(0);
-                        weighted_tokens = weighted_tokens.saturating_add(wt);
                         cache_read_tokens = cache_read_tokens.saturating_add(cr);
                     }
                 }
@@ -1091,7 +1222,6 @@ fn backfill_pre_schema_6_run_metrics(
             confined,
             untrusted_gated,
             engine_faults,
-            weighted_tokens,
             cache_read_tokens,
         ])?;
     }
@@ -1619,7 +1749,8 @@ pub(crate) fn check_and_advance_sqlite_projection_version_for(
     } else {
         Err(StoreError::MaintenanceRequired {
             reason: format!(
-                "projection version {stored} requires rebuild to version {target_version} ({event_count} events exceed automatic threshold {threshold})"
+                "projection version {stored} requires rebuild to version {target_version} ({} automatic threshold {threshold})",
+                counted(event_count as usize, "event exceeds", "events exceed")
             ),
             pending_rebuild_events: event_count,
         })
@@ -1983,28 +2114,43 @@ mod tests {
     }
 
     #[test]
-    fn gateway_migration_preserves_existing_spend_and_reservations_on_replay() {
+    fn replaying_migrations_over_the_current_shape_keeps_what_it_holds() {
         let mut conn = Connection::open_in_memory().unwrap();
         let migrations = sqlite_migrations();
-        migrations.to_version(&mut conn, 9).unwrap();
-        conn.execute_batch("INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms) VALUES ('job', 950, 1)").unwrap();
-        let balance = |db: &Connection| -> (i64, i64) {
-            db.query_row(
-                "SELECT weighted_tokens, reserved_tokens FROM gateway_run_usage WHERE run_id = 'job'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).unwrap()
-        };
         migrations.to_latest(&mut conn).unwrap();
-        assert_eq!(balance(&conn), (950, 0));
-
         conn.execute_batch(
-            "UPDATE gateway_run_usage SET weighted_tokens = 970, reserved_tokens = 20",
+            "INSERT INTO gateway_run_usage (run_id, tokens, reserved_tokens, updated_at_ms)
+             VALUES ('job', 970, 20, 1);
+             INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cost_micros, tokens)
+             VALUES ('shop', 'day', '2026-12-27', 1500000, 900);
+             INSERT INTO side_chat_spending (run_id, person, id, at, cost_micros, tokens)
+             VALUES ('job', 'ana', 1, 1, 250000, 40);",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
-        migrations.to_latest(&mut conn).unwrap();
-        assert_eq!(balance(&conn), (970, 20));
+        let held = |db: &Connection, sql: &str| -> (i64, i64) {
+            db.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        for marker in [7, 9, 13, 14] {
+            conn.pragma_update(None, "user_version", marker).unwrap();
+            migrations.to_latest(&mut conn).unwrap();
+            for (sql, kept) in [
+                (
+                    "SELECT tokens, reserved_tokens FROM gateway_run_usage",
+                    (970, 20),
+                ),
+                (
+                    "SELECT cost_micros, tokens FROM spend_totals",
+                    (1_500_000, 900),
+                ),
+                (
+                    "SELECT cost_micros, tokens FROM side_chat_spending",
+                    (250_000, 40),
+                ),
+            ] {
+                assert_eq!(held(&conn, sql), kept, "from {marker}: {sql}");
+            }
+        }
     }
 
     #[test]
@@ -2177,6 +2323,9 @@ mod tests {
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
             "56f555479791ddc07e52f9025224559ccae047f94888384a0fdb85d6fa8fad65",
+            "6ab45b141a07572d0735d3c2f9cdff3c02449f4e938358bdd2bf708e92759a2a",
+            "b282877f700b3ae3ad4d0431c2b31ba769fff5e7532872bb8da128895afdc443",
+            "7cae859af61165734a76cda9aabc424230f14827362b03039c6c5863cce5dba7",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2528,15 +2677,15 @@ mod tests {
         assert_eq!(denied_count, 1);
 
         // Verify runs metrics backfill.
-        let metrics: (i64, i64, i64, i64, i64, i64) = conn
+        let metrics: (i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT reroutes, confined, untrusted_gated, engine_faults, weighted_tokens, cache_read_tokens
+                "SELECT confined, untrusted_gated, engine_faults, cache_read_tokens
                  FROM runs WHERE run_id = 'run-m'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(metrics, (1, 0, 1, 1, 1500, 300));
+        assert_eq!(metrics, (0, 1, 1, 300));
     }
 
     #[test]

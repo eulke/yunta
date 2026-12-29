@@ -515,7 +515,7 @@ async fn work_detail_history_runs_continuity_and_deliveries_survive_restart() {
             .expect("stage app run present");
         assert_eq!(app_summary["stage_id"], "app");
         assert_eq!(app_summary["project"], "mobile");
-        assert_eq!(app_summary["attempt"], 1);
+        assert_eq!(app_summary["visit"], 1);
 
         assert_eq!(item["explanation"]["audience"], "requester");
         assert_eq!(item["explanation"]["current_access"], "run");
@@ -863,7 +863,7 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
         .unwrap()
         .to_string();
 
-    // Owner declines attempt 1.
+    // Owner declines the first visit.
     rpc(
         &d,
         &owner,
@@ -881,32 +881,47 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
     assert_eq!(failed["stages"][1]["operation_status"], "declined");
     assert_eq!(failed["stages"][2]["status"], "pending");
 
-    // Resume retries ONLY failed stage `pay` on attempt 2 without re-running `prep`.
+    // Resume visits ONLY the failed stage `pay` again, without re-running `prep`.
     let resumed = rpc(&d, &alice, "initiative.resume", json!({"id": "retry-flow"}))
         .await
         .unwrap();
     assert_eq!(resumed["state"], "running");
     assert_eq!(resumed["stages"][0]["run_id"], prep_run_id);
     assert_eq!(resumed["stages"][1]["status"], "running");
-    assert_eq!(resumed["stages"][1]["attempt"], 2);
+    assert_eq!(resumed["stages"][1]["visit"], 2);
     let handoff_2 = resumed["stages"][1]["work_item_id"]
         .as_str()
         .unwrap()
         .to_string();
     assert_ne!(handoff_1, handoff_2);
 
-    // Calling resume again and restarting daemon never creates attempt 3.
+    // Calling resume again and restarting daemon never creates a third visit.
     let resumed_again = rpc(&d, &alice, "initiative.resume", json!({"id": "retry-flow"}))
         .await
         .unwrap();
-    assert_eq!(resumed_again["stages"][1]["attempt"], 2);
+    assert_eq!(resumed_again["stages"][1]["visit"], 2);
     assert_eq!(resumed_again["stages"][1]["work_item_id"], handoff_2);
 
+    // An older daemon wrote all this, and had the number of a visit under another name.
     drop(d);
+    let store = rusqlite::Connection::open(tmp.path().join("data/yunta.db")).unwrap();
+    for (table, body) in [("initiatives", "spec_json"), ("workspace_events", "body")] {
+        let older = format!(
+            "UPDATE {table} SET {body} = replace({body}, '\"visit\":', '\"attempt\":')
+             WHERE instr({body}, '\"visit\":') > 0"
+        );
+        assert!(store.execute(&older, []).unwrap() > 0, "{table}");
+    }
+    drop(store);
     let d = open(&tmp);
     d.tick_initiatives().await;
+    let reopened = rpc(&d, &alice, "initiative.get", json!({"id": "retry-flow"}))
+        .await
+        .unwrap();
+    assert_eq!(reopened["stages"][1]["visit"], 2);
+    assert_eq!(reopened["stages"][1]["work_item_id"], handoff_2);
 
-    // Owner accepts attempt 2 and resolves the untrusted gate.
+    // Owner accepts the second visit and resolves the untrusted gate.
     let accepted = rpc(
         &d,
         &owner,
@@ -940,11 +955,11 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
     assert_eq!(completed["stages"][2]["status"], "running");
     assert!(completed["stages"][2]["run_id"].is_string());
 
-    // Exactly 3 total runs across the server: prep + owner attempt 2 + ship.
+    // Exactly 3 total runs across the server: prep + the owner's second visit + ship.
     let all_runs = admin(&d, "run.list", json!({"all": true})).await;
     assert_eq!(all_runs["items"].as_array().unwrap().len(), 3);
 
-    // Extra ticks and restart never duplicate attempt-2 milestones or runs.
+    // Extra ticks and restart never duplicate the milestones or runs of the second visit.
     d.tick_initiatives().await;
     drop(d);
     let d = open(&tmp);
@@ -965,12 +980,12 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
             .filter(|&&k| k == "operation_requested")
             .count(),
         2,
-        "attempt 1 and attempt 2 operation_requested must both be preserved: {kinds:?}"
+        "operation_requested must be preserved for both visits: {kinds:?}"
     );
     assert_eq!(
         kinds.iter().filter(|&&k| k == "operation_declined").count(),
         1,
-        "attempt 1 decline must be recorded once: {kinds:?}"
+        "the decline of the first visit must be recorded once: {kinds:?}"
     );
     assert_eq!(
         kinds.iter().filter(|&&k| k == "initiative_resumed").count(),
@@ -980,7 +995,7 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
     assert_eq!(
         kinds.iter().filter(|&&k| k == "operation_accepted").count(),
         1,
-        "attempt 2 acceptance must be recorded once: {kinds:?}"
+        "the acceptance of the second visit must be recorded once: {kinds:?}"
     );
     assert_eq!(
         kinds
@@ -988,7 +1003,7 @@ async fn initiative_operation_decline_and_resume_retry_without_duplicating_compl
             .filter(|&&k| k == "operation_succeeded")
             .count(),
         1,
-        "attempt 2 success must be recorded once: {kinds:?}"
+        "the success of the second visit must be recorded once: {kinds:?}"
     );
     assert_eq!(
         kinds.iter().filter(|&&k| k == "stage_started").count(),

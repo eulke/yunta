@@ -10,8 +10,8 @@ use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, radians, size, AnyElement, AnyView, App, Bounds,
-    Context, Div, FontWeight, Pixels, Render, Role, SharedString, Stateful, Transformation, Window,
+    canvas, div, fill, point, prelude::*, px, radians, size, AnyElement, App, Bounds, Context, Div,
+    FontWeight, Pixels, Role, SharedString, Stateful, Transformation, Window,
 };
 use surco_tokens::CubicBezier;
 use yunta_domain::relay::{Figure, Joint};
@@ -19,11 +19,12 @@ use yunta_render::relay::{Relay, CHOOSE_WHO_TAKES_OVER};
 
 use super::super::piece::{Does, Piece, Who};
 use super::super::roll::{Goes, Line, Row};
+use super::super::thread::talk::INSIDE;
 use super::super::RunWindowView;
 use super::{chevron, LONGEST_LINE};
 use crate::theme::{eased, DesktopTheme};
 use crate::views::arrival::time_gone;
-use crate::views::components::{figure_parts, Icon};
+use crate::views::components::{figure_parts, tip, Icon};
 
 /// The middle of the gutter, which is the middle of the mark of a step.
 const AXIS: f32 = 8.;
@@ -45,9 +46,6 @@ const FADE: f32 = 26.;
 
 /// Under a relay whose model said nothing yet, so there is a line to see fade.
 const ROOM_TO_FADE: f32 = 28.;
-
-/// The widest that what a sign says goes, about forty letters: two names and their joint fit.
-const TIP_WIDTH: f32 = 280.;
 
 /// Between two words of the sentence of a relay: what its letters have, less what each word gains
 /// as it takes whole pixels.
@@ -115,9 +113,17 @@ impl RunWindowView {
         let Line { comes, goes } = row.line;
         let is_a_relay = matches!(&*row.piece, Piece::Relay { .. });
         let above = t.scaled(row.above);
+        // The relay stands in the gutter itself, and what goes along the line past it.
+        let gutter = if is_a_relay {
+            row.inset
+        } else {
+            (row.inset - INSIDE).max(0.)
+        };
+        let dashes =
+            |selector, fades, drawn| dashes(selector, fades, drawn, t).ml(t.scaled(gutter));
         let mut stretches = Vec::new();
         if is_a_relay && comes {
-            let over = dashes(format!("line-over:{}", row.key), false, 1., t);
+            let over = dashes(format!("line-over:{}", row.key), false, 1.);
             stretches.push(over.top(-above).h(above));
         }
         if goes != Goes::Nowhere {
@@ -129,7 +135,7 @@ impl RunWindowView {
                 (false, true) => -above,
                 (false, false) => px(0.),
             };
-            let line = dashes(format!("{name}:{}", row.key), fades, drawn, t);
+            let line = dashes(format!("{name}:{}", row.key), fades, drawn);
             stretches.push(line.top(from).bottom_0());
         }
         stretches
@@ -338,53 +344,13 @@ pub(in crate::views::run_window) fn room_for(by: &str) -> String {
 pub(super) fn changed(key: &SharedString, who: SharedString, t: &DesktopTheme) -> Stateful<Div> {
     let id = SharedString::from(format!("{key}/changed"));
     let selector = id.to_string();
+    let theme = *t;
     div()
         .id(id)
         .debug_selector(move || selector)
         .flex_shrink_0()
         .child(Icon::Swap.draw(t, 13., t.ink_muted()))
-        .tooltip(tip(who, t))
-}
-
-/// Says `words` beside a sign that has none, to whoever stops over it.
-pub(super) fn tip(
-    words: SharedString,
-    t: &DesktopTheme,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let theme = *t;
-    move |_, cx| {
-        let words = words.clone();
-        cx.new(|_| Tip { words, theme }).into()
-    }
-}
-
-/// What a sign with no words of its own says to whoever stops over it.
-struct Tip {
-    words: SharedString,
-    theme: DesktopTheme,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        div()
-            .id("tip")
-            .role(Role::Tooltip)
-            .aria_label(self.words.clone())
-            .debug_selector(|| "tip".to_string())
-            .max_w(t.scaled(TIP_WIDTH))
-            .px(t.scaled(8.))
-            .py(t.scaled(4.))
-            .rounded(t.scaled(6.))
-            .border_1()
-            .border_color(t.border_default())
-            .bg(t.surface_overlay())
-            .shadow(t.shadow(t.tokens.shadows.md))
-            .text_size(t.scaled(12.))
-            .line_height(t.scaled(18.))
-            .text_color(t.ink_body())
-            .child(self.words.clone())
-    }
+        .tooltip(move |_, cx| tip(who.clone(), theme, cx))
 }
 
 /// The models of a figure in a line of the record.
