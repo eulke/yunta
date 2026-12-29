@@ -1403,6 +1403,8 @@ mod tests {
         assert!(mgr.check_rate_limit("alice", 10_000).is_ok());
         let err = mgr.check_rate_limit("alice", 10_000).unwrap_err();
         assert_eq!(err.rule.as_deref(), Some("rate_limited"));
+        assert_eq!(err.retry_after_ms, Some(30_000));
+        assert!(err.fix.is_some());
 
         // Distinct actor has independent bucket.
         assert!(mgr.check_rate_limit("bob", 10_000).is_ok());
@@ -1419,13 +1421,24 @@ mod tests {
         let zero_bundle = mgr.keypair().sign_bundle(zero_policy, 1_000, 10_000_000);
         mgr.install_verified_bundle(zero_bundle, &pub_key, 50_000)
             .expect("install 0");
-        assert_eq!(
-            mgr.check_rate_limit("charlie", 50_000)
-                .unwrap_err()
-                .rule
-                .as_deref(),
-            Some("rate_limited")
-        );
+        let blocked = mgr.check_rate_limit("charlie", 50_000).unwrap_err();
+        assert_eq!(blocked.rule.as_deref(), Some("rate_limited"));
+        assert_eq!(blocked.retry_after_ms, None);
+        assert!(blocked.fix.as_deref().unwrap().contains("administrator"));
+    }
+
+    /// A shared counter opens on the minute, even when the first request arrived late.
+    #[test]
+    fn stored_rate_limit_reports_the_time_until_the_window_opens() {
+        let (_tmp, manager) = under(OrgPolicy {
+            rate_limit_per_minute: Some(1),
+            ..Default::default()
+        });
+        manager.check_rate_limit("alice", 45_000).unwrap();
+        let error = manager.check_rate_limit("alice", 58_999).unwrap_err();
+        assert_eq!(error.retry_after_ms, Some(1_001));
+        assert!(error.fix.is_some());
+        assert!(manager.check_rate_limit("alice", 60_000).is_ok());
     }
 
     /// A runner can write the name of the CLI a profile binds, or that of the CLI's program. The
