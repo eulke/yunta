@@ -492,6 +492,7 @@ impl SessionFailureCause {
                 Some(code) => format!("the provider process exited unexpectedly (code {code})"),
                 None => "the provider process exited unexpectedly".to_string(),
             },
+            Self::RefusedFinal { .. } if remote => "the provider session failed".to_string(),
             Self::RefusedFinal { detail } => detail
                 .lines()
                 .map(str::trim)
@@ -515,6 +516,34 @@ impl SessionFailureCause {
             Self::LoginAccountChanged { provider } => {
                 format!("the account of the `{provider}` login changed while the session ran")
             }
+        }
+    }
+
+    /// Scrubs the stored fields too, since event readers can inspect more than the headline.
+    fn redact_for_remote(&mut self) {
+        match self {
+            Self::UntrustedCertificate {
+                host,
+                gateway: Some(crate::launch::GatewaySource::Dynamic),
+            } => *host = crate::launch::REDACTED_ORIGIN.to_string(),
+            Self::SandboxRefused { detail } => {
+                *detail = "sandbox policy refused session launch".to_string();
+            }
+            Self::PromptRenderFailed { detail } => {
+                *detail = "step prompt rendering failed".to_string();
+            }
+            Self::PolicyRefused { .. } => {
+                *self = Self::PolicyRefused {
+                    rule: "policy_denied".into(),
+                    detail: self.message(true),
+                };
+            }
+            Self::RefusedFinal { .. } => {
+                *self = Self::RefusedFinal {
+                    detail: self.message(true),
+                };
+            }
+            _ => {}
         }
     }
 
@@ -2330,7 +2359,7 @@ impl EventBody {
 
     /// Takes out of this event what a remote reader may not see: an origin a host command
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
-    /// the gateway host a host command printed that a session's certificate cause names, and
+    /// session diagnostics that name a private gateway, a provider path or a local policy, and
     /// unredacted repository URLs or unsafe remote names in historical `run_created` config.
     /// An issue keeps the code, message and fix written for a remote reader.
     pub fn redact_launch_for_remote(&mut self) {
@@ -2350,19 +2379,15 @@ impl EventBody {
             Self::NodeFailed {
                 failure: Failure::Session { cause },
                 ..
-            } => match cause {
-                SessionFailureCause::UntrustedCertificate {
-                    host,
-                    gateway: Some(crate::launch::GatewaySource::Dynamic),
-                } => *host = crate::launch::REDACTED_ORIGIN.to_string(),
-                SessionFailureCause::SandboxRefused { detail } => {
-                    *detail = "sandbox policy refused session launch".to_string();
-                }
-                SessionFailureCause::PromptRenderFailed { detail } => {
-                    *detail = "step prompt rendering failed".to_string();
-                }
-                _ => {}
-            },
+            } => cause.redact_for_remote(),
+            Self::SessionLost {
+                refusal: Some(refusal),
+                cause,
+                ..
+            } => {
+                *cause = refusal.message(true);
+                refusal.redact_for_remote();
+            }
             _ => {}
         }
     }
@@ -3029,6 +3054,6 @@ mod tests {
         assert_eq!(local_msg, "first line");
         assert!(!local_msg.contains('\n'));
         assert!(!local_msg.contains("second stderr line"));
-        assert_eq!(multiline.message(true), "first line");
+        assert_eq!(multiline.message(true), "the provider session failed");
     }
 }
