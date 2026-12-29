@@ -99,8 +99,9 @@ pub(super) fn ambiguous_routing_rule() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
         Some("ambiguous_routing_rule"),
-        "Multiple workspace routing rules match this request. Specify an explicit destination or narrow the rule conditions.",
+        "Multiple workspace routing rules match this request.",
     )
+    .with_fix("Specify an explicit destination or narrow the rule conditions.")
 }
 
 /// Asks whose of `workspaces` a request is.
@@ -137,18 +138,15 @@ pub(super) fn in_public(error: ProtocolError) -> ProtocolError {
         Some(rule::PROJECT_REQUIRED) => "projects",
         _ => return error,
     };
-    let mut out = error.with_problem(format!(
-        "Several {kind} fit this request. Say which one it is for."
-    ));
-    out.fix = None;
-    out
+    error.with_problem(format!("Several {kind} fit this request."))
 }
 
 pub(super) fn workflow_required() -> ProtocolError {
     ProtocolError::invalid(
         rule::WORKFLOW_REQUIRED,
-        "Nothing says which workflow to run. Name one in the request, or in a rule of the workspace.",
+        "Nothing says which workflow to run.",
     )
+    .with_fix("Name one in the request, or in a rule of the workspace.")
 }
 
 pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {

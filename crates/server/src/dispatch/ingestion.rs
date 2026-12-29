@@ -484,7 +484,7 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
         .collect::<Vec<_>>()
         .join("; ");
     first
-        .with_fix(format!("No run started. {reasons}"))
+        .with_problem(format!("No run started. {reasons}"))
         .with_data(places)
 }
 

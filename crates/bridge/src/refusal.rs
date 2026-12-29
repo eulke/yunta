@@ -111,12 +111,14 @@ pub fn refusal_in_words(
         };
         return in_each_place(&places, words.as_deref(), refused);
     }
-    let Some(place) = Place::asked_by(refusal) else {
+    let Some(Place { flag, what, .. }) = Place::asked_by(refusal) else {
         return refused(command, refusal);
     };
-    let Place { flag, what, .. } = place;
-    let why = format!("Several {what}s can take this. Name the one you mean with `{flag}`.");
-    refused(command, &refusal.clone().with_fix(why))
+    let question = refusal
+        .clone()
+        .with_problem(format!("Several {what}s can take this."))
+        .with_fix(format!("Name the one you mean with `{flag}`."));
+    refused(command, &question)
 }
 
 /// What the person who wrote `command` is asked when its `refusal` says that several workspaces, or
@@ -300,14 +302,11 @@ mod tests {
 
     /// The names of teams and of projects are for whoever may know them: a public answer says the
     /// flag alone, and a private one gives the command for each place.
-    /// Reached by: `crates/server/src/dispatch/routing.rs`
+    /// Reached by: `crates/server/src/dispatch/routing.rs`, `crates/render/src/plan.rs`
     #[test]
     fn a_question_names_its_places_only_where_nobody_else_reads() {
         let refused = |command: &str, error: &ProtocolError| {
-            format!(
-                "{command}: {}",
-                error.fix.as_deref().unwrap_or(&error.problem)
-            )
+            yunta_render::plan::lines_after_command(command, Err(error)).join("\n")
         };
         let question = |rule, listed: &str| {
             let places = json!({ listed: ["payments", "web shop"] });
@@ -318,8 +317,9 @@ mod tests {
         let command = "/yunta run fix the 'login page'";
         assert_eq!(
             refusal_in_words(command, &of_teams, refused),
-            "/yunta run fix the 'login page': Several workspaces can take this. Name the one you \
-             mean with `--workspace`."
+            "invalid: /yunta run fix the 'login page'\n\
+             Several workspaces can take this.\n\
+             fix: Name the one you mean with `--workspace`."
         );
         let private = which_place(command, &of_teams).unwrap();
         assert_eq!(
@@ -333,7 +333,10 @@ mod tests {
 
         let of_projects = question(rule::PROJECT_REQUIRED, "projects");
         let public = refusal_in_words("/yunta run", &of_projects, refused);
-        assert!(public.ends_with("with `--project`."), "{public}");
+        assert_eq!(
+            public,
+            "invalid: /yunta run\nSeveral projects can take this.\nfix: Name the one you mean with `--project`."
+        );
         let private = which_place("/yunta run", &of_projects).unwrap();
         assert!(
             private.contains(": `/yunta run --project payments`"),
@@ -346,6 +349,9 @@ mod tests {
         let other = question("workspace_access", "workspaces");
         assert_eq!(which_place(command, &other), None);
         let told = refusal_in_words(command, &other, refused);
-        assert!(told.ends_with(": payments or web shop"), "{told}");
+        assert_eq!(
+            told,
+            "invalid: /yunta run fix the 'login page'\npayments or web shop"
+        );
     }
 }
