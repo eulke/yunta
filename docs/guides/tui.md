@@ -113,7 +113,7 @@ An option shows when there is something to choose. The line under the box says w
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
-- The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same. Draft starts keep a stable `idempotency_key` across retries and warn you to check runs if the connection drops after sending.
+- The run opens as soon as the daemon accepts the request, ready for you to write to its agent. `Esc` leaves New run without canceling the request. If the connection drops, check your runs before retrying. **Try again** reuses the same request key until you edit the draft. After a daemon restart, a retry can start a second run.
 - The start checks the run once more and can warn of something New run had not shown, such as a model its provider does not list. The run says it over the box: `Claude Code does not list claude-opus-6-0. Yunta passes it as you wrote it.`
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 

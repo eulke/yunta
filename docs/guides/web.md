@@ -74,7 +74,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
-- The run opens as soon as the daemon accepts the request, with its box ready to write to its agent. Each draft keeps a stable `idempotency_key` until you change its inputs; if the connection drops after sending, the screen warns you to check runs before retrying so retrying never duplicates a run.
+- The run opens as soon as the daemon accepts it. If confirmation never arrives, check **Runs** first. **Try again** on the same draft lets the daemon return the run it already started. Editing the request or restarting the daemon can start a second run on retry.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
@@ -341,6 +341,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 - **Cost limit** and **Tokens limit** say what each session of the step may use, or one run of the workflow when no step is selected. The dots show what the last ones used, so you can see if a limit is reasonable.
 - **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
 - **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
+- If the workflow map cannot load, your draft stays open in **YAML**. Choose **Retry** to load the map without discarding your edits.
 - Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
 
 [Write a workflow from scratch](writing-workflows.md) · [Share a workflow pack](writing-packs.md)
