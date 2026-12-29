@@ -8,6 +8,9 @@
 //! there every answer is private, a request waits for the person who made it to confirm it, and
 //! nothing of a run is written in Slack, also when a team lets the bridge read its runs.
 //!
+//! A listener installed through Settings keeps requests private on every server. It offers a
+//! project picker and only sends work that the requester confirms. It follows no run events.
+//!
 //! Every request carries `X-Slack-Signature`, an HMAC-SHA256 of the body and of the time it was
 //! signed at. One that is unsigned or old is refused, and so is every one while there is no secret.
 //! What a bot writes is left out, or the bridge would answer itself.
@@ -19,11 +22,13 @@
 //! - `update`: what happens in the runs, each in a thread of its own.
 //! - `workspaces`: commands on a server with workspaces, with project confirmation and scoped status.
 //! - `mentions`: natural Slack `@yunta` mentions with private ephemeral replies.
+//! - `picker`: managed requests, private project search, review and delivery after confirmation.
 //! - `blocks`: validated Block Kit decision card, review-link button, confirmation modal, and receipt builders.
 
 mod api;
 mod blocks;
 mod mentions;
+mod picker;
 mod place;
 mod runs;
 mod start;
@@ -252,6 +257,7 @@ async fn start_with_clocks(
         api,
         now_ms,
         wall_now_secs,
+        picker: picker::Picker::managed()?,
         deliveries: Deliveries::open(config.deliveries.clone()).await,
         thread_begins: Mutex::default(),
         last_action_ms: Mutex::default(),
@@ -266,14 +272,16 @@ async fn start_with_clocks(
         poll_interval,
         ..
     } = state.config;
-    let of_runs = Arc::clone(&state);
-    let on_event = move |event| {
-        let state = Arc::clone(&of_runs);
-        async move { state.tell(event).await }
-    };
-    running
-        .follow(reader.clone(), poll_interval, on_event)
-        .await?;
+    if state.picker.is_none() {
+        let of_runs = Arc::clone(&state);
+        let on_event = move |event| {
+            let state = Arc::clone(&of_runs);
+            async move { state.tell(event).await }
+        };
+        running
+            .follow(reader.clone(), poll_interval, on_event)
+            .await?;
+    }
 
     let routes = Router::new()
         .route("/slack/events", post(handle_slack_events))
@@ -281,6 +289,9 @@ async fn start_with_clocks(
         .route("/slack/interactions", post(handle_slack_interactions))
         .with_state(Arc::clone(&state));
     running.listen(listen, routes).await?;
+    if let Some(picker) = &state.picker {
+        picker.recover(&state).await?;
+    }
     Ok(running)
 }
 
@@ -363,6 +374,7 @@ struct SlackConfirmMetadata {
 /// The bridge at work.
 struct SlackServerState {
     config: SlackBridgeConfig,
+    picker: Option<picker::Picker>,
     bridge: Bridge,
     api: Option<SlackApiClient>,
     now_ms: SlackClock,
@@ -384,7 +396,7 @@ struct SlackServerState {
     confirm_seq: AtomicU64,
 }
 
-fn verify_slack_headers(
+async fn verify_slack_headers(
     state: &SlackServerState,
     headers: &HeaderMap,
     body: &[u8],
@@ -403,7 +415,9 @@ fn verify_slack_headers(
         body,
         sig,
         (state.wall_now_secs)(),
-    )
+    )?;
+    yunta_bridge::managed::signed_delivery().await;
+    Ok(())
 }
 
 fn check_allowed_slack_user(
@@ -482,7 +496,7 @@ async fn handle_slack_events(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
         return map_err_response(err);
     }
     let env: SlackEventEnvelope = match serde_json::from_slice(&body) {
@@ -533,19 +547,27 @@ async fn handle_slack_events(
         Place::of_request(team, Some(&channel), thread)
     };
     if ev.kind == "app_mention" {
-        match state.bridge.has_workspaces().await {
-            Ok(true) => {
-                let begins = ev.thread_ts.as_deref().or(ev.ts.as_deref());
-                let (place, name) = match (in_thread(begins), name()) {
-                    (Ok(place), Ok(name)) => (place, name),
-                    (Err(err), _) | (_, Err(err)) => return map_err_response(err),
-                };
-                return mentions::handle_workspace_mention(&state, &place, &user, &name, &ev.text)
-                    .await;
+        let private = if state.picker.is_some() {
+            true
+        } else {
+            match state.bridge.has_workspaces().await {
+                Ok(enabled) => enabled,
+                Err(err) => return map_err_response(err),
             }
-            Ok(false) => {}
-            Err(err) => return map_err_response(err),
+        };
+        if private {
+            let begins = ev.thread_ts.as_deref().or(ev.ts.as_deref());
+            let (place, name) = match (in_thread(begins), name()) {
+                (Ok(place), Ok(name)) => (place, name),
+                (Err(err), _) | (_, Err(err)) => return map_err_response(err),
+            };
+            return mentions::handle_workspace_mention(&state, &place, &user, &name, &ev.text)
+                .await;
         }
+    }
+    if state.picker.is_some() {
+        // A mention can also arrive as a message. Only the mention asks for work.
+        return Json(json!({"ok": true})).into_response();
     }
     let thread = ev.thread_ts.as_deref().map(str::trim);
     let Some(thread) = thread.filter(|thread| !thread.is_empty()) else {
@@ -803,7 +825,7 @@ async fn handle_slack_commands(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
         return map_err_response(err);
     }
     let form: SlackSlashForm = match serde_urlencoded::from_bytes(&body) {
@@ -827,6 +849,11 @@ async fn handle_slack_commands(
         Ok(sent) => sent,
         Err(err) => return map_err_response(err),
     };
+    if let Some(picker) = &state.picker {
+        if let Some(reply) = picker.command(&state, &sent).await {
+            return reply;
+        }
+    }
     let event = format!("cmd:{}", sent.name);
     let person = sent.place.person(&state.bridge, &sent.user, &event);
     if let Some(reply) = workspaces::handle_command(&state, &sent, &person).await {
@@ -1000,9 +1027,17 @@ struct SlackInteractionPayload {
     #[serde(default)]
     channel: Option<SlackInteractionChannel>,
     #[serde(default)]
+    container: Option<SlackInteractionContainer>,
+    #[serde(default)]
     message: Option<SlackInteractionMessage>,
     #[serde(default)]
     actions: Vec<SlackInteractionAction>,
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
+    block_id: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
     #[serde(default)]
     view: Option<SlackInteractionView>,
 }
@@ -1030,6 +1065,7 @@ impl SlackInteractionPayload {
 #[derive(Debug, Deserialize)]
 struct SlackInteractionTeam {
     id: String,
+    enterprise_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1042,6 +1078,12 @@ struct SlackInteractionUser {
 #[derive(Debug, Deserialize)]
 struct SlackInteractionChannel {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionContainer {
+    channel_id: Option<String>,
+    view_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1064,6 +1106,10 @@ struct SlackInteractionAction {
 #[derive(Debug, Deserialize)]
 struct SlackInteractionView {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
+    root_view_id: Option<String>,
+    #[serde(default)]
     callback_id: String,
     #[serde(default)]
     private_metadata: String,
@@ -1076,7 +1122,7 @@ async fn handle_slack_interactions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
         return map_err_response(err);
     }
     let form: SlackInteractionForm = match serde_urlencoded::from_bytes(&body) {
@@ -1103,6 +1149,11 @@ async fn handle_slack_interactions(
         return map_err_response(err);
     }
 
+    if let Some(picker) = &state.picker {
+        if let Some(reply) = picker.interaction(&state, &payload).await {
+            return reply;
+        }
+    }
     if let Some(reply) = workspaces::ignore_live_event(&state.bridge).await {
         return reply;
     }

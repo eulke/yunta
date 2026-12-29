@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use yunta_bridge::domain::id::FactName;
 use yunta_bridge::domain::ingestion::Facts;
 use yunta_bridge::protocol::error::ProtocolError;
@@ -17,7 +18,7 @@ use yunta_bridge::{Bridge, Person};
 pub(crate) const CHANNEL: FactName = FactName::from_static("channel");
 
 /// `T012/C345`, or `T012/C345/1718.0042` in a thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     team: String,
     channel: String,
@@ -74,6 +75,10 @@ impl Place {
             channel: channel.into(),
             thread: last.filter(|last| is_time(last)).map(str::to_owned),
         })
+    }
+
+    pub(crate) fn team(&self) -> &str {
+        &self.team
     }
 
     pub(crate) fn channel(&self) -> &str {
