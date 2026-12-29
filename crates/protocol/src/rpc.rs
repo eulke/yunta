@@ -279,10 +279,11 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
                 // A daemon can refuse initialize before it knows the client's error format.
                 WireError::Other { code, data, .. }
                     if code == ErrorCode::Incompatible.json_rpc_code()
-                        && data["code"] == "incompatible"
-                        && data["rule"] == "protocol_version"
+                        && data.get("code").and_then(Value::as_str)
+                            == Some(ErrorCode::Incompatible.as_str())
+                        && data.get("rule").and_then(Value::as_str) == Some("protocol_version")
                         && data.get("problem").is_none()
-                        && data["fix"].is_string() =>
+                        && data.get("fix").is_some_and(Value::is_string) =>
                 {
                     RpcResponse::err(
                         id,
@@ -339,6 +340,24 @@ mod tests {
             assert!(!error.problem.contains("line 1"), "{error}");
             assert!(!error.problem.contains("private_field"), "{error}");
             assert!(error.fix.is_some(), "{error}");
+        }
+    }
+
+    #[test]
+    fn incomplete_errors_cannot_claim_a_protocol_version_mismatch() {
+        for data in [
+            json!(null),
+            json!({"rule": "protocol_version", "fix": "upgrade"}),
+            json!({"code": "incompatible", "fix": "upgrade"}),
+            json!({"code": "incompatible", "rule": "protocol_version", "fix": false}),
+            json!({"code": "incompatible", "rule": "protocol_version", "fix": "upgrade", "problem": null}),
+        ] {
+            let frame = json!({
+                "jsonrpc": "2.0", "id": 1,
+                "error": {"code": -32006, "message": "upgrade", "data": data},
+            });
+            let error = parse_frame(&serde_json::to_vec(&frame).unwrap()).unwrap_err();
+            assert_eq!(error.rule.as_deref(), Some("invalid_frame"), "{frame}");
         }
     }
 
