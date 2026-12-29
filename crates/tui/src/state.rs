@@ -394,7 +394,8 @@ pub struct TuiApp {
     pub notice: Option<String>,
     pub last_error: Option<ProtocolError>,
     pub(crate) last_error_source: Option<ErrorSource>,
-    pub error_expanded: bool,
+    /// First visible detail row, or `None` while the notice is collapsed.
+    pub(crate) error_scroll: Option<usize>,
 }
 
 impl Default for TuiApp {
@@ -504,7 +505,7 @@ impl TuiApp {
             notice: None,
             last_error: None,
             last_error_source: None,
-            error_expanded: false,
+            error_scroll: None,
         }
     }
 
@@ -773,19 +774,8 @@ impl TuiApp {
     fn handle_key_on_screen(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         // The window of a run has one table for all its keys, those of the terminal included.
         if self.screen == ScreenId::Run && !self.is_covered() {
-            let run_typing = self
-                .run_screens
-                .shown()
-                .is_some_and(|s| s.field().is_some() || s.picking.is_some());
-            if self.last_error.is_some() && !run_typing {
-                if key.code == KeyCode::Char('E') {
-                    self.error_expanded = true;
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                if key.code == KeyCode::Char('X') {
-                    self.clear_last_error();
-                    return UpdateOutcome::handled(Vec::new());
-                }
+            if self.handle_error_shortcut(key.code) {
+                return UpdateOutcome::handled(Vec::new());
             }
             return self.press_in_run(key, is_repeat);
         }
@@ -903,7 +893,6 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    self.last_error = None;
                     self.lifecycle_confirm = None;
                     if matches!(pending.effect, Effect::InitProject { .. }) {
                         self.init_applying = true;
@@ -941,7 +930,6 @@ impl TuiApp {
                     UpdateOutcome::handled(vec![pending.effect])
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
-                    self.last_error = None;
                     self.lifecycle_confirm = None;
                     self.notice = Some("Action cancelled.".to_string());
                     UpdateOutcome::handled(Vec::new())
@@ -969,10 +957,18 @@ impl TuiApp {
         if self.show_help {
             return self.handle_help_key(key);
         }
-        if self.last_error.is_some() && self.error_expanded {
-            return self.handle_error_overlay_key(key);
+        if let Some(offset) = self.error_scroll {
+            match key.code {
+                KeyCode::Char('E') | KeyCode::Enter => self.error_scroll = None,
+                KeyCode::Esc | KeyCode::Char('X' | 'q') => self.clear_last_error(),
+                code => self.error_scroll = Some(self.scrolled_row(offset, code)),
+            }
+            return UpdateOutcome::handled(Vec::new());
         }
-        // Open palette, contextual help, or error details/dismiss from any non-typing mode.
+        if self.handle_error_shortcut(key.code) {
+            return UpdateOutcome::handled(Vec::new());
+        }
+        // Open the palette or contextual help from any non-typing mode.
         if !self.is_typing_mode() && self.lifecycle_confirm.is_none() {
             if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL)
                 || (key.code == KeyCode::Char(':') && !self.space_chord)
@@ -990,20 +986,6 @@ impl TuiApp {
             if key.code == KeyCode::Char('?') && !self.space_chord {
                 self.open_help();
                 return UpdateOutcome::handled(Vec::new());
-            }
-            if self.last_error.is_some() {
-                if key.code == KeyCode::Char('E') {
-                    self.error_expanded = true;
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                if key.code == KeyCode::Char('X') {
-                    self.clear_last_error();
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                if key.code == KeyCode::Esc && !self.screen_owns_esc_over_error() {
-                    self.clear_last_error();
-                    return UpdateOutcome::handled(Vec::new());
-                }
             }
         }
 
@@ -1024,21 +1006,33 @@ impl TuiApp {
         }
     }
 
-    fn handle_error_overlay_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        match key.code {
-            KeyCode::Char('E') | KeyCode::Enter => {
-                self.error_expanded = false;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Esc | KeyCode::Char('X' | 'q') => {
-                self.clear_last_error();
-                UpdateOutcome::handled(Vec::new())
-            }
-            _ => UpdateOutcome::handled(Vec::new()),
+    fn handle_error_shortcut(&mut self, code: KeyCode) -> bool {
+        if self.last_error.is_none() || !self.error_keys_available() {
+            return false;
         }
+        match code {
+            KeyCode::Char('E') => self.error_scroll = Some(0),
+            KeyCode::Char('X') => self.clear_last_error(),
+            KeyCode::Esc if !self.screen_owns_esc_over_error() => self.clear_last_error(),
+            _ => return false,
+        }
+        true
     }
 
-    fn screen_owns_esc_over_error(&self) -> bool {
+    pub(crate) fn error_keys_available(&self) -> bool {
+        if self.is_covered() {
+            return false;
+        }
+        if self.screen == ScreenId::Run {
+            return !self
+                .run_screens
+                .shown()
+                .is_some_and(|screen| screen.field().is_some() || screen.picking.is_some());
+        }
+        !self.is_typing_mode()
+    }
+
+    pub(crate) fn screen_owns_esc_over_error(&self) -> bool {
         self.space_chord
             || self.filter_active
             || (matches!(self.screen, ScreenId::Inbox | ScreenId::Runs)
@@ -1057,13 +1051,13 @@ impl TuiApp {
     pub(crate) fn set_last_error_for(&mut self, source: ErrorSource, error: ProtocolError) {
         self.last_error = Some(error);
         self.last_error_source = Some(source);
-        self.error_expanded = false;
+        self.error_scroll = None;
     }
 
     pub(crate) fn clear_last_error(&mut self) {
         self.last_error = None;
         self.last_error_source = None;
-        self.error_expanded = false;
+        self.error_scroll = None;
     }
 
     pub(crate) fn clear_last_error_if(
@@ -1107,8 +1101,7 @@ impl TuiApp {
             self.show_help = false;
             return true;
         }
-        if self.last_error.is_some() && self.error_expanded {
-            self.error_expanded = false;
+        if self.error_scroll.take().is_some() {
             return true;
         }
         if self.lifecycle_confirm.take().is_some() || self.close_runner_view() {
@@ -3176,7 +3169,7 @@ impl TuiApp {
             || self.show_help
             || self.lifecycle_confirm.is_some()
             || self.practice_prompt
-            || (self.last_error.is_some() && self.error_expanded)
+            || self.error_scroll.is_some()
     }
 
     /// The file the action waiting for confirmation writes, while there is one to read.
@@ -3858,39 +3851,28 @@ impl TuiApp {
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        let max_scroll = crate::views::keymap_max_scroll(self, self.viewport.1);
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('?' | 'q') => {
-                self.show_help = false;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.help_scroll = self.help_scroll.saturating_add(1).min(max_scroll);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.help_scroll = self.help_scroll.saturating_sub(1).min(max_scroll);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageDown => {
-                let step = usize::from((self.viewport.1 / 2).max(4));
-                self.help_scroll = self.help_scroll.saturating_add(step).min(max_scroll);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageUp => {
-                let step = usize::from((self.viewport.1 / 2).max(4));
-                self.help_scroll = self.help_scroll.saturating_sub(step).min(max_scroll);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Home | KeyCode::Char('g') => {
-                self.help_scroll = 0;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                self.help_scroll = max_scroll;
-                UpdateOutcome::handled(Vec::new())
-            }
-            _ => UpdateOutcome::handled(Vec::new()),
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+            self.show_help = false;
+        } else {
+            let max_scroll = crate::views::keymap_max_scroll(self, self.viewport.1);
+            self.help_scroll = self
+                .scrolled_row(self.help_scroll, key.code)
+                .min(max_scroll);
+        }
+        UpdateOutcome::handled(Vec::new())
+    }
+
+    /// The overlay clamps the requested row to the last page at its current width.
+    fn scrolled_row(&self, offset: usize, code: KeyCode) -> usize {
+        let step = usize::from((self.viewport.1 / 2).max(4));
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => offset.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => offset.saturating_sub(1),
+            KeyCode::PageDown => offset.saturating_add(step),
+            KeyCode::PageUp => offset.saturating_sub(step),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => usize::MAX,
+            _ => offset,
         }
     }
 
@@ -4271,7 +4253,6 @@ impl TuiApp {
                     };
                     self.migrations.applying = true;
                     self.migrations.error = None;
-                    self.last_error = None;
                     UpdateOutcome::handled(vec![Effect::ApplyMigrations {
                         ids: confirm.ids,
                         include_advisory: confirm.include_advisory,

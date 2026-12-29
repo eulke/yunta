@@ -31,6 +31,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use surco_term::render_graph;
 use surco_tokens::Tone;
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{RunTargetView, WorkflowGraphView};
 use yunta_render::views::{
     run_delivery_conditions_label, run_protected_label, run_read_context_label, run_scope_label,
@@ -112,14 +113,16 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
     if app.space_chord && app.screen == ScreenId::Runs {
         render_space_which_key(frame, area, app, theme);
     }
-    if app.last_error.is_some() {
-        if app.error_expanded {
-            render_error_detail_overlay(frame, area, app, theme);
-        } else if !matches!(
-            app.screen,
-            ScreenId::Inbox | ScreenId::Runs | ScreenId::NewRun | ScreenId::Run
-        ) {
-            render_active_error_bar(frame, area, app, theme);
+    if let Some(err) = &app.last_error {
+        if let Some(offset) = &mut app.error_scroll {
+            render_error_detail_overlay(frame, area, err, offset, theme);
+        } else {
+            match app.screen {
+                ScreenId::Inbox | ScreenId::NewRun | ScreenId::Run => {}
+                ScreenId::Runs if app.work_tab == WorkTab::Runs => {}
+                ScreenId::Migrations if app.migrations.confirm.is_some() => {}
+                _ => render_active_error_bar(frame, area, err, app, theme),
+            }
         }
     }
     render_lifecycle_confirm(frame, area, app, theme);
@@ -197,24 +200,46 @@ pub(crate) fn render_canonical_dag_lines(
         .collect()
 }
 
-/// Maximum width in cells for the expanded error detail modal.
+/// The border leaves 70 cells for each line of the recovery steps on a wide terminal.
 const ERROR_MODAL_MAX_WIDTH: u16 = 72;
 
-/// Formats a compact single-sentence error summary with its expand/dismiss hints.
-pub(crate) fn error_summary_line(
-    err: &yunta_protocol::error::ProtocolError,
-    can_esc_dismiss: bool,
-) -> String {
-    let presented = yunta_render::views::present_error(err);
-    let dismiss = if can_esc_dismiss { "Esc/X" } else { "X" };
-    format!("{} [E details · {dismiss} dismiss]", presented.problem)
+fn error_key_hint(app: &TuiApp) -> Option<&'static str> {
+    if !app.error_keys_available() {
+        None
+    } else if app.screen_owns_esc_over_error() {
+        Some("E details  X dismiss")
+    } else {
+        Some("E details  Esc/X dismiss")
+    }
 }
 
-fn render_active_error_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let Some(err) = &app.last_error else {
-        return;
-    };
-    let can_esc_dismiss = app.screen != ScreenId::EditorDiagnostics;
+/// Keep the inline notice within three rows, including the keys to read the rest.
+fn error_summary_rows(app: &TuiApp, width: usize) -> Option<Vec<String>> {
+    let presented = yunta_render::views::present_error(app.last_error.as_ref()?);
+    let mut rows = hard_wrap_tokens(&presented.problem, width);
+    rows.truncate(2);
+    if let Some(hint) = error_key_hint(app) {
+        let hint = format!("[{hint}]");
+        if let Some(last) = rows
+            .last_mut()
+            .filter(|row| display_width(row) + 1 + hint.len() <= width)
+        {
+            last.push(' ');
+            last.push_str(&hint);
+        } else {
+            rows.push(hint);
+        }
+    }
+    Some(rows)
+}
+
+fn render_active_error_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    err: &ProtocolError,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
     let presented = yunta_render::views::present_error(err);
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let wrapped = hard_wrap_tokens(&presented.problem, inner_w);
@@ -233,14 +258,11 @@ fn render_active_error_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
     let y = area.y.saturating_add(area.height.saturating_sub(1 + box_h));
     let rect = Rect::new(area.x, y, area.width, box_h);
     frame.render_widget(Clear, rect);
-    let title = if can_esc_dismiss {
-        " Error (E details, Esc/X dismiss) "
-    } else {
-        " Error (E details, X dismiss) "
-    };
+    let title = error_key_hint(app)
+        .map_or_else(|| " Error ".to_string(), |hint| format!(" Error ({hint}) "));
     let block = Block::default()
         .title(truncate_to_width(
-            title,
+            &title,
             usize::from(area.width.saturating_sub(2)),
             theme.ellipsis(),
         ))
@@ -254,10 +276,13 @@ fn render_active_error_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-fn render_error_detail_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let Some(err) = &app.last_error else {
-        return;
-    };
+fn render_error_detail_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    err: &ProtocolError,
+    offset: &mut usize,
+    theme: &TuiTheme,
+) {
     let presented = yunta_render::views::present_error(err);
     let modal_w = ERROR_MODAL_MAX_WIDTH
         .min(area.width.saturating_sub(2))
@@ -279,27 +304,30 @@ fn render_error_detail_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
             lines.push(Line::from(Span::styled(chunk, theme.muted())));
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        truncate_to_width("E collapse  Esc/X dismiss", inner_w, theme.ellipsis()),
-        theme.tone(Tone::Accent),
-    )));
     let modal_h = u16::try_from(lines.len() + 2)
-        .unwrap_or(8)
+        .unwrap_or(u16::MAX)
         .min(area.height.saturating_sub(2))
         .max(5);
     let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
     let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
     let rect = Rect::new(x, y, modal_w, modal_h);
     frame.render_widget(Clear, rect);
+    let inner_h = usize::from(modal_h.saturating_sub(2));
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    *offset = (*offset).min(max_scroll);
+    let keys = if max_scroll > 0 {
+        " j/k scroll  End bottom  E collapse  Esc/X dismiss "
+    } else {
+        " E collapse  Esc/X dismiss "
+    };
     let block = Block::default()
         .title(" Error Details ")
+        .title_bottom(Span::styled(keys, theme.tone(Tone::Accent)))
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.tone(Tone::Danger))
         .style(theme.overlay());
-    let inner_h = usize::from(modal_h.saturating_sub(2)).max(1);
-    let visible: Vec<Line<'static>> = lines.into_iter().take(inner_h).collect();
+    let visible: Vec<_> = lines.into_iter().skip(*offset).take(inner_h).collect();
     frame.render_widget(Paragraph::new(visible).block(block), rect);
 }
 

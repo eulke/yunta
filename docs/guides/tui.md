@@ -55,7 +55,7 @@ Each step, check and run starts with its sign. A step of a plan starts with its 
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
 - When the daemon stops, nothing can be signed. The header displays the connection error detail, and Yunta looks for it every second so the run catches up when it is back.
-- Errors stay visible in a persistent status area until you dismiss them (`Esc` or `X`) or the failed operation succeeds; press `E` to expand full problem, recovery hint, and technical metadata (`code`, `rule`, `fault_id`, `retry_after_ms`).
+- An error stays until the failed operation succeeds or you dismiss it. When you finish typing, press `E` to see the full message, recovery steps, and technical details. Scroll with `j` and `k` or jump to the bottom with `End`. Press `E` again to collapse the message or `X` to dismiss it. `Esc` dismisses the details. On a filtered list, `Esc` clears the filter first.
 - What you write stays while `yunta tui` runs.
 
 ### Keys while you read a run

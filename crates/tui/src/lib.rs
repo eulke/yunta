@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_loaded_preserves_newer_revisions_and_error_is_persistent_expandable_and_dismissible() {
+    fn runs_loaded_preserves_newer_revisions() {
         let mut app = seeded_app();
         // Seeded run[0] has revision 4.
         let mut older = app.runs[0].clone();
@@ -643,80 +643,180 @@ mod tests {
             "RunsLoaded must never regress a run to an older revision"
         );
         assert_eq!(app.runs[0].workflow, "fragua");
+    }
 
-        // Setting last_error persists across unrelated handled keys (`j`, `k`, tab switches),
-        // expands on `E` (showing problem, optional fix, and allowlisted technical metadata without
-        // raw `err.data`), and clears only on explicit dismiss (`Esc` / `X`) or operation success.
-        let long_problem = "Could not schedule the workflow run because every worker slot in the finance pool is currently occupied.";
-        let _ = app.apply_news(News::Error(
-            ProtocolError::new(ErrorCode::Conflict, Some("worker_pool_full"), long_problem)
+    fn smallest_screen(app: &mut TuiApp) -> String {
+        assert_exact_grid_geometry(app, 60, 24, &TuiTheme::plain_unicode())
+    }
+
+    /// Navigation leaves the message in place. Only the details show recovery steps and metadata.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/mod.rs`, `crates/tui/src/views/runs.rs`
+    #[test]
+    fn error_details_show_the_fix_and_public_metadata() {
+        let mut app = seeded_app();
+        let problem = "Could not schedule the workflow run because every worker slot in the finance pool is currently occupied.";
+        app.apply_news(News::Error(
+            ProtocolError::new(ErrorCode::Conflict, Some("worker_pool_full"), problem)
                 .with_fix("Wait for a running job to finish or expand pool capacity.")
                 .with_fault_id("flt_tui_123")
                 .with_data(serde_json::json!({ "hidden_repo": "secret-finance-repo" })),
         ));
-        assert!(app.last_error.is_some());
-        assert!(!app.error_expanded);
-
-        // Unrelated navigation keys do NOT clear the active error.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        press_code(&mut app, KeyCode::Char('j'));
+        let collapsed = smallest_screen(&mut app);
+        assert!(collapsed.contains("every worker"), "{collapsed}");
         assert!(
-            app.last_error.is_some(),
-            "unrelated key `j` must not clear persistent last_error"
+            collapsed.contains("finance pool is currently occupied."),
+            "{collapsed}"
         );
-        let collapsed = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
         assert!(
-            collapsed.contains("every worker")
-                && collapsed.contains("finance pool is currently occupied."),
-            "full problem must wrap cleanly at 60 cols instead of truncating at 28 chars:\n{collapsed}"
+            !collapsed.contains("worker_pool_full") && !collapsed.contains("secret-finance-repo")
         );
-        assert!(!collapsed.contains("[worker_pool_full]"));
-        assert!(!collapsed.contains("secret-finance-repo"));
 
-        // `E` expands error details with fix and allowlisted technical metadata (no raw `err.data`).
-        app.handle_key(KeyEvent::plain(KeyCode::Char('E')), false);
-        assert!(app.error_expanded);
+        typed(&mut app, "E");
         let expanded = assert_exact_grid_geometry(&mut app, 80, 24, &TuiTheme::plain_unicode());
         assert!(expanded.contains("Error Details"), "{expanded}");
-        assert!(
-            expanded.contains("Expand pool capacity") || expanded.contains("expand pool capacity"),
-            "{expanded}"
-        );
+        assert!(expanded.contains("expand pool capacity"), "{expanded}");
         assert!(expanded.contains("code: conflict"), "{expanded}");
         assert!(expanded.contains("rule: worker_pool_full"), "{expanded}");
         assert!(expanded.contains("fault_id: flt_tui_123"), "{expanded}");
         assert!(!expanded.contains("secret-finance-repo"), "{expanded}");
 
-        // `E` collapses without dismissing.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('E')), false);
-        assert!(!app.error_expanded);
-        assert!(app.last_error.is_some());
+        typed(&mut app, "E");
+        assert_eq!(smallest_screen(&mut app), collapsed);
+        typed(&mut app, "X");
+        assert!(!smallest_screen(&mut app).contains("every worker"));
+    }
 
-        // `X` explicitly dismisses the active error.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('X')), false);
-        assert!(app.last_error.is_none());
-
-        // `Esc` also dismisses an active error when no inner overlay/filter owns it, and
-        // successful `RunsLoaded` auto-clears it.
-        let _ = app.apply_news(News::Error(ProtocolError::new(
+    /// Reached by: `crates/tui/src/state.rs`
+    #[test]
+    fn a_run_refresh_clears_the_offline_notice() {
+        let mut app = seeded_app();
+        app.apply_news(News::Error(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("daemon_offline"),
             "The daemon is temporarily unreachable.",
         )));
-        assert!(app.last_error.is_some());
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        assert!(app.last_error.is_none(), "Esc must dismiss active error");
+        assert!(smallest_screen(&mut app).contains("temporarily unreachable"));
+        app.apply_news(News::RunsLoaded(app.runs.clone()));
+        assert!(!smallest_screen(&mut app).contains("temporarily unreachable"));
+    }
 
-        let _ = app.apply_news(News::Error(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_offline"),
-            "The daemon is temporarily unreachable.",
-        )));
-        let runs_copy = app.runs.clone();
-        let _ = app.apply_news(News::RunsLoaded(runs_copy));
+    /// A long error still leaves a way to read the fix and report the fault.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/mod.rs`, `crates/tui/src/views/runs.rs`
+    #[test]
+    fn error_details_scroll_to_the_fix_and_fault_on_the_smallest_terminal() {
+        let mut app = seeded_app();
+        app.apply_news(News::Error(
+            ProtocolError::internal(format!("Cannot start.\n{}", "Missing input.\n".repeat(32)))
+                .with_fix("Review the inputs.")
+                .with_fault_id("flt_missing_input")
+                .with_data(serde_json::json!({"private": "hidden-repo"})),
+        ));
+        let summary = smallest_screen(&mut app);
+        typed(&mut app, "E");
+        let top = smallest_screen(&mut app);
+        assert!(top.contains("Cannot start."), "{top}");
+        assert!(!top.contains("flt_missing_input"), "{top}");
+        press_code(&mut app, KeyCode::End);
+        let end = smallest_screen(&mut app);
+        assert!(end.contains("Review the inputs."), "{end}");
+        assert!(end.contains("fault_id: flt_missing_input"), "{end}");
+        assert!(!end.contains("hidden-repo"), "{end}");
+        for page in [&top, &end] {
+            assert!(
+                page.contains("scroll") && page.contains("Esc/X dismiss"),
+                "{page}"
+            );
+        }
+        press_code(&mut app, KeyCode::PageUp);
+        assert!(!smallest_screen(&mut app).contains("flt_missing_input"));
+        press_code(&mut app, KeyCode::Home);
+        assert_eq!(smallest_screen(&mut app), top);
+        typed(&mut app, "GE");
+        assert_eq!(smallest_screen(&mut app), summary);
+        assert!(summary.contains("E details"), "{summary}");
+        typed(&mut app, "E");
+        assert_eq!(smallest_screen(&mut app), top);
+    }
+
+    /// The filter owns letters while editing and Escape while applied.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runs.rs`
+    #[test]
+    fn error_keys_follow_the_filter() {
+        let mut app = seeded_app();
+        app.apply_news(News::Error(ProtocolError::internal("Check failed.")));
+        typed(&mut app, "/fragua");
+        let typing = smallest_screen(&mut app);
         assert!(
-            app.last_error.is_none(),
-            "successful RunsLoaded must auto-clear the active error"
+            !typing.contains("E details") && !typing.contains("X dismiss"),
+            "{typing}"
         );
+        press_code(&mut app, KeyCode::Enter);
+        let filtered = smallest_screen(&mut app);
+        assert!(
+            filtered.contains("X dismiss") && !filtered.contains("Esc/X"),
+            "{filtered}"
+        );
+        press_code(&mut app, KeyCode::Esc);
+        let cleared = smallest_screen(&mut app);
+        assert!(cleared.contains("Esc/X dismiss"), "{cleared}");
+        press_code(&mut app, KeyCode::Esc);
+        assert!(!smallest_screen(&mut app).contains("Check failed."));
+    }
+
+    /// An error stays visible on every work tab.
+    /// Reached by: `crates/tui/src/views/mod.rs`, `crates/tui/src/views/runs.rs`
+    #[test]
+    fn error_notices_reach_queue_and_initiatives() {
+        for tab in [WorkTab::Queue, WorkTab::Initiatives] {
+            let mut app = seeded_app();
+            app.work_tab = tab;
+            app.apply_news(News::Error(ProtocolError::internal("Check failed.")));
+            let text = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_ascii());
+            assert!(
+                text.contains("Check failed.") && text.contains("E details"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Confirming or cancelling a command preserves an unrelated failure.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/mod.rs`, `crates/tui/src/views/migrations.rs`
+    #[test]
+    fn error_notices_survive_unrelated_confirmations() {
+        for key in [KeyCode::Esc, KeyCode::Enter] {
+            let mut app = seeded_app();
+            app.apply_news(News::Error(ProtocolError::internal("Check failed.")));
+            typed(&mut app, "c");
+            assert!(app.lifecycle_confirm.is_some());
+            press_code(&mut app, key);
+            assert!(app.lifecycle_confirm.is_none());
+            let text = smallest_screen(&mut app);
+            assert!(text.contains("Check failed."), "{key:?}\n{text}");
+        }
+
+        let mut app = seeded_app();
+        app.screen = ScreenId::Migrations;
+        app.on_focus(true);
+        app.apply_news(News::Error(ProtocolError::internal("Check failed.")));
+        app.migrations.confirm = Some(MigrationConfirmState::new(
+            vec!["schema".into()],
+            false,
+            Default::default(),
+            vec!["Rebuild the index.".into()],
+            app.viewport,
+        ));
+        let confirm = smallest_screen(&mut app);
+        assert!(
+            confirm.contains("Rebuild the index.") && confirm.contains("Enter to apply"),
+            "{confirm}"
+        );
+        assert!(matches!(
+            press_code(&mut app, KeyCode::Enter).as_slice(),
+            [Effect::ApplyMigrations { .. }]
+        ));
+        let text = smallest_screen(&mut app);
+        assert!(text.contains("Check failed."), "{text}");
     }
 
     #[test]

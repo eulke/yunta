@@ -314,9 +314,8 @@ fn render_queue(
     head.extend(summary.in_cells(room, theme));
     head.push(Span::styled(format!(" {filter}"), theme.tone(Tone::Accent)));
     lines.push(Line::from(head));
-    if let Some(err) = &app.last_error {
-        let msg = super::error_summary_line(err, true);
-        for chunk in hard_wrap_tokens(&msg, w) {
+    if let Some(error) = super::error_summary_rows(app, w) {
+        for chunk in error {
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
         }
     } else if let Some(reason) = app.maintenance_reason() {
