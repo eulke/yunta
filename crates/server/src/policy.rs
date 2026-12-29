@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use governor::clock::FakeRelativeClock;
+use governor::clock::{Clock, FakeRelativeClock};
 use governor::middleware::NoOpMiddleware;
 use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
@@ -41,7 +41,7 @@ use yunta_domain::policy::{
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::spend::{Prices, SpendLimit, Used};
 use yunta_engine::limit_stops::project_stop;
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
 use yunta_store::backend::ControlStore;
 
@@ -99,7 +99,7 @@ impl PolicyRateLimiter {
         }
     }
 
-    fn check(&mut self, actor_id: &str, now_ms: i64) -> bool {
+    fn check(&mut self, actor_id: &str, now_ms: i64) -> Result<(), Duration> {
         if now_ms > self.last_now_ms {
             let delta = u64::try_from(now_ms.saturating_sub(self.last_now_ms)).unwrap_or(0);
             self.clock.advance(Duration::from_millis(delta));
@@ -109,7 +109,9 @@ impl PolicyRateLimiter {
             self.limiter.retain_recent();
             self.limiter.shrink_to_fit();
         }
-        self.limiter.check_key(&actor_id.to_string()).is_ok()
+        self.limiter
+            .check_key(&actor_id.to_string())
+            .map_err(|until| until.wait_time_from(self.clock.now()))
     }
 }
 
@@ -740,54 +742,42 @@ impl PolicyManager {
             guard.rate_limiter = None;
             return Ok(());
         };
-        let Some(nz) = NonZeroU32::new(limit) else {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("rate_limited"),
-                format!(
-                    "actor `{actor_id}` blocked by zero organization rate limit (0 requests/min)"
-                ),
-            ));
+        let Some(quota) = NonZeroU32::new(limit) else {
+            return Err(ProtocolError::refused(
+                rule::RATE_LIMITED,
+                "The organization allows no requests.",
+            )
+            .with_fix("Ask an administrator to raise the request limit."));
         };
-        if let Some(ref db) = guard.store {
-            let db_clone = Arc::clone(db);
+        let wait_ms = if let Some(db) = guard.store.clone() {
             drop(guard);
-            let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
-            let allowed = db_clone
-                .check_and_increment_rate_limit(actor_id, window_minute, limit)
-                .map_err(store_err)?;
-            if !allowed {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("rate_limited"),
-                    format!(
-                        "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
-                    ),
-                ));
+            let minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
+            if db
+                .check_and_increment_rate_limit(actor_id, minute, limit)
+                .map_err(store_err)?
+            {
+                return Ok(());
             }
-            return Ok(());
-        }
-        let needs_rebuild = guard
-            .rate_limiter
-            .as_ref()
-            .is_none_or(|rl| rl.limit_per_minute != limit);
-        if needs_rebuild {
-            guard.rate_limiter = Some(PolicyRateLimiter::new(nz, now_ms));
-        }
-        let allowed = guard
-            .rate_limiter
-            .as_mut()
-            .is_none_or(|rl| rl.check(actor_id, now_ms));
-        if !allowed {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("rate_limited"),
-                format!(
-                    "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
-                ),
-            ));
-        }
-        Ok(())
+            (RATE_LIMIT_WINDOW_MS - now_ms.rem_euclid(RATE_LIMIT_WINDOW_MS)).unsigned_abs()
+        } else {
+            let limiter = match &mut guard.rate_limiter {
+                Some(limiter) if limiter.limit_per_minute == limit => limiter,
+                slot => slot.insert(PolicyRateLimiter::new(quota, now_ms)),
+            };
+            let Err(wait) = limiter.check(actor_id, now_ms) else {
+                return Ok(());
+            };
+            // Round up so a retry never falls just short of the next available slot.
+            u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        let seconds = wait_ms.div_ceil(1_000);
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        Err(ProtocolError::refused(
+            rule::RATE_LIMITED,
+            format!("You reached the organization's request limit ({limit} per minute)."),
+        )
+        .with_retry_after_ms(wait_ms)
+        .with_fix(format!("Wait {seconds} {unit} before trying again.")))
     }
 
     /// Evaluates active organization policy ceilings for the default project before starting a run.
