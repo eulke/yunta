@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
@@ -45,6 +45,7 @@ import {
 } from "./runWindow";
 import { RunMeter } from "./UsageCard";
 import { useClock, useWindow } from "./useLiveRun";
+import { BuilderContext } from "./WorkflowBuilder";
 
 /**
  * The place at the bottom of the window where a person writes to the run, answers it and signs.
@@ -203,6 +204,11 @@ function Above({ box }: { box: Writing }) {
 function Asked({ box }: { box: Writing }) {
   const { live } = useRunScreen();
   const { heading, leeway, details, which } = box;
+  const builder = useContext(BuilderContext);
+  const card = builder && box.to.kind === "decision" ? live.model.questions(box.to.decision) : null;
+  if (card && !leeway && !which && !Object.keys(box.uncheckedInputs).length) {
+    return <Lines lines={details.filter((line) => line.tone !== "plain" || line.opens)} />;
+  }
   const mark = markOf("Asks", box.asks);
   return (
     <div className="run-asked" data-mark={mark}>
@@ -286,6 +292,7 @@ function NoteRow({ note }: { note: KeptNote }) {
 
 /** Whom it goes to and what can be done with it. */
 function Bar({ box, primary }: { box: Writing; primary: Button | null }) {
+  const builder = useContext(BuilderContext);
   const { buttons, note, off, to, whyOff } = box;
   const recipient = box.shownRecipients.find(({ chosen }) => chosen);
   const privateQuestion = primary?.press.kind === "ask_in_side_chat";
@@ -295,6 +302,11 @@ function Bar({ box, primary }: { box: Writing; primary: Button | null }) {
   const passes = waits ? whyOff : box.details.flatMap(readsOptions);
   return (
     <>
+      {builder?.blocked && to.kind === "decision" && builder.review?.id === to.decision ? (
+        <p className="run-why run-line" data-tone="caution" role="status">
+          {builder.blocked}
+        </p>
+      ) : null}
       {off ? (
         <div className="run-why">
           <Lines lines={[off]} />
@@ -527,9 +539,16 @@ const DIRECTION = {
 
 function BoxButton({ button, box, send }: { button: Button; box: Writing; send?: string }) {
   const { live } = useRunScreen();
+  const builder = useContext(BuilderContext);
   const why = useId();
   const { press, label, to, main, recommended } = button;
-  const off = box.off?.text ?? button.off;
+  const reviewOption =
+    press.kind === "option" && box.to.kind === "decision" && box.to.decision === builder?.review?.id
+      ? press.option
+      : null;
+  const blocked = reviewOption === "accept" ? builder?.blocked : null;
+  const fixNote = reviewOption === "revise" && !box.text ? builder?.fixNote : null;
+  const off = box.off?.text ?? button.off ?? blocked;
   const asks = press.kind === "ask_in_side_chat";
   const route = to && DIRECTION[to.direction];
   const name = send ?? (asks ? label : undefined);
@@ -546,6 +565,8 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
       onKeyDown={oncePerPress}
       onMouseDown={keepFocus}
       onClick={() => {
+        if (blocked) return;
+        if (fixNote && !off) live.act({ kind: "write", text: fixNote });
         live.act({ kind: "press", press });
         // What it lacks is words, so that is where the person goes.
         if (button.off !== null && press.kind !== "option") writeInTheBox();
@@ -563,7 +584,7 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
       ) : (
         <>
           <span>
-            {label}
+            {fixNote ? "Request a fix" : label}
             {recommended ? (
               <span className="run-recommended">
                 <ThumbsUp aria-hidden />

@@ -21,9 +21,10 @@ import { type Clis, HAS_DOUBLES, plantClis } from "./doubles";
 
 /** The project of a walk: its configuration, and the nodes of each of its workflows. */
 interface Project {
-  config: string;
+  /** Without a configuration, `yunta init` supplies it and installs the bundled packs. */
+  config?: string;
   /** The nodes of each workflow. One that uses `inputs.request` asks for it. */
-  workflows: Record<string, string>;
+  workflows?: Record<string, string>;
   /** What each of its files says, by path. A plan is refused when it says it read one it lacks. */
   files?: Record<string, string>;
 }
@@ -40,7 +41,7 @@ export interface Yunta {
 }
 
 /** `test` for the walks over `project`. It skips them where the daemon or the doubles are not built. */
-export function testOver({ config, workflows, files = {} }: Project) {
+export function testOver({ config, workflows = {}, files = {} }: Project) {
   const test = base.extend<{ yunta: Yunta }>({
     yunta: async ({ page }, use, testInfo) => {
       const root = makeShortTmpDir("yunta-own-");
@@ -53,7 +54,7 @@ export function testOver({ config, workflows, files = {} }: Project) {
       try {
         initGitRepo(repoDir);
         fs.mkdirSync(path.join(yunta, "workflows"), { recursive: true });
-        fs.writeFileSync(path.join(yunta, "config.yaml"), config);
+        if (config !== undefined) fs.writeFileSync(path.join(yunta, "config.yaml"), config);
         for (const [name, nodes] of Object.entries(workflows)) {
           fs.writeFileSync(
             path.join(yunta, `workflows/${name}.yaml`),
@@ -69,8 +70,11 @@ ${nodes}`,
           fs.mkdirSync(path.dirname(path.join(repoDir, name)), { recursive: true });
           fs.writeFileSync(path.join(repoDir, name), says);
         }
-        execFileSync("git", ["add", ".yunta", ...Object.keys(files)], { cwd: repoDir });
-        execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
+        const commit = () => {
+          execFileSync("git", ["add", ".yunta", ...Object.keys(files)], { cwd: repoDir });
+          execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
+        };
+        if (config !== undefined) commit();
         await use({
           async start(clis) {
             const started = await startLocalDaemon({
@@ -81,6 +85,13 @@ ${nodes}`,
               extraPathDir: plantClis(homeDir, clis),
             });
             daemon = started.handle;
+            if (config === undefined) {
+              execFileSync(YUNTA_BIN, ["--socket", daemon.sockPath, "init"], {
+                cwd: repoDir,
+                env: buildIsolatedEnv(daemon),
+              });
+              commit();
+            }
             await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
           },
           at: (address) => new URL(address, page.url()).href,

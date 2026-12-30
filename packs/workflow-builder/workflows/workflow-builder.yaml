@@ -1,0 +1,39 @@
+version: 1
+description: Turn a task you repeat into a workflow. Answer questions and review the YAML before saving it.
+inputs:
+  request:
+    type: text
+    required: true
+    description: What task do you repeat, and what does a good result look like?
+  example-run:
+    type: text
+    required: false
+    description: ID of a finished run in this project to compare with the draft.
+outputs: { workflow: nodes.draft.source }
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  interview:
+    kind: agent
+    permissions: read
+    network: none
+    prompt: { file: prompts/brief.md }
+    outputs: { brief: text }
+  draft:
+    kind: agent
+    permissions: read
+    network: none
+    after: [interview]
+    context: [nodes.interview.brief]
+    prompt: { file: prompts/draft.md }
+    outputs: { source: text }
+  review:
+    kind: gate
+    after: [draft]
+    ask: always
+    shows: [nodes.draft.source]
+    message: Does this match how you work? Describe any changes or accept the draft.
+    options:
+      - { id: accept, label: Accept the draft }
+      - { id: revise, label: Request changes, to: draft, max: 3 }

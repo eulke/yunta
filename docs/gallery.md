@@ -6,6 +6,7 @@ Start with the outcome you need. Every link in the table opens the real YAML def
 
 | Goal | Workflow | Human checkpoints and write boundary |
 | --- | --- | --- |
+| [Turn a repeated task into a workflow](guides/writing-workflows.md#build-a-workflow-from-an-example) | [`yunta/workflow-builder`](../packs/workflow-builder/workflows/workflow-builder.yaml) | Answer questions, review the YAML, and request changes. The builder has read access only. You choose when to save the draft. |
 | Fix a bug with red-to-green proof | [`yunta/fix`](../packs/starter/workflows/fix.yaml) | Self-planned fix guarded by the project test invariant; `ship` gate opens PR or keeps local branch. |
 | Review existing changes | [`yunta/review`](../packs/starter/workflows/review.yaml) | Read-only review; inspect findings and accept or request another pass. |
 | Reproduce a bug before fixing | [`yunta/bugfix-repro`](../packs/bugfix-repro/workflows/bugfix-repro.yaml) | Read-only triage with `network: none` → human approval → reproduction confined to `workspace.test_paths`. |
@@ -13,7 +14,7 @@ Start with the outcome you need. Every link in the table opens the real YAML def
 | Scale process to change risk | [`yunta/fragua`](../packs/fragua/workflows/fragua.yaml) | Adaptive depth (`quick`, `direct`, `thorough`) with optional spec gate and two independent reviewers. |
 | Repair a failing queued PR | [`yunta/merge-repair`](../packs/merge-repair/workflows/merge-repair.yaml) | Repaired commit against the merge-queue baseline; requires fresh human approval on the repaired SHA. |
 
-`yunta init` installs the `starter` pack (`yunta/fix`, `yunta/review`). Install other bundled packs by name (`yunta pack add fragua`) and [verify their contents](guides/writing-packs.md) before use.
+`yunta init` installs `starter` and `workflow-builder`. Install other bundled packs by name (`yunta pack add fragua`) and [verify their contents](guides/writing-packs.md) before use.
 
 ## Explore Fragua's three depths
 

@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import "./studio.css";
-import { ArrowUpRight, Plus, Search, Workflow } from "lucide-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import { ArrowUpRight, ChevronDown, ChevronUp, Plus, Search, Workflow } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -11,20 +11,30 @@ import {
 } from "../../components/StateNotice";
 import { Button, ModalDialog } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
+import { workflowNameError } from "../workflowBuilder";
+import { StudioOutline } from "./StudioOutline";
+import { type Creation, WorkflowCreation } from "./WorkflowCreation";
 import { useWorkflowCatalog } from "./workflowCatalog";
-
-const StudioOutline = lazy(() =>
-  import("./StudioOutline").then((m) => ({ default: m.StudioOutline })),
-);
 
 type View = { query: string; filter: string; current: string };
 
-export function WorkflowsListPage() {
-  const catalog = useWorkflowCatalog();
-  return <Catalog key={JSON.stringify(catalog.scope)} catalog={catalog} />;
+export interface WorkflowCatalogSearch {
+  create?: boolean;
+  fromRun?: string;
 }
 
-function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }) {
+export function WorkflowsListPage(search: WorkflowCatalogSearch) {
+  const catalog = useWorkflowCatalog();
+  return <Catalog key={JSON.stringify(catalog.scope)} catalog={catalog} search={search} />;
+}
+
+function Catalog({
+  catalog,
+  search: { create, fromRun },
+}: {
+  catalog: ReturnType<typeof useWorkflowCatalog>;
+  search: WorkflowCatalogSearch;
+}) {
   const navigate = useNavigate();
   const client = useQueryClient();
   const {
@@ -40,7 +50,7 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
   } = catalog;
   const viewKey = ["workflowCatalogView", ...scope];
   const [previous] = useState(() => client.getQueryData<View>(viewKey));
-  const returnTo = useRef(previous?.current);
+  const returnTo = useRef(create || fromRun ? undefined : previous?.current);
   const canCreate =
     workflowsQuery.isSuccess &&
     !unavailable &&
@@ -48,8 +58,21 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
     hasMinimumRole(initQuery.data?.role, "runner") &&
     !maintenanceReason;
 
-  const [createOpen, setCreateOpen] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const [creation, setCreation] = useState<Creation | null>(null);
+  const [scratch, setScratch] = useState(false);
   const [newName, setNewName] = useState("");
+
+  useEffect(() => {
+    if (!canCreate || (!create && !fromRun)) return;
+    setCreation(fromRun ? { run: fromRun } : "task");
+    void navigate({ to: "/editor", search: {}, replace: true, resetScroll: false });
+  }, [canCreate, create, fromRun, navigate]);
+
+  const close = () => {
+    setCreation(null);
+    toggle.current?.focus();
+  };
 
   const [query, setQuery] = useState(previous?.query ?? "");
   const [filter, setFilter] = useState(previous?.filter ?? "All");
@@ -71,24 +94,38 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
   const selected =
     shown.find((wf) => wf.id === current && !wf.unavailable) ?? shown.find((wf) => !wf.unavailable);
   const cleaned = newName.trim();
-  const error = !newName
-    ? null
-    : !/^[a-z][a-z0-9-]{0,47}$/.test(cleaned)
-      ? "Use up to 48 lowercase letters, digits or hyphens, starting with a letter."
-      : items.some((wf) => wf.group === "Project" && wf.name === cleaned)
-        ? "A workflow with this name already exists in this project."
-        : null;
+  const error = workflowNameError(
+    cleaned,
+    items.some((wf) => wf.group === "Project" && wf.name === cleaned),
+  );
   return (
     <main className="studio-catalog">
       <div className="studio-catalog-row">
         <h1>Workflows</h1>
         {canCreate && (
-          <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+          <Button
+            ref={toggle}
+            variant="primary"
+            size="sm"
+            className="creation-toggle"
+            aria-expanded={!!creation}
+            onClick={() => (creation ? close() : setCreation("task"))}
+          >
             <Plus size={14} />
             New workflow
+            {creation ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </Button>
         )}
       </div>
+      {canCreate && creation && (
+        <WorkflowCreation
+          catalog={catalog}
+          source={creation}
+          onChange={setCreation}
+          onClose={close}
+          onScratch={() => setScratch(true)}
+        />
+      )}
       {maintenanceReason ? (
         <MaintenanceNotice reason={maintenanceReason} />
       ) : workflowsQuery.isError ? (
@@ -182,15 +219,13 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
               ))}
             </ul>
             {selected && (
-              <Suspense fallback={<LoadingSkeleton rows={4} label="Loading preview" />}>
-                <StudioOutline
-                  key={selected.id}
-                  name={selected.name}
-                  place={selected.place}
-                  search={selected.search}
-                  onOpen={() => remember(selected.id)}
-                />
-              </Suspense>
+              <StudioOutline
+                key={selected.id}
+                name={selected.name}
+                place={selected.place}
+                search={selected.search}
+                onOpen={() => remember(selected.id)}
+              />
             )}
           </div>
           {!shown.length && (
@@ -209,8 +244,8 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
         </>
       )}
       <ModalDialog
-        open={createOpen && canCreate}
-        onOpenChange={setCreateOpen}
+        open={scratch && canCreate}
+        onOpenChange={setScratch}
         title="New workflow"
         description="Choose a short lowercase identifier (letters, digits, hyphens)."
       >
@@ -220,7 +255,7 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
             e.preventDefault();
             if (!cleaned || error || !canCreate) return;
             remember(selected?.id ?? "");
-            setCreateOpen(false);
+            setScratch(false);
             setNewName("");
             void navigate({
               to: "/editor/$workflow",
@@ -243,7 +278,7 @@ function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" size="sm" onClick={() => setCreateOpen(false)}>
+            <Button variant="secondary" size="sm" onClick={() => setScratch(false)}>
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" disabled={!cleaned || !!error}>

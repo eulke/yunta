@@ -1,0 +1,9 @@
+name: workflow-builder
+publisher: yunta
+version: 1.0.0
+description: Turn a task you repeat into a workflow you can review and reuse.
+license: Apache-2.0
+contents:
+  workflows: [workflows/workflow-builder.yaml]
+  prompts: [prompts]
+  docs: [README.md]

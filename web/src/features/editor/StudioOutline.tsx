@@ -6,8 +6,8 @@ import { counted } from "../../lib/words";
 import type { WorkflowPlace } from "../../protocol/generated";
 import { useWorkflowSource } from "../../protocol/queries";
 import { connectionsFor } from "./StudioConnections";
+import { StudioMap } from "./StudioMap";
 import { useStudioEngine } from "./studioEngine";
-import { WorkflowCanvas } from "./WorkflowCanvas";
 
 export function StudioOutline({
   name,
@@ -110,13 +110,12 @@ export function StudioOutline({
           ) : (
             <>
               <div className="studio-preview-map">
-                <WorkflowCanvas
+                <StudioMap
                   graph={graph}
                   diagnostics={result?.diagnostics.filter((d) => d.rule !== "known-names") ?? []}
                   selectedNodeId={selected}
                   focusEnabled={focus}
                   focusRequest={request}
-                  readOnly
                   onShowYaml={() => setYaml(true)}
                   onSelectNode={(id) => choose(id)}
                 />

@@ -165,6 +165,24 @@ test("prevents a cycle in either direction and restores every connection", async
   await expect(edges).toHaveCount(3);
 });
 
+test("keeps the catalog source available while its map loads", async ({ page, studio }) => {
+  const download = Promise.withResolvers<void>();
+  await page.route("**/WorkflowCanvas-*.js", async (route) => {
+    await download.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto(new URL("/editor", studio.url).href, { waitUntil: "domcontentloaded" });
+    await expect(button(page, "YAML")).toBeVisible();
+    await button(page, "YAML").click();
+    await expect(page.getByRole("textbox", { name: "Workflow source" })).toHaveValue(source);
+  } finally {
+    download.resolve();
+  }
+  await button(page, "Map").click();
+  await expect(page.locator(".react-flow__node")).toHaveCount(4);
+});
+
 test("retains the YAML draft when the WebAssembly download fails and retries", async ({
   page,
   studio,

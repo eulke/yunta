@@ -3,14 +3,18 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use yunta_domain::id::RunRef;
 use yunta_domain::workflow::workflow_skeleton;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WorkflowSourceView};
+use yunta_protocol::views::{
+    ExpectedRevision, VerifyReport, WorkflowCheckView, WorkflowPlace, WorkflowSourceView,
+};
 
 use super::{CliOutput, CommandCtx};
-use crate::cli::{CheckArgs, ConfigScopeArg, GraphFormat, ProjectAction};
+use crate::cli::{CheckArgs, ConfigScopeArg, GraphFormat, NewArgs, ProjectAction};
 
 pub(super) async fn handle_project(ctx: &CommandCtx<'_>, action: ProjectAction) -> CliOutput {
     match action {
@@ -40,23 +44,24 @@ pub(super) async fn handle_project(ctx: &CommandCtx<'_>, action: ProjectAction) 
     }
 }
 
-pub(super) async fn handle_new(
-    ctx: &CommandCtx<'_>,
-    name: &str,
-    shape: &str,
-    force: bool,
-    global: bool,
-    project: Option<String>,
-) -> CliOutput {
-    let place = if global {
+pub(super) async fn handle_new(ctx: &CommandCtx<'_>, args: NewArgs) -> CliOutput {
+    let name = args.workflow;
+    let source = if let Some(run) = &args.from_run {
+        match workflow_from_run(ctx, run, args.project.as_deref()).await {
+            Ok(source) => source,
+            Err(out) => return out,
+        }
+    } else {
+        workflow_skeleton(&name, args.shape.as_str())
+    };
+    let place = if args.global {
         WorkflowPlace::Person
-    } else if let Some(proj) = project {
-        WorkflowPlace::OtherProject { project: proj }
+    } else if let Some(project) = args.project {
+        WorkflowPlace::OtherProject { project }
     } else {
         WorkflowPlace::Project
     };
-    let source = workflow_skeleton(name, shape);
-    let expected = if force {
+    let expected = if args.force && args.from_run.is_none() {
         match ctx
             .invoke(Method::WorkflowGet, json!({ "name": name, "place": place }))
             .await
@@ -72,16 +77,87 @@ pub(super) async fn handle_new(
     } else {
         ExpectedRevision::Absent
     };
-    ctx.exec(
-        Method::WorkflowSave,
-        json!({
-            "name": name,
-            "place": place,
-            "source": source,
-            "expected": expected,
-        }),
-    )
-    .await
+    let params = json!({
+        "name": name,
+        "place": place,
+        "source": source,
+        "expected": expected,
+    });
+    match ctx.invoke(Method::WorkflowSave, params).await {
+        Ok(saved) => ctx.show(Method::WorkflowSave, &saved, None).await,
+        Err(mut err) => {
+            if args.from_run.is_some() && err.rule.as_deref() == Some("already_exists") {
+                err = err.with_fix("Choose another name.");
+            }
+            ctx.render_error(&err)
+        }
+    }
+}
+
+async fn workflow_from_run(
+    ctx: &CommandCtx<'_>,
+    run: &RunRef,
+    project: Option<&str>,
+) -> Result<String, CliOutput> {
+    let value = ctx
+        .invoke(Method::RunVerify, json!({ "run_id": run }))
+        .await
+        .map_err(|err| ctx.render_error(&err))?;
+    let report = VerifyReport::deserialize(&value).map_err(|_| {
+        ctx.render_error(&ProtocolError::internal(
+            "Cannot read the verification report.",
+        ))
+    })?;
+    if !report.ok {
+        return Err(ctx.format_output(Method::RunVerify, &value, None));
+    }
+    let receipt = report
+        .receipt
+        .filter(|receipt| {
+            report.reasons.is_empty()
+                && report.receipt_digest.is_some()
+                && run.matches(&report.run_id)
+                && receipt.run == report.run_id
+        })
+        .ok_or_else(|| {
+            ctx.render_error(&ProtocolError::internal(format!(
+                "No verified receipt for run {run}."
+            )))
+        })?;
+    let source = receipt
+        .workflow_outputs
+        .iter()
+        .find(|(name, _)| name.as_str() == "workflow")
+        .and_then(|(_, value)| value.as_str())
+        .filter(|source| !source.trim().is_empty())
+        .ok_or_else(|| {
+            ctx.render_error(&ProtocolError::invalid(
+                "missing_workflow_output",
+                format!("Run {run} has no nonempty text output named `workflow`."),
+            ))
+        })?;
+    let checked = ctx
+        .invoke(
+            Method::WorkflowCheck,
+            json!({ "source": source, "project": project }),
+        )
+        .await
+        .map_err(|err| ctx.render_error(&err))?;
+    let report = WorkflowCheckView::deserialize(&checked).map_err(|_| {
+        ctx.render_error(&ProtocolError::internal(
+            "Cannot read the workflow check report.",
+        ))
+    })?;
+    if !report.ok {
+        return Err(failed_workflow_check(
+            ctx,
+            &format!("run {run}"),
+            source,
+            checked,
+            report,
+        ));
+    }
+    Ok(source.to_owned())
 }
 
 pub(super) async fn handle_show(
@@ -232,7 +308,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
     } else {
         json!({ "name": target, "profile": profile })
     };
-    let mut val = match ctx.invoke(Method::WorkflowCheck, params).await {
+    let val = match ctx.invoke(Method::WorkflowCheck, params).await {
         Ok(v) => v,
         Err(err) => {
             let mut out = ctx.render_error(&err);
@@ -259,24 +335,10 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 }
             }
         }
-        if let (Some((label, source)), Ok(report)) = (
-            local_source,
-            serde_json::from_value::<yunta_protocol::views::WorkflowCheckView>(val.clone()),
-        ) {
-            let enriched =
-                yunta_tui::editor::enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
-            if ctx.flags.json {
-                merge_json_diagnostic_spans(&mut val, &enriched);
-            } else if !enriched.is_empty() {
-                let mut rendered = String::new();
-                for d in &enriched {
-                    for line in yunta_tui::editor::format_diagnostic_snippet(&label, &source, d) {
-                        rendered.push_str(&line);
-                        rendered.push('\n');
-                    }
-                }
-                return CliOutput::err(rendered, 2);
-            }
+        if let (Some((label, source)), Ok(report)) =
+            (local_source, WorkflowCheckView::deserialize(&val))
+        {
+            return failed_workflow_check(ctx, &label, &source, val, report);
         }
     }
     if ctx.human_terminal()
@@ -306,6 +368,30 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             out.push('\n');
         }
         return CliOutput::ok(out);
+    }
+    ctx.format_output(Method::WorkflowCheck, &val, None)
+}
+
+fn failed_workflow_check(
+    ctx: &CommandCtx<'_>,
+    label: &str,
+    source: &str,
+    mut val: Value,
+    report: WorkflowCheckView,
+) -> CliOutput {
+    let enriched =
+        yunta_tui::editor::enrich_workflow_daemon_diagnostics(source, &report.diagnostics);
+    if ctx.flags.json {
+        merge_json_diagnostic_spans(&mut val, &enriched);
+    } else if !enriched.is_empty() {
+        let mut rendered = String::new();
+        for d in &enriched {
+            for line in yunta_tui::editor::format_diagnostic_snippet(label, source, d) {
+                rendered.push_str(&line);
+                rendered.push('\n');
+            }
+        }
+        return CliOutput::err(rendered, 2);
     }
     ctx.format_output(Method::WorkflowCheck, &val, None)
 }

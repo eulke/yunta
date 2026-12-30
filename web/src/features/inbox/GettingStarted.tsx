@@ -217,6 +217,15 @@ export function GettingStarted({ firstVisit, canRun }: { firstVisit: boolean; ca
             </span>
           </button>
         ))}
+        {canRun && (
+          <Link
+            className="col-span-full mt-2 inline-flex min-h-11 items-center justify-center gap-2 text-label font-medium text-tone-accent-fg hover:underline md:justify-start md:px-3"
+            to="/editor"
+            search={{ create: true }}
+          >
+            Create your first workflow <ArrowRight className="size-3.5 shrink-0" />
+          </Link>
+        )}
         <Link
           className="col-span-full mt-3 hidden border-t border-border-subtle p-3 pt-5 text-label text-ink-muted hover:text-tone-accent-fg md:block"
           to={firstVisit ? "/work" : "/inbox"}

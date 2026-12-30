@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { OperationInputs } from "../../components/OperationInputs";
 import { AmountToAdd, GrantedLimit } from "./AmountToAdd";
 import { evidenceAt } from "./evidence/evidence";
@@ -15,6 +15,9 @@ import {
   UNCHECKED_INPUTS,
 } from "./runWindow";
 import { RunMeter } from "./UsageCard";
+import { BuilderContext } from "./WorkflowBuilder";
+import { WorkflowName } from "./WorkflowDraftSave";
+import { matchesReview } from "./workflowDraft";
 
 /** The id of the confirmation, which takes the focus when it opens. */
 export const CONFIRMATION = "run-confirmation";
@@ -23,16 +26,29 @@ const READ_TO_THE_END = 4;
 
 export function Confirming({ confirmation, now }: { confirmation: Confirmation; now: number }) {
   const { live } = useRunScreen();
-  const { title, blocked, refused, sending, armedAt, endsSomething } = confirmation;
+  const builder = useContext(BuilderContext);
+  const choice = builder && live.model.chosenEntry();
+  const accepting =
+    choice?.view.node === "review" && choice.entry.option === "accept" ? builder : null;
+  const naming = accepting?.canSave ? accepting : null;
+  const { title, refused, sending, armedAt, endsSomething } = confirmation;
+  const blocked =
+    confirmation.blocked ??
+    accepting?.blocked ??
+    (accepting && (!accepting.draft || !choice || !matchesReview(accepting.draft, choice.view))
+      ? "The draft changed. Go back and review it again."
+      : null);
   const { lines, answers, notes, uncheckedInputs, acknowledge } = confirmation;
   const { text, read, goOn } = useReadToTheEnd(
     JSON.stringify([lines, answers, notes, uncheckedInputs, acknowledge?.heading]),
   );
   const [heading, why] = [useId(), useId()];
-  const off = blocked !== null || !read;
+  const off = blocked !== null || !read || !!(naming && !naming.maySubmit);
   const confirm = () => {
-    if (read) live.act({ kind: "confirm" });
-    else goOn();
+    if (!read) return goOn();
+    if (off) return;
+    if (naming) live.act({ kind: "confirm", onResolved: naming.submit });
+    else live.act({ kind: "confirm" });
   };
   return (
     <section
@@ -43,7 +59,7 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
       data-ends={endsSomething}
     >
       <div ref={text} className="run-to-sign" tabIndex={read ? undefined : 0}>
-        <h2 id={heading}>{title}</h2>
+        <h2 id={heading}>{naming ? "Approve this workflow?" : title}</h2>
         <Lines lines={lines} />
         {confirmation.granted ? <GrantedLimit granted={confirmation.granted} /> : null}
         <OperationInputs compact title={UNCHECKED_INPUTS} inputs={uncheckedInputs} />
@@ -53,6 +69,7 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
         ))}
         {confirmation.limit ? <Limit limit={confirmation.limit} /> : null}
         {acknowledge ? <Unopened unopened={acknowledge} /> : null}
+        {naming ? <WorkflowName builder={naming} disabled={sending} /> : null}
       </div>
       <div className="run-signs">
         <p>{confirmation.signs}</p>
@@ -79,6 +96,19 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
           >
             Back
           </button>
+          {naming && !confirmation.readsAgain ? (
+            <button
+              type="button"
+              className="run-button"
+              data-quiet
+              disabled={blocked !== null || !read || sending}
+              onKeyDown={oncePerPress}
+              onMouseDown={keepFocus}
+              onClick={() => live.act({ kind: "confirm" })}
+            >
+              Accept only
+            </button>
+          ) : null}
           {confirmation.readsAgain ? (
             <button
               type="button"
@@ -100,7 +130,7 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
               onKeyDown={oncePerPress}
               onClick={confirm}
             >
-              {confirmation.confirm}
+              {naming ? "Approve & save" : confirmation.confirm}
             </button>
           )}
         </div>

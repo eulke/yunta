@@ -8848,6 +8848,7 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
     let all_native = [
         "yunta/fix",
         "yunta/review",
+        "yunta/workflow-builder",
         "yunta/fragua",
         "yunta/fragua-guided",
         "yunta/bugfix-repro",
