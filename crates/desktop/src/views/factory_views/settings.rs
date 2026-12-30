@@ -5,6 +5,7 @@
 mod agent_profiles;
 mod choices;
 mod controls;
+mod delivery;
 mod editor;
 mod leeway;
 mod lines;

@@ -11,6 +11,7 @@
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
 mod bridges;
+mod delivery;
 mod link;
 pub(crate) mod models;
 mod new_run;
@@ -3651,6 +3652,7 @@ impl DaemonConnection {
                     s.select_owner(group.owner.clone());
                 }
             }
+            s.owners.delivery.close();
             s.active_settings_scope = scope;
             if let Some(editor) = s.config_editors.get_mut(&scope) {
                 editor.show_diff_preview = false;

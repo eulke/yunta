@@ -5,7 +5,7 @@ use super::*;
 use sections::{Choices, Menu};
 use yunta_protocol::settings::SettingsGroup;
 
-fn label(group: &SettingsGroup) -> String {
+pub(super) fn label(group: &SettingsGroup) -> String {
     match group.owner.organization() {
         Some(id) if id != group.label => format!("{} · {id}", group.label),
         Some(id) => format!("Organization · {id}"),
@@ -154,7 +154,7 @@ impl FactoryWorkspaceView {
                 );
             }
         }
-        Some(bar)
+        Some(bar.children(self.delivery_controls(t, cx)))
     }
 
     pub(in crate::views::factory_views) fn waiting_for_settings(

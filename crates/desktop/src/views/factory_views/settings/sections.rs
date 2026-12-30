@@ -239,7 +239,13 @@ impl FactoryWorkspaceView {
     fn choose_setting(&mut self, menu: Menu, name: &str, cx: &mut Context<Self>) {
         self.settings.switch_scope(cx);
         match menu {
-            Menu::Section => self.settings.section = name.to_owned(),
+            Menu::Section => {
+                self.store.update(cx, |s, cx| {
+                    s.owners.delivery.close();
+                    cx.notify();
+                });
+                self.settings.section = name.to_owned();
+            }
             Menu::Owner => self.choose_settings_owner(name, cx),
             Menu::Project => self.choose_settings_project(name, cx),
         }

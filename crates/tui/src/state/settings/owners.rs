@@ -8,17 +8,16 @@ use yunta_domain::breakdown::counted;
 use serde_json::Value;
 use yunta_domain::settings::{ConfigForm, SettingsOwner};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::AckResult;
 use yunta_protocol::settings::{SettingsDirectory, SettingsGroup, SharedSettingsSource};
 use yunta_protocol::views::ConfigSourceView;
 use yunta_render::agent_profile_settings::AgentProfileRef;
 
-use super::delivery::Delivery;
 use super::{KeyCode, KeyEvent};
 use crate::editor::{EditorOutcome, EditorTarget};
 use crate::intent::{Effect, SettingsScope};
-use crate::settings_calls::{SettingsCall, Target};
+use crate::settings_calls::{acknowledged, decode, wrong_target, SettingsCall, Target};
 use crate::state::{LifecycleConfirm, ScopeConfigState, ScreenId, TuiApp, UpdateOutcome};
+use yunta_render::delivery_settings::Delivery;
 
 #[cfg(test)]
 mod tests;
@@ -220,7 +219,7 @@ impl TuiApp {
     fn edit_named_settings(&mut self, target: Target) -> Vec<Effect> {
         self.owners.menu = None;
         self.settings_scroll = 0;
-        self.settings_scope = target.scope();
+        self.settings_scope = scope(&target);
         if self.owners.draft.target.as_ref() != Some(&target) {
             let former = std::mem::take(&mut self.owners.draft);
             let impact = std::mem::take(&mut self.owners.impact);
@@ -350,7 +349,7 @@ impl TuiApp {
                     && owners
                         .delivery
                         .as_ref()
-                        .is_some_and(|d| d.revision.as_ref() == Some(expected))
+                        .is_some_and(|d| d.matches(target, expected))
             }
             SettingsCall::Read { target, .. } if owners.draft.target.as_ref() == Some(target) => {
                 self.notice = Some("Draft discarded.".into());
@@ -613,10 +612,10 @@ impl TuiApp {
                     draft.fields.show_agent_profiles();
                 }
                 let mut effects: Vec<_> = draft
-                    .rebuild_fields(target.scope(), None)
+                    .rebuild_fields(scope(&target), None)
                     .into_iter()
                     .collect();
-                effects.extend(self.open_awaited_list(target.scope(), false));
+                effects.extend(self.open_awaited_list(scope(&target), false));
                 return effects;
             }
             SettingsCall::Preview {
@@ -630,7 +629,7 @@ impl TuiApp {
                 match decode::<ConfigForm>(answer) {
                     Ok(form) if form.source == source => {
                         owners.draft.fields.resolve(form);
-                        return self.open_awaited_list(target.scope(), true);
+                        return self.open_awaited_list(scope(&target), true);
                     }
                     Err(err) => owners.draft.fields.preview_error = Some(failure(err)),
                     _ => {}
@@ -679,7 +678,7 @@ impl TuiApp {
                 && owners
                     .delivery
                     .as_ref()
-                    .is_some_and(|d| d.revision.as_ref() == Some(&expected)) =>
+                    .is_some_and(|d| d.matches(&target, &expected)) =>
             {
                 owners.draft.saving = false;
                 match acknowledged(answer) {
@@ -724,7 +723,7 @@ impl TuiApp {
         let Some(option) = delivery.options.get(self.owners.cursor) else {
             return;
         };
-        let Some(expected) = &delivery.revision else {
+        let Some(choice) = delivery.choose(self.owners.cursor) else {
             return;
         };
         if self.is_in_maintenance() {
@@ -737,40 +736,14 @@ impl TuiApp {
         self.lifecycle_confirm = Some(LifecycleConfirm {
             title: format!("{} · {name}", option.title),
             consequence: option.consequence.clone(),
-            effect: Effect::Settings(SettingsCall::Choose {
-                target: target.clone(),
-                expected: expected.clone(),
-                choice: option.choice.clone(),
-            }),
+            effect: Effect::Settings(choice),
         });
     }
 }
 
-impl Target {
-    fn scope(&self) -> SettingsScope {
-        match self {
-            Self::Owner(_) => SettingsScope::Shared,
-            Self::Project { .. } => SettingsScope::Registration,
-        }
+fn scope(target: &Target) -> SettingsScope {
+    match target {
+        Target::Owner(_) => SettingsScope::Shared,
+        Target::Project { .. } => SettingsScope::Registration,
     }
-}
-
-fn acknowledged(answer: Result<Value, ProtocolError>) -> Result<(), ProtocolError> {
-    if decode::<AckResult>(answer)?.ok {
-        Ok(())
-    } else {
-        Err(ProtocolError::internal(
-            "The daemon has not confirmed this change. Review it before retrying.",
-        ))
-    }
-}
-
-pub(super) fn wrong_target() -> ProtocolError {
-    ProtocolError::internal("The reply doesn't match these settings. Reload before editing.")
-}
-
-pub(super) fn decode<T: serde::de::DeserializeOwned>(
-    answer: Result<Value, ProtocolError>,
-) -> Result<T, ProtocolError> {
-    serde_json::from_value(answer?).map_err(|_| wrong_target())
 }

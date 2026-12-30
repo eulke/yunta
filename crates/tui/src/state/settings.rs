@@ -7,7 +7,6 @@
 
 pub(crate) mod agent_profiles;
 mod controls;
-pub(crate) mod delivery;
 pub(crate) mod fallbacks;
 pub(crate) mod identity;
 pub(crate) mod leeway;

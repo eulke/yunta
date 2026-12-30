@@ -8,6 +8,7 @@
 //! Both the main window and every torn-off window observe the same
 //! `Entity<DesktopStore>`, keeping all views synchronized within one frame.
 
+pub(crate) mod delivery;
 mod settings;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1625,6 +1626,7 @@ impl DesktopStore {
         if project == self.config_project || self.active_daemon.is_preview {
             return;
         }
+        self.owners.delivery.close();
         self.bump_config_scope_seq(ConfigScope::Project);
         if let Some(editor) = self.config_editors.remove(&ConfigScope::Project) {
             if editor.is_dirty() || editor.saving || editor.conflict_notice.is_some() {

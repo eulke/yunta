@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use yunta_domain::id::{BridgeName, Digest};
 use yunta_domain::settings::SettingsOwner;
 use yunta_protocol::connectors::{DeliveryProjectChoice, DeliveryProviderChoice};
-use yunta_protocol::methods::Method;
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{AckResult, Method};
 use yunta_protocol::views::ExpectedRevision;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,7 +16,7 @@ pub enum Target {
 }
 
 impl Target {
-    pub(crate) fn owner(&self) -> &SettingsOwner {
+    pub fn owner(&self) -> &SettingsOwner {
         match self {
             Self::Owner(owner) | Self::Project { owner, .. } => owner,
         }
@@ -51,7 +52,7 @@ pub enum SettingsCall {
 }
 
 impl SettingsCall {
-    pub(crate) const fn method(&self) -> Method {
+    pub const fn method(&self) -> Method {
         match self {
             Self::List(_) => Method::SettingsList,
             Self::Read {
@@ -82,7 +83,7 @@ impl SettingsCall {
         }
     }
 
-    pub(crate) fn params(&self) -> Value {
+    pub fn params(&self) -> Value {
         match self {
             Self::List(_) => json!({}),
             Self::Read {
@@ -150,4 +151,24 @@ impl SettingsCall {
             },
         }
     }
+}
+
+pub fn acknowledged(answer: Result<Value, ProtocolError>) -> Result<(), ProtocolError> {
+    if decode::<AckResult>(answer)?.ok {
+        Ok(())
+    } else {
+        Err(ProtocolError::internal(
+            "The daemon has not confirmed this change. Review it before retrying.",
+        ))
+    }
+}
+
+pub fn wrong_target() -> ProtocolError {
+    ProtocolError::internal("The reply doesn't match these settings. Reload before editing.")
+}
+
+pub fn decode<T: serde::de::DeserializeOwned>(
+    answer: Result<Value, ProtocolError>,
+) -> Result<T, ProtocolError> {
+    serde_json::from_value(answer?).map_err(|_| wrong_target())
 }

@@ -232,3 +232,129 @@ fn native_directory_keeps_the_review_and_the_draft_with_the_owner(cx: &mut TestA
     assert!(desk.find("settings-shared-impact").is_none());
     assert!(!reads.lock().unwrap().contains(&json!({"kind":"server"})));
 }
+
+/// A provider affects the whole organization. Only a second review can grant a project access.
+/// Reached by: `crates/render/src/delivery_settings.rs`, `crates/desktop/src/connection/delivery.rs`, `crates/desktop/src/views/factory_views/settings/delivery.rs`
+#[gpui::test]
+fn native_delivery_keeps_provider_and_project_consent_separate(cx: &mut TestAppContext) {
+    use yunta_domain::id::{Digest, RunId};
+    let mut daemon = ScriptDaemon::new(script());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let provider = Digest::of_bytes(b"provider");
+    let grant = Digest::of_bytes(b"grant");
+    let owner = json!({"kind":"organization","id":"north"});
+    let north = owner.clone();
+    let program = json!({"name":"forge","title":"Forge"});
+    let expected = provider.clone();
+    let access = grant.clone();
+    daemon.config = Some(Box::new(move |method, params| match method {
+        Method::SettingsList => Some(json!({"items": [
+            {"owner":north, "label":"North", "can_manage":true, "projects":["api","site"]},
+            {"owner":{"kind":"server"}, "label":"Server", "can_manage":false, "projects":[]}
+        ]})),
+        Method::SettingsGet => Some(
+            json!({"owner":north,"source":"","projects":["api","site"],"revision":Digest::example()}),
+        ),
+        Method::SettingsEdit => Some(json!(yunta_domain::settings::form(
+            params["source"].as_str().unwrap(),
+            ConfigScope::Shared,
+            &[],
+            None
+        )
+        .unwrap())),
+        Method::ConfigGet => Some(json!({"scope":"project", "source":"", "revision":"rev"})),
+        Method::ConnectorDeliveryProvider => {
+            assert_eq!(params, json!({"owner":north}));
+            Some(
+                json!({"owner":north,"source":"unset","revision":expected,"choices":[program],
+                "projects":["api","site"],"open_runs":[{"project":"api","number":41,"run_id":RunId::from_parts(1,2)}]}),
+            )
+        }
+        Method::ConnectorDelivery => {
+            assert!(params == json!({"project":"api"}) || params == json!({"project":"site"}));
+            Some(
+                json!({"project":"api","owner":{"kind":"organization","name":"North"},
+                "source":"selected","provider":program,"repository":"north/api","connection":{"kind":"available"},
+                "editor":{"needs_connection":false,"revision":access,"organization":"north","project":{
+                    "accounts":[{"connection":"writer","account":"Robin"}],"requires_approval":true,"granted":false}}}),
+            )
+        }
+        Method::ConnectorSetDeliveryProvider | Method::ConnectorSetDelivery => {
+            recorded.lock().unwrap().push((method, params));
+            Some(json!({"ok":method == Method::ConnectorSetDeliveryProvider}))
+        }
+        _ => None,
+    }));
+    let mut desk = Desk::on(cx, daemon);
+    desk.click("nav-settings");
+    assert!(desk.bounds("settings-delivery").is_none());
+    desk.click("settings-section");
+    desk.click("settings-section-Delivery");
+    desk.click("settings-delivery");
+    assert!(desk
+        .at("settings-delivery-impact")
+        .label
+        .contains("api #41"));
+    desk.click("settings-delivery-option-0");
+    assert!(desk.at("settings-delivery-review").label.contains("North"));
+    desk.click("settings-delivery-cancel");
+    assert!(requests.lock().unwrap().is_empty());
+    desk.click("settings-delivery-option-0");
+    desk.click("settings-delivery-confirm");
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec![(
+            Method::ConnectorSetDeliveryProvider,
+            json!({"owner":owner,"expected":provider,"choice":{"kind":"use","provider":"forge"}})
+        )]
+    );
+
+    desk.click("settings-scope-project");
+    desk.click("settings-project");
+    desk.click("settings-project-api");
+    desk.click("settings-delivery");
+    assert!(desk
+        .at("settings-delivery-option-0")
+        .label
+        .contains("Request approval"));
+    desk.click("settings-delivery-option-0");
+    assert_eq!(
+        desk.at("settings-delivery-confirm").label,
+        "Request approval"
+    );
+    let review = desk.at("settings-delivery-review").label;
+    assert!(
+        review.contains("north/api")
+            && review.contains("Robin")
+            && review.contains("merge pull requests"),
+        "{review}"
+    );
+    desk.click("settings-project");
+    desk.click("settings-project-site");
+    assert!(desk.bounds("settings-delivery-confirm").is_none());
+    // The daemon repeats the reply for api after the project changes.
+    desk.click("settings-delivery");
+    assert!(desk.bounds("settings-delivery-reload").is_some());
+    assert!(desk.bounds("settings-delivery-option-0").is_none());
+    desk.click("settings-project");
+    desk.click("settings-project-api");
+    assert!(desk.bounds("settings-delivery-confirm").is_none());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    desk.click("settings-delivery");
+    desk.click("settings-delivery-option-0");
+    desk.click("settings-delivery-confirm");
+    assert!(desk.bounds("settings-delivery-reload").is_some());
+    assert!(desk.bounds("settings-delivery-confirm").is_none());
+    assert_eq!(
+        requests.lock().unwrap()[1],
+        (
+            Method::ConnectorSetDelivery,
+            json!({"project":"api","expected":grant,"choice":{"kind":"enable_project","connection":"writer"}})
+        )
+    );
+    desk.click("settings-scope-shared");
+    desk.click("settings-owner");
+    desk.press("end enter");
+    assert!(desk.bounds("settings-delivery").is_none());
+}

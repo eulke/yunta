@@ -36,7 +36,7 @@ pub mod run_calls;
 pub mod runtime;
 pub mod secondary_state;
 pub mod settings;
-pub mod settings_calls;
+pub use yunta_render::settings_calls;
 pub mod state;
 pub mod theme;
 // The pictures use the rest of it, and they are of Unix alone.

@@ -21,6 +21,7 @@ impl DaemonConnection {
         let at = store.config_scope_seq(scope);
         let epoch = self.epoch.load(Ordering::Acquire);
         let request = self.store.update(cx, |s, cx| {
+            s.owners.delivery.close();
             s.owners.loading = true;
             s.owners.sequence += 1;
             cx.notify();

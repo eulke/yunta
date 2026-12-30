@@ -8,6 +8,7 @@
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
 //! - `columns`: Styled text set in a number of columns, and a document that a terminal prints whole.
+//! - `delivery_settings`: Review a provider or one repository account before changing it.
 //! - `mark`: The tone of each state, for the screens that take their words from here.
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
@@ -18,6 +19,7 @@
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `role_assignments`: Workflow roles and profile choices in native Settings.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
+//! - `settings_calls`: Identity, revision and reply checks for owner and project settings.
 //! - `settings_navigation`: Section names and their order in the native Settings pickers.
 //! - `agent_profile_settings`: The agent profiles in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `usage`: What every screen says of what was used: the meter and its parts, who pays, each model, each step, and the plans behind them.
@@ -30,6 +32,7 @@
 pub mod agent_profile_settings;
 pub(crate) mod blocks;
 pub mod columns;
+pub mod delivery_settings;
 pub mod mark;
 pub mod method_views;
 pub mod model_picker;
@@ -41,6 +44,7 @@ pub mod provider_probe;
 pub mod relay;
 pub mod role_assignments;
 pub mod run_window;
+pub mod settings_calls;
 pub mod settings_navigation;
 pub mod stories;
 pub mod usage;

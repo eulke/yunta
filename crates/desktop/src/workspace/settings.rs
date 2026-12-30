@@ -9,6 +9,7 @@ use yunta_protocol::settings::{SettingsDirectory, SettingsGroup, SharedSettingsS
 
 #[derive(Default)]
 pub(crate) struct Owners {
+    pub delivery: delivery::Panel,
     pub groups: Vec<SettingsGroup>,
     active: Option<SettingsOwner>,
     pub error: Option<String>,
@@ -90,6 +91,7 @@ impl DesktopStore {
             group.can_manage = false;
         }
         if self.owners.key().as_deref() == Some(owner) {
+            self.owners.delivery.close();
             self.bump_config_scope_seq(ConfigScope::Shared);
             self.config_editors.remove(&ConfigScope::Shared);
         }
@@ -100,6 +102,7 @@ impl DesktopStore {
         if next == self.owners.active && self.owners.managed().is_some() {
             return;
         }
+        self.owners.delivery.close();
         self.bump_config_scope_seq(scope);
         if let Some(editor) = self.config_editors.remove(&scope) {
             if let Some(owner) = self.owners.managed() {

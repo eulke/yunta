@@ -2117,6 +2117,7 @@ impl FactoryWorkspaceView {
         self.settings.switch_scope(cx);
         let needs_load = !self.store.read(cx).config_editors.contains_key(&sc);
         self.store.update(cx, |s, cx| {
+            s.owners.delivery.close();
             s.active_settings_scope = sc;
             cx.notify();
         });
