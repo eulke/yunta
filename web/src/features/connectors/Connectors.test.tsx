@@ -1098,6 +1098,39 @@ describe("Chat consent", () => {
     expect(calls("connector.complete")).toEqual([{ pending_id: "private-id", cancel: true }]);
   });
 
+  it.each([
+    { step: "authorize", rule: "connector_vault", remote: false },
+    { step: "authorize", rule: "connector_vault_config", remote: true },
+    { step: "complete", rule: "connector_vault", remote: true },
+    { step: "complete", rule: "connector_vault_config", remote: false },
+  ])("shows how to restore access when $step returns $rule", async ({ step, rule, remote }) => {
+    const { rpc } = page({ ...fixture(program(chat)), remote });
+    await open("Set up Chat");
+    chatFields();
+    vi.useFakeTimers();
+    if (step === "complete") rpc.mockResolvedValueOnce(consent);
+    rpc.mockRejectedValueOnce(
+      new YuntaRpcError({
+        code: "unavailable",
+        rule,
+        problem: "Cannot save sample-client.",
+        fix: "Check sample-signing.",
+        fault_id: "private-id",
+        retry_after_ms: 56789,
+        data: { field: "CHAT_CLIENT_SECRET" },
+      }),
+    );
+    await act(async () => click("Add to Chat"));
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("credential store");
+    expect(alert).toContain(remote ? "Ask your server administrator" : "Unlock");
+    click("Technical details");
+    expect(document.body.textContent).not.toMatch(
+      /sample-client|sample-signing|private-id|CHAT_CLIENT_SECRET|connector_vault|56789/,
+    );
+  });
+
   it("stops on a typed completion error without exposing the pending ID", async () => {
     const { rpc, calls } = page(fixture(program(chat)));
     await open("Set up Chat");
