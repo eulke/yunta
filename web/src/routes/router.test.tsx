@@ -22,6 +22,14 @@ afterEach(() => {
 
 const RUN = "/runs/run-1";
 
+it("opens the personal defaults for pull requests under Delivery", () => {
+  const match = router
+    .matchRoutes("/settings/delivery", router.options.parseSearch("?layer=person"))
+    .at(-1);
+  expect(match?.params).toEqual({ scope: "delivery" });
+  expect(match?.search).toEqual({ layer: "person" });
+});
+
 it("keeps the named runner when opening project settings", () => {
   const match = router
     .matchRoutes("/settings/project", router.options.parseSearch("?takes_over_from=code.review"))

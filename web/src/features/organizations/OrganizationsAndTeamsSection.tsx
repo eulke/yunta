@@ -27,7 +27,7 @@ import {
 
 export function OrganizationsAndTeamsSection({ workspaceReady }: { workspaceReady: boolean }) {
   const orgsQuery = useOrganizations(workspaceReady);
-  const teamsQuery = useTeams(workspaceReady);
+  const teamsQuery = useTeams(workspaceReady && Boolean(orgsQuery.data?.items.length));
   const projectsQuery = useProjects(workspaceReady);
   const workspacesQuery = useWorkspaces(workspaceReady);
 
@@ -76,13 +76,13 @@ export function OrganizationsAndTeamsSection({ workspaceReady }: { workspaceRead
       : (governedOrganizations[0]?.id ?? "");
 
   return (
-    <div className="space-y-8 border-t border-border-subtle pt-6">
+    <div className="space-y-8">
       <section aria-label="Organizations" className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <Building2 className="h-4 w-4 text-ink-muted" aria-hidden="true" />
-              <h2 className="text-title2 text-ink-primary">Organizations</h2>
+              <h1 className="text-title2 text-ink-primary">Organizations</h1>
             </div>
             <p className="mt-1 text-body text-ink-muted">
               Group registered projects under an organization and assign owners who govern its teams
@@ -183,7 +183,7 @@ export function OrganizationsAndTeamsSection({ workspaceReady }: { workspaceRead
         ) : null}
       </section>
 
-      <section aria-label="Teams" className="space-y-4">
+      <section aria-label="Teams" className="space-y-4" hidden={organizations.length === 0}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">

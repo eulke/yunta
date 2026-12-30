@@ -414,7 +414,12 @@ const settingsScopeRoute = createRoute({
   path: "/settings/$scope",
   validateSearch: (search: Record<string, unknown>): SettingsSearchParams => {
     const runner = coerceStringParam(search.takes_over_from);
-    return runner ? { takes_over_from: runner } : {};
+    const organization = coerceStringParam(search.organization);
+    return {
+      ...(runner ? { takes_over_from: runner } : {}),
+      ...(organization ? { organization } : {}),
+      ...(search.layer === "person" ? { layer: "person" } : {}),
+    };
   },
   component: function SettingsScopeRouteView() {
     const { scope } = settingsScopeRoute.useParams();

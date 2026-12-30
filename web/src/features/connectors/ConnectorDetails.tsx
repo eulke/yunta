@@ -33,6 +33,7 @@ export function ConnectorDetails({
   host,
   account,
   connectionId,
+  projectLink,
   onSelect,
   onBack,
   onReload,
@@ -44,6 +45,7 @@ export function ConnectorDetails({
   host: ConnectorListResult;
   account: ConnectorSettings | undefined;
   connectionId: string | undefined;
+  projectLink: ReactNode;
   onSelect: (id: string) => void;
   onBack: () => void;
   onReload: (
@@ -241,7 +243,7 @@ export function ConnectorDetails({
           size="sm"
           disabled={busy}
           onClick={reload}
-          title="Reload settings and delivery status"
+          title="Reload settings and webhook status"
         >
           <RefreshCw className="size-3.5" aria-hidden />
           Reload
@@ -432,15 +434,15 @@ export function ConnectorDetails({
                   </p>
                 ) : account.state === "stopped" ? (
                   <p className="text-body text-tone-warning-fg">
-                    Yunta retries delivery automatically. Check the addresses below.
+                    Yunta retries webhook setup automatically. Check the addresses below.
                   </p>
                 ) : null}
                 {pendingDelivery(account) ? (
                   <a
                     className="inline-block text-label text-tone-accent-fg underline underline-offset-2 hover:decoration-2"
-                    href="#connector-delivery"
+                    href="#connector-webhooks"
                   >
-                    Set up delivery
+                    Set up webhooks
                   </a>
                 ) : null}
                 <div className="flex flex-wrap items-center gap-2">
@@ -498,6 +500,7 @@ export function ConnectorDetails({
                       host={host}
                       routes={routes}
                       saved={account.policy}
+                      projectLink={projectLink}
                       unavailable={unavailable}
                       onChange={canEditRoutes ? setRoutes : undefined}
                     />

@@ -340,14 +340,14 @@ test("allows exact models in the organization, which every picker and rule keep 
   yunta,
 }) => {
   await yunta.start();
-  await page.goto(yunta.at("/settings/organization"), { waitUntil: "networkidle" });
+  await page.goto(yunta.at("/settings/policy"), { waitUntil: "networkidle" });
   const of = (provider: string) => page.getByRole("group", { name: provider });
   await of("Claude Code").getByRole("radio", { name: "Some" }).check();
   await of("Claude Code").getByRole("checkbox", { name: "Opus 5.6" }).uncheck();
   await of("Codex").getByRole("radio", { name: "None" }).check();
   await page.getByRole("button", { name: /Save signed policy/ }).click();
   await page.getByRole("button", { name: "Sign & apply policy" }).click();
-  await expect(page.getByText("Signed organization policy activated.")).toBeVisible();
+  await expect(page.getByText("Signed server policy activated.")).toBeVisible();
 
   await page.reload({ waitUntil: "networkidle" });
   await expect(of("Codex").getByRole("radio", { name: "None" })).toBeChecked();

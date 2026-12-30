@@ -137,11 +137,11 @@ export function Delivery({
   return (
     <section className="space-y-3 border-t border-border-subtle pt-5">
       <h2
-        id="connector-delivery"
+        id="connector-webhooks"
         tabIndex={-1}
         className="scroll-mt-20 text-title3 text-ink-primary focus:outline-none"
       >
-        Delivery
+        Webhooks
       </h2>
       <p className="max-w-prose text-body text-ink-muted">
         {shared
@@ -151,7 +151,7 @@ export function Delivery({
           : publicHost
             ? `Copy each address into ${description.title}. Make sure ${description.title} can reach this server.`
             : `Use a public HTTPS address in ${description.title} and forward it to the local address shown for each endpoint.`}{" "}
-        Yunta verifies delivery when it receives a signed request.
+        Yunta verifies the webhook when it receives a signed request.
       </p>
       <SetupLink description={description} />
       {shared && first.callback?.startsWith("/hooks/")
@@ -171,7 +171,7 @@ export function Delivery({
                   <span
                     className={listener.received ? "text-tone-success-fg" : "text-tone-warning-fg"}
                   >
-                    {listener.received ? "Delivery verified" : "Delivery pending"}
+                    {listener.received ? "Webhook verified" : "Webhook pending"}
                   </span>
                 </p>
               </div>

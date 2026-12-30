@@ -213,7 +213,7 @@ describe("OrganizationsAndTeamsSection", () => {
     );
 
     expect(await screen.findByRole("heading", { name: "Acme" })).toBeTruthy();
-    expect(screen.getByText("team:core")).toBeTruthy();
+    expect(await screen.findByText("team:core")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "New organization" })).toBeNull();
     expect(screen.queryByRole("button", { name: "New team" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Edit organization/ })).toBeNull();

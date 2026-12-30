@@ -372,11 +372,13 @@ export function SettingValue({
   values,
   change,
   inherit = false,
+  concise = false,
 }: {
   field: Field;
   values: unknown;
   change: Change;
   inherit?: boolean;
+  concise?: boolean;
 }) {
   const { path, kind, label, effective, description, hints, options = [], rules } = field;
   const id = useId();
@@ -407,7 +409,8 @@ export function SettingValue({
   const selectable =
     kind === "select" || kind === "toggle" || (kind === "number" && choices.length > 0);
   const radios =
-    kind === "toggle" || (selectable && choices.length <= 4 && (inherit || rules?.blocked));
+    kind === "toggle" ||
+    (selectable && choices.length <= 4 && (rules?.blocked || (inherit && !concise)));
   const optionsWithDefault = [
     ...(field.required ? [] : [{ value: "", label: defaultLabel }]),
     ...(chosen && !choices.includes(chosen) ? [{ value: chosen, label: chosen }] : []),
@@ -428,6 +431,13 @@ export function SettingValue({
   };
   const showRequested = explicit && effective != null && formatted(chosen) !== formatted(effective);
   const showsDefault = selectable && !explicit && !field.required && inherited === effective;
+  const effect =
+    concise && selectable && !radios
+      ? choiceFor(path, chosen || inherited || "")?.effect
+      : undefined;
+  const describeOrigin = concise
+    ? explicit || (effect && rules?.origin)
+    : !showsDefault || rules?.origin;
   const labelStyle = "block text-label font-medium text-ink-primary";
   return (
     <div
@@ -443,8 +453,8 @@ export function SettingValue({
           </label>
         )}
         <div className="space-y-1 text-caption text-ink-muted" id={descriptionId}>
-          {description ? <p>{description}</p> : null}
-          {inherit && (!showsDefault || rules?.origin || rules?.impact) ? (
+          {effect || description ? <p>{effect ?? description}</p> : null}
+          {inherit && (describeOrigin || rules?.impact) ? (
             <p className={explicit ? "text-tone-accent-fg" : ""}>
               {explicit ? "Set here" : "Inherited"}
               {!explicit && rules?.origin ? ` from ${rules.origin}` : ""}
@@ -461,7 +471,7 @@ export function SettingValue({
             <p>No environment variables pass through.</p>
           ) : null}
         </div>
-        {choices.some((value) => choiceFor(path, value)) ? (
+        {!concise && choices.some((value) => choiceFor(path, value)) ? (
           <details className="text-caption text-ink-muted">
             <summary className="cursor-pointer max-sm:py-3 pointer-coarse:py-3">
               Configuration keys
@@ -573,7 +583,7 @@ export function SettingValue({
             <FieldIssueText issue={issue} label={label} />
           </div>
         ) : null}
-        {(explicit || input) && !field.required && !radios ? (
+        {(explicit || input) && !field.required && !radios && !(concise && selectable) ? (
           <Button
             variant="ghost"
             size="sm"

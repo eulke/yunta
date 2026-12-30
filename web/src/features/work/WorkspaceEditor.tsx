@@ -697,6 +697,8 @@ export function WorkspaceEditor({
           </p>
           {automations.render(membershipOnly ? "default" : "automation", (rule, update, rowKey) => (
             <AutomationRuleFields
+              workspace={initial?.id}
+              organization={effectiveOrganization || null}
               draft={rule}
               projects={projects}
               workflows={workflowOptions}

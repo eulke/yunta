@@ -192,7 +192,7 @@ yunta check yunta/fix
 
 ## Take a fix to a pull request
 
-[Select a repository connector](../reference/cli-and-config.md#select-a-pull-request-connector) and link the repository to this project in Settings. The connector reads the base branch and handles pull requests. The daemon keeps Git fetch and push separate from the connector's grant.
+[Check the provider and detected repository in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Link that repository in **Settings → Project → Project connections**. The connector reads the base branch and handles pull requests. The daemon keeps Git fetch and push separate from the connector's grant.
 
 For a private repository, configure an SSH remote and make the SSH agent available to the daemon through `SSH_AUTH_SOCK` or set its `GIT_SSH_COMMAND`. The daemon does not use a connector grant or an environment token to authenticate an HTTPS push. Git runs without hooks or HTTP redirects. When updating a branch, Yunta uses `--force-with-lease` with the last commit it pushed to protect other people's commits.
 

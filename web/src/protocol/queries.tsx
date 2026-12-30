@@ -132,6 +132,7 @@ export const queryKeys = {
   grantPreview: (params: RunGrantPreviewParams) => ["grantPreview", params] as const,
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
+  pullRequestDelivery: ["pullRequestDelivery"] as const,
   config: (scope?: string, project?: string | null) =>
     project && scope !== "person"
       ? (["config", scope ?? "effective", { project }] as const)
@@ -274,6 +275,7 @@ function invalidateAllRealtimeCaches(
   void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
   void queryClient.invalidateQueries({ queryKey: ["initiative"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery });
   void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
   void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
@@ -1032,6 +1034,35 @@ export function useMetricsFlaky(enabled = true) {
   });
 }
 
+export function usePullRequestDelivery(project: string) {
+  return useQuery({
+    queryKey: [...queryKeys.pullRequestDelivery, project],
+    queryFn: ({ signal }) => yuntaClient.call("connector.delivery", { project }, { signal }),
+    // Account labels and change previews belong to the current manager only.
+    gcTime: 0,
+    staleTime: 0,
+    // Git and the organization owner can both change outside this tab.
+    refetchOnWindowFocus: "always",
+    retry: false,
+  });
+}
+
+export function useSetPullRequestDelivery() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: MethodParams<"connector.set_delivery">) =>
+      yuntaClient.call("connector.set_delivery", params),
+    onSuccess: async () => {
+      await Promise.all(
+        [queryKeys.pullRequestDelivery, ["preflight"], ["mergeQueue"]].map((queryKey) =>
+          qc.invalidateQueries({ queryKey }),
+        ),
+      );
+    },
+    onError: () => qc.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery }),
+  });
+}
+
 export function useOrganizations(enabled = true) {
   return useQuery({
     queryKey: queryKeys.organizations,
@@ -1048,6 +1079,7 @@ export function useOrganizationMutations() {
     await Promise.all(
       [
         queryKeys.organizations,
+        queryKeys.pullRequestDelivery,
         queryKeys.teams,
         queryKeys.workspaces,
         queryKeys.workspaceEnabled,
@@ -1512,6 +1544,7 @@ export function useSettingsMutations() {
       mutationFn: (params: ConfigSaveParams) => yuntaClient.call("config.save", params),
       onSuccess: () => {
         void qc.invalidateQueries({ queryKey: ["config"] });
+        void qc.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
         void qc.invalidateQueries({ queryKey: queryKeys.providers });
         void qc.invalidateQueries({ queryKey: ["providerPrices"] });
@@ -1523,6 +1556,7 @@ export function useSettingsMutations() {
       mutationFn: (params: PolicySaveParams) => yuntaClient.call("policy.save", params),
       onSuccess: (view) => {
         qc.setQueryData(queryKeys.policyStatus, view);
+        void qc.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
       },
     }),

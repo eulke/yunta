@@ -1,6 +1,6 @@
 # Run connectors on a shared host
 
-[Settings → Connectors](bridges.md#install-a-connector-in-settings) installs a program on the computer that runs Yunta. A server administrator installs it once. An organization owner connects one or more accounts and chooses who can use or change each connection. Each connection has its own credentials, links and delivery status.
+[Settings → Connectors](bridges.md#install-a-connector-in-settings) installs a program on the computer that runs Yunta. A server administrator installs it once. An organization owner connects one or more accounts and chooses who can use or change each connection. Each connection has its own credentials, links and webhook status.
 
 Use a local session or HTTPS. The daemon account runs these programs outside the workflow sandbox. Keep its program directory, identity files and credential stores out of repositories and agent mounts.
 
@@ -9,10 +9,10 @@ Use a local session or HTTPS. The daemon account runs these programs outside the
 1. Choose a trusted release source. For public releases, install an authenticated GitHub CLI on the host. For a private mirror, provision independent [archive pins](#verify-an-installation).
 2. Choose an owner for each account. The standalone scope covers the host outside organizations. An organization uses its exact Yunta organization ID. Give it a separate workload identity and secret store.
 3. Set `YUNTA_CONNECTOR_STORES` to the absolute path of a private JSON file owned by the daemon account or root. Use mode `0600`. Restart the daemon to read the configuration. An explicit file replaces the desktop defaults. An absent owner has no store.
-4. In **Settings → Organization → Connector policy**, select the permitted connectors and credential stores. Sign the policy. An owner can connect an account only when both the policy and the host allow it.
+4. In **Settings → Connection & access → Server policy → Connector policy**, select the permitted connectors and credential stores. Sign the policy. An owner can connect an account only when both the policy and the host allow it.
 5. Set `YUNTA_PUBLIC_URL` to the public HTTPS origin, for example `https://yunta.example.com`. Keep Settings open during authorization. Exclude callback query strings and request bodies from reverse proxy logs.
 
-For a local host, forward only `/connectors/callback` and the exact webhook paths shown in **Delivery** to the loopback service. Keep the rest of the local web interface private. The proxy terminates TLS and replaces any incoming `X-Forwarded-Proto` with `https`. The local webhook endpoint accepts this header only from a trusted loopback proxy. Each connector checks the provider signature. See [reverse proxies](server.md) for proxy trust settings.
+For a local host, forward only `/connectors/callback` and the exact webhook paths shown in **Webhooks** to the loopback service. Keep the rest of the local web interface private. The proxy terminates TLS and replaces any incoming `X-Forwarded-Proto` with `https`. The local webhook endpoint accepts this header only from a trusted loopback proxy. Each connector checks the provider signature. See [reverse proxies](server.md) for proxy trust settings.
 
 A standalone desktop uses Keychain on macOS or Secret Service on Linux. Linux needs an unlocked session collection and `/usr/bin/secret-tool`. Yunta stores a separate data key for each credential generation and writes authenticated ciphertext under `<data_dir>/connector-secrets`. A server needs explicit storage. Yunta refuses a save if it cannot protect the credentials.
 

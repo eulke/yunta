@@ -11,6 +11,7 @@ export const settingsSections = [
     links: [
       ["person", "Person"],
       ["project", "Project"],
+      ["delivery", "Delivery"],
       ["organization", "Organization"],
     ],
   },
@@ -23,9 +24,10 @@ export const settingsSections = [
   },
 ] as const;
 
-export type SettingsScope = (typeof settingsSections)[number]["links"][number][0];
+export type SettingsScope = (typeof settingsSections)[number]["links"][number][0] | "policy";
 
 export function settingsScope(value: string): SettingsScope {
+  if (value === "policy") return "policy";
   for (const { links } of settingsSections) {
     for (const [scope] of links) if (scope === value) return scope;
   }

@@ -14,6 +14,7 @@ import { meterOf } from "../../components/usageCases";
 import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
+import { queryKeys } from "../../protocol/queries";
 
 vi.mock("../../lib/domainWasm", () => ({
   loadDomainWasm: vi.fn().mockRejectedValue(new Error("wasm unavailable in jsdom test")),
@@ -74,6 +75,8 @@ function renderSettings(scope: SettingsScope, queryClient: QueryClient, search =
   );
 }
 
+const EMPTY_SOURCES = { can_connect: false, requires_approval: false, targets: [], accounts: [] };
+
 const READY_STATUS: DaemonStatusView = {
   version: "0.1.0",
   uptime_secs: 25,
@@ -111,6 +114,13 @@ const BASE: ConfigField = {
   description: "Default branch",
   options: [],
   effective: "main",
+};
+const PR_TITLE: ConfigField = {
+  ...BASE,
+  section: "Delivery",
+  path: ["forge", "title"],
+  label: "Pull request title",
+  description: "Template for the pull request title.",
 };
 const BRANCH: ConfigField = {
   label: "Branch template",
@@ -158,6 +168,17 @@ function mountFields(
     if (method === "daemon.status") return READY_STATUS as never;
     if (method === "organization.list")
       return { can_manage: true, can_create: role === "admin", items: [] } as never;
+    if (method === "connector.project_sources")
+      return { can_connect: true, requires_approval: false, targets: [], accounts: [] } as never;
+    if (method === "connector.delivery")
+      return {
+        project: (params as { project: string }).project,
+        owner: { kind: "personal" },
+        repository: "team/shop",
+        provider: { name: "forge", title: "Forge" },
+        source: "automatic",
+        connection: { kind: "connected" },
+      } as never;
     if (method === "identity.list" || method === "bridge.list") return { items: [] } as never;
     if (method === "connector.list")
       return {
@@ -166,7 +187,7 @@ function mountFields(
           { description: { name: "tracker", title: "Issue tracker" } },
         ],
       } as never;
-    if (method === "policy.status" && scope === "organization")
+    if (method === "policy.status" && scope === "policy")
       return {
         active: false,
         gateway_enabled: false,
@@ -207,7 +228,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
     );
     await user.click(await screen.findByText("Connector policy"));
     const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
@@ -260,7 +281,7 @@ describe("SettingsPage", () => {
         },
       }),
     );
-    expect(await screen.findByText("Signed organization policy activated.")).toBeTruthy();
+    expect(await screen.findByText("Signed server policy activated.")).toBeTruthy();
     expect(save.disabled).toBe(true);
     expect(screen.getByRole("checkbox", { name: "Team chat", checked: true })).toBeTruthy();
     expect(days.value).toBe("30");
@@ -270,7 +291,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       {
         connectors: {
           providers_allow: ["tracker", "chat"],
@@ -309,7 +330,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       { connectors: { providers_allow: ["other", "tracker"] } },
     );
     const answer = call.getMockImplementation();
@@ -339,7 +360,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       { connectors: { require_approval: true } },
     );
     await user.click(await screen.findByText("Connector policy"));
@@ -356,7 +377,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
     );
     const day = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     const run = screen.getByLabelText<HTMLInputElement>("Each run, at most: Tokens");
@@ -396,7 +417,7 @@ describe("SettingsPage", () => {
     );
   });
   it("shows the project closest to the limit of a day, and the one closest to that of a month", async () => {
-    mountFields(({ source }) => ({ source, fields: [], values: {} }), "admin", "organization");
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "admin", "policy");
     const answers = vi.mocked(yuntaClient.call).getMockImplementation();
     vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
       const answer = (await answers?.(method, params)) as object;
@@ -418,7 +439,7 @@ describe("SettingsPage", () => {
     ]);
   });
   it("has no field in dollars for who may not see prices, and says why", async () => {
-    mountFields(({ source }) => ({ source, fields: [], values: {} }), "runner", "organization");
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "runner", "policy");
     const answers = vi.mocked(yuntaClient.call).getMockImplementation();
     vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
       const answer = (await answers?.(method, params)) as object;
@@ -434,7 +455,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       { adoption_max_level: 3, providers_allow: [], models_allow: ["codex/gpt-9", "claude/*"] },
     );
     const of = async (provider: string) =>
@@ -485,7 +506,7 @@ describe("SettingsPage", () => {
         },
       }),
     );
-    expect(await screen.findByText("Signed organization policy activated.")).toBeTruthy();
+    expect(await screen.findByText("Signed server policy activated.")).toBeTruthy();
     expect(await checked("Claude Code")).toEqual(["Opus 5.6", "Sonnet 5.6"]);
     expect(await checked("Codex")).toEqual(["GPT 6.3 Astra"]);
     expect(save.disabled, "what was signed is what is on screen").toBe(true);
@@ -495,7 +516,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       { providers_allow: [], models_allow: ["claude/opus", "codex/*"] },
     );
     const claude = within(await screen.findByRole("group", { name: "Claude Code" }));
@@ -524,7 +545,7 @@ describe("SettingsPage", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
-      "organization",
+      "policy",
       { providers_allow: ["claude", "codex", "antigravity", "lab"], models_allow: [] },
     );
     const other = await screen.findByRole("group", { name: "Not found here" });
@@ -647,7 +668,7 @@ describe("SettingsPage", () => {
       "/settings/appearance",
       "/settings/person",
       "/settings/project",
-      "/settings/organization",
+      "/settings/delivery",
       "/settings/connectors",
       "/settings/accounts",
     ]);
@@ -662,18 +683,177 @@ describe("SettingsPage", () => {
     expect(screen.getByLabelText("Theme")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(call).not.toHaveBeenCalledWith("config.get", expect.anything());
-    expect(call).not.toHaveBeenCalledWith("organization.list", expect.anything());
+    expect(call).toHaveBeenCalledWith("organization.list", {});
     expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
     await user.click(navigation.getByRole("link", { name: "Person" }));
     await screen.findByLabelText("Base branch");
     expect(screen.queryByLabelText("Theme")).toBeNull();
     expect(current.getAttribute("aria-current")).toBeNull();
   });
+  it.each(["admin", "runner"] as const)(
+    "opens the requested organization's connectors and keeps standalone projects reachable for a %s",
+    async (role) => {
+      const { call } = mountFields(
+        ({ source }) => ({ source, fields: [], values: {} }),
+        role,
+        "connectors",
+        undefined,
+        "?organization=studio",
+      );
+      const respond = call.getMockImplementation();
+      call.mockImplementation(async (method, params) =>
+        method === "connector.list"
+          ? ({
+              ...params,
+              items: [],
+              organizations: [{ id: "studio", name: "Studio" }],
+              supported: true,
+              can_install: role === "admin",
+            } as never)
+          : ((await respond?.(method, params)) as never),
+      );
+      const select = await screen.findByLabelText<HTMLSelectElement>("Organization");
+      expect(select.value).toBe("studio");
+      expect(call).toHaveBeenCalledWith(
+        "connector.list",
+        { organization: "studio" },
+        expect.anything(),
+      );
+      await userEvent.selectOptions(select, "");
+      await waitFor(() =>
+        expect(screen.getByLabelText<HTMLSelectElement>("Organization").value).toBe(""),
+      );
+      expect(call).toHaveBeenCalledWith("connector.list", {}, expect.anything());
+    },
+  );
+  it("does not present the default connector list as a forbidden organization", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "runner",
+      "connectors",
+      undefined,
+      "?organization=missing",
+    );
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) =>
+      method === "connector.list"
+        ? ({ items: [], organizations: [], supported: true } as never)
+        : ((await respond?.(method, params)) as never),
+    );
+    const back = await screen.findByRole("button", { name: "Back to available connectors" });
+    expect(screen.queryByRole("button", { name: "Refresh connectors" })).toBeNull();
+    await userEvent.click(back);
+    await screen.findByRole("button", { name: "Refresh connectors" });
+  });
+  it("links the connector list to the active project's pull request settings", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "runner",
+      "connectors",
+    );
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) =>
+      method === "connector.list"
+        ? ({ items: [], organizations: [], supported: true } as never)
+        : ((await respond?.(method, params)) as never),
+    );
+    const link = await screen.findByRole("link", { name: "Pull request settings" });
+    expect(link.getAttribute("href")).toBe("/settings/delivery");
+    await userEvent.click(link);
+    await screen.findByText("Read-only access. An administrator can change these settings.");
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  });
+  it("keeps server policy reachable without an organization", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "access",
+    );
+    expect((await screen.findByRole("link", { name: "Server policy" })).getAttribute("href")).toBe(
+      "/settings/policy",
+    );
+    expect(screen.queryByRole("link", { name: "Organization" })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("team.list", expect.anything());
+  });
+  it.each(["runner", "project admin"] as const)(
+    "keeps organization management private for a %s with a stale grant",
+    async (role) => {
+      const { call } = mountFields(
+        ({ source }) => ({ source, fields: [], values: {} }),
+        role,
+        "organization",
+      );
+      const respond = call.getMockImplementation();
+      call.mockImplementation(async (method, params) =>
+        method === "organization.list"
+          ? ({
+              can_create: false,
+              can_manage: true,
+              managed_ids: ["deleted"],
+              items: [{ id: "other", name: "An organization" }],
+            } as never)
+          : ((await respond?.(method, params)) as never),
+      );
+      await screen.findByRole("link", { name: "View workspaces" });
+      expect(screen.queryByRole("link", { name: "Organization" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New organization" })).toBeNull();
+      expect(call).not.toHaveBeenCalledWith("team.list", expect.anything());
+      expect(call).not.toHaveBeenCalledWith("policy.status", expect.anything());
+      await userEvent.click(screen.getByRole("link", { name: "Connection & access" }));
+      await screen.findByRole("heading", { name: "Connection & access" });
+      expect(screen.queryByRole("link", { name: "Server policy" })).toBeNull();
+    },
+  );
+  it("shows Organization only for a managed organization that still exists", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "runner",
+      "access",
+    );
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) =>
+      method === "organization.list"
+        ? ({
+            can_create: false,
+            can_manage: true,
+            managed_ids: ["studio"],
+            items: [{ id: "studio", name: "Studio", owners: ["alice"], projects: [] }],
+          } as never)
+        : ((await respond?.(method, params)) as never),
+    );
+    await userEvent.click(await screen.findByRole("link", { name: "Organization" }));
+    await screen.findByRole("button", { name: "Edit organization Studio" });
+    expect(screen.queryByRole("button", { name: "New organization" })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("policy.status", expect.anything());
+  });
+  it("keeps the first organization setup focused on creation", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+    );
+    await screen.findByRole("button", { name: "New organization" });
+    expect(screen.queryByRole("link", { name: "Organization" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Teams" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Manage linked accounts" })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("team.list", expect.anything());
+    expect(call).not.toHaveBeenCalledWith("policy.status", expect.anything());
+  });
   it("opens linked accounts from organization settings without loading accounts there", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
       "organization",
+    );
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) =>
+      method === "organization.list"
+        ? ({
+            can_create: true,
+            can_manage: true,
+            items: [{ id: "studio", name: "Studio", owners: [], projects: [] }],
+          } as never)
+        : ((await respond?.(method, params)) as never),
     );
     const link = await screen.findByRole("link", { name: "Manage linked accounts" });
     expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
@@ -715,6 +895,150 @@ describe("SettingsPage", () => {
     expect(await screen.findByLabelText("Density")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
+  it.each([
+    ["admin", { kind: "organization", name: "Studio" }, true],
+    ["project admin", { kind: "server" }, true],
+    ["runner", { kind: "personal" }, false],
+  ] as const)(
+    "keeps Git settings on the active project for a %s without personal defaults",
+    async (role, owner, editable) => {
+      window.localStorage.setItem("yunta.web.activeProject", "shop");
+      const { call } = mountFields(
+        ({ source }) => ({ source, fields: [PR_TITLE], values: {} }),
+        role,
+        "delivery",
+        undefined,
+        "?layer=person",
+      );
+      const respond = call.getMockImplementation();
+      call.mockImplementation(async (method, params) => {
+        const answer = await respond?.(method, params);
+        return (
+          method === "connector.delivery" ? { ...(answer as object), owner } : answer
+        ) as never;
+      });
+      await screen.findByRole("heading", { name: "Delivery" });
+      const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
+      expect(screen.getByRole("link", { name: "Delivery" }).getAttribute("aria-current")).toBe(
+        "page",
+      );
+      expect(screen.queryByLabelText("Settings for")).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "Repository" })).toBeNull();
+      expect(input.matches(":disabled")).toBe(!editable);
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(call).toHaveBeenCalledWith(
+        "connector.delivery",
+        { project: "shop" },
+        expect.anything(),
+      );
+      expect(call).toHaveBeenCalledWith("config.get", { scope: "project", project: "shop" });
+      expect(call).not.toHaveBeenCalledWith(
+        "config.get",
+        expect.objectContaining({ scope: "person" }),
+      );
+    },
+  );
+  it("preserves an unsaved personal draft when the project joins an organization", async () => {
+    const { client } = mountFields(
+      ({ source, edits }) => ({
+        source: edits ? "forge:\n  title: Release\n" : source,
+        fields: [PR_TITLE],
+        values: edits ? { forge: { title: "Release" } } : {},
+      }),
+      "admin",
+      "delivery",
+      undefined,
+      "?layer=person",
+    );
+    const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
+    fireEvent.change(input, { target: { value: "Release" } });
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false),
+    );
+    client.setQueryData([...queryKeys.pullRequestDelivery, "default"], {
+      project: "default",
+      owner: { kind: "organization", name: "Studio" },
+      repository: "team/shop",
+      source: "unset",
+      connection: { kind: "unlinked" },
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Settings for")).toBeNull());
+    const draft = screen.getByLabelText<HTMLInputElement>("Pull request title");
+    expect(draft.value).toBe("Release");
+    expect(draft.matches(":disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+  });
+  it.each(["project", "person"] as const)(
+    "routes %s search to Delivery and reviews only the chosen Git and merge layer",
+    async (scope) => {
+      const updated = `${SOURCE}forge:\n  title: Release\n`;
+      const { call } = mountFields(
+        ({ source, edits }) => ({
+          source: edits ? updated : source,
+          fields: [BASE, PR_TITLE],
+          values: {
+            forge: {
+              connector: "example",
+              remote: "upstream",
+              ...(edits ? { title: "Release" } : {}),
+            },
+          },
+        }),
+        "admin",
+        scope,
+      );
+      await screen.findByLabelText("Base branch");
+      expect(screen.queryByRole("button", { name: "Delivery" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Other settings" })).toBeNull();
+      fireEvent.change(screen.getByLabelText("Search settings"), {
+        target: { value: "pull request title" },
+      });
+      expect(screen.queryByLabelText("Pull request title")).toBeNull();
+      await userEvent.click(screen.getByRole("link", { name: "Open delivery settings" }));
+      const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
+      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe(scope);
+      expect(screen.getByRole("option", { name: "This project" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "Repository" })).toBeNull();
+      expect(screen.queryByLabelText("Base branch")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Advanced YAML" })).toBeNull();
+      fireEvent.change(input, { target: { value: "Release" } });
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith("config.edit", {
+          scope,
+          source: SOURCE,
+          edits: [{ op: "set", path: PR_TITLE.path, value: "Release" }],
+        }),
+      );
+      const review = screen.getByRole<HTMLButtonElement>("button", { name: "Review changes" });
+      await waitFor(() => expect(review.disabled).toBe(false));
+      await userEvent.click(review);
+      const dialog = within(await screen.findByRole("dialog", { name: "Review changes" }));
+      expect(dialog.getByText("Pull request title")).toBeTruthy();
+      await userEvent.click(dialog.getByRole("button", { name: "Back to settings" }));
+      await userEvent.selectOptions(
+        screen.getByLabelText("Settings for"),
+        scope === "person" ? "project" : "person",
+      );
+      await screen.findByText("Discard unsaved changes?");
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe(scope);
+      expect(input.value).toBe("Release");
+      await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
+      await screen.findByText("Discard unsaved changes?");
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByText("Configuration saved.");
+      expect(call).toHaveBeenCalledWith("config.save", {
+        scope,
+        source: updated,
+        expected: { kind: "revision", sha256: "rev-a" },
+      });
+      await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
+      await screen.findByRole("heading", { name: "Appearance" });
+    },
+  );
   it("edits the workspace template, previews it and saves the exact source with its original revision", async () => {
     const updated = `${SOURCE}workspace:\n  branch: fix\n`;
     const { call } = mountFields(({ source, edits }) => ({
@@ -1135,6 +1459,7 @@ describe("SettingsPage", () => {
     };
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1206,6 +1531,7 @@ describe("SettingsPage", () => {
     };
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(runnerInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1275,6 +1601,7 @@ describe("SettingsPage", () => {
     };
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1398,6 +1725,7 @@ describe("SettingsPage", () => {
     };
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1482,6 +1810,7 @@ describe("SettingsPage", () => {
     };
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return {
@@ -1977,7 +2306,7 @@ describe("Settings access and recovery", () => {
     const { call } = mountFields(
       ({ source }) => ({ source, values: {}, fields: [] }),
       "runner",
-      "organization",
+      "policy",
     );
     const field = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     expect(field.matches(":disabled")).toBe(true);
@@ -2034,6 +2363,28 @@ describe("Settings access and recovery", () => {
     );
   });
 
+  it("gives the source of the polling interval once and explains zero", async () => {
+    const poll: ConfigField = {
+      ...BASE,
+      section: "Delivery",
+      label: "Polling interval",
+      path: ["forge", "poll"],
+      description: "How often Yunta checks for pull request updates. Inherited from Personal.",
+      rules: {
+        quantity: "duration",
+        origin: "Personal",
+        inherited: "0s",
+        zero: "Zero turns off periodic checks.",
+      },
+      effective: "0s",
+    };
+    mountFields(({ source }) => ({ source, fields: [poll], values: {} }), "admin", "delivery");
+    const input = await screen.findByLabelText<HTMLInputElement>("Polling interval");
+    expect(input.placeholder).toBe("0");
+    expect(screen.getAllByText(/Inherited from Personal/)).toHaveLength(1);
+    expect(screen.getByText("Zero turns off periodic checks.")).toBeTruthy();
+  });
+
   it("names merge actions and writes the selected configuration key", async () => {
     const merge: ConfigField = {
       ...BASE,
@@ -2052,10 +2403,18 @@ describe("Settings access and recovery", () => {
       effective: "sync_before_approval",
     };
     const { call } = mountFields(({ source }) => ({ source, fields: [merge, stale], values: {} }));
-    expect(await screen.findByRole("radio", { name: "Inherit · Yunta merges" })).toBeTruthy();
-    expect(screen.getByText(/Pause for a new approval/)).toBeTruthy();
-    expect(screen.getByText("pr_api_strict").closest("details")).toBeTruthy();
-    fireEvent.click(screen.getByRole("radio", { name: "A person merges" }));
+    fireEvent.change(await screen.findByLabelText("Search settings"), {
+      target: { value: "merge method" },
+    });
+    await userEvent.click(screen.getByRole("link", { name: "Open delivery settings" }));
+    const method = await screen.findByRole("combobox", { name: "Merge method" });
+    expect(
+      screen.getByRole("option", { name: "Inherit · Yunta merges", selected: true }),
+    ).toBeTruthy();
+    expect(screen.getByText(/Yunta syncs and verifies the branch/)).toBeTruthy();
+    expect(screen.getByText(/Update the branch against the base/)).toBeTruthy();
+    expect(screen.queryByText("pr_api_strict")).toBeNull();
+    fireEvent.change(method, { target: { value: "manual_pr_merge" } });
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith(
         "config.edit",

@@ -60,6 +60,7 @@ esac
     JSON.stringify({
       deployment: "browser-test",
       standalone: { kind: "secret_service", executable },
+      organizations: { acme: { kind: "secret_service", executable } },
     }),
     { mode: 0o600 },
   );
@@ -235,7 +236,7 @@ function checkCustody(home: string, log: string, privateKey: string) {
   }
 }
 
-interface ConnectorHost {
+export interface ConnectorHost {
   tools: Awaited<ReturnType<typeof providers>>;
   home: string;
   mobile: string;

@@ -43,6 +43,8 @@ function Form({
   return (
     <AutomationRuleFields
       draft={draft}
+      workspace="payments"
+      organization="acme"
       projects={["api", "web"]}
       workflows={[]}
       datalistId="workflows"
@@ -55,9 +57,14 @@ function Form({
 }
 
 /** A form for `rule` on a server that knows `bridges`. Gives what a save would send. */
-async function form(rule: AutomationRule | null, bridges: readonly KnownBridge[]) {
+async function form(
+  rule: AutomationRule | null,
+  bridges: readonly KnownBridge[],
+  catalog?: unknown,
+) {
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
     if (method === "bridge.list") return { items: bridges } as never;
+    if (method === "connector.list" && catalog) return catalog as never;
     throw new YuntaRpcError({ code: "not_found", problem: `no ${method}` });
   });
   let held: AutomationRuleDraft = rule ? toAutomationDraft(rule) : createEmptyAutomationDraft();
@@ -80,6 +87,141 @@ const write = (label: string, value: string) =>
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 describe("the form of a rule", () => {
+  it("chooses a linked source by name and writes the provider and exact fact for this project", async () => {
+    const target = { workspace: "payments", project: "api" };
+    const other = { workspace: "ops", project: "api" };
+    const web = { workspace: "payments", project: "web" };
+    const account = (id: string, state = "running") => ({
+      id,
+      state,
+      permissions: { edit_routes: true },
+      policy: {
+        routes: {
+          north: { kind: "projects", items: [target] },
+          east: { kind: "teams", items: ["frontend"] },
+          other: { kind: "projects", items: [other] },
+        },
+        sources: [
+          {
+            id: "north",
+            title: "Northern Board",
+            facts: { board: id === "yc-east" ? "TAX" : "NTH" },
+          },
+          { id: "east", title: "Eastern Board", facts: { board: "EST" } },
+          { id: "other", title: "Operations", facts: { board: "OPS" } },
+          { id: "unlinked", title: "Unlinked", facts: { board: "PRIVATE" } },
+        ],
+      },
+    });
+    const catalog = {
+      organization: "acme",
+      catalog: { targets: [target, other, web], teams: [{ id: "frontend", targets: [web] }] },
+      items: [
+        {
+          allowed: true,
+          description: { name: "tracker", title: "Acme Tracker" },
+          connections: [account("yc-west"), account("yc-east", "suspended")],
+        },
+      ],
+    };
+    const saved = await form(null, [{ ...TRACKER, name: "yc-west" }], catalog);
+    await screen.findByRole("option", { name: "Acme Tracker" });
+    write("Where it comes from", "tracker");
+    write("Project (optional)", "api");
+    press("Add Board");
+    const input = await screen.findByRole("combobox", { name: "Board" });
+    fireEvent.focus(input);
+    const results = within(screen.getByRole("listbox"));
+    expect(results.getAllByRole("option")).toHaveLength(1);
+    expect(results.getByText("Northern Board")).toBeTruthy();
+    write("Board", "nOrTh");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved()).toMatchObject({ source: "tracker", conditions: { facts: { board: "NTH" } } });
+    write("Project (optional)", "web");
+    fireEvent.focus(input);
+    expect(screen.queryByText("Northern Board")).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /Eastern Board/ }));
+    expect(saved().conditions?.facts).toEqual({ board: "EST" });
+    write("Board", "E*");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(saved().conditions?.facts).toEqual({ board: "E*" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(
+      vi
+        .mocked(yuntaClient.call)
+        .mock.calls.filter(([m]) => m === "connector.list")
+        .map(([, p]) => p),
+    ).toEqual([{ organization: "acme" }]);
+  });
+
+  it("navigates a long list with the keyboard and searches all pages by title or fact", async () => {
+    const target = { workspace: "payments", project: "api" };
+    const sources = Array.from({ length: 170 }, (_, i) => ({
+      id: String(i),
+      title: `Board number ${i}`,
+      facts: { board: `ACME-${i}` },
+    }));
+    const saved = await form(null, [TRACKER], {
+      organization: "acme",
+      catalog: { targets: [target], teams: [] },
+      items: [
+        {
+          allowed: true,
+          description: TRACKER,
+          connections: [
+            {
+              id: "yc-west",
+              state: "running",
+              permissions: { edit_routes: true },
+              policy: {
+                sources,
+                routes: Object.fromEntries(
+                  sources.map(({ id }) => [id, { kind: "projects", items: [target] }]),
+                ),
+              },
+            },
+          ],
+        },
+      ],
+    });
+    write("Where it comes from", "tracker");
+    press("Add Board");
+    const input = await screen.findByRole("combobox", { name: "Board" });
+    fireEvent.focus(input);
+    const list = within(screen.getByRole("listbox"));
+    const firstPage = list.getAllByRole("option");
+    expect(firstPage.length).toBeLessThan(sources.length);
+    for (let i = 0; i <= firstPage.length; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    const next = list.getByRole("option", { name: new RegExp(`ACME-${firstPage.length}$`) });
+    expect(input.getAttribute("aria-activedescendant")).toBe(next.id);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(saved().conditions?.facts).toEqual({ board: `ACME-${firstPage.length}` });
+    write("Board", "acme-169");
+    fireEvent.click(screen.getByRole("option", { name: /Board number 169/ }));
+    expect(saved().conditions?.facts).toEqual({ board: "ACME-169" });
+  });
+
+  it("keeps manual values when a connector catalog belongs to another organization", async () => {
+    const saved = await form(null, [TRACKER], {
+      organization: "other",
+      catalog: { targets: [], teams: [] },
+      items: [
+        {
+          allowed: true,
+          description: { name: "other", title: "Another company" },
+          connections: [],
+        },
+      ],
+    });
+    write("Where it comes from", "tracker");
+    press("Add Board");
+    expect(screen.queryByText("Another company")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Board" })).toBeNull();
+    write("Board", "OPS-*");
+    expect(saved().conditions?.facts).toEqual({ board: "OPS-*" });
+  });
+
   it("shows a source, a fact and a label nobody describes, and saves them unchanged", async () => {
     const rule: AutomationRule = {
       id: "night-calls",
@@ -136,9 +278,9 @@ describe("the form of a rule", () => {
 
   it("says what a rule does without a workflow, and without a project", async () => {
     const saved = await form(null, []);
-    expect(screen.getByText(/whoever asks says it or is asked/)).toBeTruthy();
+    expect(screen.getByText(/The requester chooses the project/)).toBeTruthy();
     write("Project (optional)", "web");
-    expect(screen.getByText(/requests like these go to web/)).toBeTruthy();
+    expect(screen.getByText(/Matching requests go to web/)).toBeTruthy();
     write("Automation ID", "the-rest");
     write("Text", "*");
     expect(screen.queryByRole("alert")).toBeNull();

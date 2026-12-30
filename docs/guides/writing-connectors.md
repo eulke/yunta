@@ -28,8 +28,8 @@ An existing daemon keeps its startup configuration. [Start it with the approved 
 
 1. Open **Settings → Connectors**. Look for **Beacon** and the publisher **Example Labs**. Choose **Install**.
 2. Use only the public demo values. Enter `beacon-demo` for **Client ID**, `demo-client-secret` for **Client secret** and `demo-webhook-secret` for **Webhook secret**. Choose **Connect demo account**.
-3. Link **Harbor** to a project. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then reopen the connection. Both choices and the link persist.
-4. Under **Delivery**, find the local listener port. Replace `PORT` below with that number. Run this command on the host.
+3. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then choose **Project settings**. Under **Project connections**, choose **Link Beacon projects**, select **Harbor** and save the link. Reopen the connection in **Manage accounts** to check the preferences and link.
+4. Under **Webhooks**, find the local listener port. Replace `PORT` below with that number. Run this command on the host.
 
 ```sh
 python3 - PORT <<'PY'
@@ -42,7 +42,7 @@ print(host.getresponse().status)
 PY
 ```
 
-A valid alert returns `202` and Settings shows **Delivery verified**. With those preferences, a signed note returns `204` and a signed alert without a project returns `422`. A different body under the same signature returns `401`. Choose **Revoke connection**, then **Uninstall Beacon** before removing the entry from the catalog.
+A valid alert returns `202` and Settings shows **Webhook verified**. With those preferences, a signed note returns `204` and a signed alert without a project returns `422`. A different body under the same signature returns `401`. Choose **Revoke connection**, then **Uninstall Beacon** before removing the entry from the catalog.
 
 ## Describe the connector
 
@@ -77,7 +77,9 @@ Record a verified delivery by creating an empty `signed-delivery-<receipt>` in `
 
 ### Support pull requests
 
-Declare `forge: true`, `per_source: true` and a binding whose fact names the repository. The [trusted selector](../reference/cli-and-config.md#select-a-pull-request-connector) names the installed program. The host checks the project link before publishing a Git branch and again for each operation. A connector receives no Git transport credentials. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
+Declare `forge: true`, `per_source: true` and a binding whose fact names the repository. Include `repository_host` on each discovered source, such as `git.example.org` or `git.example.org:8443`. Keep the repository path in the binding fact. Set `repository_case_insensitive: true` only if the provider treats ASCII case differences as equivalent. A source without a host can route requests but cannot authorize pull requests.
+
+The [owner’s choice in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector) selects the installed program. The host checks the project link before publishing a Git branch and again for each operation. A connector receives no Git transport credentials. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
 
 In forge mode, verify that the stable source ID still names the requested repository. Use the supplied token only for this operation. Report observations at one head and base. Leave unavailable facts unknown. Check the target before every change, leave matching values alone, and read back the result. The workflow decides which facts count as ready. Keep credentials, private errors and provider payloads out of the reply. The host asks the program to release the grant when the operation ends.
 

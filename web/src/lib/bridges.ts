@@ -19,7 +19,10 @@ export function sourceTitle(source: string, bridges: readonly KnownBridge[]): st
 }
 
 /** What to call `bridge` where a person picks one: two of them can serve the same tool. */
-export function bridgeChoice(bridge: KnownBridge, bridges: readonly KnownBridge[]): string {
+export function bridgeChoice(
+  bridge: Pick<KnownBridge, "name" | "title">,
+  bridges: readonly Pick<KnownBridge, "name" | "title">[],
+): string {
   const namesakes = bridges.filter(({ title }) => title === bridge.title);
   return namesakes.length > 1 ? `${bridge.title} (${bridge.name})` : bridge.title;
 }

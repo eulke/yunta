@@ -1,9 +1,18 @@
 import { useNavigate } from "@tanstack/react-router";
 import { Command } from "cmdk";
-import { Building2, FileCode2, GitBranch, Play, Search, SunMoon } from "lucide-react";
+import {
+  Building2,
+  FileCode2,
+  GitBranch,
+  GitPullRequest,
+  Play,
+  Search,
+  SunMoon,
+} from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
 import { useWorkflowCatalog } from "../features/editor/workflowCatalog";
 import { capital } from "../features/models/words";
+import { useOrganizationAccess } from "../features/organizations/useOrganizationAccess";
 import { shortRunId } from "../lib/format";
 import { type Answerer, answererOf, markOf, markWord } from "../lib/marks";
 import { useActiveProject } from "../lib/project";
@@ -32,6 +41,7 @@ export function CommandPalette({
   const navigate = useNavigate();
   const { activeProject, activeWorkspace } = useActiveProject();
   const enabled = open && available;
+  const { canManage } = useOrganizationAccess(enabled);
   const {
     data: runsData,
     isError: runsIsError,
@@ -137,14 +147,26 @@ export function CommandPalette({
                   </PaletteItem>
                 ))}
                 <PaletteItem
-                  icon={<Building2 className="size-4" />}
+                  icon={<GitPullRequest className="size-4" />}
+                  value="Settings / Delivery pull requests PRs forge Git merge"
                   onSelect={() => {
                     onOpenChange(false);
-                    void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
+                    void navigate({ to: "/settings/$scope", params: { scope: "delivery" } });
                   }}
                 >
-                  Settings / Organizations &amp; teams
+                  Settings / Delivery
                 </PaletteItem>
+                {canManage ? (
+                  <PaletteItem
+                    icon={<Building2 className="size-4" />}
+                    onSelect={() => {
+                      onOpenChange(false);
+                      void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
+                    }}
+                  >
+                    Settings / Organizations &amp; teams
+                  </PaletteItem>
+                ) : null}
               </Command.Group>
               {workflows.length > 0 && (
                 <Command.Group

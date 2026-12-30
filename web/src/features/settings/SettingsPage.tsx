@@ -1,4 +1,4 @@
-import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
@@ -14,7 +14,15 @@ import {
   Wrench,
 } from "lucide-react";
 import { Switch } from "radix-ui";
-import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
@@ -49,6 +57,7 @@ import {
   usePolicyStatus,
   useProjectInitMutation,
   useProjectInitPreview,
+  usePullRequestDelivery,
   useSettingsMutations,
 } from "../../protocol/queries";
 import { Connectors } from "../connectors/Connectors";
@@ -56,6 +65,7 @@ import { AllowedModels, type ModelLimits } from "../models/allowedModels";
 import { Connected } from "../models/connected";
 import { LinkedAccounts } from "../organizations/LinkedAccounts";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
+import { useOrganizationAccess } from "../organizations/useOrganizationAccess";
 import { SetupReturnTarget, usePendingSettingsGuard } from "../work/SetupReturn";
 import { type ConnectorEdits, ConnectorPolicy, connectorLimits } from "./ConnectorPolicy";
 import {
@@ -65,6 +75,8 @@ import {
   type WrittenLimits,
 } from "./OrganizationLimits";
 import { OrganizationModels } from "./OrganizationModels";
+import { ProjectSources } from "./ProjectSources";
+import { PullRequestSettings } from "./PullRequestSettings";
 import { SettingsFields } from "./SettingsFields";
 import { SettingsNavigation } from "./SettingsNavigation";
 import { SettingsReview } from "./SettingsReview";
@@ -78,6 +90,8 @@ import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 export interface SettingsSearchParams {
   /** The runner whose list of who takes over opens with the page. */
   takes_over_from?: string;
+  organization?: string;
+  layer?: "person";
 }
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
@@ -208,6 +222,7 @@ function MigrationPreviewBlock({ preview }: { preview: string }) {
 }
 
 function ConfigurationEditor({
+  deliveryOnly = false,
   effectiveConfig,
   scope,
   project,
@@ -215,6 +230,7 @@ function ConfigurationEditor({
   onDirtyChange,
 }: {
   scope: "person" | "project";
+  deliveryOnly?: boolean;
   effectiveConfig: Config | null;
   /** The project of the settings, or the one a person looks at, whose choice can be stricter. */
   project: string | null;
@@ -222,9 +238,10 @@ function ConfigurationEditor({
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const effectiveProject = scope === "project" ? project : null;
+  const { activeWorkspace } = useActiveProject();
   const personal = scope === "person";
   const configQuery = useConfig(scope, true, effectiveProject);
-  const migrationsApplyToTarget = effectiveProject === null;
+  const migrationsApplyToTarget = !deliveryOnly && effectiveProject === null;
   const migrationPlanQuery = useMigrationPlan("config_yaml", migrationsApplyToTarget);
   const mutations = useSettingsMutations();
   const initProjectMutation = useProjectInitMutation();
@@ -233,7 +250,8 @@ function ConfigurationEditor({
   const sourceView = isConfigSourceView(configQuery.data) ? configQuery.data : null;
   const savedSource = sourceView?.source ?? "";
   const savedRevision = sourceView?.revision ?? null;
-  const showEmptyProjectInit = scope === "project" && sourceView !== null && savedRevision === null;
+  const showEmptyProjectInit =
+    !deliveryOnly && scope === "project" && sourceView !== null && savedRevision === null;
   const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit, effectiveProject);
 
   const scopePrefix = scope === "project" ? "config.project." : "config.person.";
@@ -415,25 +433,26 @@ function ConfigurationEditor({
     if (!problem) steps[waits]();
   });
 
-  const saveDraft = canEdit ? (
-    <Button
-      variant="primary"
-      size="sm"
-      disabled={
-        !isDirty ||
-        busy ||
-        pending ||
-        invalidYaml ||
-        unfinished ||
-        conflictActive ||
-        (awaitingSavedRevision && configQuery.isFetching)
-      }
-      onClick={() => takeWhole("save")}
-    >
-      <Save className="hidden h-3.5 w-3.5 sm:block" />
-      <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
-    </Button>
-  ) : null;
+  const saveDraft =
+    canEdit && (!deliveryOnly || isDirty) ? (
+      <Button
+        variant="primary"
+        size="sm"
+        disabled={
+          !isDirty ||
+          busy ||
+          pending ||
+          invalidYaml ||
+          unfinished ||
+          conflictActive ||
+          (awaitingSavedRevision && configQuery.isFetching)
+        }
+        onClick={() => takeWhole("save")}
+      >
+        <Save className="hidden h-3.5 w-3.5 sm:block" />
+        <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
+      </Button>
+    ) : null;
 
   const handleInitProject = () => {
     if (isDirty) return;
@@ -499,7 +518,9 @@ function ConfigurationEditor({
     configQuery.error instanceof YuntaRpcError &&
     configQuery.error.rule === "remote_person_config_forbidden"
   )
-    return (
+    return deliveryOnly ? (
+      <p className="text-body text-ink-muted">Open Yunta locally to edit personal defaults.</p>
+    ) : (
       <section className="space-y-2 text-body text-ink-body">
         <h1>Person</h1>
         <p>
@@ -517,42 +538,56 @@ function ConfigurationEditor({
     );
   return (
     <section className="min-w-0 space-y-4">
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <h1>{personal ? "Person" : "Project"}</h1>
-          {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
+      {deliveryOnly ? null : (
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1>{personal ? "Person" : "Project"}</h1>
+            {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
+          </div>
+          <p className="mt-1.5 text-body text-ink-muted">
+            {personal
+              ? "Your defaults on this machine."
+              : project
+                ? `Settings for ${project}.`
+                : "Settings for the active project."}
+          </p>
         </div>
-        <p className="mt-1.5 text-body text-ink-muted">
-          {personal
-            ? "Your defaults on this machine."
-            : project
-              ? `Settings for ${project}.`
-              : "Settings for the active project."}
-        </p>
-      </div>
-      <div className="sticky top-[52px] lg:top-[58px] z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2">
+      )}
+      {!personal && !deliveryOnly && (
+        <ProjectSources project={project ?? "default"} workspace={activeWorkspace} />
+      )}
+      <div
+        hidden={deliveryOnly && !isDirty && !savedNotice && !conflictActive}
+        className="sticky top-[52px] lg:top-[58px] z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2"
+      >
         <div className="flex flex-wrap items-center gap-1 sm:gap-2 max-sm:[&>button]:px-1.5">
-          <Button
-            className="mr-auto"
-            size="sm"
-            variant="ghost"
-            aria-label={advanced ? "Fields" : "Advanced YAML"}
-            disabled={pending || unfinished || busy}
-            onClick={() => (advanced ? setAdvanced(false) : takeWhole("yaml"))}
-          >
-            {advanced ? (
-              <List className="hidden size-4 sm:block" aria-hidden />
-            ) : (
-              <CodeXml className="hidden size-4 sm:block" aria-hidden />
-            )}
-            {advanced ? (
-              "Fields"
-            ) : (
-              <span>
-                <span className="max-[360px]:sr-only">Advanced </span>YAML
-              </span>
-            )}
-          </Button>
+          {deliveryOnly ? (
+            <div className="mr-auto text-label text-ink-muted">
+              {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
+            </div>
+          ) : (
+            <Button
+              className="mr-auto"
+              size="sm"
+              variant="ghost"
+              aria-label={advanced ? "Fields" : "Advanced YAML"}
+              disabled={pending || unfinished || busy}
+              onClick={() => (advanced ? setAdvanced(false) : takeWhole("yaml"))}
+            >
+              {advanced ? (
+                <List className="hidden size-4 sm:block" aria-hidden />
+              ) : (
+                <CodeXml className="hidden size-4 sm:block" aria-hidden />
+              )}
+              {advanced ? (
+                "Fields"
+              ) : (
+                <span>
+                  <span className="max-[360px]:sr-only">Advanced </span>YAML
+                </span>
+              )}
+            </Button>
+          )}
           {isDirty ? (
             <>
               <Button
@@ -580,7 +615,7 @@ function ConfigurationEditor({
           ) : null}
           {saveDraft}
         </div>
-        <div ref={setupTarget} className="empty:hidden" />
+        <div ref={deliveryOnly ? undefined : setupTarget} className="empty:hidden" />
         {conflictActive ? (
           <div
             className="flex flex-wrap items-center gap-2 text-label text-tone-warning-fg"
@@ -708,7 +743,11 @@ function ConfigurationEditor({
       {!canEdit ? (
         <div className="flex items-center gap-2 text-caption text-tone-info-fg">
           <Lock className="h-3.5 w-3.5 shrink-0" />
-          <span>Read-only access. An administrator can change these settings.</span>
+          <span>
+            {deliveryOnly && personal
+              ? "Personal defaults are unavailable. Review or discard your changes."
+              : "Read-only access. An administrator can change these settings."}
+          </span>
         </div>
       ) : null}
 
@@ -955,6 +994,7 @@ function ConfigurationEditor({
               }}
             >
               <SettingsFields
+                deliveryOnly={deliveryOnly}
                 form={form}
                 focusPath={focusPath}
                 values={values}
@@ -984,7 +1024,13 @@ function ConfigurationEditor({
                   {issue.message}
                 </details>
               ) : null}
-              <p>Use Advanced YAML to review the source. Your draft stays intact.</p>
+              {deliveryOnly ? (
+                <Link to="/settings/$scope" params={{ scope }} className="block underline">
+                  Review the source in {personal ? "Person" : "Project"} settings
+                </Link>
+              ) : (
+                <p>Use Advanced YAML to review the source. Your draft stays intact.</p>
+              )}
               <Button size="sm" onClick={reset}>
                 Retry fields
               </Button>
@@ -1297,7 +1343,7 @@ function OrganizationPolicySection({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Shield className="h-4 w-4 text-ink-muted" />
-            <h2 className="text-title3 text-ink-primary">Organization policy ceilings</h2>
+            <h2 className="text-title3 text-ink-primary">Policy ceilings</h2>
             <TonePill tone={active ? "info" : "neutral"}>
               {active ? "signed bundle active" : "default ceilings"}
             </TonePill>
@@ -1458,7 +1504,7 @@ function OrganizationPolicySection({
       <ConfirmModal
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
-        title="Sign and activate organization policy?"
+        title="Sign and activate server policy?"
         description="The signed policy takes effect immediately for all connected runners and projects. Connections outside its limits pause."
         confirmLabel="Sign & apply policy"
         busy={mutations.savePolicy.isPending}
@@ -1476,7 +1522,7 @@ function OrganizationPolicySection({
                 allowed.change((model) => model.signedRead(limitsOf(signed)));
                 setWritten({});
                 setConfirmOpen(false);
-                setSavedNotice("Signed organization policy activated.");
+                setSavedNotice("Signed server policy activated.");
               },
             },
           );
@@ -1764,17 +1810,25 @@ function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
   );
 }
 
-function OrganizationSettings({
-  isAdmin,
-  onDirtyChange,
-  canLink,
-}: ConfigurationProps & { canLink: boolean }) {
+function ServerPolicy({ isAdmin, onDirtyChange }: ConfigurationProps) {
   const policyQuery = usePolicyStatus();
   return (
     <section className="space-y-8">
-      <h1>Organization</h1>
+      <div className="space-y-2">
+        <Link
+          to="/settings/$scope"
+          params={{ scope: "access" }}
+          className="text-label text-tone-accent-fg hover:underline"
+        >
+          Connection &amp; access
+        </Link>
+        <h1>Server policy</h1>
+        <p className="text-body text-ink-muted">
+          These limits apply to all projects and runners on this server.
+        </p>
+      </div>
       {policyQuery.isLoading ? (
-        <LoadingSkeleton rows={3} label="Loading organization policy" />
+        <LoadingSkeleton rows={3} label="Loading server policy" />
       ) : policyQuery.isError ? (
         <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
       ) : policyQuery.data ? (
@@ -1784,6 +1838,13 @@ function OrganizationSettings({
           onDirtyChange={onDirtyChange}
         />
       ) : null}
+    </section>
+  );
+}
+
+function OrganizationSettings({ canLink }: { canLink: boolean }) {
+  return (
+    <section className="space-y-8">
       <OrganizationsAndTeamsSection workspaceReady />
       {canLink ? (
         <Link
@@ -1798,29 +1859,135 @@ function OrganizationSettings({
   );
 }
 
-export function SettingsPage({ scope }: { scope: SettingsScope }) {
-  const navigate = useNavigate();
-  const { activeProject, activeWorkspace } = useActiveProject();
-  const { initQuery, daemonStatusQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
-  const hostReady = workspaceReady && daemonStatusQuery.data !== undefined;
-  const canLink = hostReady && initQuery.data?.can_link_accounts === true;
+function useSettingsGuard(guardProject: boolean) {
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
   usePendingSettingsGuard(hasUnsavedDraft);
   useProjectSwitchGuard(
-    hasUnsavedDraft && (scope === "project" || scope === "person"),
+    hasUnsavedDraft && guardProject,
     "Switching projects discards your unsaved settings.",
   );
   const leave = useBlocker({
     disabled: !hasUnsavedDraft,
     enableBeforeUnload: true,
     withResolver: true,
-    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+    shouldBlockFn: ({ current, next }) =>
+      current.pathname !== next.pathname ||
+      (current.routeId === "/settings/$scope" &&
+        next.routeId === "/settings/$scope" &&
+        ((current.params.scope === "connectors" &&
+          current.search.organization !== next.search.organization) ||
+          (current.params.scope === "delivery" && current.search.layer !== next.search.layer))),
   });
   useEffect(() => {
     if (!hasUnsavedDraft && leave.status === "blocked") leave.proceed();
   }, [hasUnsavedDraft, leave]);
 
+  const leaveDialog = (
+    <ConfirmModal
+      open={leave.status === "blocked"}
+      onOpenChange={(open) => {
+        if (!open && leave.status === "blocked") leave.reset();
+      }}
+      title="Discard unsaved changes?"
+      description="Leaving this page discards your changes."
+      confirmLabel="Discard and leave"
+      confirmTone="danger"
+      onConfirm={() => {
+        if (leave.status === "blocked") leave.proceed();
+      }}
+    />
+  );
+  return { setHasUnsavedDraft, blocked: leave.status === "blocked", leaveDialog };
+}
+
+function DeliverySettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
+  const { activeProject } = useActiveProject();
+  const { layer } = useSearch({ strict: false });
+  const navigate = useNavigate();
+  const delivery = usePullRequestDelivery(activeProject ?? "default");
+  const personal = isAdmin && !delivery.isError && delivery.data?.owner.kind === "personal";
+  // Ownership can change while editing. Keep the draft on its original layer until
+  // the user discards it or confirms a change of project or layer.
+  const target = JSON.stringify([activeProject, layer]);
+  const [draft, setDraft] = useState<{ target: string; scope: "person" | "project" }>();
+  const scope =
+    draft?.target === target ? draft.scope : personal && layer === "person" ? "person" : "project";
+  const trackDraft = useCallback(
+    (dirty: boolean) => {
+      setDraft(dirty ? { target, scope } : undefined);
+      onDirtyChange(dirty);
+    },
+    [target, scope, onDirtyChange],
+  );
+  const project = activeProject ? `Project · ${activeProject}` : "Default project";
+  return (
+    <div className="min-w-0 space-y-7">
+      <h1>Delivery</h1>
+      <PullRequestSettings />
+      <section
+        aria-labelledby="git-merge-title"
+        className="min-w-0 border-t border-border-subtle pt-6"
+      >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <h2 id="git-merge-title" className="text-title2 text-ink-primary">
+            Git and merge settings
+          </h2>
+          {personal ? (
+            <label className="max-w-full">
+              <span className="sr-only">Settings for</span>
+              <select
+                className={`${inputStyle} max-w-full sm:max-w-72`}
+                value={scope}
+                onChange={(event) =>
+                  void navigate({
+                    to: "/settings/$scope",
+                    params: { scope: "delivery" },
+                    search: event.target.value === "person" ? { layer: "person" } : {},
+                    resetScroll: false,
+                  })
+                }
+              >
+                <option value="project">This project</option>
+                <option value="person">Personal defaults</option>
+              </select>
+            </label>
+          ) : (
+            <span className="text-label text-ink-muted">
+              {scope === "person" ? "Personal defaults" : project}
+            </span>
+          )}
+        </div>
+        {layer === "person" && delivery.isPending ? (
+          <LoadingSkeleton label="Loading Git and merge settings" rows={3} />
+        ) : (
+          <ConfigurationEditor
+            key={JSON.stringify([scope, activeProject])}
+            scope={scope}
+            deliveryOnly
+            effectiveConfig={null}
+            project={activeProject}
+            canEdit={isAdmin && (scope === "project" || personal)}
+            onDirtyChange={trackDraft}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
+
+export function SettingsPage({ scope }: { scope: SettingsScope }) {
+  const navigate = useNavigate();
+  const { organization } = useSearch({ strict: false });
+  const { activeProject, activeWorkspace } = useActiveProject();
+  const { initQuery, daemonStatusQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const hostReady = workspaceReady && daemonStatusQuery.data !== undefined;
+  const canLink = hostReady && initQuery.data?.can_link_accounts === true;
+  const { query: orgs, permissions, canManage } = useOrganizationAccess(hostReady);
+  const serverAdmin = isAdmin && permissions.canCreate;
+  const { setHasUnsavedDraft, blocked, leaveDialog } = useSettingsGuard(
+    scope === "project" || scope === "person" || scope === "delivery",
+  );
   const page = useRef<HTMLDivElement>(null);
   const previousScope = useRef(scope);
   useEffect(() => {
@@ -1860,6 +2027,15 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             <Link to="/workspace" className="text-tone-accent-fg hover:underline">
               Workspace permissions
             </Link>
+            {serverAdmin ? (
+              <Link
+                to="/settings/$scope"
+                params={{ scope: "policy" }}
+                className="text-tone-accent-fg hover:underline"
+              >
+                Server policy
+              </Link>
+            ) : null}
           </div>
         </section>
       );
@@ -1901,19 +2077,64 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             </section>
           </div>
         );
+      case "delivery":
+        return <DeliverySettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
       case "project":
         return <ProjectSettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
+      case "policy":
+        return <ServerPolicy isAdmin={serverAdmin} onDirtyChange={setHasUnsavedDraft} />;
       case "organization":
-        return (
-          <OrganizationSettings
-            isAdmin={isAdmin}
-            canLink={canLink}
-            onDirtyChange={setHasUnsavedDraft}
-          />
-        );
+        if (orgs.isError)
+          return <ErrorBanner error={orgs.error} onRetry={() => void orgs.refetch()} />;
+        if (!orgs.data) return <LoadingSkeleton rows={2} label="Checking organization access" />;
+        if (!canManage && !permissions.canCreate) {
+          return (
+            <section className="space-y-3">
+              <h1>Organization</h1>
+              <p className="text-body text-ink-muted">
+                You don’t manage any organizations on this server.
+              </p>
+              <Link to="/workspace" className="text-label text-tone-accent-fg hover:underline">
+                View workspaces
+              </Link>
+            </section>
+          );
+        }
+        return <OrganizationSettings canLink={canLink && canManage} />;
       case "connectors":
         return (
           <Connectors
+            key={organization ?? ""}
+            projectSettings={{
+              project: activeProject ?? "default",
+              link: (
+                <Link
+                  to="/settings/$scope"
+                  params={{ scope: "project" }}
+                  className="inline-flex min-h-10 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+                >
+                  Project settings <ChevronRight className="size-4" aria-hidden />
+                </Link>
+              ),
+            }}
+            initialOrganization={organization}
+            onOrganizationChange={(id) =>
+              void navigate({
+                to: "/settings/$scope",
+                params: { scope: "connectors" },
+                search: id ? { organization: id } : {},
+                resetScroll: false,
+              })
+            }
+            pullRequestsLink={
+              <Link
+                to="/settings/$scope"
+                params={{ scope: "delivery" }}
+                className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+              >
+                Pull request settings <ChevronRight className="size-4" aria-hidden />
+              </Link>
+            }
             onDirtyChange={setHasUnsavedDraft}
             onAccounts={() =>
               void navigate({ to: "/settings/$scope", params: { scope: "accounts" } })
@@ -1947,7 +2168,12 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
 
   return (
     <main className="mx-auto grid w-full min-w-0 max-w-6xl grid-cols-1 gap-3 px-4 py-4 md:px-7 md:py-7 min-[841px]:grid-cols-[13.5rem_minmax(0,1fr)] min-[841px]:gap-10 min-[841px]:py-10 lg:gap-16 lg:px-9 lg:py-12 [overflow-wrap:anywhere] [&_:is(input,select,textarea,button,summary)]:scroll-mt-60 pointer-coarse:[&_button:not([role=switch])]:min-h-[44px]">
-      <SettingsNavigation scope={scope} canLink={canLink} blocked={leave.status === "blocked"} />
+      <SettingsNavigation
+        scope={scope}
+        canLink={canLink}
+        canManageOrganization={canManage}
+        blocked={blocked}
+      />
       <div
         ref={page}
         tabIndex={-1}
@@ -1955,19 +2181,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
       >
         {section()}
       </div>
-      <ConfirmModal
-        open={leave.status === "blocked"}
-        onOpenChange={(open) => {
-          if (!open && leave.status === "blocked") leave.reset();
-        }}
-        title="Discard unsaved changes?"
-        description="Leaving this page discards your changes."
-        confirmLabel="Discard and leave"
-        confirmTone="danger"
-        onConfirm={() => {
-          if (leave.status === "blocked") leave.proceed();
-        }}
-      />
+      {leaveDialog}
     </main>
   );
 }

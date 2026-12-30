@@ -102,7 +102,7 @@ Write a cost as `$25` or `0.50`, and tokens as `600K`, `40M` or `600,000`. With 
 | Each session of any step | **Settings → Limits → Each session of an agent** | `limits.cost_per_session`, `limits.tokens_per_session` |
 | What a plan must leave for what comes after it | **Settings → Limits → Kept for after the plan** | `limits.downstream_cost`, `limits.downstream_tokens` |
 | Questions about runs, for each person in 24 hours | **Settings → Limits → Side chat, each day** | `side_chat.cost_per_day`, `side_chat.tokens_per_day` |
-| Each project of an organization, by run, day or month | **Settings → Organization → Limits** | [The organization's policy](organizations.md#limit-what-projects-spend) |
+| Each project of an organization, by run, day or month | **Settings → Connection & access → Server policy → Limits** | [The organization's policy](organizations.md#limit-what-projects-spend) |
 
 The desktop app and the terminal have the same fields in New run and Settings. They show the limits of an organization, which change in the web app or with [`yunta policy save`](organizations.md#limit-what-projects-spend). A coding assistant [connected through MCP](mcp.md) can set the limit of a run when you ask for one.
 

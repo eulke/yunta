@@ -95,6 +95,19 @@ const TRACKER: KnownBridge = {
 };
 
 describe("WorkspacePage", () => {
+  it("lets administrators create the first organization from Workspaces", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...OWNER_INIT, role: "admin" });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "organization.list")
+        return { can_create: true, can_manage: true, items: [] } as never;
+      return { can_manage: true, items: [] } as never;
+    });
+    renderWorkspaceHub();
+    const link = await screen.findByRole("link", { name: "Create organization" });
+    expect(link.getAttribute("href")).toBe("/settings/organization");
+    expect(screen.queryByRole("link", { name: "Organizations & teams" })).toBeNull();
+  });
   it("renders server-projected access, available_contracts, and rules for configurators while respecting explicit false on other workspaces", async () => {
     window.localStorage.setItem(
       "yunta.web.workspaceProject",
@@ -333,6 +346,15 @@ describe("WorkspacePage", () => {
     expect(screen.queryByRole("button", { name: "Add automation" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit workspace" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Manage members & defaults" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Project settings for storefront" }));
+    await screen.findByText("/settings/$scope");
+    expect(
+      JSON.parse(window.localStorage.getItem("yunta.web.workspaceProject") ?? "{}"),
+    ).toMatchObject({
+      activeWorkspace: "shop",
+      activeProject: "storefront",
+    });
   });
 
   it("gives a delegated administrator the defaults and no configuration, and shows No grant when project_access is empty", async () => {
@@ -378,6 +400,7 @@ describe("WorkspacePage", () => {
     expect(await screen.findByRole("heading", { name: "Payments" })).toBeTruthy();
     expect(screen.getByText("Delegated admin")).toBeTruthy();
     expect(screen.getByText("My access: No grant")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Project settings for api" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit workspace" })).toBeNull();
     expect(screen.getByRole("button", { name: "Manage members & defaults" })).toBeTruthy();
 

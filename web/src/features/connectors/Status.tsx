@@ -16,7 +16,8 @@ const states: Record<ConnectorState, ProgramStatus | null> = {
   external: { mark: "not_started", word: "Registered", action: "Manage" },
   installed: { mark: "done", word: "Installed" },
   needs_update: { mark: "needs_you", word: "Update needed", action: "Review" },
-  paused: { mark: "stopped", word: "Paused" },
+  // With no links the account is authorized and the listener has no work.
+  paused: { mark: "done", word: "Connected" },
   running: markedAs("running"),
   stopped: markedAs("stopped"),
   suspended: { mark: "stopped", word: "Suspended" },

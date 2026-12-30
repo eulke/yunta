@@ -119,15 +119,17 @@ function remaining(values: unknown, known: string[][]): Record<string, unknown> 
   return other;
 }
 
-export function otherSettings(values: unknown, fields: ConfigField[]) {
+export function otherSettings(values: unknown, fields: ConfigField[], hidden: string[][] = []) {
   return remaining(values, [
     ...fields.map((field) => field.path),
     ...named.map((group) => [group]),
     ["version"],
+    ...hidden,
   ]);
 }
 
 export function SettingsFields({
+  deliveryOnly,
   form,
   focusPath,
   values,
@@ -138,6 +140,7 @@ export function SettingsFields({
   change,
   workspacePreview,
 }: {
+  deliveryOnly: boolean;
   form: ConfigForm;
   focusPath: string[] | undefined;
   values: unknown;
@@ -148,8 +151,14 @@ export function SettingsFields({
   change: Change;
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
-  const { fields } = form;
-  const extra = otherSettings(values, fields);
+  const delivery = form.fields.filter((field) => field.section === "Delivery");
+  const fields = deliveryOnly
+    ? delivery
+    : form.fields.filter((field) => field.section !== "Delivery");
+  const extra = otherSettings(values, form.fields, [
+    ["forge", "connector"],
+    ["forge", "remote"],
+  ]);
   const sections = Array.from(
     new Set([
       ...fields.slice(0, 1).map((f) => f.section),
@@ -160,7 +169,7 @@ export function SettingsFields({
   );
   const hash = useLocation({ select: (location) => location.hash });
   const { takes_over_from: runner } = useSearch({ strict: false });
-  const leadsToRunners = hash === "runners" || runner !== undefined;
+  const leadsToRunners = !deliveryOnly && (hash === "runners" || runner !== undefined);
   const sectionRef = useRef<HTMLDivElement>(null);
   const [chosen, choose] = useState(leadsToRunners ? "Runners" : sections[0]);
   const [filter, setFilter] = useState("");
@@ -252,6 +261,10 @@ export function SettingsFields({
       ...field.options.flatMap((value) => [value, displayValue(field, value)]),
       ...(field.leeway?.options.map(({ name }) => name) ?? []),
     );
+  const showDeliveryLink =
+    searching &&
+    (delivery.some(isFound) ||
+      matches("Delivery", "Pull request settings", "PRs", "forge.connector", "repository"));
   const visible = linesOf(fields)
     .filter((line) => line.some(isFound))
     .flat();
@@ -297,6 +310,7 @@ export function SettingsFields({
         field={{ ...field, hints }}
         values={values}
         change={change}
+        concise={deliveryOnly}
         inherit
       />
     );
@@ -323,6 +337,16 @@ export function SettingsFields({
     const value = at(values, field.path);
     return typeof value === "string" ? value : (field.effective ?? undefined);
   };
+  if (deliveryOnly) {
+    return (
+      <div ref={sectionRef}>
+        <fieldset className="min-w-0 divide-y divide-border-subtle" disabled={!canEdit}>
+          <legend className="sr-only">Git and merge settings</legend>
+          {linesOf(delivery).map(renderLine)}
+        </fieldset>
+      </div>
+    );
+  }
   return (
     <div
       ref={sectionRef}
@@ -381,12 +405,24 @@ export function SettingsFields({
             role="status"
           >
             <span>
-              {results.length ? `Matching categories · ${results.length}` : "No matching settings"}
+              {results.length || showDeliveryLink
+                ? `Matching categories · ${results.length + Number(showDeliveryLink)}`
+                : "No matching settings"}
             </span>
             <Button size="sm" variant="ghost" onClick={() => setFilter("")}>
               Clear search
             </Button>
           </div>
+        ) : null}
+        {showDeliveryLink ? (
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "delivery" }}
+            search={personal ? { layer: "person" } : {}}
+            className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
+          >
+            Open delivery settings
+          </Link>
         ) : null}
         {results.map((section) => {
           const group = named.find((key) => titleOf(key) === section);

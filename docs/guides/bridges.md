@@ -20,8 +20,8 @@ Open **Settings → Connectors** under **Integrations**. With local Yunta the co
 
 1. Choose your organization and open the connector. Choose **Connect another** to add a separate account. Each connection keeps its own credentials, links, access and status. When you use the same GitHub or Slack app, choose its registration to skip entering its keys again.
 2. Connect the account using the instructions below. Yunta checks the account and lists the sources it can read. Opening the connection again never displays its saved secrets.
-3. Link sources to projects. If the connector offers **Preferences**, choose which events or features you want. Select **Save changes**. The preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
-4. Open the gear and select **Set up delivery**. Copy the addresses from **Delivery** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Delivery verified** means the connector receives a signed request.
+3. Set the account’s **Preferences** if available. Choose **Save changes**. Use **Settings → Project → Project connections** to choose the repositories or issue trackers that can send requests to the active project. For shared channels, set the audience on the channel in Connectors. A preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
+4. Open the gear and select **Set up webhooks**. Copy the addresses from **Webhooks** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Webhook verified** means the connector receives a signed request.
 5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 
 If Yunta cannot access the credential store, unlock the keychain on the computer that runs Yunta. On a server, ask the administrator to check the [organization's store](connector-administration.md#configure-the-store). Choose **Reload settings** to check the connection before entering credentials again.
@@ -30,9 +30,15 @@ If Yunta cannot access the credential store, unlock the keychain on the computer
 
 Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) on the selected repositories in a user or organization account. Use a user or organization installation. Enterprise-wide installations cannot limit a token to a single repository. Grant read and write access to issues and pull requests. Enter the app ID, select the app's PEM private key and enter its webhook secret and installation ID. Choose **Connect with GitHub**. Yunta requests metadata access for discovery and a separate write token for each linked repository.
 
-Choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+The connection lists the repositories the installation can access. **Connected** with zero links means the account is authorized and no project receives requests yet. Search by owner or repository name in a long list. If one is missing, check the installation’s repository access and choose **Refresh repositories**.
 
-For [pull request gates](../reference/language.md#follow-a-pull-request), [select the linked connector](../reference/cli-and-config.md#select-a-pull-request-connector). Grant read access to contents, checks and commit statuses for CI and base comparisons. Publishing a verification check needs write access to checks. Updating a branch or controlling automatic merge and queue membership needs write access to contents and pull requests. Yunta requests only the permissions for the operation on the linked repository.
+Open **Workspaces → Projects** and choose **Project settings** on the project. You can also open **Settings → Project** with that project active. Under **Project connections**, choose **Link repositories** next to the account. If no account is available, **Connect an account** opens Connectors for the same owner. After authorization, choose **Project settings** to return.
+
+Search by owner or name and check one or more repositories. The **Git remote** hint puts a matching repository first without selecting it. Selections stay checked across searches. Choose **Show selected** to review them together, then **Save links**. To remove links, choose **Edit links** and clear the corresponding checkboxes. If the project belongs to several workspaces, choose the workspace the link applies to.
+
+Each link lets the project receive requests from that repository. Pull requests use the linked repository that matches the project’s Git remote. Another linked repository can send requests without becoming a publishing destination. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+
+For [pull request gates](../reference/language.md#follow-a-pull-request), [check the provider in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Grant read access to contents, checks and commit statuses for CI and base comparisons. Publishing a verification check needs write access to checks. Updating a branch or controlling automatic merge and queue membership needs write access to contents and pull requests. Yunta requests only the permissions for the operation on the linked repository.
 
 Subscribe to pull requests, issue comments, pull request reviews, review comments, review threads, check runs and check suites for prompt updates. Events that identify a linked pull request ask the daemon to check it again. Polling also covers updates without a matching delivery. On GitHub, `wip` recognizes a leading `WIP:` or `[WIP]` in the title. Draft status remains independent.
 
@@ -46,7 +52,7 @@ Set up the command and event addresses. In the [Slack app settings](https://docs
 
 ### Jira
 
-Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Link Jira Cloud projects to Yunta projects from either side, as with GitHub.
+Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Open **Settings → Project → Project connections** and choose **Link Jira projects**. Select the Jira Cloud projects that can send requests here, then choose **Save links**.
 
 ### Use or remove a connection
 

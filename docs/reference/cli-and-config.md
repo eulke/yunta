@@ -100,7 +100,7 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 
 1. **Machine layer** — host-wide defaults set by the operator (such as `sandbox: external` inside a dedicated VM or corporate `network.upstream_proxy`).
 2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — what the projects of an organization share, such as `limits`, `prices` and gateways. The [signed policy](../guides/organizations.md#policy-ceilings-and-monotonic-clamping) is another document and holds over every layer. An entry of its `models_allow` is `[<provider>/]<family, ID or *>`, where what stands before the first slash is always the provider ([allow models](../guides/organizations.md#allow-models)).
-3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences, personal credentials, and the local repository connector.
+3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences and personal credentials.
 4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
 
 > [!WARNING]
@@ -108,25 +108,19 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 
 ### Select a pull request connector
 
-Yunta works locally without a pull request provider. To publish or follow a pull request, [install the connector in Settings](../guides/bridges.md#install-a-connector-in-settings), connect an account and link its repository to the project. Select the program by its installed name in machine, organization or personal configuration. A daemon that listens for remote clients reads only the machine and organization settings.
+Open **Settings → Delivery** with the project active. Yunta shows the provider, the repository it detects from Git and the connection status. You can work locally without a provider.
 
-For example, a developer who links `acme/app` through the GitHub App can put this in `~/.yunta/config.yaml`.
+1. Open **Settings → Project → Project connections**. If you need an account, choose **Connect an account** to [install and authorize a connector](../guides/bridges.md#install-a-connector-in-settings). If a connection lacks the repository host, choose **Refresh repositories** on that account.
+2. In the project’s settings, link the repository that matches its Git remote. The first link selects the only eligible provider automatically. If several qualify, choose one in **Settings → Delivery**. A selection applies to all projects of the same owner. It grants no repository access by itself.
+3. To switch or turn off publishing and follow-up, review the visible projects and active runs with pull requests, then confirm. **Off** stays in effect when you link another repository. New runs use the choice immediately. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
 
-```yaml
-version: 1
-forge:
-  connector: github
-  repo: acme/app
-  poll: 60s
-```
+An organization owner or server administrator with project access chooses the provider for the organization. On a shared server, projects outside organizations share the server administrator’s choice. On a personal computer they share your choice. Other project members can see the provider and status without the account details.
 
-Omit `repo` to use the path of the Git remote named by `forge.remote` (default `origin`). A repository name can include nested groups. A project can set the repository or disable pull requests with `forge: { connector: null }`. Only trusted settings can select a program. Keep account credentials in Settings.
+Every checkout supplies its own Git remote. For example, `git@host.example:acme/app.git` and `https://host.example/acme/app.git` identify the same repository. A different host or path requires a matching link. Remove any `forge.repo` entry. Yunta rejects repository overrides. For a remote named `upstream` instead of `origin`, set `forge.remote: upstream` in YAML. It takes a Git alias, never a URL or path. Use one push destination for the same repository or a local bare mirror. [Git push and fetch](../guides/configure.md#take-a-fix-to-a-pull-request) use separate credentials.
 
-Link the project name the run uses. A web run in the daemon's default project uses `default`. The CLI can register the same folder under another name. Link both names if both need access. If the daemon cannot look up the run's project, background checks and deadlines wait for a later round. `yunta sync` reports the lookup error.
+Link the project name the run uses. A web run in the daemon’s default project uses `default`. The CLI can register the same folder under another name. Link both names if both need access. Exactly one active connection must cover the project and repository. A connection restricted to individual users cannot authorize unattended checks. Yunta checks access before publishing a branch and for each connector operation. If the daemon cannot look up the project, background checks and deadlines wait for a later round. `yunta sync` reports the lookup error.
 
-Exactly one active connection must cover the project and repository. An expired, suspended or ambiguous link stops access. A connection restricted to individual users cannot authorize unattended polling. Yunta checks the link before publishing a branch and requests a short-lived grant for each connector operation. [Git push and fetch](../guides/configure.md#take-a-fix-to-a-pull-request) use separate credentials.
-
-To switch providers, select the other program, link its repository and restart the daemon. Use the same [workflow](language.md#follow-a-pull-request) for new runs. An existing run keeps its original connector and repository. Restore that binding to continue following its pull request.
+A project can opt out with `forge: { connector: null }`. It cannot name a provider. For projects outside organizations, an explicit `forge.connector` in trusted configuration fixes the provider or turns it off. Remove that key to manage the choice in Settings. A daemon that listens for remote clients ignores personal configuration. An organization’s own selection takes precedence over host and personal choices.
 
 ### Common `.yunta/config.yaml` keys
 

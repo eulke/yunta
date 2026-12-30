@@ -14,8 +14,8 @@ import {
   type Routes,
   sameRoutes,
   targetKey,
+  targetLabel,
   withScope,
-  withSources,
 } from "./routes";
 
 function selectedFirst(choices: Choice[], selected: Set<string>) {
@@ -28,43 +28,27 @@ export function ScopeDialog({
   catalog,
   allowsAll,
   routes,
-  sources,
   projects,
   onClose,
   onCloseAutoFocus,
   onBack,
   onApply,
 }: {
-  item: Choice | ProjectChoice;
+  item: Choice;
   description: ConnectorDescription;
   catalog: ConnectorCatalog;
   allowsAll: boolean;
   routes: Routes;
-  sources: Choice[];
   projects: ProjectChoice[];
   onClose: () => void;
   onCloseAutoFocus: (event: Event) => void;
   onBack: (() => void) | null;
   onApply: (routes: Routes) => void;
 }) {
-  const target = "target" in item ? item.target : null;
-  const previous = !target && Object.hasOwn(routes, item.id) ? routes[item.id] : undefined;
-  const groups = description.mode === "groups";
-  const [kind, setKind] = useState(previous?.kind ?? (groups ? "" : "projects"));
+  const previous = Object.hasOwn(routes, item.id) ? routes[item.id] : undefined;
+  const [kind, setKind] = useState(previous?.kind ?? "");
   const [before] = useState(
-    () =>
-      new Set(
-        target
-          ? Object.entries(routes)
-              .filter(
-                ([, scope]) =>
-                  scope.kind === "projects" && scope.items.some((t) => targetKey(t) === item.id),
-              )
-              .map(([id]) => id)
-          : previous?.kind === "projects"
-            ? previous.items.map(targetKey)
-            : [],
-      ),
+    () => new Set(previous?.kind === "projects" ? previous.items.map(targetKey) : []),
   );
   const [selected, setSelected] = useState(before);
   const [initialTeams] = useState(() => new Set(previous?.kind === "teams" ? previous.items : []));
@@ -78,9 +62,15 @@ export function ScopeDialog({
     if (!teamChoices.some((team) => team.id === id))
       teamChoices.push({ id, label: id, unavailable: true });
   }
-  const options = (target ? sources : projects).filter(
-    (option) => !option.unavailable || before.has(option.id),
-  );
+  const options = [...projects];
+  if (previous?.kind === "projects") {
+    const current = new Set(projects.map((p) => p.id));
+    for (const target of previous.items) {
+      const id = targetKey(target);
+      if (!current.has(id))
+        options.push({ id, label: targetLabel(target), target, unavailable: true });
+    }
+  }
   const scope: ConnectorScope =
     kind === "all"
       ? { kind }
@@ -98,24 +88,11 @@ export function ScopeDialog({
       ? teamChoices.some((t) => t.unavailable && teams.has(t.id))
       : kind === "projects" &&
         options.some((option) => option.unavailable && selected.has(option.id));
-  const unlink = !groups && before.size > 0 && !selected.size;
-  const next = target
-    ? withSources(routes, target, selected)
-    : withScope(routes, item.id, unlink ? null : scope);
+  const next = withScope(routes, item.id, scope);
   const disabled =
-    stale ||
-    !kind ||
-    (kind === "all" && !allowsAll) ||
-    (groups ? !total : !selected.size && !unlink) ||
-    sameRoutes(routes, next);
+    stale || !kind || (kind === "all" && !allowsAll) || !total || sameRoutes(routes, next);
   const add = `Add ${description.source}`;
-  const title = groups
-    ? previous
-      ? `Edit ${item.label}`
-      : add
-    : target
-      ? `Link ${description.sources}`
-      : "Link projects";
+  const title = previous ? `Edit ${item.label}` : add;
 
   return (
     <ModalDialog
@@ -124,7 +101,7 @@ export function ScopeDialog({
       onCloseAutoFocus={onCloseAutoFocus}
       title={title}
       maxWidthClass="max-w-[29rem]"
-      {...(!groups || !previous ? { description: item.label } : {})}
+      {...(!previous ? { description: item.label } : {})}
       footer={
         <div className="flex w-full flex-wrap items-center justify-end gap-2 max-[389px]:gap-1 max-[389px]:[&_button]:px-2">
           {onBack ? (
@@ -133,7 +110,7 @@ export function ScopeDialog({
               <span className="max-[389px]:sr-only">Back</span>
             </Button>
           ) : null}
-          {previous && groups ? (
+          {previous ? (
             <Button
               variant="ghost"
               className="mr-auto text-tone-danger-fg!"
@@ -143,38 +120,32 @@ export function ScopeDialog({
             </Button>
           ) : null}
           <Button onClick={onClose}>Cancel</Button>
-          <Button
-            variant={unlink ? "danger" : "primary"}
-            disabled={disabled}
-            onClick={() => onApply(next)}
-          >
-            {unlink ? "Unlink" : groups && !previous ? add : "Apply"}
+          <Button variant="primary" disabled={disabled} onClick={() => onApply(next)}>
+            {previous ? "Apply" : add}
           </Button>
         </div>
       }
     >
       <div className="space-y-3 text-body text-ink-body">
-        {groups ? (
-          <label className={FORM_LABEL_CLASS}>
-            <span>Available projects</span>
-            <select
-              className={`${FORM_FIELD_CLASS} min-h-10 pointer-coarse:min-h-11 pointer-coarse:text-base`}
-              value={kind}
-              onChange={(event) => setKind(event.target.value)}
-            >
-              <option disabled value="">
-                Choose projects…
-              </option>
-              <option value="teams" disabled={!teamChoices.length}>
-                Selected teams
-              </option>
-              <option value="all" disabled={!allowsAll}>
-                All projects ({catalog.targets.length})
-              </option>
-              <option value="projects">Selected projects</option>
-            </select>
-          </label>
-        ) : null}
+        <label className={FORM_LABEL_CLASS}>
+          <span>Available projects</span>
+          <select
+            className={`${FORM_FIELD_CLASS} min-h-10 pointer-coarse:min-h-11 pointer-coarse:text-base`}
+            value={kind}
+            onChange={(event) => setKind(event.target.value)}
+          >
+            <option disabled value="">
+              Choose projects…
+            </option>
+            <option value="teams" disabled={!teamChoices.length}>
+              Selected teams
+            </option>
+            <option value="all" disabled={!allowsAll}>
+              All projects ({catalog.targets.length})
+            </option>
+            <option value="projects">Selected projects</option>
+          </select>
+        </label>
         {kind === "teams" ? (
           <>
             <p className="text-label font-normal text-ink-muted">
@@ -190,7 +161,7 @@ export function ScopeDialog({
           </>
         ) : kind === "projects" ? (
           <Picker
-            label={target ? `Search ${description.sources}` : "Search projects or teams"}
+            label="Search projects or teams"
             choices={selectedFirst(options, before)}
             selected={selected}
             onChange={setSelected}
@@ -208,11 +179,6 @@ export function ScopeDialog({
         {stale ? (
           <p role="alert" className="text-tone-warning-fg">
             Remove unavailable selections to apply changes.
-          </p>
-        ) : null}
-        {unlink ? (
-          <p role="status" className="text-label text-tone-warning-fg">
-            Saving removes all links for {item.label}.
           </p>
         ) : null}
       </div>

@@ -3,6 +3,7 @@ import {
   Building2,
   ChevronDown,
   FolderGit2,
+  GitPullRequest,
   Link2,
   Monitor,
   Palette,
@@ -18,6 +19,7 @@ const icons = {
   appearance: Palette,
   person: UserRound,
   project: FolderGit2,
+  delivery: GitPullRequest,
   organization: Building2,
   connectors: Plug,
   accounts: Link2,
@@ -26,10 +28,12 @@ const icons = {
 export function SettingsNavigation({
   scope,
   canLink,
+  canManageOrganization,
   blocked,
 }: {
   scope: SettingsScope;
   canLink: boolean;
+  canManageOrganization: boolean;
   blocked: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -49,6 +53,7 @@ export function SettingsNavigation({
         <section key={group}>
           <h2 className="mb-1.5 px-2.5 text-caption font-medium text-ink-muted">{group}</h2>
           {links.map(([key, label]) => {
+            if (key === "organization" && !canManageOrganization) return null;
             if (key === "accounts" && !canLink) return null;
             const Icon = icons[key];
             return (

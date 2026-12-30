@@ -4,13 +4,28 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
 import type { ConnectorListResult, ConnectorScope, ConnectorView } from "../src/protocol/generated";
-import { githubEvent, rpc, slackRequest, test } from "./connectorHost";
+import { type ConnectorHost, githubEvent, rpc, slackRequest, test } from "./connectorHost";
 import { consentRedirect, jira, slack, slackScope } from "./connectorProviders";
 import { YUNTA_BIN } from "./daemon";
 import { accessible } from "./runWindow";
 
-async function connector(page: Page, name = "github"): Promise<ConnectorView> {
-  const response = await rpc(page, "connector.list", {});
+function checkout(root: string, url: string) {
+  // Git reports a hosted fetch URL. Every pushed branch stays in the fixture.
+  const mirror = `${root}.git`;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+  git("init", "--bare", "-q", mirror);
+  git("config", "protocol.https.allow", "never");
+  git("config", "protocol.ssh.allow", "never");
+  git("remote", "add", "origin", url);
+  git("remote", "set-url", "--push", "origin", mirror);
+}
+
+async function connector(
+  page: Page,
+  name = "github",
+  organization?: string,
+): Promise<ConnectorView> {
+  const response = await rpc(page, "connector.list", organization ? { organization } : {});
   expect(response.error).toBeUndefined();
   const list: ConnectorListResult = response.result;
   const item = list.items.find((item) => item.description.name === name);
@@ -56,6 +71,7 @@ test("a run follows CI only while its repository is connected in Settings", asyn
   const name = "github";
   const repo = path.join(path.dirname(host.home), "shop");
   const workflow = ".yunta/workflows/track.yaml";
+  checkout(repo, "https://github.com/acme/shop.git");
   fs.writeFileSync(
     path.join(repo, workflow),
     `version: 1
@@ -76,7 +92,7 @@ nodes:
   execFileSync("git", ["commit", "-qm", "Follow the pull request"], { cwd: repo });
   fs.writeFileSync(
     path.join(host.home, ".yunta/config.yaml"),
-    "prices: { source: off }\nforge: { connector: github, repo: acme/shop, poll: 0s }\n",
+    "prices: { source: off }\nforge: { poll: 0s }\n",
     { mode: 0o600 },
   );
   host.tools.forge.enable(repo);
@@ -105,6 +121,13 @@ nodes:
     expect(saved).toMatchObject({ result: { ok: true } });
   };
   await link(true);
+  const delivery = async () =>
+    (await rpc(page, "connector.delivery", { project: "default" })).result;
+  expect(await delivery()).toMatchObject({
+    source: "automatic",
+    provider: { name },
+    connection: { kind: "connected" },
+  });
   // A local CLI can register the same folder under a different project name.
   expect((await rpc(page, "project.add", { name: "shop", path: repo })).error).toBeUndefined();
   const start = await rpc(page, "run.start", { workflow: "track" });
@@ -151,6 +174,28 @@ nodes:
     .poll(() => host.tools.forge.observations, { timeout: 20_000 })
     .toBeGreaterThan(initialReads);
   expect((await get()).status).toBe("waiting");
+  await page.goto(new URL("/settings/delivery", page.url()).href);
+  await page.getByRole("button", { name: "Change provider" }).click();
+  const review = page.getByRole("dialog");
+  await review.getByText("1 active run with pull requests").click();
+  await expect(review.getByRole("link", { name: /default #42/ })).toHaveAttribute(
+    "href",
+    `/runs/${run_id}`,
+  );
+  await review.getByRole("radio", { name: /^Off/ }).check();
+  await capture(page, info.project.name, "review-off");
+  await review.getByRole("button", { name: "Turn off" }).click();
+  await expect(review).toHaveCount(0);
+  expect((await delivery()).source).toBe("disabled");
+  const pausedAt = host.tools.forge.observations;
+  expect((await sync()).error.data.rule).toBe("forge_binding_changed");
+  expect(host.tools.forge.observations).toBe(pausedAt);
+  await page.getByRole("button", { name: "Choose provider" }).click();
+  await review.getByRole("radio", { name: /^GitHub/ }).check();
+  await review.getByRole("button", { name: "Save provider" }).click();
+  await expect(review).toHaveCount(0);
+  expect((await delivery()).source).toBe("selected");
+  expect((await sync()).result.status).toBe("waiting");
   await link(false);
   host.tools.forge.ci = "SUCCESS";
   const reads = host.tools.forge.observations;
@@ -173,10 +218,13 @@ nodes:
   expect(unlinked.result.pull_request).toBeUndefined();
   expect(host.tools.githubScopes()).toEqual(["acme", "acme/shop"]);
 
-  fs.writeFileSync(
-    path.join(host.home, ".yunta/config.yaml"),
-    "prices: { source: off }\nforge: { repo: acme/shop, poll: 0s }\n",
-  );
+  expect(
+    await rpc(page, "connector.set_delivery", {
+      project: "default",
+      expected: (await delivery()).editor.revision,
+      choice: { kind: "disable" },
+    }),
+  ).toMatchObject({ result: { ok: true } });
   Object.assign(host.tools.env, {
     GH_TOKEN: "unused-fixture",
     GITHUB_TOKEN: "unused-fixture",
@@ -187,12 +235,228 @@ nodes:
     .poll(async () => (await connection(page)).state, { timeout: 20_000 })
     .toBe("running");
   const disabled = await rpc(page, "run.start", { workflow: "track" });
+  expect((await delivery()).source).toBe("disabled");
   expect(disabled.result).toMatchObject({
     failures: [{ node: "publish", kind: "forge" }],
   });
   expect(disabled.result.pull_request).toBeUndefined();
   expect(host.tools.forge.changes).toEqual(["publish", "check", "ready"]);
   expect(host.tools.deniedRoutes).toEqual([]);
+});
+
+test("Delivery opens the active project, which offers account setup when needed", async ({
+  page,
+  host,
+}, info) => {
+  test.setTimeout(90_000);
+  const project = "default";
+  const root = path.join(path.dirname(host.home), "shop");
+  checkout(root, "https://github.com/acme/shop.git");
+  checkout(host.mobile, "git@github.com:acme/tools.git");
+  expect(
+    (await rpc(page, "project.add", { name: "mobile", path: host.mobile })).error,
+  ).toBeUndefined();
+  // The host registers this project outside the browser session.
+  await page.reload();
+  host.tools.release("github");
+  await page.getByRole("link", { name: "Pull request settings" }).click();
+  await expect(page.getByRole("heading", { name: "Delivery", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Pull request provider" })).toBeVisible();
+  await expect(page.getByText("No provider connected", { exact: true })).toBeVisible();
+  await capture(page, info.project.name, "delivery-empty");
+  await page.getByRole("link", { name: "Set up project links" }).click();
+  await expect(page.getByRole("heading", { name: "Project connections" })).toBeVisible();
+  await capture(page, info.project.name, "project-no-account");
+  await page.getByRole("link", { name: "Connect an account" }).click();
+  await expect(page.getByRole("heading", { name: "Connectors", exact: true })).toBeVisible();
+  const name = "github";
+  expect(await rpc(page, "connector.install", { name, revision: 0 })).toMatchObject({
+    result: { ok: true },
+  });
+  const { revision } = await connector(page);
+  expect(
+    await rpc(page, "connector.authorize", { name, revision, credentials: host.tools.github }),
+  ).toMatchObject({ result: { kind: "connected" } });
+  const account = await connection(page);
+  expect(
+    await rpc(page, "connector.configure", {
+      connection: account.id,
+      revision: account.revision,
+      routes: {
+        "123": { kind: "projects", items: [{ project }] },
+        "124": { kind: "projects", items: [{ project: "mobile" }] },
+      },
+    }),
+  ).toMatchObject({ result: { ok: true } });
+  await page.getByRole("link", { name: "Pull request settings" }).click();
+  const panel = page.getByRole("region", { name: "Pull request provider" });
+  await expect(panel.getByText("GitHub", { exact: true })).toBeVisible();
+  await expect(panel.getByText("acme/shop", { exact: true })).toBeVisible();
+  await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Git and merge settings" })).toBeVisible();
+  await expect(page.getByLabel("Pull request title", { exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: /repository|git remote/i })).toHaveCount(0);
+  await expect(page.getByLabel("Active project", { exact: true })).toHaveAttribute(
+    "title",
+    "Default project",
+  );
+  await capture(page, info.project.name, "delivery-linked");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await capture(page, info.project.name, "delivery-dark");
+  await panel.getByRole("button", { name: "Change provider" }).click();
+  await expect(page.getByRole("radio", { name: /^GitHub/ })).toBeChecked();
+  await capture(page, info.project.name, "delivery-picker");
+  await page.keyboard.press("Escape");
+  await expect(panel.getByRole("button", { name: "Change provider" })).toBeFocused();
+  await page.getByLabel("Active project", { exact: true }).selectOption("mobile");
+  await expect(page.getByLabel("Active project", { exact: true })).toHaveAttribute(
+    "title",
+    "mobile",
+  );
+  await expect(panel.getByText("acme/tools", { exact: true })).toBeVisible();
+  await expect(panel.getByText("acme/shop", { exact: true })).toHaveCount(0);
+  await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
+  await capture(page, info.project.name, "delivery-second-project");
+  await panel.getByRole("link", { name: "Project connections" }).click();
+  const projectLinks = page.getByRole("region", { name: "Project connections" });
+  await expect(projectLinks.getByText("acme/tools", { exact: true })).toBeVisible();
+  await expect(projectLinks.getByText("acme/shop", { exact: true })).toHaveCount(0);
+  await capture(page, info.project.name, "project-linked-dark");
+});
+
+async function linkOrganizationRepository(page: Page, host: ConnectorHost) {
+  const name = "github";
+  const organization = "acme";
+  const project = "mobile";
+  checkout(host.mobile, "git@github.com:Acme/Tools.git");
+  host.tools.release(name);
+  expect(
+    (await rpc(page, "project.add", { name: project, path: host.mobile })).error,
+  ).toBeUndefined();
+  expect(
+    (
+      await rpc(page, "organization.save", {
+        organization: { id: organization, name: "Acme", owners: ["nora"], projects: [project] },
+      })
+    ).error,
+  ).toBeUndefined();
+  expect(
+    (
+      await rpc(page, "workspace.save", {
+        workspace: {
+          id: "apps",
+          name: "Apps",
+          organization,
+          projects: [project],
+          members: [{ subject: "nora", project, access: "read" }],
+        },
+      })
+    ).error,
+  ).toBeUndefined();
+  expect(await rpc(page, "connector.install", { name, revision: 0 })).toMatchObject({
+    result: { ok: true },
+  });
+  const { revision } = await connector(page, name, organization);
+  expect(
+    await rpc(page, "connector.authorize", {
+      name,
+      revision,
+      organization,
+      credentials: host.tools.github,
+    }),
+  ).toMatchObject({ result: { kind: "connected" } });
+  const account = (await connector(page, name, organization)).connections[0];
+  if (!account) throw new Error("Missing organization connection");
+  expect(
+    await rpc(page, "connector.configure", {
+      connection: account.id,
+      revision: account.revision,
+      routes: { "124": { kind: "projects", items: [{ project, workspace: "apps" }] } },
+    }),
+  ).toMatchObject({ result: { ok: true } });
+  return { organization, project, account };
+}
+
+test("an automation chooses a linked repository and saves the exact provider fact", async ({
+  page,
+  host,
+}, info) => {
+  test.setTimeout(90_000);
+  const { project } = await linkOrganizationRepository(page, host);
+  await page.evaluate((activeProject) => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeProject, activeWorkspace: "apps" }),
+    );
+  }, project);
+  await page.goto(new URL("/workspace?tab=automations", page.url()).href);
+  await page.getByRole("button", { name: "Add automation" }).click();
+  const dialog = page.getByRole("dialog", { name: "New automation" });
+  await dialog.getByLabel("Automation ID").fill("tools");
+  const source = dialog.getByRole("combobox", { name: "Where it comes from" });
+  await source.selectOption("github");
+  await dialog.getByLabel("Text", { exact: true }).fill("*");
+  await dialog.getByRole("combobox", { name: "Project" }).selectOption(project);
+  await dialog.getByRole("button", { name: "Add Repository", exact: true }).click();
+  const field = dialog.getByRole("combobox", { name: "Repository", exact: true });
+  await expect(field).toHaveAttribute("placeholder", "Search or type");
+  await field.click();
+  const suggestions = page.getByRole("listbox", { name: "Suggestions for Repository" });
+  await expect(suggestions.getByRole("option")).toHaveCount(1);
+  await expect(suggestions.getByText("acme/tools", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Create automation" })).toBeDisabled();
+  await capture(page, info.project.name, "repository-rule");
+  await field.press("Escape");
+  await expect(suggestions).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await field.fill("TOOLS");
+  if (info.project.name === "chromium-mobile") {
+    await suggestions.getByRole("option", { name: "acme/tools" }).click();
+  } else {
+    await field.press("ArrowDown");
+    await field.press("Enter");
+  }
+  await expect(field).toHaveValue("acme/tools");
+  await expect(dialog).toBeVisible();
+  await capture(page, info.project.name, "repository-chosen");
+  await dialog.getByRole("button", { name: "Create automation" }).click();
+  await expect(dialog).toHaveCount(0);
+  const saved = await rpc(page, "workspace.list", {});
+  expect(saved.result?.items.find((w) => w.id === "apps")?.automations).toMatchObject([
+    { id: "tools", source: "github", project, conditions: { facts: { repository: "acme/tools" } } },
+  ]);
+});
+
+test("Delivery follows the active project's organization and keeps personal choices separate", async ({
+  page,
+  host,
+}, info) => {
+  test.skip(info.project.name !== "chromium-desktop", "Exercise the organization boundary once.");
+  test.setTimeout(90_000);
+  const { organization, project, account } = await linkOrganizationRepository(page, host);
+  await page.goto(new URL("/settings/delivery", page.url()).href);
+  const panel = page.getByRole("region", { name: "Pull request provider" });
+  await expect(panel.getByText("No provider connected")).toBeVisible();
+  await expect(panel.getByText("No repository detected")).toBeVisible();
+  await capture(page, info.project.name, "delivery-no-remote");
+  await page.getByLabel("Active project", { exact: true }).selectOption(project);
+  await expect(panel.getByText(/Acme manages this setting/)).toBeVisible();
+  await expect(panel.getByText("Acme/Tools", { exact: true })).toBeVisible();
+  await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Settings for", { exact: true })).toHaveCount(0);
+  await capture(page, info.project.name, "delivery-organization");
+  await panel.getByRole("link", { name: "Project connections" }).click();
+  await expect(
+    page.getByRole("region", { name: "Project connections" }).getByText(account.account),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Manage accounts" }).click();
+  await expect(page).toHaveURL(/\/settings\/connectors\?organization=acme$/);
+  await expect(page.getByRole("combobox", { name: "Organization", exact: true })).toHaveValue(
+    organization,
+  );
+  await page.getByRole("link", { name: "Pull request settings" }).click();
+  await expect(panel.getByText("Acme/Tools", { exact: true })).toBeVisible();
 });
 
 test("a checked release receives signed requests, survives a restart and leaves linked accounts on removal", async ({
@@ -408,12 +672,14 @@ test("a checked release receives signed requests, survives a restart and leaves 
   await expect(fetch(`http://127.0.0.1:${livePort}/healthz`)).rejects.toThrow();
 });
 
-test("edit the same links from a repository and a project, save, reopen and uninstall", async ({
+test("authorize an account, link sources from two projects, reopen and uninstall", async ({
   page,
   host,
 }, info) => {
   test.setTimeout(90_000);
   host.tools.release("github");
+  checkout(path.join(path.dirname(host.home), "shop"), "https://github.com/acme/shop.git");
+  checkout(host.mobile, "git@github.com:acme/tools.git");
   expect(
     (await rpc(page, "project.add", { name: "mobile", path: host.mobile })).error,
   ).toBeUndefined();
@@ -450,26 +716,48 @@ test("edit the same links from a repository and a project, save, reopen and unin
   await expect(privateKey).toHaveValue("");
   await expect(webhook).toHaveValue("");
   await button("Cancel").click();
-  await button("Add link").click();
-  await button("acme/shop").click();
-  const choose = (name: string) => page.getByRole("checkbox", { name, exact: true }).check();
-  await choose("default");
-  await choose("mobile");
+  await expect(page.getByRole("heading", { name: "acme/tools" })).toBeVisible();
+  await expect(button("Link repositories")).toHaveCount(0);
+  await expect(button("Link acme/shop")).toHaveCount(0);
+  await expect(page.getByRole("main").getByText("Connected", { exact: true })).toBeVisible();
+  await expect(page.getByText("0 of 2 repositories linked", { exact: true })).toBeVisible();
+  await capture(page, info.project.name, "available-repositories");
+  await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  const projectLinks = page.getByRole("region", { name: "Project connections" });
+  const choose = (name: string) =>
+    page.getByRole("dialog").getByRole("checkbox", { name, exact: true }).check();
+  const first = page.getByRole("dialog").getByRole("checkbox").first();
+  await button("Link repositories").click();
+  await expect(first).toHaveAccessibleName("acme/shop");
+  await expect(first).toHaveAccessibleDescription("Git remote");
+  await expect(first).not.toBeChecked();
+  await choose("acme/shop");
   await capture(page, info.project.name, "projects");
-  await button("Apply").click();
-  await button("By project").click();
-  await button("Edit links for mobile").click();
+  await button("Save links").click();
+  await expect(projectLinks.getByText("Links saved.", { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(projectLinks.getByText("acme/shop", { exact: true })).toBeVisible();
+  await page.getByLabel("Active project", { exact: true }).selectOption("mobile");
+  await button("Link repositories").click();
+  await expect(first).toHaveAccessibleName("acme/tools");
+  await expect(first).toHaveAccessibleDescription("Git remote");
+  await expect(first).not.toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "acme/shop" })).not.toBeChecked();
+  await choose("acme/shop");
   await choose("acme/tools");
-  await button("Apply").click();
-  await button("Save changes").click();
-  await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });
-  await expect(button("Add link")).toBeVisible();
+  await capture(page, info.project.name, "multiple-repositories");
+  await button("Save links").click();
+  await expect(projectLinks.getByText("Links saved.", { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
   await page.reload();
+  await expect(projectLinks.getByText("acme/shop · acme/tools", { exact: true })).toBeVisible();
+  await capture(page, info.project.name, "project-multiple");
+  await projectLinks.getByRole("link", { name: "Manage accounts" }).click();
   await button("Configure GitHub").click();
   await expect(
-    page
-      .getByRole("list", { name: "Linked repositories" })
-      .getByRole("heading", { name: "acme/tools" }),
+    page.getByRole("list", { name: "Repositories" }).getByRole("heading", { name: "acme/tools" }),
   ).toBeVisible();
   await capture(page, info.project.name, "linked");
   const settings = await connection(page);
@@ -540,16 +828,22 @@ test("edit the same links from a repository and a project, save, reopen and unin
   await expect(page.getByRole("heading", { name: second, exact: true })).toBeVisible({
     timeout: 20_000,
   });
-  await button("Add link").click();
-  await button("north/site").click();
-  await choose("mobile");
-  await button("Apply").click();
-  await button("Save changes").click();
-  await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  const other = projectLinks.getByRole("listitem").filter({ hasText: second });
+  await other.getByRole("button", { name: "Link repositories" }).click();
+  await choose("north/site");
+  await expect(page.getByRole("checkbox", { name: "acme/shop" })).toHaveCount(0);
+  await button("Save links").click();
+  await expect(projectLinks.getByText("Links saved.", { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await projectLinks.getByRole("link", { name: "Manage accounts" }).click();
+  await button("Configure GitHub").click();
   const accounts = (await connector(page)).connections;
   expect(accounts).toHaveLength(2);
   const north = accounts.find((item) => item.account === second);
   if (!north) throw new Error("Missing second GitHub installation");
+  await selected.selectOption(north.id);
   await expect(selected).toHaveValue(north.id);
   expect(north.listeners).toMatchObject([{ callback, running: true, source: "125" }]);
   expect(host.tools.githubScopes()).toEqual([...acme, "north", "north/site"]);
@@ -600,7 +894,7 @@ test("a signed policy survives restart, restricts installation and blocks self-a
     "Check policy controls on desktop and mobile.",
   );
   test.setTimeout(90_000);
-  await page.goto(new URL("/settings/organization", page.url()).href);
+  await page.goto(new URL("/settings/policy", page.url()).href);
   await page.getByText("Connector policy", { exact: true }).click();
   const save = page.getByRole("button", { name: /Save signed policy/ });
   await page.getByRole("switch", { name: "Require approval from another person" }).click();
@@ -625,7 +919,7 @@ test("a signed policy survives restart, restricts installation and blocks self-a
   await save.click();
   await expect(page.getByText(/Connections outside its limits pause/)).toBeVisible();
   await page.getByRole("button", { name: "Sign & apply policy" }).click();
-  await expect(page.getByText("Signed organization policy activated.")).toBeVisible();
+  await expect(page.getByText("Signed server policy activated.")).toBeVisible();
   await host.restart();
   expect((await rpc(page, "policy.status", {})).result).toMatchObject({
     active: true,
@@ -741,7 +1035,10 @@ test("channel scopes limit a signed Slack request and only confirmation starts t
   await page.reload();
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const dialog = page.getByRole("dialog");
-  const choose = (name: string) => dialog.getByRole("checkbox", { name, exact: true }).check();
+  const choose = async (name: string) => {
+    await dialog.getByRole("searchbox").fill(name);
+    await dialog.getByRole("checkbox", { name, exact: true }).check();
+  };
   await button("Install Slack").click();
   await expect(button("Add to Slack")).toBeVisible({ timeout: 20_000 });
   expect((await rpc(page, "connector.list", {})).result.consent_redirect).toBe(consentRedirect);
@@ -904,7 +1201,7 @@ test("channel scopes limit a signed Slack request and only confirmation starts t
   await interact(confirm);
   await expect.poll(async () => (await runs()).length, { timeout: 15_000 }).toBe(2);
   expect((await connection(page, "slack")).listeners[0]?.received).toBe(true);
-  await expect(page.getByText("Delivery verified", { exact: true })).toBeVisible({
+  await expect(page.getByText("Webhook verified", { exact: true })).toBeVisible({
     timeout: 15_000,
   });
   await revoke(page);
@@ -932,12 +1229,13 @@ test("Jira keeps credentials on the original site and links only a discovered pr
     await page.getByLabel(label, { exact: true }).fill(value);
   await button("Connect with Atlassian").click();
   await expect(page.getByText("Jira connected.", { exact: true })).toBeVisible({ timeout: 20_000 });
-  await button("Add link").click();
-  await button("Website (WEB)").click();
-  await page.getByRole("checkbox", { name: "default", exact: true }).check();
-  await button("Apply").click();
-  await button("Save changes").click();
+  await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  await button("Link Jira projects").click();
+  await page.getByRole("checkbox", { name: "Website (WEB)", exact: true }).check();
+  await button("Save links").click();
   await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("link", { name: "Manage accounts" }).click();
+  await button("Configure Jira").click();
   const settings = await connection(page, "jira");
   expect(settings).toMatchObject({
     account: "acme.atlassian.net (Yunta Bot)",
@@ -1022,10 +1320,16 @@ test("the host admits a reviewed external package without a new web build", asyn
   await expect(page.getByText("Beacon connected.", { exact: true })).toBeVisible({
     timeout: 20_000,
   });
-  await button("Add link").click();
-  await button("Harbor").click();
-  await page.getByRole("checkbox", { name: "default", exact: true }).check();
-  await button("Apply").click();
+  await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  await page
+    .getByRole("region", { name: "Project connections" })
+    .getByRole("button", { name: /^Link / })
+    .click();
+  await page.getByRole("checkbox", { name: "Harbor", exact: true }).check();
+  await button("Save links").click();
+  await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("link", { name: "Manage accounts" }).click();
+  await button("Configure Beacon").click();
 
   const preferences = page.getByRole("combobox", { name: "Events to receive", exact: true });
   const required = page.getByRole("checkbox", { name: "Require a project", exact: true });
@@ -1072,7 +1376,7 @@ test("the host admits a reviewed external package without a new web build", asyn
   expect((await deliver(JSON.stringify({ kind: "alert" }))).status).toBe(422);
   expect((await connection(page, name)).listeners[0]?.received).toBe(false);
   expect((await deliver(payload)).status).toBe(202);
-  await expect(page.getByText("Delivery verified", { exact: true })).toBeVisible({
+  await expect(page.getByText("Webhook verified", { exact: true })).toBeVisible({
     timeout: 15_000,
   });
   await capture(page, info.project.name, "external-linked");

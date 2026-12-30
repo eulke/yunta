@@ -312,10 +312,8 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.getByRole("heading", { name: /project settings/i })).toBeVisible();
     await capture(page, "settings-project");
 
-    await page.goto(`${BASE_URL}/settings/organization`, { waitUntil: "networkidle" });
-    await expect(
-      page.getByRole("heading", { name: /organization policy ceilings/i }),
-    ).toBeVisible();
+    await page.goto(`${BASE_URL}/settings/policy`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: /policy ceilings/i })).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

@@ -16,7 +16,8 @@ import type {
   KnownBridge,
   WorkspaceWorkflowEntry,
 } from "../../protocol/generated";
-import { useKnownBridges } from "../../protocol/queries";
+import { RuleFactInput } from "./RuleFactInput";
+import { type FactChoice, useRuleSources } from "./ruleSources";
 import { FORM_FIELD_CLASS, FORM_HINT_CLASS, FORM_LABEL_CLASS } from "./workspaceForms";
 
 /** The longest text a rule can look for, in a request or in a fact, as the daemon limits it. */
@@ -155,7 +156,7 @@ export function validateAutomationDraft(
       return "Name each fact with lowercase letters, digits or `-`, starting with a letter.";
     }
     if (!isShortText(value)) {
-      return `Write what \`${name}\` has to be, or remove it.`;
+      return `Enter a value for \`${name}\` or remove the filter.`;
     }
   }
   if (new Set(facts.map(({ name }) => name)).size < facts.length) {
@@ -177,8 +178,8 @@ function inLowercase(label: string): string {
 function whatIsLeftOut({ project, workflow }: AutomationRuleDraft): string | null {
   if (workflow.trim()) return null;
   return project
-    ? `Without a workflow it starts nothing by itself: requests like these go to ${project}, with the workflow they ask for.`
-    : "Without a workflow it starts nothing by itself, and without a project whoever asks says it or is asked.";
+    ? `Matching requests go to ${project}. Choose a workflow to start runs automatically.`
+    : "The requester chooses the project. Runs start only on request.";
 }
 
 /** What a saved rule asks for and where it leads, in one line. */
@@ -242,6 +243,8 @@ function Asked({
 /** The fields of a rule. The form around them says when two rules have the same ID. */
 export function AutomationRuleFields({
   draft,
+  workspace,
+  organization,
   projects,
   workflows,
   datalistId,
@@ -250,6 +253,8 @@ export function AutomationRuleFields({
   onChange,
 }: {
   draft: AutomationRuleDraft;
+  workspace?: string | undefined;
+  organization?: string | null | undefined;
   projects: readonly string[];
   workflows: readonly WorkspaceWorkflowEntry[];
   datalistId: string;
@@ -258,7 +263,12 @@ export function AutomationRuleFields({
   disabled?: boolean;
   onChange: (patch: Partial<AutomationRuleDraft>) => void;
 }) {
-  const bridges = useKnownBridges();
+  const { bridges, choices } = useRuleSources(
+    workspace,
+    organization ?? null,
+    draft.source,
+    draft.project,
+  );
   const sourceKnown =
     !draft.source ||
     draft.source === WRITTEN_IN_YUNTA ||
@@ -270,7 +280,13 @@ export function AutomationRuleFields({
   const leftOut = whatIsLeftOut(draft);
   const validationError =
     draft.id.trim() || draft.pattern.trim() || draft.workflow.trim()
-      ? validateAutomationDraft(draft, projects)
+      ? validateAutomationDraft(
+          {
+            ...draft,
+            facts: draft.facts.filter(({ name, value }) => value || !choices.has(name)),
+          },
+          projects,
+        )
       : null;
 
   return (
@@ -339,12 +355,12 @@ export function AutomationRuleFields({
           />
         </label>
         <p className={FORM_HINT_CLASS}>
-          Words of the request or of its labels. <code>*</code> stands for any text, and alone holds
-          for any request.
+          Match the request text or its labels. Use <code>*</code> for any text.
         </p>
       </div>
       <Marks
         draft={draft}
+        choices={choices}
         offered={bridges.find(({ name }) => name === draft.source)?.facts ?? {}}
         takesFacts={sourceNamed || bridges.length > 0}
         disabled={disabled}
@@ -358,7 +374,7 @@ export function AutomationRuleFields({
           value={draft.project}
           onChange={(e) => onChange({ project: e.target.value })}
         >
-          <option value="">Whoever asks says it</option>
+          <option value="">Requester chooses</option>
           {draft.project && !projects.includes(draft.project) ? (
             <option value={draft.project}>{draft.project} (removed)</option>
           ) : null}
@@ -413,6 +429,7 @@ export function AutomationRuleFields({
 function Marks({
   draft: { labels, facts },
   offered,
+  choices,
   takesFacts,
   disabled,
   onChange,
@@ -420,6 +437,7 @@ function Marks({
   draft: AutomationRuleDraft;
   /** The facts the bridge of the rule describes. */
   offered: Record<string, BridgeField>;
+  choices: Map<string, Map<string, FactChoice>>;
   /** Whether a request can have facts: only a bridge says any. */
   takesFacts: boolean;
   disabled: boolean;
@@ -453,6 +471,7 @@ function Marks({
           key={`fact ${key}`}
           name={offered[name]?.title ?? name}
           field={offered[name]}
+          choices={choices.get(name)}
           nameField={
             named ? (
               <input
@@ -485,11 +504,11 @@ function Marks({
       </div>
       {labels.length + facts.length > 0 ? (
         <p className={FORM_HINT_CLASS}>
-          All of them have to hold, in any case.
+          Every filter must match. Matching ignores case.
           {facts.length > 0 ? (
             <>
               {" "}
-              In a fact, <code>*</code> stands for any text.
+              Use <code>*</code> in a fact to match any text.
             </>
           ) : null}
         </p>
@@ -514,6 +533,7 @@ function MarkRow({
   name,
   nameField = null,
   field,
+  choices,
   value,
   onValue,
   onRemove,
@@ -523,6 +543,7 @@ function MarkRow({
   nameField?: ReactNode;
   /** What the bridge says of this fact. */
   field?: BridgeField | undefined;
+  choices?: Map<string, FactChoice> | undefined;
   value: string;
   onValue: (value: string) => void;
   onRemove: () => void;
@@ -534,14 +555,13 @@ function MarkRow({
         <div className="w-1/3 shrink-0 text-label text-ink-body break-words">
           {nameField ?? name}
         </div>
-        <input
-          aria-label={nameField ? "Value of the fact" : name}
-          aria-describedby={field?.hint ? hintId : undefined}
-          className={FORM_FIELD_CLASS}
-          required
-          placeholder={field?.example}
+        <RuleFactInput
+          name={nameField ? "Value of the fact" : name}
+          hintId={field?.hint ? hintId : undefined}
+          choices={choices}
+          example={field?.example}
           value={value}
-          onChange={(e) => onValue(e.target.value)}
+          onValue={onValue}
         />
         <Button
           size="sm"

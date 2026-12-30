@@ -56,11 +56,11 @@ const choices: Record<string, Record<string, Choice>> = {
   "merge_queue.mode": {
     pr_api_strict: {
       label: "Yunta merges",
-      effect: "Yunta syncs and verifies the branch, then merges through the forge API.",
+      effect: "Yunta syncs and verifies the branch before merging.",
     },
     external: {
-      label: "Forge queue merges",
-      effect: "The forge queues and merges the verified pull request.",
+      label: "Provider’s merge queue",
+      effect: "The provider queues and merges the verified pull request.",
     },
     manual_pr_merge: {
       label: "A person merges",
@@ -74,7 +74,7 @@ const choices: Record<string, Record<string, Choice>> = {
     },
     require_reapproval: {
       label: "Ask again after sync",
-      effect: "Pause for a new approval if syncing with the base changes the head commit.",
+      effect: "Ask for approval again if syncing changes the head commit.",
     },
   },
 };

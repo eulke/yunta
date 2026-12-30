@@ -1,6 +1,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import { Building2, Check, ChevronRight, Layers, Pencil, Plus } from "lucide-react";
 import { useState } from "react";
+import { useOrganizationAccess } from "../features/organizations/useOrganizationAccess";
 import { WorkspaceEditor } from "../features/work/WorkspaceEditor";
 import { useActiveProject } from "../lib/project";
 import {
@@ -24,6 +25,7 @@ export function WorkspacePicker({
   const { activeWorkspace, activeProject } = useActiveProject();
   const initQuery = useInitialize();
   const catalog = useWorkspaces();
+  const { workspaceAction } = useOrganizationAccess();
   const [editor, setEditor] = useState<Workspace | "new" | null>(null);
   const [filter, setFilter] = useState("");
   const workspaces = catalog.data?.items ?? [];
@@ -74,16 +76,18 @@ export function WorkspacePicker({
               Leave workspace
             </Button>
           ) : null}
-          <Button
-            variant="ghost"
-            onClick={() => {
-              onClose();
-              void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
-            }}
-          >
-            <Building2 className="h-4 w-4" />
-            Organizations &amp; teams
-          </Button>
+          {workspaceAction ? (
+            <Button
+              variant="ghost"
+              onClick={() => {
+                onClose();
+                void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
+              }}
+            >
+              <Building2 className="h-4 w-4" />
+              {workspaceAction}
+            </Button>
+          ) : null}
           {canManageCatalog ? (
             <Button variant="primary" onClick={() => setEditor("new")}>
               <Plus className="h-4 w-4" /> New workspace
