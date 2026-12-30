@@ -8,7 +8,7 @@
   align-items: center;
   gap: 22px;
   padding: 20px;
-  border-radius: 13px;
+  border-radius: var(--s-radius-lg);
   background: var(--s-surface-subtle);
   color: var(--s-ink-primary);
 }
@@ -26,10 +26,10 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: 18px;
-  font-weight: 620;
-  letter-spacing: -0.025em;
-  line-height: 1.25;
+  font-size: var(--s-text-title2);
+  font-weight: var(--s-weight-title2);
+  letter-spacing: var(--s-tracking-title2);
+  line-height: var(--s-leading-title2);
 }
 .creation-main > p {
   color: var(--s-ink-muted);
@@ -40,7 +40,7 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding: 12px;
-  border-radius: 10px;
+  border-radius: var(--s-radius-md);
   border: 1px solid var(--s-border-default);
   background: var(--s-surface-base);
 }
@@ -69,7 +69,7 @@
   align-items: center;
   gap: 12px;
   padding: 15px 10px;
-  border-radius: 8px;
+  border-radius: var(--s-radius-md);
   width: 100%;
   text-align: left;
   font-size: 14px;
