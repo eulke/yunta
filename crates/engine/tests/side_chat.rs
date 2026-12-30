@@ -1115,7 +1115,7 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
             chat.spent.tokens
         }
     };
-    dead.block_on(async {
+    let cli = dead.block_on(async {
         killed
             .ask_side_chat(world.id(), &local(), "Why?", None)
             .await
@@ -1133,8 +1133,11 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
             }
         })
         .await;
+        cli
     });
-    dead.shutdown_background();
+    // Closing the CLI first lets the live daemon record a provider failure.
+    drop(dead);
+    drop(cli);
     std::fs::create_dir_all(&left_behind).unwrap();
 
     alive.block_on(async {
