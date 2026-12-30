@@ -16,22 +16,39 @@ Assume the team connects the project, installs the starter pack, and links your 
 
 ## Install a connector in Settings
 
-Open **Settings → Connectors** under **Integrations**. With local Yunta the program runs on this computer. When you connect to a server, the program runs there, even when you close the browser. The host needs to stay online.
+Open **Settings → Connectors** under **Integrations**. With local Yunta the connector runs on this computer while it stays awake and online. With a server it runs there, even after you close the browser. A server administrator [sets up the host](connector-administration.md) and chooses **Install** once per connector.
 
-1. Choose **Install**. Yunta downloads and checks the program for this host and release. Use a local session or HTTPS as a server administrator with access to all projects.
-2. Enter the account details and choose **Connect**. Yunta checks the account and lists the sources it can read. Use the setup guide beside the fields to find the credentials.
-3. Choose where people can request work. For GitHub, choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Jira links a project on your Jira Cloud site to Yunta projects in the same way.
-4. For Slack, choose **Add channel**. Select individual projects, teams whose projects the channel follows, or **All projects** to include new projects automatically. A channel can offer the team's ten apps while another offers the whole company catalog. Use **Preview** to try a selection without starting work or sending a message.
-5. Choose **Save changes**. Open the gear beside the connector and select **Set up delivery**. On a public HTTPS server, copy each address into the tool. On a local machine, forward a public HTTPS address to each local address and enter the public address in the tool. GitHub has one listener per linked repository. Slack uses the same listener for all channels. A signed request changes **Delivery pending** to **Delivery verified**.
-6. In [Linked accounts](#link-the-accounts-of-people), connect each person's account to their identity in Yunta. A link to a project never grants access or starts a run. A command or a matching automation requests work. Yunta checks the person and destination at launch.
+1. Choose your organization and open the connector. Choose **Connect another** to add a separate account. Each connection keeps its own credentials, links, access and status. When you use the same GitHub or Slack app, choose its registration to skip entering its keys again.
+2. Connect the account using the instructions below. Yunta checks the account and lists the sources it can read. Opening the connection again never displays its saved secrets.
+3. Link sources to projects and choose **Save changes**. The preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
+4. Open the gear and select **Set up delivery**. Copy the addresses from **Delivery** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Delivery verified** means the connector receives a signed request.
+5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 
-In the [Slack app settings](https://docs.slack.dev/interactivity/handling-user-interaction/), use the **Interactivity** address for both **Request URL** and **Select Menus → Options Load URL**. The first opens the picker and handles confirmation. The second supplies search results.
+### GitHub
+
+Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) on the selected repositories in a user or organization account. Use a user or organization installation. Enterprise-wide installations cannot limit a token to a single repository. Grant read and write access to issues and pull requests. Enter the app ID, select the app's PEM private key and enter its webhook secret and installation ID. Choose **Connect with GitHub**. Yunta requests metadata access for discovery and a separate write token for each linked repository.
+
+Choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+
+### Slack
+
+Enable [token rotation](https://docs.slack.dev/authentication/using-token-rotation/) for your Slack app. Give the bot permission to read public and private channel information, receive commands and mentions, and post replies. Copy the redirect URL from Yunta into the app's OAuth settings. Enter the client ID, client secret and signing secret. Choose **Add to Slack**, approve in Slack and return to the original Yunta tab. A pending request expires in ten minutes.
+
+Choose **Add channel**. Select projects directly, follow the projects of one or more teams, or select **All projects** to include new projects in the same scope. A team channel can offer ten apps while a company channel offers 120. The person making a request sees only eligible projects.
+
+Set up the command and event addresses. In the [Slack app settings](https://docs.slack.dev/interactivity/handling-user-interaction/), use the **Interactivity** address for both **Request URL** and **Select Menus → Options Load URL**. The first opens the picker and handles confirmation. The second provides search results.
+
+### Jira
+
+Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Link Jira Cloud projects to Yunta projects from either side, as with GitHub.
+
+### Use or remove a connection
 
 For an issue command such as `/yunta run yunta/fix`, a single eligible project is enough. If several fit, name the project with `--project shop`. Use `--workspace store` too if the project belongs to several workspaces. On Slack you can [choose several projects at once](#choose-a-project-from-slack).
 
-Use the gear to change the account, edit links or **Uninstall**. Removing all links pauses delivery. Uninstalling removes the program and its saved credentials. Run history and linked accounts stay in Yunta. Remove the provider's webhook and revoke its token there if you stop using the connector.
+Use **Connection access** to delegate administration or limit who can start runs. **Suspend** stops requests without losing the links. **Change credentials** checks the same account again. **Revoke connection** removes Yunta's access to that account. **Uninstall** removes the shared program after all its connections are gone. Run history and linked accounts stay in Yunta. Remove provider webhooks and revoke app or service credentials at the provider when you stop using them.
 
-An externally managed bridge stays under its operator's control. For a cluster with shared storage or a custom bridge, use the installation below. Its command-line options apply when you run the bridge yourself.
+An externally managed bridge stays under its operator's control. The command-line options below apply when you run the program yourself.
 
 ## Install a bridge
 
@@ -76,7 +93,7 @@ CMD ["bridge", "github", "--listen", "0.0.0.0:8781"]
 
 ## Link the accounts of people
 
-An administrator of the server says once whose each account is:
+Use **Link account** on a managed connection so the link applies to that account. For a bridge that runs separately, an administrator of the server links each external account to one person:
 
 ```sh
 yunta identity link github octocat alice

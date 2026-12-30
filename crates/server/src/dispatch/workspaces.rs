@@ -505,9 +505,23 @@ impl Dispatcher {
         project: &str,
         workflow: &str,
     ) -> Result<bool, ProtocolError> {
-        Ok(self
-            .engine_for_project(project)?
-            .workflows()
+        use yunta_engine::workflows::{is_unsafe_implicit_init_root, WorkflowStore};
+
+        let peer;
+        let workflows = if let Some(root) = self.peer_project_root(project.trim())? {
+            let person = self.engine.person_root();
+            if is_unsafe_implicit_init_root(&root, person, &self.engine.host_paths().home) {
+                return Err(ProtocolError::refused(
+                    "unsafe_project_root",
+                    "The project folder cannot be the filesystem root, home or personal configuration directory.",
+                ));
+            }
+            peer = WorkflowStore::new(root, person.to_path_buf());
+            &peer
+        } else {
+            self.engine.workflows()
+        };
+        Ok(workflows
             .list_scoped(false)?
             .iter()
             .any(|w| w.name == workflow))

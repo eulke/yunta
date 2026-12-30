@@ -1,4 +1,4 @@
-import { ArrowLeft, CircleCheck, Link2, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronRight, Link2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner } from "../../components/StateNotice";
@@ -7,80 +7,87 @@ import { presentError } from "../../lib/presentError";
 import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { yuntaClient } from "../../protocol/client";
 import type {
-  ConnectorCatalog,
-  ConnectorDescription,
-  ConnectorDiscovery,
+  AckResult,
+  ConnectorAccess,
+  ConnectorAction,
+  ConnectorListResult,
   ConnectorSettings,
-  ConnectorState,
+  ConnectorView,
 } from "../../protocol/generated";
-import { FORM_FIELD_CLASS, FORM_HINT_CLASS, FORM_LABEL_CLASS } from "../workspace/workspaceForms";
-import { Delivery, OtherHost, SetupLink } from "./Delivery";
+import { LinkAccountModal } from "../organizations/LinkedAccounts";
+import { FORM_FIELD_CLASS } from "../workspace/workspaceForms";
+import { Access, AccessReview } from "./Access";
+import { Authorization } from "./Authorization";
+import { CopyLine, Delivery, disclosureClass, OtherHost } from "./Delivery";
 import { Routing } from "./Routing";
 import { sameRoutes, unavailableDestinations } from "./routes";
+import { pendingDelivery, Status } from "./Status";
 
-type Action = "check" | "save" | "remove" | "update";
-type Confirmation = "back" | "reload" | "remove";
-
-/** Only the input elements retain the changed fields between a check and a save. */
-function changes(form: HTMLFormElement | null) {
-  if (!form) return {};
-  const fields = new FormData(form);
-  return Object.fromEntries(
-    [...fields].filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0,
-    ),
-  );
-}
+type Screen = "links" | "new" | "rotate" | "access";
+type Change = "update" | "remove" | "routes" | ConnectorAction | { access: ConnectorAccess };
+type Confirmation = "back" | "reload" | "remove" | "revoke" | { select: string };
 
 export function ConnectorDetails({
-  description,
-  state,
-  settings,
-  catalog,
-  remote,
+  item,
+  host,
+  account,
+  connectionId,
+  onSelect,
   onBack,
   onReload,
   onAccounts,
   onDirtyChange,
   children,
 }: {
-  description: ConnectorDescription;
-  state: ConnectorState;
-  settings: ConnectorSettings;
-  catalog: ConnectorCatalog;
-  remote: boolean;
+  item: ConnectorView;
+  host: ConnectorListResult;
+  account: ConnectorSettings | undefined;
+  connectionId: string | undefined;
+  onSelect: (id: string) => void;
   onBack: () => void;
-  onReload: (name?: string, message?: string) => void;
+  onReload: (
+    name?: string,
+    message?: string,
+    connection?: string,
+    organization?: string | null,
+  ) => void;
   onAccounts: () => void;
   onDirtyChange: (dirty: boolean) => void;
   children: ReactNode;
 }) {
-  const { title, name, fields } = description;
-  const { revision, policy } = settings;
-  const form = useRef<HTMLFormElement>(null);
-  const alert = useRef<HTMLDivElement>(null);
-  const request = useRef<AbortController | null>(null);
-  const [editing, setEditing] = useState(!settings.account);
+  const { description, connections } = item;
+  const missing = !!connectionId && !account;
+  const { title, name } = description;
+  const { catalog, remote } = host;
+  const [screen, setScreen] = useState<Screen>("links");
   const [changed, setChanged] = useState(false);
-  const [checked, setChecked] = useState<ConnectorDiscovery>();
-  const [routes, setRoutes] = useState(policy.routes);
-  const [pending, setPending] = useState<Action>();
+  const [routes, setRoutes] = useState(account?.policy.routes ?? {});
+  const [pending, setPending] = useState<Exclude<Change, object> | "authorize" | "access">();
   const [confirm, setConfirm] = useState<Confirmation>();
-  const [failure, setFailure] = useState<ReturnType<typeof presentError>>();
-  const dirty = changed || !sameRoutes(policy.routes, routes);
-  const stale = failure?.technical.code === "conflict";
-  const account = checked?.account_label ?? checked?.account ?? settings.account;
-  const sources = checked?.sources ?? policy.sources;
-  const sourceIds = new Set(sources.map((source) => source.id));
-  const missingSource = Object.keys(routes).some((id) => !sourceIds.has(id));
-  const unavailable = unavailableDestinations(routes, catalog);
-  const ready = !!settings.account && (!changed || !!checked);
+  const [linking, setLinking] = useState<"open" | "linked">();
+  const [failure, setFailure] = useState<unknown>();
+  const request = useRef<AbortController | null>(null);
+  const alert = useRef<HTMLDivElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const busy = !!pending;
+  const stale = !!failure && presentError(failure).technical.code === "conflict";
+  const dirty = changed || (!!account && !sameRoutes(account.policy.routes, routes));
+  const locked = item.state === "locked" || host.store === "Unavailable";
+  const permitted = !locked && item.allowed;
+  const canConnect = permitted && host.can_manage;
+  const canChange = account && account.state !== "revoking" && !account.permissions.approve;
+  const canEdit = canChange && item.allowed && account.permissions.edit_routes;
+  const editableAccess = canChange && account.permissions.delegate && account.access;
+  const unavailable = unavailableDestinations(routes, catalog, host.allows_all);
+  const sourceIds = new Set(account?.policy.sources.map((source) => source.id));
+  const missingSource = Object.keys(routes).some((id) => !sourceIds.has(id));
+  const disabled = busy || stale;
+  const blocked = disabled || dirty;
 
   const clearDirty = useEffectEvent(() => onDirtyChange(false));
   useEffect(() => {
-    onDirtyChange(dirty);
-  }, [onDirtyChange, dirty]);
+    onDirtyChange(dirty || busy);
+  }, [onDirtyChange, dirty, busy]);
   useEffect(
     () => () => {
       request.current?.abort();
@@ -91,6 +98,9 @@ export function ConnectorDetails({
   useEffect(() => {
     if (failure) alert.current?.focus();
   }, [failure]);
+  useEffect(() => {
+    if (screen === "links") heading.current?.focus();
+  }, [screen]);
   useEffect(() => {
     function handleEscape(event: KeyboardEvent) {
       if (
@@ -103,75 +113,101 @@ export function ConnectorDetails({
         return;
       event.preventDefault();
       if (dirty) setConfirm("back");
+      else if (screen !== "links") setScreen("links");
       else onBack();
     }
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
-  }, [busy, confirm, dirty, onBack]);
+  }, [busy, confirm, dirty, screen, onBack]);
 
-  async function perform(action: Action) {
-    if (request.current || stale) return;
+  async function perform(change: Change) {
+    if (request.current || disabled) return;
     const controller = new AbortController();
     request.current = controller;
-    const { signal } = controller;
-    const params = { name, revision };
-    const credentials =
-      (action === "check" && changed) || (action === "save" && (!settings.account || changed))
-        ? changes(form.current)
-        : {};
+    const options = { signal: controller.signal };
+    const action = typeof change === "object" ? "access" : change;
     setPending(action);
     setFailure(undefined);
     try {
-      if (action === "check") {
-        setChecked(undefined);
-        const result = await yuntaClient.call(
-          "connector.check",
-          { ...params, credentials },
-          { signal },
-        );
-        if (signal.aborted) return;
-        setChecked(result);
-        setEditing(false);
-        return;
+      let result: AckResult | undefined;
+      const program = { name, revision: item.revision };
+      if (change === "update")
+        result = await yuntaClient.call("connector.install", program, options);
+      else if (change === "remove")
+        result = await yuntaClient.call("connector.remove", program, options);
+      else if (account) {
+        const target = { connection: account.id, revision: account.revision };
+        if (change === "routes")
+          result = await yuntaClient.call("connector.routes", { ...target, routes }, options);
+        else if (typeof change === "object")
+          result = await yuntaClient.call(
+            "connector.access",
+            { ...target, access: change.access },
+            options,
+          );
+        else
+          result = await yuntaClient.call(
+            "connector.control",
+            { ...target, action: change },
+            options,
+          );
       }
-      const result =
-        action === "save"
-          ? await yuntaClient.call(
-              "connector.save",
-              { ...params, credentials, routes: settings.account ? routes : {} },
-              { signal },
-            )
-          : action === "update"
-            ? await yuntaClient.call("connector.install", params, { signal })
-            : await yuntaClient.call("connector.remove", params, { signal });
-      if (signal.aborted) return;
+      if (!result || controller.signal.aborted) return;
       if (!result.ok) throw new Error(result.detail || "Yunta could not apply this change.");
-      form.current?.reset();
-      if (action === "remove") onReload(undefined, `${title} uninstalled.`);
-      else if (action === "update") onReload(name, `${title} updated.`);
-      else if (settings.account) onReload(undefined, `${title} settings saved.`);
-      else onReload(name, `${title} account verified.`);
-    } catch (error) {
-      if (signal.aborted) return;
-      const issue = presentError(error);
-      const text = [issue.problem, issue.fix, issue.technical.rule, issue.technical.faultId];
-      setFailure(
-        Object.values(credentials).some((value) => text.some((field) => field?.includes(value)))
-          ? presentError({ code: issue.technical.code })
-          : issue,
+      const notices = {
+        remove: `${title} uninstalled.`,
+        update: `${title} updated.`,
+        routes: "Links saved.",
+        access: "Connection access saved.",
+        refresh: "Sources refreshed.",
+        suspend: "Connection suspended.",
+        resume: "Connection resumed.",
+        revoke: "Connection revoked.",
+        approve: "Connection approved.",
+        reject: "Connection rejected.",
+      };
+      const reviewOnly =
+        (action === "approve" || action === "reject") &&
+        account &&
+        !account.permissions.manage &&
+        !account.permissions.edit_routes &&
+        !account.permissions.rotate &&
+        !account.permissions.delegate;
+      // Deciding the last request or revoking the last grant can end access to this organization.
+      const leaveScope =
+        (reviewOnly || action === "revoke") &&
+        !host.can_manage &&
+        !host.items.some((item) => item.connections.some(({ id }) => id !== account?.id));
+      onReload(
+        action === "remove" || reviewOnly || leaveScope ? undefined : name,
+        notices[action],
+        reviewOnly || action === "revoke" ? undefined : account?.id,
+        leaveScope ? null : undefined,
       );
-      if (action === "check") setEditing(true);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setFailure(error);
       setConfirm(undefined);
     } finally {
-      if (!signal.aborted) {
+      if (!controller.signal.aborted) {
         request.current = null;
         setPending(undefined);
       }
     }
   }
 
-  const reload = () => (dirty ? setConfirm("reload") : onReload(name));
+  function cancelEdit() {
+    setChanged(false);
+    setFailure(undefined);
+    setScreen("links");
+  }
+  const reload = () => (dirty ? setConfirm("reload") : onReload(name, "", connectionId));
   const goBack = () => (dirty ? setConfirm("back") : onBack());
+  const authorizing =
+    screen === "rotate" || screen === "new" || (!account && !missing && canConnect);
+  const removing = confirm === "remove";
+  const revoking = confirm === "revoke";
+  const uninstall = `Uninstall ${title}`;
   return (
     <>
       <div className="-mt-2 flex items-center justify-between gap-2">
@@ -200,7 +236,7 @@ export function ConnectorDetails({
       {failure ? (
         <div ref={alert} tabIndex={-1} className="focus:outline-none">
           <ErrorBanner
-            error={{ ...failure, ...failure.technical }}
+            error={failure}
             action={
               <Button size="sm" onClick={reload}>
                 Reload settings
@@ -209,245 +245,401 @@ export function ConnectorDetails({
           />
         </div>
       ) : null}
-      {state === "needs_update" ? (
+      {locked ? (
+        <p role="alert" className="text-body text-tone-warning-fg">
+          {item.state === "locked"
+            ? "Ask the host administrator to unlock the credential store, then reload."
+            : "The credential store is unavailable. Ask the host administrator to configure or unlock it, then reload."}
+        </p>
+      ) : !item.allowed ? (
+        <p className="text-body text-ink-muted">
+          Your organization’s policy restricts this connector or credential store. Contact an
+          administrator.
+        </p>
+      ) : null}
+      {item.state === "needs_update" ? (
         <div className="space-y-3">
-          <p>
-            Update {title} to use it with this installation of Yunta. Your settings stay in place.
-          </p>
-          <Button variant="primary" disabled={busy || stale} onClick={() => void perform("update")}>
-            {pending === "update" ? "Updating…" : `Update ${title}`}
-          </Button>
+          {host.can_install ? (
+            <>
+              <p>
+                Update {title} to use it with this installation of Yunta. Your settings stay in
+                place.
+              </p>
+              <Button variant="primary" disabled={blocked} onClick={() => void perform("update")}>
+                {pending === "update" ? "Updating…" : `Update ${title}`}
+              </Button>
+            </>
+          ) : (
+            <p>Ask a host administrator to update {title}.</p>
+          )}
         </div>
+      ) : authorizing ? (
+        description.consent && !host.consent_redirect ? (
+          <div className="space-y-3">
+            <p className="text-body text-ink-body">
+              Ask the host administrator to configure a public HTTPS URL for {title}, then reload.
+            </p>
+            {account ? <Button onClick={cancelEdit}>Cancel</Button> : null}
+          </div>
+        ) : (
+          <Authorization
+            item={item}
+            host={host}
+            account={screen === "rotate" ? account : undefined}
+            disabled={disabled}
+            connecting={pending === "authorize"}
+            onBusy={(active) => setPending(active ? "authorize" : undefined)}
+            onDirtyChange={setChanged}
+            onConnected={(id) =>
+              onReload(
+                name,
+                screen === "rotate" ? "Credentials replaced." : `${title} connected.`,
+                id,
+              )
+            }
+            onCancel={cancelEdit}
+            onError={setFailure}
+          />
+        )
+      ) : screen === "access" && editableAccess ? (
+        <Access
+          access={account.proposed_access ?? editableAccess}
+          account={account.account}
+          requiresApproval={host.requires_approval || account.state === "awaiting_approval"}
+          changed={changed}
+          disabled={disabled}
+          saving={pending === "access"}
+          onDirtyChange={setChanged}
+          onSave={(access) => void perform({ access })}
+          onCancel={cancelEdit}
+        />
       ) : (
         <>
-          <form
-            ref={form}
-            autoComplete="off"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void perform(settings.account ? "check" : "save");
-            }}
-            onChange={() => {
-              setChecked(undefined);
-              setChanged(Object.keys(changes(form.current)).length > 0);
-              setFailure(undefined);
-            }}
-          >
-            <fieldset disabled={busy || stale} className="min-w-0 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-title3 text-ink-primary">
-                    {account ? "Account" : "Account access"}
-                  </h2>
-                  {account ? (
-                    <p className="mt-1 text-body text-ink-body [overflow-wrap:anywhere]">
-                      {account}
-                    </p>
-                  ) : null}
-                </div>
-                {!editing ? (
-                  <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
-                    Change credentials
-                  </Button>
-                ) : (
-                  <SetupLink description={description} />
-                )}
-              </div>
-              {editing || changed ? (
-                <div hidden={!editing} className="space-y-4">
-                  <p className="flex max-w-prose items-start gap-2 text-body text-ink-muted">
-                    <ShieldCheck className="mt-0.5 size-4 shrink-0" aria-hidden />
-                    {description.permission}
-                  </p>
-                  {settings.account ? (
-                    <p className="text-label font-normal text-ink-muted">
-                      Leave fields blank to keep saved values.{" "}
-                      {fields.some((field) => field.kind === "url")
-                        ? "For a different site, enter all fields."
-                        : null}
-                    </p>
-                  ) : null}
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {fields.map((field) => (
-                      <div className="min-w-0 space-y-1.5" key={field.key}>
-                        <label className={FORM_LABEL_CLASS} htmlFor={`connector-${field.key}`}>
-                          {field.label}
-                        </label>
-                        <input
-                          id={`connector-${field.key}`}
-                          name={field.key}
-                          type={field.kind === "secret" ? "password" : field.kind}
-                          required={!settings.account}
-                          placeholder={settings.account ? "Saved" : undefined}
-                          autoComplete={field.kind === "secret" ? "new-password" : "off"}
-                          spellCheck={false}
-                          autoCapitalize="none"
-                          aria-describedby={`hint-${field.key}`}
-                          className={`${FORM_FIELD_CLASS} min-h-10 pointer-coarse:min-h-11 pointer-coarse:text-base`}
-                        />
-                        <p id={`hint-${field.key}`} className={FORM_HINT_CLASS}>
-                          {field.hint}
-                        </p>
-                      </div>
-                    ))}
+          {missing ? (
+            <p role="alert" className="text-body text-tone-warning-fg">
+              This connection is no longer available. Choose another connection or reload.
+            </p>
+          ) : null}
+          {connections.length > 1 || (missing && connections.length) ? (
+            <label className="block space-y-1 text-label text-ink-primary">
+              <span className="block">Connection</span>
+              <select
+                value={account?.id ?? ""}
+                disabled={busy}
+                className={`${FORM_FIELD_CLASS} min-h-10 max-w-[24rem] pointer-coarse:min-h-11 pointer-coarse:text-base`}
+                onChange={(event) =>
+                  dirty ? setConfirm({ select: event.target.value }) : onSelect(event.target.value)
+                }
+              >
+                {missing ? (
+                  <option value="" disabled>
+                    Choose a connection
+                  </option>
+                ) : null}
+                {connections.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.account}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {account ? (
+            <>
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                    <h2
+                      ref={heading}
+                      tabIndex={-1}
+                      className="text-title2 text-ink-primary focus:outline-none"
+                    >
+                      {account.account}
+                    </h2>
+                    <Status state={account.state} />
                   </div>
+                  {canConnect ? (
+                    <Button size="sm" disabled={blocked} onClick={() => setScreen("new")}>
+                      <Plus className="size-4" aria-hidden /> Connect another
+                    </Button>
+                  ) : null}
                 </div>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="submit"
-                  variant={editing ? "primary" : "secondary"}
-                  size="sm"
-                  aria-busy={pending === "check" || (!settings.account && pending === "save")}
-                  disabled={!!settings.account && editing && !changed}
+                {account.state === "awaiting_approval" ? (
+                  <div className="space-y-3 text-body text-ink-body">
+                    <p>
+                      {account.requested_by
+                        ? `Requested by ${account.requested_by}.`
+                        : "An approver needs to review this connection."}
+                    </p>
+                    {account.proposed_access ? (
+                      account.access ? (
+                        <AccessReview current={account.access} proposed={account.proposed_access} />
+                      ) : (
+                        <p role="alert" className="text-tone-warning-fg">
+                          Reload settings to compare current and proposed access.
+                        </p>
+                      )
+                    ) : null}
+                    <p className="text-label font-normal text-ink-muted">
+                      Requests pause during review. Changes take effect only after approval.
+                    </p>
+                    {account.permissions.approve ? (
+                      <div className="flex flex-wrap gap-2">
+                        <Button disabled={blocked} size="sm" onClick={() => void perform("reject")}>
+                          Reject
+                        </Button>
+                        <Button
+                          disabled={
+                            blocked || !permitted || (!!account.proposed_access && !account.access)
+                          }
+                          size="sm"
+                          variant="primary"
+                          onClick={() => void perform("approve")}
+                        >
+                          Approve
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : account.state === "locked" && !locked ? (
+                  <p className="text-body text-tone-warning-fg">
+                    Ask an administrator to unlock {host.store}, then reload. Requests are paused.
+                  </p>
+                ) : account.state === "reconnect" ? (
+                  <p className="text-body text-tone-warning-fg">
+                    {account.permissions.rotate
+                      ? "Replace the credentials for this account to restore access."
+                      : "Ask a credential manager to reconnect this account."}
+                  </p>
+                ) : account.state === "revoking" ? (
+                  <p className="text-body text-ink-muted">
+                    Requests are blocked while Yunta removes access. Reload to check progress.
+                  </p>
+                ) : account.state === "stopped" ? (
+                  <p className="text-body text-tone-warning-fg">
+                    Yunta retries delivery automatically. Check the addresses below.
+                  </p>
+                ) : null}
+                {pendingDelivery(account) ? (
+                  <a
+                    className="inline-block text-label text-tone-accent-fg underline underline-offset-2 hover:decoration-2"
+                    href="#connector-delivery"
+                  >
+                    Set up delivery
+                  </a>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  {canEdit &&
+                  permitted &&
+                  account.state !== "locked" &&
+                  account.state !== "reconnect" ? (
+                    <Button disabled={blocked} size="sm" onClick={() => void perform("refresh")}>
+                      <RefreshCw className="size-3.5" aria-hidden />
+                      {pending === "refresh" ? "Refreshing…" : `Refresh ${description.sources}`}
+                    </Button>
+                  ) : null}
+                  {canChange && account.permissions.rotate && permitted ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={blocked}
+                      onClick={() => setScreen("rotate")}
+                    >
+                      Change credentials
+                    </Button>
+                  ) : null}
+                  {editableAccess ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={blocked}
+                      onClick={() => setScreen("access")}
+                    >
+                      Connection access
+                    </Button>
+                  ) : null}
+                </div>
+              </section>
+              {canEdit || Object.keys(account.policy.routes).length ? (
+                <fieldset
+                  disabled={disabled}
+                  className="min-w-0 space-y-5 border-t border-border-subtle pt-5"
                 >
-                  {!settings.account
-                    ? pending === "save"
-                      ? "Connecting…"
-                      : `Connect ${title}`
-                    : pending === "check"
-                      ? "Checking…"
-                      : editing
-                        ? "Continue"
-                        : `Refresh ${description.sources}`}
-                </Button>
-                {editing && settings.account ? (
+                  {missingSource ? (
+                    <p role="alert" className="text-body text-tone-warning-fg">
+                      This account can’t access every linked {description.source}. Check access or
+                      remove the unavailable links before saving.
+                    </p>
+                  ) : null}
+                  {unavailable.size ? (
+                    <p role="alert" className="text-body text-tone-warning-fg">
+                      Some destinations are unavailable. Edit the affected links or remove them
+                      before saving.
+                    </p>
+                  ) : null}
+                  <Routing
+                    description={description}
+                    host={host}
+                    routes={routes}
+                    saved={account.policy}
+                    unavailable={unavailable}
+                    onChange={canEdit ? setRoutes : undefined}
+                  />
+                  {dirty && canEdit ? (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <Button
+                        variant="primary"
+                        disabled={missingSource || !!unavailable.size}
+                        aria-busy={pending === "routes"}
+                        onClick={() => void perform("routes")}
+                      >
+                        {pending === "routes" ? "Saving…" : "Save changes"}
+                      </Button>
+                      {host.requires_approval ? (
+                        <p className="text-label text-ink-muted">
+                          An approver must review link changes.
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </fieldset>
+              ) : null}
+              <Delivery description={description} settings={account} remote={remote} />
+              <div className="space-y-2 border-t border-border-subtle pt-3">
+                <div className="flex flex-wrap items-center gap-x-2">
+                  {host.can_install && account.state !== "revoking" ? (
+                    <Button size="sm" disabled={disabled} onClick={() => setLinking("open")}>
+                      <Plus className="size-4" aria-hidden /> Link account
+                    </Button>
+                  ) : null}
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => {
-                      form.current?.reset();
-                      setChanged(false);
-                      setChecked(undefined);
-                      setEditing(false);
-                      setFailure(undefined);
-                    }}
+                    disabled={busy}
+                    className="text-tone-accent-fg!"
+                    onClick={onAccounts}
                   >
-                    Cancel
+                    <Link2 className="size-4" aria-hidden /> Linked accounts
                   </Button>
+                  {linking === "linked" ? (
+                    <span role="status" className="text-label text-tone-success-fg">
+                      Account linked.
+                    </span>
+                  ) : null}
+                </div>
+                {linking === "open" && host.can_install && account.state !== "revoking" ? (
+                  <LinkAccountModal
+                    connection={{ id: account.id, title: `${title} · ${account.account}` }}
+                    onLinked={() => setLinking("linked")}
+                    onClose={() => setLinking(undefined)}
+                  />
                 ) : null}
-                {checked ? (
-                  <span
-                    role="status"
-                    className="inline-flex items-center gap-1.5 text-label text-tone-success-fg"
-                  >
-                    <CircleCheck className="size-4" aria-hidden />
-                    Account verified. {changed ? "Save changes to use it." : "Sources refreshed."}
-                  </span>
-                ) : null}
+                <details className="group space-y-2">
+                  <summary className={disclosureClass}>
+                    <ChevronRight className="size-4 group-open:rotate-90" aria-hidden /> Connection
+                    details
+                  </summary>
+                  <p className="text-label text-ink-body">Connection ID</p>
+                  <CopyLine value={account.id} label="connection ID" />
+                  <p className="text-label text-ink-muted">
+                    Credential store: {host.store}
+                    {account.authorized_at_ms
+                      ? ` · Authorized ${new Date(account.authorized_at_ms).toLocaleString()}`
+                      : null}
+                    {account.expires_at_ms
+                      ? ` · Token expires ${new Date(account.expires_at_ms).toLocaleString()}`
+                      : null}
+                  </p>
+                </details>
+                {!remote ? <OtherHost description={description} /> : null}
               </div>
-            </fieldset>
-          </form>
-          {ready ? (
-            <fieldset
-              disabled={busy || stale}
-              className="min-w-0 space-y-5 border-t border-border-subtle pt-5"
-            >
-              {missingSource ? (
-                <p role="alert" className="text-body text-tone-warning-fg">
-                  This account can’t access every linked {description.source}. Check access or
-                  remove the unavailable links before saving.
-                </p>
+              {account.permissions.manage && account.state !== "revoking" ? (
+                <footer className="flex flex-wrap gap-2 border-t border-border-subtle pt-3">
+                  {account.state === "suspended" ? (
+                    <Button
+                      size="sm"
+                      disabled={blocked || !permitted}
+                      onClick={() => void perform("resume")}
+                    >
+                      Resume
+                    </Button>
+                  ) : (
+                    <Button size="sm" disabled={blocked} onClick={() => void perform("suspend")}>
+                      Suspend
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-tone-danger-fg!"
+                    disabled={blocked}
+                    onClick={() => setConfirm("revoke")}
+                  >
+                    Revoke connection
+                  </Button>
+                </footer>
               ) : null}
-              {unavailable.size ? (
-                <p role="alert" className="text-body text-tone-warning-fg">
-                  Some destinations are unavailable. Edit the affected links or remove them before
-                  saving.
-                </p>
-              ) : null}
-              <Routing
-                description={description}
-                catalog={catalog}
-                sources={sources}
-                routes={routes}
-                saved={policy}
-                unavailable={unavailable}
-                onChange={setRoutes}
-              />
-              {dirty || state === "stopped" ? (
-                <Button
-                  variant="primary"
-                  disabled={missingSource || !!unavailable.size}
-                  aria-busy={pending === "save"}
-                  onClick={() => void perform("save")}
-                >
-                  {pending === "save"
-                    ? "Saving…"
-                    : state === "stopped" && !dirty
-                      ? "Save and restart"
-                      : "Save changes"}
-                </Button>
-              ) : null}
-            </fieldset>
+            </>
+          ) : !missing && permitted ? (
+            <p className="text-body text-ink-muted">
+              Ask an administrator to connect an account or grant you access.
+            </p>
           ) : null}
-          <Delivery description={description} settings={settings} remote={remote} />
-          {settings.account ? (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <p className="text-label font-normal text-ink-muted">
-                Link each person’s account to use their Yunta permissions.
-              </p>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                className="text-tone-accent-fg!"
-                onClick={onAccounts}
-              >
-                <Link2 className="size-4" aria-hidden />
-                Linked accounts
-              </Button>
-            </div>
-          ) : null}
-          {!remote && settings.account ? <OtherHost description={description} /> : null}
         </>
       )}
-      <footer className="border-t border-border-subtle pt-3">
-        <Button
-          size="sm"
-          variant="ghost"
-          className="-ml-2.5 text-tone-danger-fg!"
-          disabled={busy || stale}
-          onClick={() => setConfirm("remove")}
-        >
-          <Trash2 className="size-4" aria-hidden />
-          Uninstall {title}
-        </Button>
-      </footer>
+      {host.can_install && item.can_remove ? (
+        <footer className="border-t border-border-subtle pt-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="-ml-2.5 text-tone-danger-fg!"
+            disabled={blocked}
+            onClick={() => setConfirm("remove")}
+          >
+            <Trash2 className="size-4" aria-hidden />
+            {uninstall}
+          </Button>
+        </footer>
+      ) : null}
       {confirm ? (
         <ConfirmModal
           open
           onOpenChange={() => setConfirm(undefined)}
-          title={confirm === "remove" ? `Uninstall ${title}?` : "Discard unsaved changes?"}
+          title={
+            removing
+              ? `${uninstall}?`
+              : revoking
+                ? "Revoke connection?"
+                : "Discard unsaved changes?"
+          }
           description={
-            confirm === "remove"
-              ? `This removes the connector from ${remote ? "this server" : "this computer"}. New requests and updates through ${title} stop${remote ? " for everyone on this server" : ""}.`
-              : confirm === "reload"
-                ? "Reloading replaces your changes with the saved settings."
-                : "Your saved settings stay the same."
+            removing
+              ? `This removes the ${title} program ${remote ? "for everyone on this server" : "from this computer"}. Run history and linked accounts stay in Yunta.`
+              : revoking
+                ? `This stops requests and removes Yunta’s access to ${account?.account}. The ${title} program stays installed. Other connections keep working.`
+                : confirm === "reload"
+                  ? "Reloading replaces your changes with the saved settings."
+                  : "Your saved settings stay the same."
           }
           confirmLabel={
-            confirm === "remove"
-              ? `Uninstall ${title}`
-              : confirm === "reload"
-                ? "Discard and reload"
-                : "Discard changes"
+            removing
+              ? uninstall
+              : revoking
+                ? "Revoke connection"
+                : confirm === "reload"
+                  ? "Discard and reload"
+                  : "Discard changes"
           }
           confirmTone="danger"
           busy={busy}
-          revisionKey={revision}
+          revisionKey={removing ? item.revision : (account?.revision ?? item.revision)}
           onConfirm={() => {
-            if (confirm === "remove") void perform("remove");
-            else if (confirm === "reload") onReload(name);
+            if (typeof confirm === "object") onSelect(confirm.select);
+            else if (confirm === "remove" || confirm === "revoke") void perform(confirm);
+            else if (confirm === "reload") onReload(name, "", connectionId);
             else onBack();
           }}
-        >
-          {confirm === "remove" ? (
-            <p>
-              Run history and linked accounts stay in Yunta. Access in {title} is unchanged.{" "}
-              {dirty ? "Unsaved changes are discarded." : null}
-            </p>
-          ) : null}
-        </ConfirmModal>
+        />
       ) : null}
     </>
   );

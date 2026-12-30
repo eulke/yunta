@@ -21,6 +21,7 @@
 
 mod access;
 mod bridges;
+mod connector_access;
 pub(crate) mod connector_routes;
 mod connectors;
 mod ingestion;
@@ -663,7 +664,11 @@ impl Dispatcher {
         let inst_lo = RandomState::new().build_hasher().finish();
         let instance_id = format!("pod-{inst_hi:016x}{inst_lo:016x}");
         Ok(Self {
-            connectors: crate::connectors::Connectors::open(engine.data_dir())?,
+            connectors: crate::connectors::Connectors::open(
+                engine.data_dir(),
+                engine.store_arc(),
+                Arc::clone(&policy),
+            )?,
             engine,
             voice,
             tokens,
@@ -1185,7 +1190,7 @@ impl Dispatcher {
         decision_id: &DecisionId,
     ) -> Result<(), ProtocolError> {
         let catalog = self.catalog()?;
-        if catalog.restricted(auth) {
+        if catalog.filters_runs(auth) {
             let store = self.engine.store_arc();
             let id = yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id)
                 .map_err(store_err)?
@@ -1717,6 +1722,7 @@ impl Dispatcher {
         surface: Surface,
         method: &str,
         refused: Option<&ProtocolError>,
+        connector: Option<yunta_protocol::connectors::ConnectorAudit>,
     ) {
         // A refused start is audited under the rule of the issue it speaks for, so an audit tells a
         // policy refusal from a missing input.
@@ -1725,6 +1731,7 @@ impl Dispatcher {
             Some(report.leading_issue()?.kind.rule().to_owned())
         });
         let record = AuditRecord {
+            connector,
             seq: 0,
             timestamp_ms: at_ms,
             actor_id: caller.actor_id.clone(),
@@ -1745,6 +1752,11 @@ impl Dispatcher {
                 && !matches!(
                     method,
                     Method::OrganizationSave
+                        | Method::ConnectorAuthorize
+                        | Method::ConnectorComplete
+                        | Method::ConnectorControl
+                        | Method::ConnectorAccess
+                        | Method::ConnectorRoutes
                         | Method::OrganizationRemove
                         | Method::TeamSave
                         | Method::TeamRemove
@@ -1796,6 +1808,7 @@ impl Dispatcher {
             } = req;
 
             let admitted = self.admit(auth, &method, &mut params, now_ms);
+            let mut connector = self.connectors.audit_target(&method, &params, auth);
             // From here on the request is the person's. What it may tell of this machine still depends
             // on who gets the answer, and that is whoever holds the token.
             let (caller, surface) = match &admitted {
@@ -1808,7 +1821,7 @@ impl Dispatcher {
                 (Ok(_), _) => Ok(()),
             };
             if let Err(error) = allowed {
-                self.record_audit(now_ms, caller, surface, &method, Some(&error))
+                self.record_audit(now_ms, caller, surface, &method, Some(&error), connector)
                     .await;
                 return RpcResponse::err(id, self.told_to(auth, error));
             }
@@ -1827,8 +1840,25 @@ impl Dispatcher {
                     allow_local_project_root,
                 );
                 let answered = self.say(auth, Box::pin(dispatched).await);
-                self.record_audit(now_ms, caller, surface, &method, answered.as_ref().err())
-                    .await;
+                if matches!(
+                    method.as_str(),
+                    "connector.authorize" | "connector.complete"
+                ) {
+                    if let Ok(result) = &answered {
+                        if result.get("connection").is_some() {
+                            connector = self.connectors.audit_target(&method, result, auth);
+                        }
+                    }
+                }
+                self.record_audit(
+                    now_ms,
+                    caller,
+                    surface,
+                    &method,
+                    answered.as_ref().err(),
+                    connector,
+                )
+                .await;
                 answered
             };
             match answered {
@@ -1951,7 +1981,7 @@ impl Dispatcher {
         let resolve_one = |raw: &str| -> Result<RunId, ProtocolError> {
             let run_ref = RunRef::parse(raw)
                 .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
-            if catalog.restricted(auth) {
+            if catalog.filters_runs(auth) {
                 self.engine
                     .resolve_run_ref_filtered(&run_ref, |id| self.run_visible(&catalog, auth, id))
             } else if let Some(scoped) = auth.project.as_deref() {
@@ -8336,13 +8366,10 @@ self.engine.person_root(),
         Ok((true, eng))
     }
 
-    fn engine_for_project(
-        &self,
-        project_id: &str,
-    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
-        let norm = project_id.trim();
+    /// A registered project's canonical folder, or `None` when the daemon serves it directly.
+    fn peer_project_root(&self, norm: &str) -> Result<Option<PathBuf>, ProtocolError> {
         if norm.is_empty() || norm == "default" {
-            return Ok(self.active_default_engine());
+            return Ok(None);
         }
         let Some(root) = self
             .engine
@@ -8363,8 +8390,19 @@ self.engine.person_root(),
         let default_canon = std::fs::canonicalize(self.engine.project_root())
             .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
         if canon_root == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
-            return Ok(Arc::clone(&self.engine));
+            return Ok(None);
         }
+        Ok(Some(canon_root))
+    }
+
+    fn engine_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        let norm = project_id.trim();
+        let Some(canon_root) = self.peer_project_root(norm)? else {
+            return Ok(self.active_default_engine());
+        };
         if let Ok(guard) = self.project_engines.lock() {
             if let Some(cached) = guard.get(norm) {
                 let cached_canon = std::fs::canonicalize(cached.project_root())
@@ -8586,7 +8624,7 @@ self.engine.person_root(),
             return None;
         }
         let catalog = self.catalog().ok()?;
-        if catalog.restricted(auth) {
+        if catalog.filters_runs(auth) {
             return self.filter_managed(&catalog, auth, notif);
         }
         let Some(scoped) = auth.project.as_deref() else {

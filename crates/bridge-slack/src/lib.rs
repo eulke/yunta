@@ -163,9 +163,18 @@ pub(crate) struct SlackDecisionCard {
     pub blocks: Vec<Block<'static>>,
 }
 
+/// A single Slack installation. Both values come from the bot's OAuth response.
+#[derive(Debug, Clone)]
+pub struct SlackWorkspace {
+    pub team_id: String,
+    pub app_id: String,
+}
+
 /// How the bridge is set up.
 #[derive(Debug, Clone)]
 pub struct SlackBridgeConfig {
+    /// The app and workspace that signed events must name for this OAuth connection.
+    pub workspace: Option<SlackWorkspace>,
     /// Where Slack sends its events, its commands and its interactions.
     pub listen: SocketAddr,
     /// What Slack signs its requests with. An empty one takes none.
@@ -396,7 +405,7 @@ struct SlackServerState {
     confirm_seq: AtomicU64,
 }
 
-async fn verify_slack_headers(
+fn verify_slack_headers(
     state: &SlackServerState,
     headers: &HeaderMap,
     body: &[u8],
@@ -415,7 +424,27 @@ async fn verify_slack_headers(
         body,
         sig,
         (state.wall_now_secs)(),
-    )?;
+    )
+}
+
+async fn confirm_workspace(
+    state: &SlackServerState,
+    app: Option<&str>,
+    team: Option<&str>,
+    actor_team: Option<&str>,
+) -> Result<(), ProtocolError> {
+    if let Some(expected) = &state.config.workspace {
+        if app != Some(&expected.app_id)
+            || team != Some(&expected.team_id)
+            || actor_team.is_some_and(|id| id != expected.team_id)
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("slack_installation_mismatch"),
+                "This request belongs to another Slack app or workspace.",
+            ));
+        }
+    }
     yunta_bridge::managed::signed_delivery().await;
     Ok(())
 }
@@ -457,6 +486,7 @@ fn refused_message(refused: ProtocolError) -> Response {
 
 #[derive(Debug, Deserialize)]
 struct SlackEventEnvelope {
+    api_app_id: Option<String>,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -496,7 +526,7 @@ async fn handle_slack_events(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
         return map_err_response(err);
     }
     let env: SlackEventEnvelope = match serde_json::from_slice(&body) {
@@ -510,11 +540,24 @@ async fn handle_slack_events(
         }
     };
     if env.kind == "url_verification" {
+        if state.config.workspace.is_none() {
+            yunta_bridge::managed::signed_delivery().await;
+        }
         return (
             StatusCode::OK,
             Json(json!({ "challenge": env.challenge.unwrap_or_default() })),
         )
             .into_response();
+    }
+    if let Err(err) = confirm_workspace(
+        &state,
+        env.api_app_id.as_deref(),
+        env.team_id.as_deref(),
+        env.event.as_ref().and_then(|event| event.team.as_deref()),
+    )
+    .await
+    {
+        return map_err_response(err);
     }
     if env.kind != "event_callback" {
         return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
@@ -768,6 +811,7 @@ fn run_not_found(why: &str) -> ProtocolError {
 
 #[derive(Debug, Deserialize)]
 struct SlackSlashForm {
+    api_app_id: Option<String>,
     #[serde(default)]
     team_id: String,
     #[serde(default)]
@@ -800,6 +844,7 @@ impl SlackCommand {
     /// Reads `form`, which Slack signed at `sent_at`.
     fn of(form: SlackSlashForm, sent_at: &str) -> Result<Self, ProtocolError> {
         let SlackSlashForm {
+            api_app_id: _,
             team_id,
             text,
             user_id: user,
@@ -825,7 +870,7 @@ async fn handle_slack_commands(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
         return map_err_response(err);
     }
     let form: SlackSlashForm = match serde_urlencoded::from_bytes(&body) {
@@ -838,6 +883,16 @@ async fn handle_slack_commands(
             ));
         }
     };
+    if let Err(err) = confirm_workspace(
+        &state,
+        form.api_app_id.as_deref(),
+        Some(&form.team_id),
+        None,
+    )
+    .await
+    {
+        return map_err_response(err);
+    }
     if check_allowed_slack_user(&state.config, &form.user_id).is_err() {
         return workspaces::unavailable();
     }
@@ -1015,6 +1070,7 @@ struct SlackInteractionForm {
 
 #[derive(Debug, Deserialize)]
 struct SlackInteractionPayload {
+    api_app_id: Option<String>,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -1122,7 +1178,7 @@ async fn handle_slack_interactions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = verify_slack_headers(&state, &headers, &body).await {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
         return map_err_response(err);
     }
     let form: SlackInteractionForm = match serde_urlencoded::from_bytes(&body) {
@@ -1145,6 +1201,16 @@ async fn handle_slack_interactions(
             ));
         }
     };
+    if let Err(err) = confirm_workspace(
+        &state,
+        payload.api_app_id.as_deref(),
+        payload.team(),
+        payload.user.team_id.as_deref(),
+    )
+    .await
+    {
+        return map_err_response(err);
+    }
     if let Err(err) = check_allowed_slack_user(&state.config, &payload.user.id) {
         return map_err_response(err);
     }

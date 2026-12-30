@@ -451,8 +451,11 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::BridgeRegister
         | Method::ConnectorList
         | Method::ConnectorInstall
-        | Method::ConnectorCheck
-        | Method::ConnectorSave
+        | Method::ConnectorAuthorize
+        | Method::ConnectorComplete
+        | Method::ConnectorRoutes
+        | Method::ConnectorControl
+        | Method::ConnectorAccess
         | Method::ConnectorPreview
         | Method::ConnectorRemove
         | Method::ConnectorChoices

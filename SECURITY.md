@@ -28,11 +28,13 @@ An agent session executes unreviewed code guided by a model that may have read u
 
 ## Connectors on the Yunta host
 
-Only a server administrator without a project restriction can manage a connector. Use the local session or HTTPS. The host accepts a name from its bundled catalog and checks the release archive against the checksum from the same distribution site. Trust the release site and any mirror the host operator configures. A checksum alone does not authenticate a mirror. A registered external bridge cannot supply a program to install.
+A server administrator with access to all projects installs programs from the bundled catalog. The host verifies the release workflow and tag commit or an independently provisioned archive digest. Each launch uses a private copy of the verified executable. Protect the host account, executable paths and trust configuration. Connectors run as the host account outside the workflow sandbox.
 
-The connector runs as the host account outside the workflow sandbox. Its private directory under `<data_dir>/connectors` contains the executable, reader state and `settings.json`. The settings file holds credentials in plaintext with owner-only permissions. Protect the host account, data directory and backups. The host supplies credentials through a pipe. Settings never returns saved secrets to the browser. Uninstalling removes the local credentials and keeps run history and account links. Revoke the credentials at the provider to end access there.
+Use a local session or HTTPS. Organization owners and authorized delegates manage individual connections. [Configure separate stores and workload identities](docs/guides/connector-administration.md) on a server. Missing or locked storage blocks credential writes. The control database contains account metadata, links, access rules and opaque references. Protect backups of that metadata and any encrypted envelopes. Keep keys, workload identity files and provider CLI caches outside agent mounts.
 
-The remote HTTPS listener accepts signed deliveries at the addresses in **Delivery**. It forwards the body and the provider's declared headers to a running local listener, which checks the signature. It omits cookies and Yunta credentials. A local installation needs its own HTTPS forwarding for those addresses. Each listener uses a separate local connection back to Yunta. A project link limits where a request can go. It grants no workspace access. Yunta checks the linked person and the current destination again before starting work.
+A short-lived process receives the app registration on a private pipe. Event listeners receive limited runtime credentials and a connection-specific RPC identity. The browser receives no stored credentials. Keep request bodies and consent callback queries out of access logs. Revoking a connection blocks requests immediately. Provider and store cleanup may need retries. Remove the app or revoke its service credentials at the provider to end the underlying authorization.
+
+The HTTPS listener forwards only the body and declared delivery headers to a live binding. That listener checks the signature on the original bytes. Yunta checks the current connection revision, route, linked person and project permissions before accepting work. A project link grants no workspace access.
 
 ## Confinement backends
 

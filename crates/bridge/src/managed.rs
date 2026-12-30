@@ -7,8 +7,10 @@
 //! The host keeps a separate directory for each reader. A signed delivery proves that the
 //! tool reaches this listener. A successful call to the tool's API cannot prove that.
 
+pub mod exchange;
+
 use std::collections::BTreeMap;
-use std::io::{self, BufRead as _, Read as _, Write as _};
+use std::io::{self, BufRead as _, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +18,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use reqwest::header::HeaderMap;
-use serde::de::{value, DeserializeOwned};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tokio::sync::oneshot;
 use url::{Host, Url};
 use yunta_protocol::connectors::ConnectorDiscovery;
@@ -59,9 +62,11 @@ fn invalid() -> NotStarted {
     NotStarted::option("invalid connector settings")
 }
 
-fn credentials<T: DeserializeOwned>() -> Result<(T, Option<String>), NotStarted> {
-    let mut line = String::new();
-    let mut input = io::stdin().lock().take(MAX_INPUT);
+fn credentials<T: DeserializeOwned>(
+    input: impl io::BufRead,
+) -> Result<(T, Option<String>), NotStarted> {
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let mut input = input.take(MAX_INPUT);
     input.read_line(&mut line).map_err(|_| invalid())?;
     if !line.ends_with('\n') {
         return Err(invalid());
@@ -75,8 +80,14 @@ fn credentials<T: DeserializeOwned>() -> Result<(T, Option<String>), NotStarted>
         return Err(invalid());
     }
     let token = fields.remove("YUNTA_TOKEN");
-    let input = value::MapDeserializer::<_, value::Error>::new(fields.into_iter());
-    Ok((T::deserialize(input).map_err(|_| invalid())?, token))
+    // A bare string deserializer cannot represent a present optional field.
+    let input = Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key, value.into()))
+            .collect(),
+    );
+    Ok((serde_json::from_value(input).map_err(|_| invalid())?, token))
 }
 
 /// The host checks support before installation, then discovers sources or runs a listener.
@@ -86,6 +97,10 @@ pub async fn launch<O: Parser, C: DeserializeOwned>(
     start: impl AsyncFnOnce(O) -> Result<RunningBridge, NotStarted>,
     discover: impl AsyncFnOnce(C) -> Result<ConnectorDiscovery, NotStarted>,
     configure: impl FnOnce(C, Installation) -> Result<O, NotStarted>,
+    authorize: impl AsyncFnOnce(
+        &reqwest::Client,
+        exchange::Request,
+    ) -> Result<exchange::Reply, exchange::ProtocolError>,
 ) -> ExitCode {
     let mode = match std::env::var("YUNTA_CONNECTOR_MODE") {
         Err(std::env::VarError::NotPresent) => return program::run(start(O::parse())).await,
@@ -103,7 +118,10 @@ pub async fn launch<O: Parser, C: DeserializeOwned>(
             )
             .map_err(|_| invalid());
         }
-        let (settings, token) = credentials()?;
+        if mode == "exchange" {
+            return exchange::serve(authorize).await;
+        }
+        let (settings, token) = credentials(io::stdin().lock())?;
         match (mode.as_str(), token) {
             ("discover", None) => {
                 let found = discover(settings).await?;
@@ -211,6 +229,10 @@ pub fn api_url(variable: &str, default: &str) -> Result<String, NotStarted> {
         Ok(base) => Url::parse(&base).map_err(|_| invalid())?,
         Err(_) => return Err(invalid()),
     };
+    checked_url(&base)
+}
+
+fn checked_url(base: &Url) -> Result<String, NotStarted> {
     let local = match base.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
@@ -227,10 +249,29 @@ pub fn api_url(variable: &str, default: &str) -> Result<String, NotStarted> {
     Ok(base.as_str().trim_end_matches('/').to_owned())
 }
 
+/// An app grant stays on its provider's origin. Only a local fixture can replace it.
+pub fn provider_url(variable: &str, default: &str) -> Result<String, NotStarted> {
+    match std::env::var(variable) {
+        Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+        Ok(address) => provider_origin(&address, default),
+        Err(_) => Err(invalid()),
+    }
+}
+
+pub fn provider_origin(address: &str, default: &str) -> Result<String, NotStarted> {
+    let base = checked_url(&Url::parse(address).map_err(|_| invalid())?)?;
+    if base == default || base.starts_with("http://") {
+        Ok(base)
+    } else {
+        Err(invalid())
+    }
+}
+
 /// A read-only probe uses fixed endpoints even when the provider sends redirects or page URLs.
 pub async fn client() -> Result<reqwest::Client, NotStarted> {
     program::http_client()
         .await?
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("yunta/", env!("CARGO_PKG_VERSION")))
         .timeout(REQUEST_TIMEOUT)
@@ -256,4 +297,45 @@ pub async fn page<T: DeserializeOwned>(
     }
     let result = serde_json::from_slice(&body).map_err(|_| failed())?;
     Ok((result, std::mem::take(response.headers_mut())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::credentials;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Settings {
+        token: String,
+        installation: Option<String>,
+    }
+
+    /// The relay token stays separate in both modes. A malformed credential never appears
+    /// in an error, including when the receiving program rejects a field.
+    #[test]
+    fn a_pipe_can_carry_a_manual_or_provider_bound_account() {
+        for (line, id) in [
+            (r#"{"token":"sensitive","YUNTA_TOKEN":"relay"}"#, None),
+            (
+                r#"{"token":"sensitive","installation":"app","YUNTA_TOKEN":"relay"}"#,
+                Some("app"),
+            ),
+        ] {
+            let result = credentials::<Settings>(format!("{line}\n").as_bytes());
+            assert!(
+                result.is_ok_and(|(settings, relay)| settings.token == "sensitive"
+                    && settings.installation.as_deref() == id
+                    && relay.as_deref() == Some("relay"))
+            );
+        }
+        for line in [
+            r#"{"token":"sensitive","other":"value"}"#,
+            r#"{"token":"sensitive","installation":null}"#,
+            r#"{"token":"sensitive","installation":"\r"}"#,
+        ] {
+            let result = credentials::<Settings>(format!("{line}\n").as_bytes());
+            assert!(result.is_err_and(|err| !err.to_string().contains("sensitive")));
+        }
+    }
 }

@@ -1,7 +1,9 @@
 //! The program `yunta-bridge-jira`.
 
+mod authorization;
 mod discover;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -19,6 +21,8 @@ use yunta_bridge_jira::{
 #[derive(Debug, Parser)]
 #[command(name = "yunta-bridge-jira", version)]
 struct Options {
+    #[arg(skip)]
+    projects: Option<BTreeSet<String>>,
     #[command(flatten)]
     bridge: BridgeOptions,
     /// Address where Jira sends its webhooks.
@@ -95,7 +99,13 @@ struct Options {
 #[tokio::main]
 async fn main() -> ExitCode {
     use discover::Credentials;
-    yunta_bridge::managed::launch(start, Credentials::discover, Credentials::configure).await
+    yunta_bridge::managed::launch(
+        start,
+        Credentials::discover,
+        Credentials::configure,
+        authorization::exchange,
+    )
+    .await
 }
 
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
@@ -104,6 +114,7 @@ async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     let Options { bridge: common, .. } = options;
     let bridge = common.connect(&description()).await?;
     let config = JiraBridgeConfig {
+        projects: options.projects,
         listen: options.listen,
         webhook_secret,
         site_id: options.site_id,

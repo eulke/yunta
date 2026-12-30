@@ -26,6 +26,7 @@ export function ScopeDialog({
   item,
   description,
   catalog,
+  allowsAll,
   routes,
   sources,
   projects,
@@ -37,6 +38,7 @@ export function ScopeDialog({
   item: Choice | ProjectChoice;
   description: ConnectorDescription;
   catalog: ConnectorCatalog;
+  allowsAll: boolean;
   routes: Routes;
   sources: Choice[];
   projects: ProjectChoice[];
@@ -101,7 +103,11 @@ export function ScopeDialog({
     ? withSources(routes, target, selected)
     : withScope(routes, item.id, unlink ? null : scope);
   const disabled =
-    stale || !kind || (groups ? !total : !selected.size && !unlink) || sameRoutes(routes, next);
+    stale ||
+    !kind ||
+    (kind === "all" && !allowsAll) ||
+    (groups ? !total : !selected.size && !unlink) ||
+    sameRoutes(routes, next);
   const add = `Add ${description.source}`;
   const title = groups
     ? previous
@@ -162,7 +168,9 @@ export function ScopeDialog({
               <option value="teams" disabled={!teamChoices.length}>
                 Selected teams
               </option>
-              <option value="all">All projects ({catalog.targets.length})</option>
+              <option value="all" disabled={!allowsAll}>
+                All projects ({catalog.targets.length})
+              </option>
               <option value="projects">Selected projects</option>
             </select>
           </label>
@@ -189,9 +197,11 @@ export function ScopeDialog({
           />
         ) : (
           <p className="text-label font-normal text-ink-muted">
-            {kind === "all"
-              ? "Includes current and future projects."
-              : "Choose teams or individual projects."}{" "}
+            {!allowsAll
+              ? "This organization requires a selection of teams or projects."
+              : kind === "all"
+                ? "Includes current and future projects."
+                : "Choose teams or individual projects."}{" "}
             Yunta permissions still apply.
           </p>
         )}

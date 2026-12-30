@@ -6,9 +6,10 @@
 //! own access, so no method has a rule of its own for bridges. The rejected alternative was a field
 //! in the parameters of each method, with a check in each handler that one could forget.
 //!
-//! What a bridge asks for nobody, it asks as itself, with the access of the workspaces that have
-//! `bridge:<name>` as a member. Of the runs it can reach it ends or continues only those that one of
-//! its own references names ([`Dispatcher::check_its_run`]).
+//! An external bridge acts for itself with the access of workspaces that have `bridge:<name>`
+//! as a member. A managed listener reads only runs of its connection while the originating
+//! account, route and grants hold. Either can end or continue only runs that one of its own
+//! references names ([`Dispatcher::check_its_run`]).
 //!
 //! Nothing here starts a bridge, knows what its tool has or decides what it says to people. A
 //! bridge that never describes itself works as any other: its description only gives screens and
@@ -165,8 +166,8 @@ impl Dispatcher {
     }
 
     /// The person this request is for, when a bridge makes it for one. Takes who it is out of
-    /// `params`, so the method reads only what is its own. What the person can do is not checked
-    /// here.
+    /// `params`, so the method reads only what is its own. A managed connection also checks
+    /// who may use it here. The method itself checks the person's grants.
     pub(super) fn person_behind(
         &self,
         auth: &AuthContext,
@@ -210,7 +211,13 @@ impl Dispatcher {
         }
         let bridge = bridge_of(auth)?;
         match self.linked_person(auth, &bridge, &account, delivery)? {
-            Some(person) => Ok(Some(person)),
+            Some(person) => {
+                if let Some(routing) = self.connectors.routing(&bridge)? {
+                    self.catalog()?
+                        .check_connector_user(&routing, &person.actor_id)?;
+                }
+                Ok(Some(person))
+            }
             None => Err(not_linked(&bridge, &account)),
         }
     }

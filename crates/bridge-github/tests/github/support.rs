@@ -209,6 +209,7 @@ pub fn link(daemon: &Dispatcher, login: &str, person: &str) {
 /// A bridge that sends work to `ship` of the first project when nobody says where.
 pub fn config() -> GitHubBridgeConfig {
     GitHubBridgeConfig {
+        installation: None,
         listen: ([127, 0, 0, 1], 0).into(),
         webhook_secret: SECRET.into(),
         bot_account: "yunta-bot".into(),

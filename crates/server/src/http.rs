@@ -637,6 +637,7 @@ fn build_router(state: HttpAppState) -> Router {
             get(handle_opened_places_get).post(handle_opened_places_post),
         )
         .route("/hooks/{*path}", post(handle_connector_delivery))
+        .route("/connectors/callback", get(consent_callback))
         .route("/rpc", post(handle_rpc))
         .route("/assets/{*path}", get(handle_static_asset))
         .fallback(handle_fallback)
@@ -647,6 +648,48 @@ fn build_router(state: HttpAppState) -> Router {
         .with_state(state)
 }
 
+async fn consent_callback(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if has_invalid_host_or_origin(&headers)
+        || (!effective_is_tls(&state, peer.ip(), &headers) && !peer.ip().is_loopback())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let accepted = state.service.ready_dispatcher().is_some_and(|daemon| {
+        daemon
+            .connectors
+            .consent_callback(uri.query().unwrap_or_default())
+    });
+    let (status, message) = if accepted {
+        (
+            StatusCode::OK,
+            "Return to the Yunta tab to finish connecting your account. You can close this tab.",
+        )
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            "This request is no longer active. Return to Yunta and connect again.",
+        )
+    };
+    (
+        status,
+        [
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "content-security-policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        message,
+    )
+        .into_response()
+}
+
 async fn handle_connector_delivery(
     State(state): State<HttpAppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -654,7 +697,13 @@ async fn handle_connector_delivery(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    if !effective_is_tls(&state, peer.ip(), &headers) || has_invalid_host_or_origin(&headers) {
+    let protected = match state.mode {
+        ServerMode::Remote => effective_is_tls(&state, peer.ip(), &headers),
+        ServerMode::LocalWeb => {
+            peer.ip().is_loopback() && forwarded_https(peer.ip(), &state.trusted_proxies, &headers)
+        }
+    };
+    if !protected || has_invalid_host_or_origin(&headers) {
         return Err(StatusCode::NOT_FOUND);
     }
     let daemon = state
@@ -1674,7 +1723,10 @@ async fn handle_rpc(
             .web_sessions()
             .authenticate_session_id_for_listener(sid, now_ms, state.mode == ServerMode::Remote)
         {
-            Ok((_, ctx)) => (ctx, Surface::Web),
+            Ok((hash, mut ctx)) => {
+                ctx.web_session = Some(hash);
+                (ctx, Surface::Web)
+            }
             Err(err) => return rpc_pre_dispatch_auth_error_response(err),
         }
     } else {
@@ -2322,7 +2374,12 @@ fn effective_is_tls_for_peer(
     if tls_enabled {
         return true;
     }
+    forwarded_https(peer_ip, trusted_proxies, headers)
+}
+
+fn forwarded_https(peer_ip: IpAddr, trusted_proxies: &[IpNet], headers: &HeaderMap) -> bool {
     is_trusted_proxy(peer_ip, trusted_proxies)
+        && headers.get_all("x-forwarded-proto").iter().count() == 1
         && header_str(headers, "x-forwarded-proto")
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
@@ -2409,7 +2466,7 @@ async fn authenticate_ws(
         return Ok((auth, None));
     }
     if let Some(cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
-        let (sess_hash, auth) = service
+        let (sess_hash, mut auth) = service
             .web_sessions()
             .authenticate_session_id_for_listener(cookie.value(), now_ms, remote_listener)?;
         let Some(guard) = service.web_sessions().track_ws(sess_hash) else {
@@ -2431,6 +2488,7 @@ async fn authenticate_ws(
                 "web session expired or revoked; sign in again",
             ));
         }
+        auth.web_session = Some(guard.session_hash().to_owned());
         return Ok((auth, Some(guard)));
     }
     Err(ProtocolError::new(
@@ -2686,6 +2744,14 @@ mod tests {
             IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
             &defaults,
             &headers
+        ));
+
+        let mut ambiguous = headers.clone();
+        ambiguous.append("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!forwarded_https(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &defaults,
+            &ambiguous,
         ));
 
         // Untrusted internet peer MUST NOT spoof X-Forwarded-Proto.

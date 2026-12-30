@@ -32,6 +32,7 @@ use yunta_domain::workspaces::{Access, WorkStatus, WorkSubmitParams, Workspace};
 use yunta_protocol::bridges::rule;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
+use super::connector_routes::RoutingCatalog;
 use super::workspaces::{denied, effective_access, permitted, role_access_cap, Catalog};
 use super::{now_epoch_ms, to_val, Answer, AuthContext, Dispatcher};
 
@@ -244,19 +245,27 @@ impl Dispatcher {
         p: WorkspaceWorkflowsParams,
         auth: &AuthContext,
     ) -> Result<Answer, ProtocolError> {
-        let (catalog, _) = self.routing_catalog(auth, &p.facts)?;
+        let routed = self.routing_catalog(auth, &p.facts)?;
         // Nobody has asked for anything yet, so the rules only have where the question comes from.
-        let source = auth.source();
-        let request = asked_by(&source, "", &[], &p.facts);
+        let request = asked_by(&routed.source, "", &[], &p.facts);
         let workspace = p.workspace.as_deref();
         let nowhere = NamedPlace::default();
-        let w = catalog.workspace_for(auth, workspace, nowhere, &request, Access::Read)?;
+        let level = if routed.account.is_some() {
+            Access::Run
+        } else {
+            Access::Read
+        };
+        let w = routed
+            .catalog
+            .workspace_for(auth, workspace, nowhere, &request, level)?;
 
         let mut projects: Vec<(&str, Access)> = w
             .projects
             .iter()
             .filter_map(|project| {
-                effective_access(w, auth, project).map(|access| (project.as_str(), access))
+                effective_access(w, auth, project)
+                    .filter(|access| *access >= level)
+                    .map(|access| (project.as_str(), access))
             })
             .collect();
         projects.sort_unstable_by_key(|(project, _)| *project);
@@ -306,13 +315,12 @@ impl Dispatcher {
                 "Provide a request to diagnose.",
             ));
         }
-        let (catalog, account) = self.routing_catalog(auth, &p.facts)?;
+        let routed = self.routing_catalog(auth, &p.facts)?;
         let named = NamedPlace {
             project: trim_non_empty(p.project.as_deref()),
             workflow: trim_non_empty(p.workflow.as_deref()),
         };
-        let source = auth.source();
-        let request = asked_by(&source, &p.request, &p.labels, &p.facts);
+        let request = asked_by(&routed.source, &p.request, &p.labels, &p.facts);
         let level = role_access_cap(auth.role)
             .ok_or_else(denied)?
             .min(Access::Run);
@@ -322,7 +330,9 @@ impl Dispatcher {
         };
 
         let workspace = p.workspace.as_deref();
-        let w = catalog.workspace_for(auth, workspace, named, &request, level)?;
+        let w = routed
+            .catalog
+            .workspace_for(auth, workspace, named, &request, level)?;
         let mut authorized_projects: Vec<String> = w
             .projects
             .iter()
@@ -402,15 +412,18 @@ impl Dispatcher {
             DiagnosisAttempt::Attempted(maybe_model) => {
                 // Recheck the workspace, project grants, and installed workflows after the
                 // async model call so grants revoked mid-flight cannot leak into the reply.
-                let (live_catalog, live_account) = self.routing_catalog(auth, &p.facts)?;
-                if live_account != account {
+                let live = self.routing_catalog(auth, &p.facts)?;
+                if live.account != routed.account || live.source != routed.source {
                     return Err(denied());
                 }
-                let live_w = live_catalog.workspace_for(auth, workspace, named, &request, level)?;
-                if !live_w
-                    .projects
-                    .iter()
-                    .any(|project| open_in(live_w, project))
+                let live_w = live
+                    .catalog
+                    .workspace_for(auth, workspace, named, &request, level)?;
+                if live_w.id != w.id
+                    || !live_w
+                        .projects
+                        .iter()
+                        .any(|project| open_in(live_w, project))
                 {
                     return Err(denied());
                 }
@@ -470,7 +483,7 @@ impl Dispatcher {
     /// whoever asks.
     pub(super) fn resolve_work_submit<'c>(
         &self,
-        catalog: &'c Catalog,
+        routed: &'c RoutingCatalog<'_>,
         auth: &AuthContext,
         p: &WorkSubmitParams,
     ) -> Result<(&'c Workspace, ResolvedWorkSubmit), ProtocolError> {
@@ -478,10 +491,11 @@ impl Dispatcher {
             project: trim_non_empty(p.project.as_deref()),
             workflow: trim_non_empty(Some(&p.workflow)),
         };
-        let source = auth.source();
-        let request = asked_by(&source, &p.request, &p.labels, &p.facts);
+        let request = asked_by(&routed.source, &p.request, &p.labels, &p.facts);
         let workspace = p.workspace.as_deref();
-        let team = catalog.workspace_for(auth, workspace, named, &request, Access::Run)?;
+        let team = routed
+            .catalog
+            .workspace_for(auth, workspace, named, &request, Access::Run)?;
 
         let may_run = |project: &str| {
             effective_access(team, auth, project).is_some_and(|access| access >= Access::Run)

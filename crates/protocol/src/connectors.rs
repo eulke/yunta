@@ -3,6 +3,8 @@
 //! authorizes running it. A provider returns sources and their facts. Callers choose among
 //! those sources by id and can never write their facts or read credentials back.
 
+pub mod exchange;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
@@ -17,11 +19,22 @@ pub struct ConnectorDescription {
     pub description: String,
     pub help: String,
     pub permission: String,
+    pub authentication: ConnectorAuthentication,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<ConsentEndpoint>,
     pub source: String,
     pub sources: String,
     pub mode: ConnectorMode,
     pub fields: Vec<ConnectorField>,
     pub endpoints: Vec<ConnectorEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ConsentEndpoint {
+    pub url: String,
+    pub scope: String,
+    pub client_field: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -35,6 +48,8 @@ pub enum ConnectorMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorField {
+    #[serde(default)]
+    pub reusable: bool,
     pub key: String,
     pub label: String,
     pub kind: ConnectorFieldKind,
@@ -46,7 +61,8 @@ pub struct ConnectorField {
 pub enum ConnectorFieldKind {
     Secret,
     Url,
-    Email,
+    Identifier,
+    PrivateKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -120,23 +136,114 @@ pub struct ConnectorChange {
     pub revision: u64,
 }
 
-/// Omitted fields retain their saved values. The host checks the combined credentials
-/// against the provider before it accepts a change.
+/// No organization means projects which belong to the host alone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+}
+
+/// Only server-resolved identities appear in the audit. No provider request or secret field does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectorAudit {
+    pub provider: BridgeName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<BridgeName>,
+    pub revision: u64,
+    pub action: String,
+}
+
+/// Write-only fields. A connection and a program have independent revisions.
+/// Creating a connection checks the program revision. Reauthorizing checks the connection.
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ConnectorCheckParams {
+pub struct ConnectorAuthorizeParams {
     pub name: BridgeName,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<BridgeName>,
+    /// Use the same organization's app registration without returning its credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<BridgeName>,
     pub credentials: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ConnectorSaveParams {
-    pub name: BridgeName,
+pub struct ConnectorCompleteParams {
+    pub pending_id: String,
+    #[serde(default)]
+    pub cancel: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectorAuthorization {
+    Consent { url: String, pending_id: String },
+    Waiting,
+    Connected { connection: BridgeName },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorRoutesParams {
+    pub connection: BridgeName,
     pub revision: u64,
-    pub credentials: BTreeMap<String, String>,
     pub routes: BTreeMap<String, ConnectorScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorPreviewParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub scope: ConnectorScope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorAction {
+    Suspend,
+    Resume,
+    Revoke,
+    Refresh,
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorControlParams {
+    pub connection: BridgeName,
+    pub revision: u64,
+    pub action: ConnectorAction,
+}
+
+/// Every subject also needs a linked account and permission for the work itself.
+/// Omitting users allows all such people. An empty set blocks everyone.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorAccess {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<BTreeSet<String>>,
+    pub editors: BTreeSet<String>,
+    pub managers: BTreeSet<String>,
+    pub rotators: BTreeSet<String>,
+    pub approvers: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorAccessParams {
+    pub connection: BridgeName,
+    pub revision: u64,
+    pub access: ConnectorAccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -184,31 +291,81 @@ pub enum ConnectorState {
     Running,
     Stopped,
     NeedsUpdate,
+
+    Suspended,
+    AwaitingApproval,
+    Reconnect,
+    Locked,
+    Revoking,
 }
 
-/// Only the operator receives provider details, permitted destinations and listener addresses.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectorPermissions {
+    pub edit_routes: bool,
+    pub manage: bool,
+    pub rotate: bool,
+    pub approve: bool,
+    pub delegate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorAuthentication {
+    Installation,
+    AuthorizationCode,
+    ServiceAccount,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorSettings {
+    pub id: BridgeName,
     pub revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    pub account: String,
+    pub state: ConnectorState,
     pub policy: ConnectorPolicy,
     pub listeners: Vec<ConnectorListener>,
+    pub permissions: ConnectorPermissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<ConnectorAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_access: Option<ConnectorAccess>,
+    pub authentication: ConnectorAuthentication,
+    pub authorized_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorView {
     pub description: ConnectorDescription,
     pub state: ConnectorState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<ConnectorSettings>,
+    pub revision: u64,
+    pub connections: Vec<ConnectorSettings>,
+    pub can_remove: bool,
+    pub allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectorOrganization {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorListResult {
     pub items: Vec<ConnectorView>,
     pub remote: bool,
+    pub can_install: bool,
     pub can_manage: bool,
     pub supported: bool,
     pub catalog: ConnectorCatalog,
+    pub organizations: Vec<ConnectorOrganization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub store: String,
+    pub requires_approval: bool,
+    pub allows_all: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_redirect: Option<String>,
 }

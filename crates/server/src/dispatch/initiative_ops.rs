@@ -435,6 +435,7 @@ impl Dispatcher {
         }
         let parent_id = self.initiative_work_item_id(&spec.id)?;
         let parent_record = self.record(&parent_id)?.ok_or_else(denied)?;
+        let targets = parent_record.live_connector_targets(self, &catalog)?;
         let admission = parent_record.initiative.as_ref().ok_or_else(denied)?;
         if admission.spec != Digest::of_bytes(&serde_json::to_vec(spec).map_err(storage_error)?) {
             return Err(conflict());
@@ -476,6 +477,12 @@ impl Dispatcher {
             *view = updated;
             return Ok(());
         };
+        if targets
+            .as_ref()
+            .is_some_and(|targets| !targets.allows(Some(&owner_ws.id), &op.project))
+        {
+            return Err(denied());
+        }
         let rendered_inputs = render_stage_inputs(stage_spec, view)
             .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
         // Whoever asks never learns the name of the project that is not there.
@@ -530,7 +537,11 @@ impl Dispatcher {
                 suggested_project: None,
                 preview: None,
                 initiative_id: Some(spec.id.clone()),
-                source: Some(WorkItemSource::Workspace),
+                source: if targets.is_some() {
+                    parent_record.item.source.clone()
+                } else {
+                    Some(WorkItemSource::Workspace)
+                },
                 external_ref: None,
                 workspace: consumer_ws.clone(),
                 request: request_text.clone(),
@@ -549,7 +560,7 @@ impl Dispatcher {
                 explanation: None,
             };
             let mut handoff_record = Record {
-                connector_account: None,
+                connector_account: parent_record.connector_account.clone(),
                 initiative: None,
                 revision: 0,
                 catalog_revision: catalog.revision,
@@ -561,6 +572,10 @@ impl Dispatcher {
                     idempotency_key: format!("initiative:{}:{}:{}", spec.id, stage_spec.id, visit),
                     operation: Some(op_name.to_string()),
                     inputs: validated_inputs.clone(),
+                    facts: targets
+                        .as_ref()
+                        .map(|_| parent_record.submitted.facts.clone())
+                        .unwrap_or_default(),
                     ..Default::default()
                 },
                 item,
@@ -738,6 +753,7 @@ impl Dispatcher {
             handoff_snapshot;
         let visit = stage_rt.visit.max(FIRST_STAGE_VISIT);
         let catalog = self.catalog()?;
+        record.live_connector_targets(self, &catalog)?;
         let now_ms = self.engine.initiative_now_ms();
 
         if record.item.status == WorkStatus::Declined {
@@ -1182,6 +1198,7 @@ impl Dispatcher {
             .unwrap_or(FIRST_STAGE_VISIT.saturating_add(1));
 
         self.update_record_with_retry(&parent_id, |record| {
+            let targets = record.live_connector_targets(self, &catalog)?;
             let Some(admission) = record.initiative.as_mut() else {
                 return Err(conflict());
             };
@@ -1214,7 +1231,13 @@ impl Dispatcher {
                     return Err(denied());
                 }
                 if let Some(op_name) = stage_spec.operation.as_deref() {
-                    let (_, op) = catalog.operation(ws, op_name)?;
+                    let (owner, op) = catalog.operation(ws, op_name)?;
+                    if targets
+                        .as_ref()
+                        .is_some_and(|targets| !targets.allows(Some(&owner.id), &op.project))
+                    {
+                        return Err(denied());
+                    }
                     let owner_engine = self.engine_for_project(&op.project)?;
                     owner_engine
                         .validate_operation_contract_plan(OperationContractCheck {
@@ -1841,8 +1864,16 @@ impl Dispatcher {
 
         let mut granted_projects = Vec::new();
         let mut current_access = None;
-        if let Ok(w) = catalog.get(&item.workspace) {
+        if let (Ok(w), Ok(targets)) = (
+            catalog.get(&item.workspace),
+            record.live_connector_targets(self, catalog),
+        ) {
             for project in &w.projects {
+                if targets.as_ref().is_some_and(|targets| {
+                    !targets.allows_requester(catalog, &item.actor, &w.id, project)
+                }) {
+                    continue;
+                }
                 if effective_access(w, caller.auth, project).is_some() {
                     granted_projects.push(project.clone());
                 }
@@ -1852,7 +1883,7 @@ impl Dispatcher {
                 .as_deref()
                 .and_then(|p| effective_access(w, caller.auth, p))
                 .or_else(|| {
-                    w.projects
+                    granted_projects
                         .iter()
                         .filter_map(|p| effective_access(w, caller.auth, p))
                         .max()

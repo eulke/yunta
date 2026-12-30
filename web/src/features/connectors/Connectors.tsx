@@ -12,15 +12,16 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Stands } from "../../components/count/Sign";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog } from "../../components/ui";
-import { type Marked, markedAs } from "../../lib/marks";
+import { counted } from "../../lib/words";
 import { yuntaClient } from "../../protocol/client";
-import type { ConnectorListResult, ConnectorState, ConnectorView } from "../../protocol/generated";
+import type { ConnectorListResult, ConnectorView } from "../../protocol/generated";
+import { FORM_FIELD_CLASS, FORM_LABEL_CLASS } from "../workspace/workspaceForms";
 import { ConnectorDetails } from "./ConnectorDetails";
 import { CopyLine, disclosureClass, OperatorGuide } from "./Delivery";
 import { routeSummary } from "./routes";
+import { actionFor, pendingDelivery, Status } from "./Status";
 
 const marks = import.meta.glob<string>("../../../../crates/bridge-*/mark.svg", {
   eager: true,
@@ -49,64 +50,47 @@ function Mark({ name, large = false }: { name: string; large?: boolean }) {
   );
 }
 
-// by hand: what an operator can do with this installation, independently of delivery.
-const installation = {
-  available: { action: "Install", status: null },
-  unavailable: { action: "Review", status: { mark: "needs_you", word: "Unavailable" } },
-  external: { action: "Manage", status: { mark: "not_started", word: "Registered" } },
-  installed: { action: "Set up", status: { mark: "needs_you", word: "Setup needed" } },
-  needs_update: { action: "Review", status: { mark: "needs_you", word: "Update needed" } },
-  paused: { action: "Configure", status: { mark: "stopped", word: "Paused" } },
-  running: { action: "Configure", status: markedAs("running") },
-  stopped: { action: "Review", status: markedAs("stopped") },
-} satisfies Record<ConnectorState, { action: string; status: Marked | null }>;
-
-function pendingDelivery(item: ConnectorView) {
-  return item.state === "running" && item.settings?.listeners.some((l) => !l.received);
-}
-
-/** Match the host's retry interval while the operator waits for a listener or a signed event. */
+/** Match the host's retry interval while the operator waits for a signed event. */
 const DELIVERY_REFRESH_MS = 5_000;
-
-function Status({ item }: { item: ConnectorView }) {
-  const status: Marked | null = pendingDelivery(item)
-    ? { mark: "needs_you", word: "Delivery pending" }
-    : installation[item.state].status;
-  return status ? (
-    <span className="inline-flex text-caption font-medium text-ink-muted">
-      <Stands
-        of={{ mark: status.mark, word: status.word.charAt(0).toUpperCase() + status.word.slice(1) }}
-      />
-    </span>
-  ) : null;
-}
 
 function hostCaption(host: ConnectorListResult) {
   if (!host.supported) return "Your team installs connectors outside Yunta.";
-  if (!host.can_manage)
-    return `An admin manages connectors on ${host.remote ? "this server" : "this computer"}.`;
   return host.remote
     ? `Connectors run on the server at ${window.location.host}.`
     : "Connectors run on this computer while it’s awake and online.";
 }
 
-function actionFor(item: ConnectorView, host: ConnectorListResult) {
-  if (!host.supported) return item.state === "external" ? installation.external.action : "Set up";
-  if (!host.can_manage) return item.state === "available" ? "Ask admin" : "View";
-  return installation[item.state].action;
+async function list(organization: string | undefined, signal: AbortSignal) {
+  const host = await yuntaClient.call("connector.list", organization ? { organization } : {}, {
+    signal,
+  });
+  return {
+    ...host,
+    items: host.items.map((item) => ({
+      ...item,
+      connections: item.connections.filter(({ permissions }) =>
+        Object.values(permissions).some(Boolean),
+      ),
+    })),
+  };
 }
 
+type Selection = { name: string; connection?: string | undefined };
 type Props = { onDirtyChange: (dirty: boolean) => void; onAccounts: () => void };
+
+type Notice = string | { installed: string };
 
 export function Connectors({ onDirtyChange, onAccounts }: Props) {
   const [host, setHost] = useState<ConnectorListResult>();
   const [error, setError] = useState<unknown>();
   const loading = !host && !error;
   const install = useRef<AbortController | null>(null);
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = useState<Selection>();
+  const [organization, setOrganization] = useState<string>();
+  const [standalone, setStandalone] = useState(false);
   const [installing, setInstalling] = useState<string>();
   const [asking, setAsking] = useState<string>();
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<Notice>("");
   const heading = useRef<HTMLHeadingElement>(null);
   const returning = useRef<string | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
@@ -115,29 +99,36 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     if (!loading) return;
     const controller = new AbortController();
     const { signal } = controller;
-    yuntaClient.call("connector.list", {}, { signal }).then(
+    list(organization, signal).then(
       (data) => {
-        if (!signal.aborted) setHost(data);
+        if (signal.aborted) return;
+        if (!organization) setStandalone(!data.organization);
+        setHost(data);
       },
       (failure) => {
         if (!signal.aborted) setError(failure);
       },
     );
     return () => controller.abort();
-  }, [loading]);
+  }, [loading, organization]);
 
   const current = host?.items.find(
-    (item) => item.description.name === selected && (item.state !== "available" || !host.supported),
+    (item) =>
+      item.description.name === selected?.name && (item.state !== "available" || !host.supported),
   );
   const openName = current?.description.name;
+  const connectionId = selected?.connection ?? current?.connections[0]?.id;
+  const account = current?.connections.find(({ id }) => id === connectionId);
+  const scope = host?.organization ?? undefined;
   useEffect(() => {
     if (loading) return;
-    if (openName) heading.current?.focus();
-    else if (returning.current) (opener.current ?? heading.current)?.focus();
-  }, [loading, openName]);
+    if (!account && openName) heading.current?.focus();
+    else if (!openName && returning.current) (opener.current ?? heading.current)?.focus();
+  }, [loading, openName, account]);
 
-  const waiting = current && (current.state === "stopped" || pendingDelivery(current));
-  const revision = current?.settings?.revision;
+  const waiting = account && (account.state === "stopped" || pendingDelivery(account));
+  const revision = account?.revision;
+  const programRevision = current?.revision;
   useEffect(() => {
     if (!waiting || revision === undefined) return;
     const controller = new AbortController();
@@ -146,13 +137,12 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     async function refreshDelivery() {
       if (document.hidden || refreshing) return;
       refreshing = true;
-      const latest = await yuntaClient
-        .call("connector.list", {}, { signal })
-        .catch(() => undefined);
+      const latest = await list(scope, signal).catch(() => undefined);
       refreshing = false;
-      if (signal.aborted || !latest) return;
+      if (signal.aborted || !latest || (latest.organization ?? undefined) !== scope) return;
       const updated = latest.items.find((item) => item.description.name === openName);
-      if (!latest.can_manage || updated?.settings?.revision === revision) {
+      const refreshed = updated?.connections.find(({ id }) => id === connectionId);
+      if (updated?.revision === programRevision && refreshed?.revision === revision) {
         setHost(latest);
       }
     }
@@ -163,11 +153,17 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
       window.removeEventListener("focus", refreshDelivery);
       controller.abort();
     };
-  }, [waiting, openName, revision]);
+  }, [waiting, openName, connectionId, revision, programRevision, scope]);
 
-  function reload(name?: string, message = "") {
+  function reload(
+    name?: string,
+    message: Notice = "",
+    connection?: string,
+    nextOrg: string | null | undefined = scope ?? organization,
+  ) {
     setHost(undefined);
-    setSelected(name);
+    setOrganization(nextOrg || undefined);
+    setSelected(name ? { name, connection } : undefined);
     setNotice(message);
     setError(undefined);
   }
@@ -180,13 +176,13 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     const { name, title } = item.description;
     setError(undefined);
     setNotice("");
-    if (host?.supported && item.state === "available" && !host.can_manage) {
+    if (host?.supported && item.state === "available" && !host.can_install) {
       setAsking(title);
       return;
     }
     returning.current = name;
     if (!host?.supported || item.state !== "available") {
-      setSelected(name);
+      setSelected({ name, connection: item.connections[0]?.id });
       return;
     }
     setInstalling(name);
@@ -198,13 +194,13 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         "connector.install",
         {
           name,
-          revision: item.settings?.revision ?? 0,
+          revision: item.revision,
         },
         { signal },
       );
       if (signal.aborted) return;
       if (!result.ok) throw new Error(result.detail || "Yunta could not install this connector.");
-      reload(name, `${title} installed.`);
+      reload(name, { installed: title });
     } catch (failure) {
       if (!signal.aborted) setError(failure);
     } finally {
@@ -213,13 +209,15 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     }
   }
 
-  const message = notice ? (
+  const text =
+    typeof notice === "string" ? notice : current ? "" : `${notice.installed} installed.`;
+  const message = text ? (
     <div
       role="status"
       className="flex items-center gap-2 rounded-sm bg-tone-success-bg py-1 pl-3 pr-1 text-body text-tone-success-fg"
     >
       <CircleCheck className="size-4 shrink-0" aria-hidden />
-      {notice}
+      {text}
       <Button
         size="sm"
         variant="ghost"
@@ -241,17 +239,21 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         {error ? (
           <>
             {message}
-            <ErrorBanner error={error} onRetry={() => reload(selected, notice)} />
+            <ErrorBanner
+              error={error}
+              onRetry={() => reload(selected?.name, notice, selected?.connection)}
+            />
           </>
         ) : (
           <LoadingSkeleton label="Loading connectors" />
         )}
       </section>
     );
-  const canManage = host.supported && host.can_manage;
+  const orgName = host.organizations.find(({ id }) => id === scope)?.name;
+  const chooseOrganization = host.organizations.length > (standalone ? 0 : 1);
   if (current) {
-    const { description, state, settings } = current;
-    const manual = !host.supported || state === "external";
+    const { description, state } = current;
+    const managedExternally = !host.supported || state === "external";
     const location = host.remote ? "this server" : "this computer";
     const header = (
       <>
@@ -262,44 +264,40 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
               <h1 ref={heading} tabIndex={-1} className="focus:outline-none">
                 {description.title}
               </h1>
-              <Status item={current} />
+              {state !== "installed" ? <Status state={state} /> : null}
             </div>
-            <p className="mt-1 text-body text-ink-muted">
+            <p className="mt-1 text-body text-ink-muted" role="status">
               {state === "unavailable"
                 ? "Yunta can’t read the saved settings."
-                : manual
+                : managedExternally
                   ? "Your team runs this connector outside Yunta."
-                  : `Installed on ${location}.`}
-              {pendingDelivery(current) ? (
-                <>
-                  {" "}
-                  <a
-                    className="text-tone-accent-fg underline underline-offset-2 hover:decoration-2"
-                    href="#connector-delivery"
-                  >
-                    Set up delivery
-                  </a>
-                </>
-              ) : null}
+                  : `Installed on ${location}${orgName ? ` · ${orgName}` : "."}`}
             </p>
           </div>
         </div>
-        {message}
+        {account?.state === "awaiting_approval" ? null : message}
       </>
     );
     return (
-      <section className="max-w-[46.25rem] space-y-6">
-        {!manual && canManage && settings ? (
+      <section className="min-w-0 max-w-[46.25rem] space-y-6 [overflow-wrap:anywhere]">
+        {!managedExternally && state !== "unavailable" ? (
           <ConnectorDetails
-            description={description}
-            settings={settings}
-            state={state}
-            catalog={host.catalog}
-            remote={host.remote}
+            key={JSON.stringify([scope, openName, connectionId])}
+            item={current}
+            host={host}
+            account={account}
+            connectionId={connectionId}
+            onSelect={(connection) => {
+              setNotice("");
+              setSelected({ name: description.name, connection });
+            }}
             onBack={back}
             onReload={reload}
             onAccounts={onAccounts}
-            onDirtyChange={onDirtyChange}
+            onDirtyChange={(dirty) => {
+              if (dirty) setNotice("");
+              onDirtyChange(dirty);
+            }}
           >
             {header}
           </ConnectorDetails>
@@ -315,17 +313,8 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                 Ask the host administrator to check the connector’s private files and restart Yunta.
                 Your other connectors still work.
               </p>
-            ) : manual ? (
-              <OperatorGuide description={description} registered={state === "external"} />
             ) : (
-              <div className="space-y-2 text-body text-ink-muted">
-                <p>{description.description}</p>
-                <p>
-                  {state === "installed"
-                    ? "An admin needs to finish setup."
-                    : "Only a server admin can make changes."}
-                </p>
-              </div>
+              <OperatorGuide description={description} registered={state === "external"} />
             )}
           </>
         )}
@@ -364,7 +353,27 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         <HostIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
         {hostCaption(host)}
       </p>
-      {notice || error ? (
+      {chooseOrganization ? (
+        <label className={`${FORM_LABEL_CLASS} mt-4 max-w-[24rem]`}>
+          <span className="block">Organization</span>
+          <select
+            className={`${FORM_FIELD_CLASS} min-h-10 pointer-coarse:min-h-11 pointer-coarse:text-base`}
+            value={scope ?? ""}
+            disabled={!!installing}
+            onChange={(event) => reload(undefined, "", undefined, event.target.value)}
+          >
+            {standalone ? <option value="">Standalone projects</option> : null}
+            {host.organizations.map(({ id, name }) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : orgName ? (
+        <p className="mt-2 text-label text-ink-muted">{orgName}</p>
+      ) : null}
+      {text || error ? (
         <div className="mt-5">
           {message}
           {error ? (
@@ -390,12 +399,11 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
             </h2>
             <ul className="divide-y divide-border-subtle">
               {items.map((item) => {
-                const { description, state, settings } = item;
+                const { description, state, connections } = item;
                 const { name, title } = description;
                 const action = actionFor(item, host);
                 const pending = installing === name;
-                const showRoutes =
-                  canManage && settings && Object.keys(settings.policy.routes).length > 0;
+                const single = connections.length === 1 ? connections[0] : undefined;
                 return (
                   <li
                     key={name}
@@ -407,17 +415,27 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                         <h3 className="text-base font-semibold leading-snug tracking-tight text-ink-primary">
                           {title}
                         </h3>
-                        <Status item={item} />
+                        <Status state={state === "installed" && single ? single.state : state} />
                       </div>
                       <p className="col-[2/-1] text-ink-muted text-label font-normal leading-normal min-[541px]:mt-1 min-[541px]:text-body">
                         {description.description}
                       </p>
-                      {showRoutes ? (
-                        <p className="col-[2/-1] text-label font-normal text-ink-body min-[541px]:mt-1.5">
-                          {routeSummary(description, settings.policy.routes, host.catalog)}
-                          {settings.listeners.length && settings.listeners.every((l) => l.received)
-                            ? " · Delivery verified"
-                            : ""}
+                      {connections.length ? (
+                        <p className="col-[2/-1] text-label font-normal text-ink-body [overflow-wrap:anywhere] min-[541px]:mt-1.5">
+                          {single ? (
+                            <>
+                              {single.account}
+                              {Object.keys(single.policy.routes).length
+                                ? ` · ${routeSummary(description, single.policy.routes, host.catalog)}`
+                                : ""}
+                              {single.listeners.length &&
+                              single.listeners.every((listener) => listener.received)
+                                ? " · Delivery verified"
+                                : ""}
+                            </>
+                          ) : (
+                            counted(connections.length, "connection", "connections")
+                          )}
                         </p>
                       ) : null}
                     </div>
@@ -445,14 +463,15 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
           </section>
         ) : null,
       )}
-      {canManage && (installed.length || external.length) ? (
+      {host.supported && (installed.length || external.length) ? (
         <details className="group border-t border-border-subtle pt-2">
           <summary className={disclosureClass}>
             <ChevronRight className="size-4 group-open:rotate-90" aria-hidden />
             Who can start a run?
           </summary>
           <p className="ml-5 text-label font-normal text-ink-muted">
-            People with a linked account can start runs in projects they have access to.
+            People need a linked account, access to this connection and permission to run the
+            project.
           </p>
           <Button
             variant="ghost"
@@ -469,7 +488,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         <ModalDialog
           open
           title="Ask an admin"
-          description="Copy this request and send it to your server admin."
+          description="Copy this request and send it to the host administrator."
           onOpenChange={() => setAsking(undefined)}
           footer={<Button onClick={() => setAsking(undefined)}>Done</Button>}
         >

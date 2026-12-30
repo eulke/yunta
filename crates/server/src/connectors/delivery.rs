@@ -8,10 +8,69 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use reqwest::Client;
+use serde_json::Value;
 use yunta_engine::trust::{http_client_builder, DaemonCaBundle};
 use yunta_protocol::error::ProtocolError;
 
-use super::Connectors;
+use super::{CallbackSelector, Connectors};
+
+struct Destination {
+    account: Option<String>,
+    source: String,
+}
+
+fn identifier(value: &Value, path: &str) -> Option<String> {
+    let id = value.pointer(path)?;
+    if let Some(number) = id.as_u64() {
+        return Some(number.to_string());
+    }
+    id.as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+impl CallbackSelector {
+    fn destination(&self, body: &[u8]) -> Option<Destination> {
+        if let Ok(event) = serde_json::from_slice::<Value>(body) {
+            if self
+                .challenge
+                .as_deref()
+                .is_some_and(|kind| event.get("type").and_then(Value::as_str) == Some(kind))
+            {
+                return Some(Destination {
+                    account: None,
+                    source: String::new(),
+                });
+            }
+            return Some(Destination {
+                account: Some(identifier(&event, &self.identity)?),
+                source: match &self.source {
+                    Some(path) => identifier(&event, path)?,
+                    None => String::new(),
+                },
+            });
+        }
+        let nested = self.form_identity.as_ref()?;
+        let field = self.identity.strip_prefix('/')?;
+        let mut account = None;
+        for (key, value) in url::form_urlencoded::parse(body) {
+            let id = if key == field && !value.is_empty() {
+                value.into_owned()
+            } else if key == "payload" {
+                identifier(&serde_json::from_str(&value).ok()?, nested)?
+            } else {
+                continue;
+            };
+            if account.replace(id).is_some() {
+                return None;
+            }
+        }
+        Some(Destination {
+            account: Some(account?),
+            source: String::new(),
+        })
+    }
+}
 
 /// The listener checks the signature and can wait for a provider when acknowledging a request.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,20 +114,43 @@ impl Connectors {
             .iter()
             .find(|e| e.path.strip_prefix('/') == Some(path))
             .ok_or(missing)?;
+        let destination = match &manifest.callback {
+            Some(selector) => selector.destination(&body).ok_or(missing)?,
+            None => Destination {
+                account: None,
+                source: String::new(),
+            },
+        };
         let dest = {
             let mut children = program
                 .children
                 .try_lock()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let saved = program.snapshot().map_err(|_| missing)?;
-            let (source, binding) = saved
-                .active()
-                .ok_or(missing)?
-                .bindings
-                .iter()
-                .find(|(_, b)| b.key == key)
+            self.require_leader()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let registry = self
+                .registry()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let source = destination.source.as_str();
+            let entry = registry
+                .entries
+                .values()
+                .find(|entry| {
+                    entry.provider.as_str() == name
+                        && entry.hook == key
+                        && destination
+                            .account
+                            .as_ref()
+                            .is_none_or(|id| entry.identity == *id)
+                        && entry.bindings.contains_key(source)
+                        && self.permits(entry)
+                })
                 .ok_or(missing)?;
-            if !children.running(source) {
+            let binding = entry.bindings.get(source).ok_or(missing)?;
+            if !children
+                .get_mut(&entry.id)
+                .is_some_and(|c| c.revision == entry.revision && c.running(source))
+            {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             format!("http://127.0.0.1:{}{}", binding.port, endpoint.path)

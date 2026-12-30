@@ -720,3 +720,39 @@ async fn a_lost_workspace_reply_offers_the_requester_a_safe_retry() {
     assert_eq!(host.calls("work.respond").len(), 2);
     assert!(host.posts("chat.postMessage").is_empty());
 }
+
+/// A valid signature can belong to another installation of the same app. Check both IDs
+/// before exposing even a private option or recording a verified delivery.
+///
+/// Reached by: `crates/bridge-slack/src/lib.rs`, `crates/bridge-slack/src/discover.rs`
+#[tokio::test]
+async fn oauth_binds_commands_mentions_and_interactions_to_one_installation() {
+    let host = Host::with_grant(vec![json!({"project":"private-project"})], true).await;
+    for (team, app) in [("T2", "A1"), ("T1", "A2"), ("T1", "")] {
+        let command = format!("team_id={team}&api_app_id={app}&channel_id=C1&user_id=U1&text=run+fix&trigger_id=request");
+        let event = json!({"type":"event_callback","team_id":team,"api_app_id":app,
+            "event":{"type":"app_mention","channel":"C1","user":"U1","text":"run fix"}})
+        .to_string();
+        let payload = json!({"type":"block_suggestion","team":{"id":team},"api_app_id":app,"user":{"id":"U1"}});
+        let interaction = serde_urlencoded::to_string([("payload", payload.to_string())]).unwrap();
+        for (endpoint, body) in [
+            ("commands", command),
+            ("events", event),
+            ("interactions", interaction),
+        ] {
+            let (status, reply) = host.send(endpoint, body, "signing-secret").await;
+            assert_eq!(status, 403, "{reply}");
+            assert!(!reply.to_string().contains("private-project"));
+        }
+    }
+    assert!(!host.data.path().join("signed-delivery").exists());
+    assert!(host.calls("connector.choices").is_empty());
+    assert!(host.posts("chat.postEphemeral").is_empty());
+    let review = review_all(&host, "run fix check this").await;
+    let confirmation = confirm(&review);
+    host.interact(confirmation).await;
+    let receipt = host.posted("chat.postEphemeral", 0).await;
+    assert_eq!(receipt["user"], "U1");
+    assert_eq!(receipt["channel"], "C1");
+    assert_eq!(host.calls("ingestion.submit").len(), 1);
+}

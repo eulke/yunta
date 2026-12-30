@@ -1,5 +1,6 @@
 //! The program `yunta-bridge-slack`.
 
+mod authorization;
 mod discover;
 
 use std::net::SocketAddr;
@@ -11,7 +12,7 @@ use yunta_bridge::program::{self, said, BridgeOptions, NotStarted};
 use yunta_bridge::protocol::error::ErrorCode;
 use yunta_bridge::RunningBridge;
 use yunta_bridge_slack::{
-    description, Place, SlackApiClient, SlackBridgeConfig, DEFAULT_SLACK_API_URL,
+    description, Place, SlackApiClient, SlackBridgeConfig, SlackWorkspace, DEFAULT_SLACK_API_URL,
 };
 
 /// Connects Slack with Yunta. `/yunta` commands and mentions ask for work, and people answer what a
@@ -19,6 +20,8 @@ use yunta_bridge_slack::{
 #[derive(Debug, Parser)]
 #[command(name = "yunta-bridge-slack", version)]
 struct Options {
+    #[arg(skip)]
+    workspace: Option<SlackWorkspace>,
     #[command(flatten)]
     bridge: BridgeOptions,
     /// Address where Slack sends its events, commands and interactions.
@@ -54,7 +57,13 @@ struct Options {
 #[tokio::main]
 async fn main() -> ExitCode {
     use discover::Credentials;
-    yunta_bridge::managed::launch(start, Credentials::discover, Credentials::configure).await
+    yunta_bridge::managed::launch(
+        start,
+        Credentials::discover,
+        Credentials::configure,
+        authorization::exchange,
+    )
+    .await
 }
 
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
@@ -70,6 +79,7 @@ async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     } = options;
     let bridge = common.connect(&description()).await?;
     let config = SlackBridgeConfig {
+        workspace: options.workspace,
         listen,
         signing_secret,
         bot_user,

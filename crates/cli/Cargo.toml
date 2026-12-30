@@ -44,6 +44,7 @@ yunta-render.workspace = true
 yunta-tui.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
 plist.workspace = true
 service-manager.workspace = true
 surco-markdown.workspace = true

@@ -163,8 +163,7 @@ impl JiraApiClient {
             })?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!(%status, %url, %body, "Jira comment lookup failed");
+                tracing::warn!(%status, %url, "Jira comment lookup failed");
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("jira_reconcile_inconclusive"),
@@ -362,8 +361,7 @@ impl JiraApiClient {
                 }
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    tracing::warn!(%status, %url, %body, "Jira API request rejected");
+                    tracing::warn!(%status, %url, "Jira API request rejected");
                     let code = match status {
                         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                             ErrorCode::Invalid

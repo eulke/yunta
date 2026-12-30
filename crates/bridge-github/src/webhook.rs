@@ -54,7 +54,6 @@ async fn receive(State(github): State<Arc<GitHub>>, headers: HeaderMap, body: By
         let refused = Json(json!({ "error": "invalid_signature" }));
         return (StatusCode::UNAUTHORIZED, refused).into_response();
     }
-    yunta_bridge::managed::signed_delivery().await;
     let delivery = Some(header("x-github-delivery")).filter(|delivery| !delivery.is_empty());
     let done = github.handle(header("x-github-event"), delivery, &body);
     answer(done.await)
@@ -66,6 +65,7 @@ struct Event {
     #[serde(default)]
     action: String,
     repository: Option<SentRepository>,
+    installation: Option<SentInstallation>,
     sender: Option<Account>,
     issue: Option<Issue>,
     comment: Option<Comment>,
@@ -74,7 +74,13 @@ struct Event {
 }
 
 #[derive(Deserialize)]
+struct SentInstallation {
+    id: u64,
+}
+
+#[derive(Deserialize)]
 struct SentRepository {
+    id: Option<u64>,
     #[serde(default)]
     full_name: String,
 }
@@ -245,7 +251,8 @@ impl GitHub {
         delivery: Option<&str>,
         body: &[u8],
     ) -> Result<Value, ProtocolError> {
-        if kind == "ping" {
+        if kind == "ping" && self.config.installation.is_none() {
+            yunta_bridge::managed::signed_delivery().await;
             return Ok(json!({ "ok": true, "event": "ping" }));
         }
         let event: Event = serde_json::from_slice(body).map_err(|why| {
@@ -259,11 +266,15 @@ impl GitHub {
         if is_of_pull_request && delivery.is_none() {
             return Err(without_a_name());
         }
+        let repository = self.repository_of(&event)?;
+        yunta_bridge::managed::signed_delivery().await;
+        if kind == "ping" {
+            return Ok(json!({ "ok": true, "event": "ping" }));
+        }
         let is_mine = |by: &Account| by.is(&self.config.bot_account);
         if event.sender.as_ref().is_some_and(is_mine) {
             return Ok(ignored("bot_sender"));
         }
-        let repository = self.repository_of(&event)?;
         if !is_of_pull_request && !matches!(kind, "issues" | "issue_comment") {
             return Ok(ignored("unsupported_event"));
         }
@@ -291,6 +302,17 @@ impl GitHub {
                 "GitHub webhook payload is missing `repository`.",
             )
         })?;
+        if let Some(expected) = &self.config.installation {
+            if event.installation.as_ref().map(|i| i.id) != Some(expected.installation_id.get())
+                || sent.id != Some(expected.repository_id.get())
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("github_installation_mismatch"),
+                    "This event belongs to another GitHub installation or repository.",
+                ));
+            }
+        }
         let sent = sent.named().ok_or_else(|| {
             ProtocolError::invalid(
                 "invalid_repository",
@@ -437,7 +459,8 @@ impl GitHub {
         if pull_request.is_from_a_fork(repository) {
             return Ok(ignored("fork_pull_request"));
         }
-        let opened_it = self.bridge.runs_of([pull_request.html_url]).await?;
+        let mut opened_it = self.bridge.runs_of([pull_request.html_url]).await?;
+        opened_it.retain(|run| self.handles(run));
         let Some(run) = about(opened_it) else {
             return Ok(ignored("untracked_pr"));
         };

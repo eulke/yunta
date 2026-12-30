@@ -127,8 +127,11 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::BridgeRegister
         | Method::ConnectorList
         | Method::ConnectorInstall
-        | Method::ConnectorCheck
-        | Method::ConnectorSave
+        | Method::ConnectorAuthorize
+        | Method::ConnectorComplete
+        | Method::ConnectorRoutes
+        | Method::ConnectorControl
+        | Method::ConnectorAccess
         | Method::ConnectorPreview
         | Method::ConnectorRemove
         | Method::ConnectorChoices

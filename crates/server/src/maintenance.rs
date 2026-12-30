@@ -278,9 +278,9 @@ pub fn configure_dispatcher(
         dispatcher.set_remote_mode(true);
     }
     if let Some(install) = cfg.connector_installer {
-        if !engine.store_arc().is_postgres() {
-            dispatcher.connectors.enable(install, &cfg.ca_bundle)?;
-        }
+        dispatcher
+            .connectors
+            .enable(install, &cfg.ca_bundle, dispatcher)?;
     }
     if let Some(ref renderer) = cfg.receipt_renderer {
         engine.set_receipt_renderer(Arc::clone(renderer));

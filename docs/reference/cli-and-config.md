@@ -215,7 +215,11 @@ Yunta asks each installed Claude Code, Codex, and Antigravity for its own models
 | `YUNTA_CA_CERT` / `YUNTA_CLIENT_IDENTITY_PEM` | Client-side processes | Enterprise CA bundle trusted on top of the system's roots, and mTLS client identity. The daemon reads `network.ca_bundle` instead |
 | `YUNTA_ORG_CONFIG` | Daemon | Explicit path to the organization configuration layer |
 | `YUNTA_LOG` | Daemon | Structured JSON log filter for `<data_dir>/logs/daemon.log*` |
-| `YUNTA_RELEASES_URL` | **Settings → Connectors** and `yunta bridge install` | Use a trusted mirror with `<url>/v<version>/checksums.txt` and the archives beside it. Set this on the host that installs the programs. Use HTTPS, loopback HTTP or an absolute local URL such as `file:///opt/yunta/releases`. Anyone who can change both the archives and their checksums can supply code to that host. |
+| `YUNTA_RELEASES_URL` | **Settings → Connectors** and `yunta bridge install` | Mirror containing the release archives under `<url>/v<version>/`. Use HTTPS, loopback HTTP or a local URL such as `file:///opt/yunta/releases`. The standalone CLI also reads `checksums.txt`. Settings requires independent [release verification](../guides/connector-administration.md#verify-an-installation). |
+| `YUNTA_CONNECTOR_TRUST` | Daemon | Absolute path to a protected file of archive digests, distributed separately from the mirror. |
+| `YUNTA_CONNECTOR_GH` | Daemon | Absolute path to the trusted GitHub CLI for attestation verification when no pin file is configured. |
+| `YUNTA_CONNECTOR_STORES` | Daemon | Absolute path to the private [credential store configuration](../guides/connector-administration.md#configure-the-store). Each organization uses its own entry. |
+| `YUNTA_PUBLIC_URL` | Daemon and bridges | Public HTTPS origin used for connector consent and links back to Yunta. Set it before starting a local daemon behind a proxy. |
 | `YUNTA_NO_BROWSER` | `yunta open` | Print the loopback login URL without opening a browser |
 | `YUNTA_WEB_DIST` | Development daemon | Serve an unpacked web bundle directory |
 

@@ -102,6 +102,24 @@ impl ControlStore {
         dispatch_store!(self, append_workspace_event(stream, revision, body))
     }
 
+    /// Commits the next revision only while the caller holds the PostgreSQL leader lease.
+    /// A lost lease or revision conflict returns `false`. SQLite checks only the revision.
+    pub fn append_leader_workspace_event(
+        &self,
+        stream: &str,
+        revision: i64,
+        body: &str,
+        leader_id: &str,
+        term: u64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Sqlite(store) => store.append_workspace_event(stream, revision, body),
+            Self::Postgres(store) => {
+                store.append_leader_workspace_event(stream, revision, body, leader_id, term)
+            }
+        }
+    }
+
     /// Opens a local SQLite control store at `path`.
     pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Ok(Self::Sqlite(SqliteStore::open(path)?))

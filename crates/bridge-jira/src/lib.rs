@@ -33,6 +33,7 @@ mod issue;
 mod update;
 mod webhook;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +78,8 @@ pub struct JiraTransitions {
 /// How the bridge is set up.
 #[derive(Debug, Clone)]
 pub struct JiraBridgeConfig {
+    /// The only projects whose signed issues and replies this managed listener handles.
+    pub projects: Option<BTreeSet<String>>,
     /// Where Jira sends its events.
     pub listen: SocketAddr,
     /// What Jira signs its events and its tokens with.
@@ -203,6 +206,7 @@ mod tests {
     /// A bridge of the site `acme` that `ai-ready` brings issues to.
     pub(crate) fn config() -> JiraBridgeConfig {
         JiraBridgeConfig {
+            projects: None,
             listen: ([127, 0, 0, 1], 0).into(),
             webhook_secret: "secret".into(),
             site_id: "acme".into(),

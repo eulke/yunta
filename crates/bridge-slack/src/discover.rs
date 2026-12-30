@@ -8,7 +8,7 @@ use url::Url;
 use yunta_bridge::managed::{self, Installation};
 use yunta_bridge::program::NotStarted;
 use yunta_bridge::protocol::connectors::{ConnectorDiscovery, ConnectorSource};
-use yunta_bridge_slack::{Place, DEFAULT_SLACK_API_URL};
+use yunta_bridge_slack::{Place, SlackWorkspace, DEFAULT_SLACK_API_URL};
 
 use super::Options;
 
@@ -19,6 +19,12 @@ pub(super) struct Credentials {
     token: String,
     #[serde(rename = "YUNTA_SLACK_SIGNING_SECRET")]
     secret: String,
+    #[serde(rename = "SLACK_TEAM_ID")]
+    team: Option<String>,
+    #[serde(rename = "SLACK_APP_ID")]
+    app: Option<String>,
+    #[serde(rename = "SLACK_BOT_USER_ID")]
+    bot: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,18 +68,34 @@ struct Channel {
     is_archived: bool,
 }
 
-fn api() -> Result<String, NotStarted> {
-    managed::api_url("YUNTA_SLACK_API_URL", DEFAULT_SLACK_API_URL)
-}
-
 impl Credentials {
+    fn api(&self) -> Result<String, NotStarted> {
+        match (&self.team, &self.app, &self.bot) {
+            (None, None, None) => managed::api_url("YUNTA_SLACK_API_URL", DEFAULT_SLACK_API_URL),
+            (Some(_), Some(_), Some(_)) => {
+                managed::provider_url("YUNTA_SLACK_API_URL", DEFAULT_SLACK_API_URL)
+            }
+            _ => Err(NotStarted::option("invalid Slack installation")),
+        }
+    }
+
     pub(super) fn configure(self, host: Installation) -> Result<Options, NotStarted> {
+        let base = self.api()?;
+        if self.bot.as_ref().is_some_and(|bot| *bot != host.account) {
+            return Err(NotStarted::option(
+                "the Slack bot does not match this connection",
+            ));
+        }
         Ok(Options {
+            workspace: self
+                .team
+                .zip(self.app)
+                .map(|(team_id, app_id)| SlackWorkspace { team_id, app_id }),
             bridge: host.bridge,
             listen: host.listen,
             signing_secret: self.secret,
             bot_token: Some(self.token),
-            slack_api_url: Some(api()?),
+            slack_api_url: Some(base),
             bot_user: host.account,
             channel: None,
             allowed_users: Vec::new(),
@@ -81,13 +103,18 @@ impl Credentials {
     }
 
     pub(super) async fn discover(self) -> Result<ConnectorDiscovery, NotStarted> {
-        let base = api()?;
+        let base = self.api()?;
         let client = managed::client().await?;
         let auth = client
             .post(format!("{base}/auth.test"))
             .bearer_auth(&self.token);
         let (bot, _) = managed::page::<Auth>(auth).await?;
-        if !bot.ok || bot.bot_id.trim().is_empty() || bot.team_id.trim().is_empty() {
+        if !bot.ok
+            || bot.bot_id.trim().is_empty()
+            || bot.team_id.trim().is_empty()
+            || self.team.as_ref().is_some_and(|team| *team != bot.team_id)
+            || self.bot.as_ref().is_some_and(|user| *user != bot.user_id)
+        {
             return Err(NotStarted::option("use a Slack bot token"));
         }
         let list = Url::parse(&format!("{base}/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200"))

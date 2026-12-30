@@ -486,6 +486,12 @@ impl Dispatcher {
                 return Err(conflict());
             }
             let has_teams = catalog.teams.iter().any(|t| t.organization == p.id);
+            if self.connectors.registry()?.owns(&p.id) {
+                return Err(ProtocolError::refused(
+                    "organization_in_use",
+                    "Revoke the organization's connections and finish removing its credentials first.",
+                ));
+            }
             let has_workspaces = catalog
                 .items
                 .iter()

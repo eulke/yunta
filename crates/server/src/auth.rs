@@ -79,6 +79,9 @@ pub(crate) enum Transport {
 pub struct AuthContext {
     #[serde(skip)]
     pub(crate) transport: Transport,
+    /// Binds an in-flight browser consent to its original login, including across sockets.
+    #[serde(skip)]
+    pub(crate) web_session: Option<String>,
     pub actor_id: String,
     pub role: Role,
     #[serde(default)]
@@ -102,6 +105,7 @@ impl AuthContext {
     pub fn local_admin(actor_id: String) -> Self {
         Self {
             transport: Transport::Protected,
+            web_session: None,
             actor_id,
             role: Role::Admin,
             project: None,
@@ -117,6 +121,7 @@ impl AuthContext {
     pub fn remote_principal(actor_id: String, role: Role, project: Option<String>) -> Self {
         Self {
             transport: Transport::Network,
+            web_session: None,
             actor_id,
             role,
             project,
@@ -133,6 +138,7 @@ impl AuthContext {
     pub fn for_person(&self, subject: String, role: Role, relayed: Relayed) -> Self {
         Self {
             relayed: Some(relayed),
+            transport: self.transport.clone(),
             ..Self::remote_principal(subject, role, self.project.clone())
         }
     }

@@ -5,6 +5,11 @@
 //! version or from a file, and `yunta bridge <name>` runs the one with that name. None comes with
 //! Yunta. The rejected alternative, bridges inside `yunta`, had everybody carry the ones they never
 //! use, and left whoever writes another one with fewer means than ours.
+//!
+//! Settings entrusts credentials to a program. It authenticates the archive independently of the
+//! mirror before it unpacks the program or runs the support check.
+
+mod trust;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -86,7 +91,7 @@ impl Installed {
             program_at(Path::new(bridge))?
         } else {
             let name = BridgeName::parse(bridge).map_err(|why| why.to_string())?;
-            let program = release.program(&name).await?;
+            let program = release.program(&name, Verification::Checksum).await?;
             (name, program)
         };
         if is_a_command(&name) {
@@ -104,16 +109,17 @@ impl Installed {
         Ok((name, place))
     }
 
-    /// Settings installs only a release program that identifies itself as a managed bridge.
+    /// Settings records the SHA-256 of the executable it installs for every subsequent launch.
     pub async fn install_release(
         &self,
         name: &BridgeName,
         release: &Release,
-    ) -> Result<(), String> {
-        let program = release.program(name).await?;
+    ) -> Result<[u8; 32], String> {
+        let program = release.program(name, Verification::Provenance).await?;
+        let digest = Sha256::digest(&program).into();
         self.keep(name, program, Some(&release.version))
             .await
-            .map(|_| ())
+            .map(|_| digest)
             .map_err(|why| why.to_string())
     }
 
@@ -192,6 +198,15 @@ const RELEASES: &str = "https://github.com/eulke/yunta/releases/download";
 /// somebody who waits for it.
 const LONGEST_SILENCE: Duration = Duration::from_secs(30);
 
+/// Bound bytes from an untrusted mirror while leaving room for archives of unstripped builds.
+const MAX_CONNECTOR_ARCHIVE: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Verification {
+    Checksum,
+    Provenance,
+}
+
 /// The rest of the name that the files of a release have for this computer. Those for Linux
 /// need no library of the system, so one serves every distribution.
 const SYSTEM: &str = if cfg!(target_os = "macos") {
@@ -235,12 +250,15 @@ impl Release {
         listed.collect()
     }
 
-    /// Downloads the program of the bridge `name` and checks that it is the one of the release.
-    ///
-    /// The sums are beside the files, so they tell a file that came broken and not one that somebody
-    /// on the way changed. HTTPS is what keeps that from happening, and only a copy on this computer
-    /// can do without it.
-    async fn program(&self, name: &BridgeName) -> Result<Vec<u8>, String> {
+    async fn program(
+        &self,
+        name: &BridgeName,
+        verification: Verification,
+    ) -> Result<Vec<u8>, String> {
+        let limit = match verification {
+            Verification::Checksum => u64::MAX,
+            Verification::Provenance => MAX_CONNECTOR_ARCHIVE,
+        };
         let releases = self.releases.trim_end_matches('/');
         let address = Url::parse(releases);
         let address = address.map_err(|why| format!("`{releases}` is no address: {why}"))?;
@@ -255,12 +273,22 @@ impl Release {
             let root = address.to_file_path().map_err(|()| local())?;
             let folder = root.join(format!("v{}", self.version));
             return self
-                .verified_program(name, |file| {
+                .verified_program(name, verification, Some(&root), |file| {
                     let path = folder.join(file);
                     async move {
-                        tokio::fs::read(&path)
+                        let read_error = |why| format!("cannot read {}: {why}", path.display());
+                        let file = tokio::fs::File::open(&path).await.map_err(read_error)?;
+                        let mut body = Vec::new();
+                        file.take(limit.saturating_add(1))
+                            .read_to_end(&mut body)
                             .await
-                            .map_err(|why| format!("cannot read {}: {why}", path.display()))
+                            .map_err(read_error)?;
+                        if body.len() as u64 > limit {
+                            return Err(
+                                "the connector archive exceeds the release size limit".into()
+                            );
+                        }
+                        Ok(body)
                     }
                 })
                 .await;
@@ -279,32 +307,67 @@ impl Release {
             .and_then(|http| http.read_timeout(LONGEST_SILENCE).build())
             .map_err(|why| format!("cannot start a download: {why}"))?;
         let folder = format!("{releases}/v{}", self.version);
-        self.verified_program(name, |file| {
+        self.verified_program(name, verification, None, |file| {
             let url = format!("{folder}/{file}");
             let http = &http;
             async move {
-                let answer = http.get(&url).send().await;
-                let body = match answer.and_then(|answer| answer.error_for_status()) {
-                    Ok(answer) => answer.bytes().await,
-                    Err(why) => Err(why),
-                };
-                body.map_err(|why| format!("cannot download {url}: {}", why.without_url()))
+                let mut response = http
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(|answer| answer.error_for_status())
+                    .map_err(|why| format!("cannot download {url}: {}", why.without_url()))?;
+                let mut body = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|why| format!("cannot download {url}: {}", why.without_url()))?
+                {
+                    if body.len() as u64 + chunk.len() as u64 > limit {
+                        return Err("the connector archive exceeds the release size limit".into());
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(body)
             }
         })
         .await
     }
 
-    async fn verified_program<
-        Bytes: AsRef<[u8]>,
-        Download: std::future::Future<Output = Result<Bytes, String>>,
-    >(
+    async fn verified_program<Download: std::future::Future<Output = Result<Vec<u8>, String>>>(
         &self,
         name: &BridgeName,
+        verification: Verification,
+        local_mirror: Option<&Path>,
         download: impl Fn(&str) -> Download,
     ) -> Result<Vec<u8>, String> {
-        let checksums = download("checksums.txt").await?;
-        let bridges = self.bridges(&String::from_utf8_lossy(checksums.as_ref()));
-        let Some(expected) = bridges.get(name) else {
+        let file = format!("{PROGRAM}{name}{}", self.ending());
+        let archive = match verification {
+            Verification::Provenance => {
+                let archive = download(&file).await?;
+                trust::verify(&self.version, &file, &archive, local_mirror).await?;
+                archive
+            }
+            Verification::Checksum => {
+                let sums = download("checksums.txt").await?;
+                let expected = self.checksum(name, &sums)?;
+                let archive = download(&file).await?;
+                let found = const_hex::encode(Sha256::digest(&archive));
+                if found != expected {
+                    return Err(format!(
+                        "{file} is not the one of the release: its SHA-256 is {found} and has to be {expected}"
+                    ));
+                }
+                archive
+            }
+        };
+        file_in(&archive, &program_of(name)).map_err(|why| format!("cannot open {file}: {why}"))
+    }
+
+    /// A sum from the same mirror detects transmission errors for a personal installation.
+    fn checksum(&self, name: &BridgeName, checksums: &[u8]) -> Result<String, String> {
+        let mut bridges = self.bridges(&String::from_utf8_lossy(checksums));
+        let Some(expected) = bridges.remove(name) else {
             let has: Vec<_> = bridges.keys().map(BridgeName::as_str).collect();
             let has = if has.is_empty() {
                 "no bridge".into()
@@ -316,16 +379,7 @@ impl Release {
                 self.version, self.target
             ));
         };
-        let file = format!("{PROGRAM}{name}{}", self.ending());
-        let archive = download(&file).await?;
-        let found = const_hex::encode(Sha256::digest(&archive));
-        if found != *expected {
-            return Err(format!(
-                "{file} is not the one of the release: its SHA-256 is {found} and has to be {expected}"
-            ));
-        }
-        let program = file_in(archive.as_ref(), &program_of(name));
-        program.map_err(|why| format!("cannot open {file}: {why}"))
+        Ok(expected)
     }
 }
 

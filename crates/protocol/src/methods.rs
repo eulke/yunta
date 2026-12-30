@@ -329,8 +329,11 @@ method_table! {
     BridgeForget => "bridge.forget",
     ConnectorList => "connector.list",
     ConnectorInstall => "connector.install",
-    ConnectorCheck => "connector.check",
-    ConnectorSave => "connector.save",
+    ConnectorAuthorize => "connector.authorize",
+    ConnectorComplete => "connector.complete",
+    ConnectorRoutes => "connector.routes",
+    ConnectorControl => "connector.control",
+    ConnectorAccess => "connector.access",
     ConnectorPreview => "connector.preview",
     ConnectorRemove => "connector.remove",
     ConnectorChoices => "connector.choices",
@@ -422,8 +425,11 @@ impl Method {
                 | Self::BridgeRegister
                 | Self::ConnectorList
                 | Self::ConnectorInstall
-                | Self::ConnectorCheck
-                | Self::ConnectorSave
+                | Self::ConnectorAuthorize
+                | Self::ConnectorComplete
+                | Self::ConnectorRoutes
+                | Self::ConnectorControl
+                | Self::ConnectorAccess
                 | Self::ConnectorPreview
                 | Self::ConnectorRemove
                 | Self::ConnectorChoices
@@ -503,6 +509,12 @@ impl Method {
             | Self::KnowledgeGet
             | Self::BridgeList
             | Self::ConnectorList
+            | Self::ConnectorAuthorize
+            | Self::ConnectorComplete
+            | Self::ConnectorRoutes
+            | Self::ConnectorControl
+            | Self::ConnectorAccess
+            | Self::ConnectorPreview
             | Self::DeliveryClaim
             | Self::AdoptionStatus
             | Self::MetricsSummary
@@ -582,9 +594,6 @@ impl Method {
             | Self::KnowledgeSync
             | Self::BridgeForget
             | Self::ConnectorInstall
-            | Self::ConnectorCheck
-            | Self::ConnectorSave
-            | Self::ConnectorPreview
             | Self::ConnectorRemove
             | Self::IdentityLink
             | Self::IdentityUnlink
@@ -639,8 +648,11 @@ impl Method {
             | Self::AuditExport
             | Self::BridgeForget
             | Self::ConnectorInstall
-            | Self::ConnectorCheck
-            | Self::ConnectorSave
+            | Self::ConnectorAuthorize
+            | Self::ConnectorComplete
+            | Self::ConnectorRoutes
+            | Self::ConnectorControl
+            | Self::ConnectorAccess
             | Self::ConnectorPreview
             | Self::ConnectorRemove
             | Self::IdentityLink
@@ -2417,22 +2429,34 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::BridgeForget => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
         Method::ConnectorList => (
-            schema_val::<EmptyParams>(),
+            schema_val::<ConnectorListParams>(),
             schema_val::<ConnectorListResult>(),
         ),
         Method::ConnectorInstall | Method::ConnectorRemove => {
             (schema_val::<ConnectorChange>(), schema_val::<AckResult>())
         }
-        Method::ConnectorCheck => (
-            schema_val::<ConnectorCheckParams>(),
-            schema_val::<ConnectorDiscovery>(),
+        Method::ConnectorAuthorize => (
+            schema_val::<ConnectorAuthorizeParams>(),
+            schema_val::<ConnectorAuthorization>(),
         ),
-        Method::ConnectorSave => (
-            schema_val::<ConnectorSaveParams>(),
+        Method::ConnectorComplete => (
+            schema_val::<ConnectorCompleteParams>(),
+            schema_val::<ConnectorAuthorization>(),
+        ),
+        Method::ConnectorRoutes => (
+            schema_val::<ConnectorRoutesParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorControl => (
+            schema_val::<ConnectorControlParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorAccess => (
+            schema_val::<ConnectorAccessParams>(),
             schema_val::<AckResult>(),
         ),
         Method::ConnectorPreview => (
-            schema_val::<ConnectorScope>(),
+            schema_val::<ConnectorPreviewParams>(),
             schema_val::<ConnectorPreviewResult>(),
         ),
         Method::ConnectorChoices => (
@@ -2906,6 +2930,8 @@ pub struct PolicySaveParams {
 /// sends work to several places leaves one for each, which names the place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<ConnectorAudit>,
     pub seq: u64,
     pub timestamp_ms: i64,
     pub actor_id: String,

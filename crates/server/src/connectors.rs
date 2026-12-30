@@ -1,74 +1,118 @@
-//! Programs installed by the host serving Settings. The catalog is part of the build. An
-//! external registration, the name of a file or a request parameter never supplies a command.
-//!
-//! Each program has an independent writer and an immutable snapshot. The snapshot is also
-//! the authority for inbound requests, so a program can register while its writer is starting
-//! it. Publishing a new revision revokes every old listener before any replacement starts.
-//! An uninstall reserves the name until an administrator forgets the linked accounts.
+//! The host installs one verified executable per provider. Each authorization gets
+//! its own bridge identity, credential generation, owner, routing and readers.
+//! A listener presents that identity and its revision on every request. Admission
+//! checks both before resolving any linked person.
 
+mod authorization;
+mod consent;
 mod delivery;
+mod exchange;
+mod lifecycle;
+mod program;
+mod records;
 mod runtime;
 mod storage;
+mod supervision;
+mod vault;
 
 #[cfg(all(test, unix))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use yunta_domain::id::BridgeName;
+use yunta_domain::policy::ConnectorLimits;
 use yunta_protocol::connectors::*;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
+use yunta_store::backend::ControlStore;
 
 use crate::auth::{AuthContext, Transport};
 use crate::dispatch::Dispatcher;
+use crate::policy::PolicyManager;
 use runtime::Children;
-use storage::{Installation, Owner, Saved, Setup};
+use storage::Saved;
 
-/// Installs a release program under a private data directory. Only the launcher knows the
-/// distribution format, trusted roots, target platform and release mirror.
-pub type Installer = fn(PathBuf, BridgeName) -> BoxFuture<'static, Result<(), String>>;
+pub(crate) use consent::Completion;
+pub(crate) use records::{Connection, Registry, Review, Status};
+pub(crate) use supervision::supervise;
+
+/// The installer authenticates the release and returns the SHA-256 digest of the
+/// executable it installs. Neither the caller nor the mirror supplies a command.
+pub type Installer = fn(PathBuf, BridgeName) -> BoxFuture<'static, Result<[u8; 32], String>>;
 
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(flatten)]
     description: ConnectorDescription,
     api_env: String,
+    access_key: String,
+    signature_key: String,
+    binding: Option<SourceBinding>,
+    callback: Option<CallbackSelector>,
     per_source: bool,
     headers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SourceBinding {
+    fact: String,
+    variable: String,
+}
+
+#[derive(Deserialize)]
+struct CallbackSelector {
+    identity: String,
+    source: Option<String>,
+    form_identity: Option<String>,
+    challenge: Option<String>,
 }
 
 struct Program {
     manifest: Manifest,
     root: PathBuf,
     saved: RwLock<Option<Arc<Saved>>>,
-    children: Mutex<Children>,
+    writer: Mutex<()>,
+    children: Mutex<BTreeMap<BridgeName, Children>>,
 }
 
 struct Host {
     install: Installer,
     delivery: Result<reqwest::Client, ProtocolError>,
+    daemon: Weak<Dispatcher>,
 }
 
 pub(crate) struct Connectors {
     host: OnceLock<Host>,
     programs: BTreeMap<BridgeName, Program>,
+    store: Arc<ControlStore>,
+    policy: Arc<PolicyManager>,
+    vault: vault::Vault,
+    consent: consent::Consents,
+    changes: std::sync::Mutex<()>,
     #[cfg(test)]
-    fixtures: RwLock<BTreeMap<BridgeName, ConnectorPolicy>>,
+    fixtures: RwLock<BTreeMap<BridgeName, Routing>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Routing {
+    pub provider: BridgeName,
+    pub organization: Option<String>,
+    pub policy: ConnectorPolicy,
+    pub users: Option<BTreeSet<String>>,
 }
 
 fn storage_error() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Unavailable,
         Some("connector_storage"),
-        "Yunta cannot read or write the connector's private files. Check the data directory.",
+        "Yunta cannot read or write connector settings. Check the host storage.",
     )
 }
 
@@ -76,7 +120,15 @@ fn blocked() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Forbidden,
         Some("connector_owner"),
-        "This connector belongs to another installation. Open Connectors to check its status.",
+        "This connection is unavailable to you. Open Connectors to check its status.",
+    )
+}
+
+fn conflict() -> ProtocolError {
+    ProtocolError::conflict(
+        "connector_revision",
+        serde_json::json!({}),
+        "Someone changed this connection. Reload its settings before trying again.",
     )
 }
 
@@ -84,8 +136,28 @@ fn invalid(message: &str) -> ProtocolError {
     ProtocolError::invalid("connector_settings", message)
 }
 
+fn random_id() -> Result<String, ProtocolError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| storage_error())?;
+    Ok(const_hex::encode(bytes))
+}
+
+fn now_ms() -> u64 {
+    jiff::Timestamp::now().as_millisecond().unsigned_abs()
+}
+
+fn reserved(name: &BridgeName) -> bool {
+    name.as_str()
+        .strip_prefix("yc-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|v| v.is_ascii_hexdigit()))
+}
+
 impl Connectors {
-    pub(crate) fn open(data: &Path) -> Result<Self, ProtocolError> {
+    pub(crate) fn open(
+        data: &Path,
+        store: Arc<ControlStore>,
+        policy: Arc<PolicyManager>,
+    ) -> Result<Self, ProtocolError> {
         let manifests: Vec<Manifest> =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/connectors.json")))
                 .map_err(|_| ProtocolError::internal("Invalid bundled connector description."))?;
@@ -103,6 +175,7 @@ impl Connectors {
                 manifest,
                 root,
                 saved: RwLock::new(saved),
+                writer: Mutex::default(),
                 children: Mutex::default(),
             };
             if programs.insert(name, program).is_some() {
@@ -112,6 +185,11 @@ impl Connectors {
         Ok(Self {
             host: OnceLock::new(),
             programs,
+            store,
+            policy,
+            vault: vault::Vault::open(data),
+            consent: consent::Consents::default(),
+            changes: std::sync::Mutex::default(),
             #[cfg(test)]
             fixtures: RwLock::default(),
         })
@@ -121,11 +199,13 @@ impl Connectors {
         &self,
         install: Installer,
         trust: &yunta_engine::trust::DaemonCaBundle,
+        daemon: &Arc<Dispatcher>,
     ) -> Result<(), ProtocolError> {
         self.host
             .set(Host {
                 install,
                 delivery: delivery::client(trust),
+                daemon: Arc::downgrade(daemon),
             })
             .map_err(|_| ProtocolError::internal("Connector installer is already active."))
     }
@@ -137,38 +217,22 @@ impl Connectors {
     pub(crate) fn active(&self) -> bool {
         self.enabled()
             && self
-                .programs
-                .values()
-                .any(|program| program.snapshot().is_ok_and(|s| s.active().is_some()))
+                .registry()
+                .is_ok_and(|r| r.entries.values().any(|entry| self.permits(entry)))
     }
 
-    /// Release a reserved name only after the administrator removes its account links.
-    pub(crate) fn forget(
-        &self,
-        name: &BridgeName,
-        clear: impl FnOnce(bool) -> Result<(), ProtocolError>,
-    ) -> Result<(), ProtocolError> {
-        let Some(program) = self.programs.get(name) else {
-            return clear(false);
-        };
-        let _writer = program.children.try_lock().map_err(|_| {
-            ProtocolError::refused("connector_busy", "Wait for setup to finish and try again.")
-        })?;
-        let saved = program.snapshot()?;
-        if saved.installation().is_some() {
-            return Err(ProtocolError::refused(
-                "connector_installed",
-                "Uninstall this connector in Settings before forgetting its accounts.",
-            ));
-        }
-        if matches!(saved.owner, Owner::Reserved) {
-            program.remove_files()?;
-        }
-        clear(saved.managed())?;
-        if saved.managed() {
-            program.commit(saved.next(Owner::Available)?)?;
-        }
-        Ok(())
+    pub(crate) fn require_leader(&self) -> Result<Arc<Dispatcher>, ProtocolError> {
+        self.host
+            .get()
+            .and_then(|h| h.daemon.upgrade())
+            .filter(|d| d.is_active_leader() && !d.is_shutting_down())
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("connector_leader"),
+                    "Open Settings on the active Yunta server and try again.",
+                )
+            })
     }
 
     fn program(&self, name: &BridgeName) -> Result<&Program, ProtocolError> {
@@ -177,53 +241,158 @@ impl Connectors {
             .ok_or_else(|| ProtocolError::not_found("connector", name.as_str()))
     }
 
+    pub(crate) fn limits(&self) -> ConnectorLimits {
+        self.policy
+            .active_policy()
+            .map(|p| p.connectors)
+            .unwrap_or_default()
+    }
+
+    fn credentials(&self) -> Result<&vault::Vault, ProtocolError> {
+        let daemon = self
+            .host
+            .get()
+            .and_then(|host| host.daemon.upgrade())
+            .ok_or_else(blocked)?;
+        self.vault
+            .for_host(daemon.is_remote_mode() || self.store.is_postgres())
+    }
+
+    pub(crate) fn store_name(&self, organization: Option<&str>) -> &'static str {
+        self.credentials()
+            .map_or("Unavailable", |store| store.label(organization))
+    }
+
+    pub(crate) fn allowed(&self, provider: &BridgeName, organization: Option<&str>) -> bool {
+        let limits = self.limits();
+        (limits.providers_allow.is_empty()
+            || limits
+                .providers_allow
+                .iter()
+                .any(|p| p == provider.as_str()))
+            && self
+                .credentials()
+                .is_ok_and(|store| store.permits(organization, &limits.stores_allow))
+    }
+
+    fn permits(&self, entry: &Connection) -> bool {
+        entry.active(&self.limits(), now_ms())
+            && self.allowed(&entry.provider, entry.organization.as_deref())
+            && self
+                .program(&entry.provider)
+                .is_ok_and(|program| program.installed())
+    }
+
     #[cfg(test)]
     pub(crate) fn seed(&self, name: BridgeName, policy: ConnectorPolicy) {
+        self.seed_routing(
+            name.clone(),
+            Routing {
+                provider: name,
+                organization: None,
+                policy,
+                users: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_routing(&self, name: BridgeName, routing: Routing) {
         self.fixtures
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name, policy);
+            .insert(name, routing);
     }
 
     pub(crate) fn managed(&self, name: &BridgeName) -> Result<bool, ProtocolError> {
-        Ok(self.read_policy(name, |_| Ok(()))?.is_some())
-    }
-
-    pub(crate) fn read_policy<T>(
-        &self,
-        name: &BridgeName,
-        read: impl FnOnce(&ConnectorPolicy) -> Result<T, ProtocolError>,
-    ) -> Result<Option<T>, ProtocolError> {
         #[cfg(test)]
-        if let Some(policy) = self.fixtures.read().map_err(|_| storage_error())?.get(name) {
-            return read(policy).map(Some);
+        if self
+            .fixtures
+            .read()
+            .map_err(|_| storage_error())?
+            .contains_key(name)
+        {
+            return Ok(true);
         }
-        let Some(program) = self.programs.get(name) else {
-            return Ok(None);
-        };
-        let saved = program.snapshot()?;
-        match saved.active() {
-            Some(setup) => read(&setup.policy).map(Some),
-            None if saved.managed() => read(&ConnectorPolicy::default()).map(Some),
-            None => Ok(None),
-        }
+        Ok(reserved(name)
+            || match self.programs.get(name) {
+                Some(program) => {
+                    program.snapshot()?.managed() || self.registry()?.entries.contains_key(name)
+                }
+                None => false,
+            })
     }
 
-    /// Check the original relay before the caller is replaced with the linked person.
+    pub(crate) fn audit_target(
+        &self,
+        method: &str,
+        params: &Value,
+        auth: &AuthContext,
+    ) -> Option<ConnectorAudit> {
+        let action = if auth.role == Role::BridgeRelay {
+            "use"
+        } else {
+            method.strip_prefix("connector.")?
+        };
+        let target = if auth.role == Role::BridgeRelay {
+            BridgeName::parse(&auth.actor_id).ok()
+        } else {
+            params
+                .get("connection")
+                .and_then(Value::as_str)
+                .and_then(|s| BridgeName::parse(s).ok())
+        };
+        if let Some(id) = target {
+            let operation = if method == "connector.control" {
+                let choice: ConnectorAction =
+                    serde_json::from_value(params.get("action")?.clone()).ok()?;
+                serde_json::to_value(choice).ok()?.as_str()?.to_owned()
+            } else {
+                action.to_owned()
+            };
+            return Some(self.registry().ok()?.get(&id).ok()?.audit(operation));
+        }
+        let provider = BridgeName::parse(params.get("name")?.as_str()?).ok()?;
+        let revision = self.programs.get(&provider)?.snapshot().ok()?.revision;
+        Some(ConnectorAudit {
+            provider,
+            organization: None,
+            connection: None,
+            revision,
+            action: action.to_owned(),
+        })
+    }
+
+    pub(crate) fn routing(&self, name: &BridgeName) -> Result<Option<Routing>, ProtocolError> {
+        #[cfg(test)]
+        if let Some(route) = self.fixtures.read().map_err(|_| storage_error())?.get(name) {
+            return Ok(Some(route.clone()));
+        }
+        if !self.managed(name)? {
+            return Ok(None);
+        }
+        let registry = self.registry()?;
+        let entry = registry.get(name)?;
+        if !self.permits(entry) {
+            return Err(blocked());
+        }
+        Ok(Some(Routing {
+            provider: entry.provider.clone(),
+            organization: entry.organization.clone(),
+            policy: entry.policy.clone(),
+            users: entry.access.users.clone(),
+        }))
+    }
+
     pub(crate) fn admit(
         &self,
         auth: &AuthContext,
         method: Method,
         params: &Value,
     ) -> Result<(), ProtocolError> {
-        if matches!(
-            method,
-            Method::ConnectorInstall
-                | Method::ConnectorCheck
-                | Method::ConnectorSave
-                | Method::ConnectorRemove
-                | Method::ConnectorPreview
-        ) && auth.transport != Transport::Protected
+        if method.name().starts_with("connector.")
+            && !matches!(method, Method::ConnectorList | Method::ConnectorChoices)
+            && auth.transport != Transport::Protected
         {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
@@ -234,33 +403,39 @@ impl Connectors {
         if auth.role != Role::BridgeRelay {
             return Ok(());
         }
-        let Some((_, program)) = self
-            .programs
-            .iter()
-            .find(|(name, _)| name.as_str() == auth.actor_id)
-        else {
+        let Ok(name) = BridgeName::parse(&auth.actor_id) else {
             return Ok(());
         };
-        let saved = program.snapshot()?;
         let Transport::Connector { revision, source } = &auth.transport else {
-            return if !saved.managed() {
-                Ok(())
-            } else {
+            #[cfg(test)]
+            if self
+                .fixtures
+                .read()
+                .map_err(|_| storage_error())?
+                .contains_key(&name)
+            {
+                return Ok(());
+            }
+            return if self.managed(&name)? {
                 Err(blocked())
+            } else {
+                Ok(())
             };
         };
-        let setup = saved
-            .active()
-            .filter(|_| saved.revision == *revision)
-            .ok_or_else(blocked)?;
+        self.require_leader()?;
+        let registry = self.registry()?;
+        let entry = registry.get(&name)?;
+        if !self.permits(entry) || entry.revision != *revision {
+            return Err(blocked());
+        }
         let Some(id) = source else {
-            return if program.manifest.per_source {
+            return if self.program(&entry.provider)?.manifest.per_source {
                 Err(blocked())
             } else {
                 Ok(())
             };
         };
-        if !setup.bindings.contains_key(id) {
+        if !entry.bindings.contains_key(id) {
             return Err(blocked());
         }
         let facts = match method {
@@ -272,7 +447,7 @@ impl Connectors {
             _ => return Ok(()),
         }
         .ok_or_else(blocked)?;
-        let expected = setup
+        let expected = entry
             .policy
             .sources
             .iter()
@@ -287,253 +462,4 @@ impl Connectors {
         }
         Ok(())
     }
-
-    pub(crate) async fn list(
-        &self,
-        can_manage: bool,
-        external: &BTreeSet<BridgeName>,
-    ) -> Result<Vec<ConnectorView>, ProtocolError> {
-        let mut items = Vec::new();
-        for (name, program) in &self.programs {
-            let mut children = program.children.lock().await;
-            let Ok(saved) = program.snapshot() else {
-                items.push(ConnectorView {
-                    description: program.manifest.description.clone(),
-                    state: ConnectorState::Unavailable,
-                    settings: None,
-                });
-                continue;
-            };
-            let listeners = program.listeners(&saved, &mut children);
-            let state = match saved.installation() {
-                None if !saved.managed() && external.contains(name) => ConnectorState::External,
-                None => ConnectorState::Available,
-                Some(i) if !program.compatible(i) => ConnectorState::NeedsUpdate,
-                Some(i) if i.setup.is_none() => ConnectorState::Installed,
-                Some(_) if listeners.is_empty() => ConnectorState::Paused,
-                Some(_) if listeners.iter().all(|l| l.running) => ConnectorState::Running,
-                Some(_) => ConnectorState::Stopped,
-            };
-            let settings = (can_manage && !matches!(state, ConnectorState::External)).then(|| {
-                ConnectorSettings {
-                    revision: saved.revision,
-                    account: saved
-                        .setup()
-                        .map(|s| s.account_label.as_ref().unwrap_or(&s.account).clone()),
-                    policy: saved.setup().map(|s| s.policy.clone()).unwrap_or_default(),
-                    listeners,
-                }
-            });
-            items.push(ConnectorView {
-                description: program.manifest.description.clone(),
-                state,
-                settings,
-            });
-        }
-        Ok(items)
-    }
-
-    pub(crate) async fn install(
-        &self,
-        change: ConnectorChange,
-        external: bool,
-    ) -> Result<(), ProtocolError> {
-        let program = self.program(&change.name)?;
-        let mut children = program.children.lock().await;
-        let old = program.at(change.revision)?;
-        if !old.managed() && external {
-            return Err(blocked());
-        }
-        if old.installation().is_some_and(|i| program.compatible(i)) {
-            return Ok(());
-        }
-        let install = self.host.get().ok_or_else(blocked)?.install;
-        storage::private_dir(&program.root)?;
-        if matches!(old.owner, Owner::Reserved) {
-            program.remove_files()?;
-        }
-        install(program.root.clone(), change.name).await.map_err(|_| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("connector_download"),
-                "Yunta could not download and verify this connector. Check the connection and release, then try again.")
-        })?;
-        let installation = Installation {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            setup: old.setup().cloned(),
-        };
-        program.commit(old.next(Owner::Installed(installation))?)?;
-        children.stop().await;
-        Ok(())
-    }
-
-    pub(crate) async fn check(
-        &self,
-        params: ConnectorCheckParams,
-    ) -> Result<ConnectorDiscovery, ProtocolError> {
-        let program = self.program(&params.name)?;
-        let saved = program.at(params.revision)?;
-        let credentials = program.credentials(&saved, params.credentials)?;
-        let found = program.discover(&credentials).await?;
-        program.at(params.revision)?;
-        Ok(found)
-    }
-
-    pub(crate) async fn save(
-        &self,
-        daemon: &Arc<Dispatcher>,
-        params: ConnectorSaveParams,
-    ) -> Result<(), ProtocolError> {
-        let program = self.program(&params.name)?;
-        let old = program.at(params.revision)?;
-        let credentials = program.credentials(&old, params.credentials)?;
-        let found = program.discover(&credentials).await?;
-        let catalog = daemon.connector_catalog()?;
-        for (id, scope) in &params.routes {
-            if !found.sources.iter().any(|source| source.id == *id) {
-                return Err(invalid(
-                    "A source is no longer available. Check the connection and choose again.",
-                ));
-            }
-            if program.manifest.description.mode == ConnectorMode::Links
-                && !matches!(scope, ConnectorScope::Projects(_))
-            {
-                return Err(invalid("Choose the projects for this source."));
-            }
-            if crate::dispatch::connector_routes::resolve_scope(&catalog, scope)?.is_empty() {
-                return Err(invalid(
-                    "Choose at least one project for each source or remove the source.",
-                ));
-            }
-        }
-
-        let mut children = program.children.lock().await;
-        let old = program.at(params.revision)?;
-        let policy = ConnectorPolicy {
-            sources: found.sources,
-            routes: params.routes,
-        };
-        let bindings = program.bindings(&old, &policy, &credentials)?;
-        let setup = Setup {
-            account: found.account,
-            account_label: found.account_label,
-            credentials,
-            policy,
-            bindings,
-        };
-        let installation = Installation {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            setup: Some(setup),
-        };
-        let new = program.commit(old.next(Owner::Installed(installation))?)?;
-        children.stop().await;
-        program.reconcile(daemon, &new, &mut children).await;
-        Ok(())
-    }
-
-    pub(crate) async fn remove(&self, change: ConnectorChange) -> Result<(), ProtocolError> {
-        let program = self.program(&change.name)?;
-        let mut children = program.children.lock().await;
-        let old = program.at(change.revision)?;
-        if !old.managed() {
-            return Err(blocked());
-        }
-        if old.installation().is_some() {
-            program.commit(old.next(Owner::Reserved)?)?;
-        }
-        children.stop().await;
-        program.remove_files()
-    }
-}
-
-impl Program {
-    fn snapshot(&self) -> Result<Arc<Saved>, ProtocolError> {
-        self.saved
-            .read()
-            .map_err(|_| storage_error())?
-            .clone()
-            .ok_or_else(storage_error)
-    }
-
-    fn at(&self, revision: u64) -> Result<Arc<Saved>, ProtocolError> {
-        let saved = self.snapshot()?;
-        if saved.revision != revision {
-            return Err(ProtocolError::conflict(
-                "connector_revision",
-                serde_json::json!({"revision": saved.revision}),
-                "Someone changed this connector. Reload its settings before trying again.",
-            ));
-        }
-        Ok(saved)
-    }
-
-    fn credentials(
-        &self,
-        old: &Saved,
-        changes: BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, ProtocolError> {
-        if !old.installation().is_some_and(|i| self.compatible(i)) {
-            return Err(invalid("Install the matching connector release first."));
-        }
-        let fields = &self.manifest.description.fields;
-        if !changes
-            .keys()
-            .all(|key| fields.iter().any(|f| f.key == *key))
-        {
-            return Err(invalid("Check the account fields and try again."));
-        }
-        let mut combined = old
-            .setup()
-            .map(|s| s.credentials.clone())
-            .unwrap_or_default();
-        if fields.iter().any(|f| {
-            f.kind == ConnectorFieldKind::Url
-                && changes
-                    .get(&f.key)
-                    .is_some_and(|url| Some(url) != combined.get(&f.key))
-        }) {
-            combined.clear();
-        }
-        combined.extend(changes);
-        for field in fields {
-            if combined
-                .get(&field.key)
-                .is_none_or(|value| value.trim().is_empty() || value.contains(char::is_control))
-            {
-                return Err(invalid(&format!(
-                    "Enter a valid {}.",
-                    field.label.to_lowercase()
-                )));
-            }
-        }
-        Ok(combined)
-    }
-}
-
-/// The event stream usually keeps a program busy. A quiet connector must also recover if its
-/// process exits. A busy writer owns recovery until it releases the program.
-pub(crate) fn supervise(daemon: &Arc<Dispatcher>) -> tokio::task::JoinHandle<()> {
-    let mut stop = daemon.subscribe_shutdown();
-    let weak = Arc::downgrade(daemon);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = stop.recv() => break,
-                _ = tick.tick() => {}
-            }
-            let Some(daemon) = weak.upgrade() else { return };
-            for program in daemon.connectors.programs.values() {
-                if let Ok(mut children) = program.children.try_lock() {
-                    if let Ok(saved) = program.snapshot() {
-                        program.reconcile(&daemon, &saved, &mut children).await;
-                    }
-                }
-            }
-        }
-        if let Some(daemon) = weak.upgrade() {
-            for program in daemon.connectors.programs.values() {
-                program.children.lock().await.stop().await;
-            }
-        }
-    })
 }

@@ -16,6 +16,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 async fn probe(routes: Router) -> Output {
+    probe_with(routes, json!({})).await
+}
+
+async fn probe_with(routes: Router, mut input: Value) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}/api", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
@@ -29,7 +33,8 @@ async fn probe(routes: Router) -> Output {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let input = json!({"YUNTA_SLACK_BOT_TOKEN":"xoxb-token-value", "YUNTA_SLACK_SIGNING_SECRET":"secret-value"});
+    input["YUNTA_SLACK_BOT_TOKEN"] = json!("xoxb-token-value");
+    input["YUNTA_SLACK_SIGNING_SECRET"] = json!("secret-value");
     let mut pipe = child.stdin.take().unwrap();
     pipe.write_all(format!("{input}\n").as_bytes())
         .await
@@ -112,4 +117,31 @@ async fn refused_permissions_leave_no_catalog_or_diagnostic_payload() {
     assert!(result.stdout.is_empty());
     let text = String::from_utf8_lossy(&result.stderr);
     assert!(!text.contains("token-value") && !text.contains("secret-value"));
+}
+
+/// A foreign or incomplete OAuth identity never returns the workspace's channels.
+///
+/// Reached by: `crates/bridge-slack/src/discover.rs`
+#[tokio::test]
+async fn oauth_discovery_requires_the_granted_workspace_and_bot() {
+    let routes = Router::new()
+        .route(
+            "/api/auth.test",
+            post(|| async { Json(json!({"ok":true,"bot_id":"B1","user_id":"U1","team_id":"T1"})) }),
+        )
+        .route(
+            "/api/conversations.list",
+            get(|| async { Json(json!({"ok":true,"channels":[{"id":"C1","name":"private"}]})) }),
+        );
+    let mut grant = json!({"SLACK_APP_ID":"A1","SLACK_TEAM_ID":"T1","SLACK_BOT_USER_ID":"U1"});
+    let success = probe_with(routes.clone(), grant.clone()).await;
+    assert!(success.status.success(), "{success:?}");
+    for (key, wrong) in [("SLACK_TEAM_ID", "T2"), ("SLACK_BOT_USER_ID", "U2")] {
+        let mut changed = grant.clone();
+        changed[key] = json!(wrong);
+        let result = probe_with(routes.clone(), changed).await;
+        assert!(!result.status.success() && result.stdout.is_empty());
+    }
+    grant.as_object_mut().unwrap().remove("SLACK_APP_ID");
+    assert!(!probe_with(routes, grant).await.status.success());
 }

@@ -159,6 +159,13 @@ function mountFields(
     if (method === "organization.list")
       return { can_manage: true, can_create: role === "admin", items: [] } as never;
     if (method === "identity.list" || method === "bridge.list") return { items: [] } as never;
+    if (method === "connector.list")
+      return {
+        items: [
+          { description: { name: "chat", title: "Team chat" } },
+          { description: { name: "tracker", title: "Issue tracker" } },
+        ],
+      } as never;
     if (method === "policy.status" && scope === "organization")
       return {
         active: false,
@@ -195,6 +202,156 @@ async function sign(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("SettingsPage", () => {
+  it("checks connector limits as the admin edits and signs only the chosen providers and stores", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
+    expect(save.disabled).toBe(true);
+    await user.click(screen.getByRole("switch", { name: "Require approval from another person" }));
+    const days = screen.getByLabelText<HTMLInputElement>("Reconnect after (days)");
+    for (const value of ["0", "-1", "1.5", "1e2", "4294967296"]) {
+      fireEvent.change(days, { target: { value } });
+      expect(days.value).toBe(value);
+      expect(days.getAttribute("aria-invalid")).toBe("true");
+      expect(save.disabled).toBe(true);
+    }
+    fireEvent.change(days, { target: { value: "30" } });
+    expect(save.disabled).toBe(false);
+    expect(screen.queryByRole("button", { name: /validate/i })).toBeNull();
+    for (const [name, item] of [
+      ["Allowed connectors", "Team chat"],
+      ["Allowed credential stores", "AWS Secrets Manager"],
+    ] as const) {
+      const group = within(await screen.findByRole("group", { name }));
+      await user.click(group.getByRole("radio", { name: "Selected" }));
+      const checkbox = group.getByRole("checkbox", { name: item });
+      await user.click(checkbox);
+      expect(save.disabled).toBe(false);
+      await user.click(checkbox);
+      expect(group.getByRole("alert")).toBeTruthy();
+      expect(save.disabled).toBe(true);
+      await user.click(checkbox);
+      expect(save.disabled).toBe(false);
+    }
+    await user.click(screen.getByRole("switch", { name: "Require specific projects or teams" }));
+    expect(call).not.toHaveBeenCalledWith("policy.save", expect.anything());
+    await user.click(save);
+    expect(await screen.findByText(/Connections outside its limits pause/)).toBeTruthy();
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          max_tokens_per_run: 40_000_000,
+          max_cost_per_day: "50",
+          adoption_max_level: 3,
+          providers_allow: ["claude"],
+          connectors: {
+            require_approval: true,
+            forbid_all_projects: true,
+            max_credential_age_days: 30,
+            providers_allow: ["chat"],
+            stores_allow: ["aws_secrets_manager"],
+          },
+        },
+      }),
+    );
+    expect(await screen.findByText("Signed organization policy activated.")).toBeTruthy();
+    expect(save.disabled).toBe(true);
+    expect(screen.getByRole("checkbox", { name: "Team chat", checked: true })).toBeTruthy();
+    expect(days.value).toBe("30");
+  });
+  it("removes connector limits only by choice and preserves other signed restrictions", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      {
+        connectors: {
+          providers_allow: ["tracker", "chat"],
+          stores_allow: ["vault", "additional_store"],
+          max_credential_age_days: 90,
+          require_approval: true,
+        },
+        models_allow: ["claude/*"],
+      },
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    const days = screen.getByLabelText<HTMLInputElement>("Reconnect after (days)");
+    expect(days.value).toBe("90");
+    await user.clear(days);
+    const providers = within(await screen.findByRole("group", { name: "Allowed connectors" }));
+    expect(providers.getByRole("checkbox", { name: "Issue tracker", checked: true })).toBeTruthy();
+    await user.click(providers.getByRole("radio", { name: "All" }));
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          models_allow: ["claude/*"],
+          connectors: {
+            require_approval: true,
+            providers_allow: [],
+            stores_allow: ["vault", "additional_store"],
+            max_credential_age_days: null,
+          },
+        },
+      }),
+    );
+  });
+  it("loads connector names on demand and keeps entries missing from the host after a retry", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { connectors: { providers_allow: ["other", "tracker"] } },
+    );
+    const answer = call.getMockImplementation();
+    let unavailable = true;
+    call.mockImplementation(async (method, params) => {
+      if (method === "connector.list" && unavailable) {
+        unavailable = false;
+        throw new Error("Host unavailable");
+      }
+      return answer?.(method, params) as never;
+    });
+    const summary = await screen.findByText("Connector policy");
+    expect(call.mock.calls.some(([method]) => method === "connector.list")).toBe(false);
+    await user.click(summary);
+    await user.click(await screen.findByRole("button", { name: "Retry loading connectors" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Team chat" }));
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: { connectors: { providers_allow: ["other", "tracker", "chat"] } },
+      }),
+    );
+  });
+  it("adds a reconnect schedule without setting limits on providers or stores", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { connectors: { require_approval: true } },
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    await user.type(screen.getByLabelText("Reconnect after (days)"), "7");
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: { connectors: { require_approval: true, max_credential_age_days: 7 } },
+      }),
+    );
+  });
   it("signs limits in dollars and in tokens, and no limit for an empty one", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
@@ -1825,6 +1982,13 @@ describe("Settings access and recovery", () => {
     const field = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     expect(field.matches(":disabled")).toBe(true);
     expect(screen.getByRole("radio", { name: /Level 2/ }).matches(":disabled")).toBe(true);
+    await userEvent.click(screen.getByText("Connector policy"));
+    expect(screen.getByLabelText("Reconnect after (days)").matches(":disabled")).toBe(true);
+    expect(
+      screen.getByRole("switch", { name: /approval from another person/ }).matches(":disabled"),
+    ).toBe(true);
+    const stores = within(screen.getByRole("group", { name: "Allowed credential stores" }));
+    expect(stores.getByRole("radio", { name: "Selected" }).matches(":disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: /Save signed policy/ })).toBeNull();
     await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
     const motion = await screen.findByRole("switch", { name: "Reduce motion" });

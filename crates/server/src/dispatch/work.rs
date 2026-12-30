@@ -2,6 +2,7 @@
 //! to the requester. Each side confirms its own run under its current grants.
 
 use super::bridges::own_reference;
+use super::connector_routes::ConnectorTargets;
 use super::initiative_ops::{
     read_initiative_binding, save_initiative_binding, stage_reservation_key, DirectHandoffOutcome,
 };
@@ -18,7 +19,6 @@ use yunta_domain::ingestion::{
 use yunta_domain::initiative::{
     InitiativeSpec, InitiativeState, InitiativeView, FIRST_STAGE_VISIT,
 };
-use yunta_domain::organizations::Principal;
 use yunta_domain::workspaces::*;
 use yunta_engine::engine::{OperationContractCheck, WorkToAdmit};
 use yunta_protocol::methods::Role;
@@ -458,8 +458,74 @@ impl Record {
         d.append_record(&self.stream(), self.revision, self)
     }
 
-    /// Check the source of pending work even when a person confirms it without the bridge.
-    /// An operation needs an allowed destination on both sides of the handoff.
+    /// Confirmation and recovery use the saved account even when the caller is in Yunta.
+    /// A missing account cannot turn work from a reserved bridge into ordinary work.
+    pub(super) fn live_connector_targets(
+        &self,
+        d: &Dispatcher,
+        catalog: &Catalog,
+    ) -> Result<Option<ConnectorTargets>, ProtocolError> {
+        let item = &self.item;
+        let parent = if let Some(id) = self
+            .handoff
+            .as_ref()
+            .and_then(|h| h.initiative_id.as_deref())
+        {
+            let parent = d
+                .record(&d.initiative_work_item_id(id)?)?
+                .ok_or_else(denied)?;
+            if parent.connector_account != self.connector_account
+                || (self.connector_account.is_some()
+                    && (parent.item.source != item.source
+                        || parent.item.actor != item.actor
+                        || parent.submitted.facts != self.submitted.facts))
+            {
+                return Err(denied());
+            }
+            Some(parent)
+        } else {
+            None
+        };
+        let origin = parent.as_ref().unwrap_or(self);
+        let bridge = origin.item.source.as_ref().and_then(WorkItemSource::bridge);
+        let Some(account) = &origin.connector_account else {
+            if let Some(bridge) = bridge {
+                if d.connectors.managed(bridge)? {
+                    return Err(denied());
+                }
+            }
+            return Ok(None);
+        };
+        let targets = d.confirmed_targets(
+            catalog,
+            bridge.ok_or_else(denied)?,
+            account,
+            &origin.item.actor,
+            &origin.submitted.facts,
+        )?;
+        let workspace = catalog.get(&item.workspace)?;
+        let allowed = |project: &str| {
+            targets.allows_requester(catalog, &item.actor, &item.workspace, project)
+        };
+        if !item
+            .project
+            .as_deref()
+            .map_or_else(|| workspace.projects.iter().any(|p| allowed(p)), allowed)
+            || self
+                .handoff
+                .as_ref()
+                .is_some_and(|h| !targets.allows(Some(&h.workspace), &h.project))
+            || origin.initiative.as_ref().is_some_and(|admission| {
+                admission.workspaces.iter().any(|(project, workspace)| {
+                    !targets.allows_requester(catalog, &item.actor, workspace, project)
+                })
+            })
+        {
+            return Err(denied());
+        }
+        Ok(Some(targets))
+    }
+
     fn restrict_connector_item(
         &self,
         d: &Dispatcher,
@@ -467,51 +533,41 @@ impl Record {
         caller: Caller<'_>,
         item: &mut WorkItem,
     ) -> Option<()> {
-        let relayed = caller.auth.relayed.as_ref();
-        let Some(account) = &self.connector_account else {
-            if let Some(by) = relayed {
-                if d.connectors.managed(&by.bridge).ok()? {
-                    return None;
+        let targets = self.live_connector_targets(d, catalog).ok()?;
+        if let Some(by) = &caller.auth.relayed {
+            match &targets {
+                Some(targets) => {
+                    if item.source.as_ref()?.bridge()? != &by.bridge {
+                        return None;
+                    }
+                    if caller.is_requester(self) {
+                        if self.connector_account.as_ref() != Some(&by.account) {
+                            return None;
+                        }
+                    } else {
+                        // An approver acts through a different linked account. Both links
+                        // must still hold after the launch checks yield.
+                        d.confirmed_targets(
+                            catalog,
+                            &by.bridge,
+                            &by.account,
+                            &caller.auth.actor_id,
+                            &self.submitted.facts,
+                        )
+                        .ok()?;
+                    }
+                    targets.check_listener(caller.auth).ok()?;
                 }
+                None if d.connectors.managed(&by.bridge).ok()? => return None,
+                None => {}
             }
-            return Some(());
-        };
-        let bridge = item.source.as_ref()?.bridge()?;
-        if relayed.is_some_and(|by| {
-            &by.bridge != bridge || (caller.is_requester(self) && &by.account != account)
-        }) {
-            return None;
         }
-        let targets = d
-            .confirmed_targets(catalog, bridge, account, &item.actor, &self.submitted.facts)
-            .ok()?;
-        let workspace = catalog.get(&item.workspace).ok()?;
-        let requester = Principal::Actor {
-            id: &item.actor,
-            groups: &[],
-        };
-        let allowed = |project: &str| {
-            targets.allows(Some(&workspace.id), project)
-                && workspace
-                    .grant(requester, project)
-                    .is_some_and(|level| level >= Access::Run)
-        };
-        if !item
-            .project
-            .as_deref()
-            .map_or_else(|| workspace.projects.iter().any(|p| allowed(p)), allowed)
-        {
-            return None;
+        if let Some(targets) = targets {
+            item.choices.retain(|p| {
+                targets.allows_requester(catalog, &item.actor, &item.workspace, p)
+                    && d.workflow_available(p, &item.workflow).unwrap_or(false)
+            });
         }
-        if self
-            .handoff
-            .as_ref()
-            .is_some_and(|h| !targets.allows(Some(&h.workspace), &h.project))
-        {
-            return None;
-        }
-        item.choices
-            .retain(|p| allowed(p) && d.workflow_available(p, &item.workflow).unwrap_or(false));
         Some(())
     }
 
@@ -529,9 +585,7 @@ impl Record {
         if self.admission.is_some() && d.engine.get_run(item.run_id.as_ref()?).is_err() {
             return None;
         }
-        if item.run_id.is_none() || caller.auth.relayed.is_some() {
-            self.restrict_connector_item(d, catalog, caller, &mut item)?;
-        }
+        self.restrict_connector_item(d, catalog, caller, &mut item)?;
         if owner {
             let h = self.handoff.as_ref()?;
             item.workspace = h.workspace.clone();
@@ -785,7 +839,7 @@ impl Dispatcher {
         requested: Option<&str>,
         work_item: Option<&str>,
     ) -> Result<(), ProtocolError> {
-        let catalog = self.catalog()?;
+        let mut catalog = self.catalog()?;
         if catalog.revision == 0 && requested.is_none() && work_item.is_none() {
             return Ok(());
         }
@@ -801,6 +855,14 @@ impl Dispatcher {
         } else {
             None
         };
+        let targets = existing_work
+            .as_ref()
+            .map(|record| record.live_connector_targets(self, &catalog))
+            .transpose()?
+            .flatten();
+        if let Some(targets) = &targets {
+            targets.restrict(&mut catalog);
+        }
         let preferred_ws =
             requested.or_else(|| existing_work.as_ref().map(|r| r.item.workspace.as_str()));
         let mut workspaces = BTreeMap::new();
@@ -827,6 +889,14 @@ impl Dispatcher {
                     Access::Run,
                 )?
             };
+            if let Some(targets) = &targets {
+                if !targets.allows_requester(&catalog, &auth.actor_id, &workspace, project) {
+                    return Err(denied());
+                }
+                if let Some(name) = &stage.operation {
+                    catalog.operation(&workspace, name)?;
+                }
+            }
             workspaces.insert(project.clone(), workspace);
         }
         let signature = Digest::of_bytes(&serde_json::to_vec(spec).map_err(storage_error)?);
@@ -884,6 +954,7 @@ impl Dispatcher {
 
         let id = self.initiative_work_item_id(&spec.id)?;
         if let Some(record) = self.record(&id)? {
+            record.live_connector_targets(self, &catalog)?;
             let existing = record.initiative.ok_or_else(conflict)?;
             if existing.spec != signature
                 || existing.principal.actor_id != auth.actor_id
@@ -971,6 +1042,7 @@ impl Dispatcher {
         }
         let id = self.initiative_work_item_id(&spec.id)?;
         let record = self.record(&id)?.ok_or_else(denied)?;
+        record.live_connector_targets(self, &catalog)?;
         let admission = record.initiative.ok_or_else(denied)?;
         if admission.spec != Digest::of_bytes(&serde_json::to_vec(spec).map_err(storage_error)?) {
             return Err(conflict());
@@ -1153,6 +1225,7 @@ impl Dispatcher {
             return Ok(HandoffEntryGateAccess::NotApplicable);
         }
         let authorized = matches_handoff_target
+            && record.live_connector_targets(self, catalog).is_ok()
             && Caller {
                 auth,
                 workspace: None,
@@ -1329,7 +1402,9 @@ impl Dispatcher {
         p: WorkSubmitParams,
         auth: &AuthContext,
     ) -> Result<Answer, ProtocolError> {
-        let (catalog, connector_account) = self.routing_catalog(auth, &p.facts)?;
+        let routed = self.routing_catalog(auth, &p.facts)?;
+        let catalog = &routed.catalog;
+        let connector_account = routed.account;
         if p.request.trim().is_empty() || p.idempotency_key.trim().is_empty() {
             return Err(ProtocolError::invalid(
                 "work_request",
@@ -1360,12 +1435,12 @@ impl Dispatcher {
             if r.submitted != p || r.connector_account.as_deref() != connector_account {
                 return Err(conflict());
             }
-            self.work_response(r.view(self, &catalog, caller).ok_or_else(denied)?)
+            self.work_response(r.view(self, catalog, caller).ok_or_else(denied)?)
         };
         if let Some(r) = self.record(&id)? {
             return replay(r);
         }
-        let (w, resolved) = self.resolve_work_submit(&catalog, auth, &p)?;
+        let (w, resolved) = self.resolve_work_submit(&routed, auth, &p)?;
         let handoff = p
             .operation
             .as_deref()

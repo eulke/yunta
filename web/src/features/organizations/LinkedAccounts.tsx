@@ -76,7 +76,7 @@ export function LinkedAccounts() {
         </p>
       )}
 
-      {linking ? <LinkAccountModal bridges={known} onClose={() => setLinking(false)} /> : null}
+      {linking ? <LinkAccountModal onClose={() => setLinking(false)} /> : null}
       {unlinking ? (
         <UnlinkAccountModal link={unlinking} bridges={known} onClose={() => setUnlinking(null)} />
       ) : null}
@@ -90,13 +90,16 @@ const ANY_ACCOUNT: BridgeField = {
   hint: "Use the account identifier the connector reports.",
 };
 
-function LinkAccountModal({
-  bridges,
+export function LinkAccountModal({
+  connection,
   onClose,
+  onLinked,
 }: {
-  bridges: readonly KnownBridge[];
+  connection?: { id: string; title: string };
   onClose: () => void;
+  onLinked?: () => void;
 }) {
+  const bridges = useBridges().data?.items ?? [];
   // A bridge that says nothing of accounts acts for nobody.
   const offered = bridges.filter(({ account }) => account != null);
   const { link } = useAccountLinkMutations();
@@ -105,8 +108,8 @@ function LinkAccountModal({
   const [account, setAccount] = useState("");
   const [subject, setSubject] = useState("");
 
-  const named = picked === NAMED_BY_HAND;
-  const bridge = named ? typed.trim() : picked;
+  const named = !connection && picked === NAMED_BY_HAND;
+  const bridge = connection?.id ?? (named ? typed.trim() : picked);
   const field = bridges.find(({ name }) => name === bridge)?.account ?? ANY_ACCOUNT;
   const person = subject.trim();
   const isUser = subjectKind(person) === "user";
@@ -119,7 +122,11 @@ function LinkAccountModal({
       onOpenChange={onClose}
       maxWidthClass="max-w-[36rem]"
       title="Link account"
-      description="Say which person an account in another tool belongs to."
+      description={
+        connection
+          ? `Link an account on ${connection.title} to the person who uses it in Yunta.`
+          : "Say which person an account in another tool belongs to."
+      }
       dismissDisabled={busy}
       footer={
         <>
@@ -145,26 +152,28 @@ function LinkAccountModal({
           if (!valid || busy) return;
           link.mutate(
             { bridge, account: account.trim(), subject: person },
-            { onSuccess: () => onClose() },
+            { onSuccess: () => (onLinked ?? onClose)() },
           );
         }}
       >
-        <label className={FORM_LABEL_CLASS}>
-          <span>Connector</span>
-          <select
-            className={FORM_FIELD_CLASS}
-            disabled={busy}
-            value={picked}
-            onChange={(e) => setPicked(e.target.value)}
-          >
-            {offered.map((choice) => (
-              <option key={choice.name} value={choice.name}>
-                {bridgeChoice(choice, bridges)}
-              </option>
-            ))}
-            <option value={NAMED_BY_HAND}>Another connector…</option>
-          </select>
-        </label>
+        {!connection ? (
+          <label className={FORM_LABEL_CLASS}>
+            <span>Connector</span>
+            <select
+              className={FORM_FIELD_CLASS}
+              disabled={busy}
+              value={picked}
+              onChange={(e) => setPicked(e.target.value)}
+            >
+              {offered.map((choice) => (
+                <option key={choice.name} value={choice.name}>
+                  {bridgeChoice(choice, bridges)}
+                </option>
+              ))}
+              <option value={NAMED_BY_HAND}>Another connector…</option>
+            </select>
+          </label>
+        ) : null}
         {named ? (
           <label className={FORM_LABEL_CLASS}>
             <span>Name of the connector</span>

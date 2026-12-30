@@ -57,6 +57,7 @@ import { Connected } from "../models/connected";
 import { LinkedAccounts } from "../organizations/LinkedAccounts";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
 import { SetupReturnTarget, usePendingSettingsGuard } from "../work/SetupReturn";
+import { type ConnectorEdits, ConnectorPolicy, connectorLimits } from "./ConnectorPolicy";
 import {
   hasLimitError,
   limitWritten,
@@ -1246,17 +1247,20 @@ function OrganizationPolicySection({
   const { policy, active, key_id: keyId, gateway_enabled: gatewayEnabled } = status;
   const mutations = useSettingsMutations();
   const [draft, setDraft] = useState<OrgPolicy>(policy);
+  const [connectorEdits, setConnectorEdits] = useState<ConnectorEdits>();
+  const limits = connectorEdits && connectorLimits(connectorEdits);
   const [written, setWritten] = useState<WrittenLimits>({});
   const disabled = !isAdmin || mutations.savePolicy.isPending;
   const [allowed] = useState(() => new Connected(new AllowedModels(limitsOf(policy))));
   useSyncExternalStore(allowed.subscribe, allowed.version);
-  const invalid = allowed.model.problem() !== null || hasLimitError(written);
+  const invalid = allowed.model.problem() !== null || hasLimitError(written) || limits === null;
   const [loadedPolicyJson, setLoadedPolicyJson] = useState<string>(() => JSON.stringify(policy));
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const serverPolicyJson = JSON.stringify(policy);
-  const draftJson = JSON.stringify(draft);
+  const signing = limits ? { ...draft, connectors: { ...draft.connectors, ...limits } } : draft;
+  const draftJson = JSON.stringify(signing);
   const isDirty = invalid || draftJson !== serverPolicyJson;
 
   useEffect(() => {
@@ -1265,6 +1269,7 @@ function OrganizationPolicySection({
     if (!invalid && (draftJson === loadedPolicyJson || draftJson === serverPolicyJson)) {
       setDraft(policy);
       setWritten({});
+      setConnectorEdits(undefined);
       setLoadedPolicyJson(serverPolicyJson);
       allowed.change((model) => model.signedRead(limitsOf(policy)));
     }
@@ -1331,6 +1336,38 @@ function OrganizationPolicySection({
       {mutations.savePolicy.isError ? <ErrorBanner error={mutations.savePolicy.error} /> : null}
 
       <OrganizationModels allowed={allowed} disabled={disabled} onChoose={chooseModels} />
+
+      <ConnectorPolicy
+        limits={draft.connectors ?? {}}
+        edits={connectorEdits ?? {}}
+        invalid={limits === null}
+        disabled={disabled}
+        onChange={(next) => {
+          setSavedNotice(null);
+          setConnectorEdits(next);
+        }}
+      >
+        <ToggleRow
+          id="policy-connector-approval"
+          label="Require approval from another person"
+          description="Connections pause until another person approves them. Changes need approval too."
+          checked={!!draft.connectors?.require_approval}
+          disabled={disabled}
+          onCheckedChange={(require_approval) =>
+            updatePolicy({ connectors: { ...draft.connectors, require_approval } })
+          }
+        />
+        <ToggleRow
+          id="policy-connector-projects"
+          label="Require specific projects or teams"
+          description="Connections that use All projects pause until each channel links to specific projects or teams."
+          checked={!!draft.connectors?.forbid_all_projects}
+          disabled={disabled}
+          onCheckedChange={(forbid_all_projects) =>
+            updatePolicy({ connectors: { ...draft.connectors, forbid_all_projects } })
+          }
+        />
+      </ConnectorPolicy>
 
       <div className="divide-y divide-border-subtle border-y border-border-subtle">
         <ToggleRow
@@ -1422,20 +1459,21 @@ function OrganizationPolicySection({
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title="Sign and activate organization policy?"
-        description="This immediately signs a new Ed25519 policy bundle and enforces its ceilings across all connected runners and projects."
+        description="The signed policy takes effect immediately for all connected runners and projects. Connections outside its limits pause."
         confirmLabel="Sign & apply policy"
         busy={mutations.savePolicy.isPending}
         disabled={disabled || invalid || !isDirty}
         revisionKey={serverPolicyJson}
         onConfirm={() => {
           if (disabled || invalid || !isDirty) return;
-          const savingDraft = draft;
           mutations.savePolicy.mutate(
-            { policy: savingDraft },
+            { policy: signing },
             {
-              onSuccess: () => {
-                setLoadedPolicyJson(JSON.stringify(savingDraft));
-                allowed.change((model) => model.signedRead(limitsOf(savingDraft)));
+              onSuccess: ({ policy: signed }) => {
+                setLoadedPolicyJson(JSON.stringify(signed));
+                setDraft(signed);
+                setConnectorEdits(undefined);
+                allowed.change((model) => model.signedRead(limitsOf(signed)));
                 setWritten({});
                 setConfirmOpen(false);
                 setSavedNotice("Signed organization policy activated.");

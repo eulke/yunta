@@ -363,6 +363,7 @@ pub fn link(server: &Dispatcher, account: &str, person: &str) {
 /// The bridge of the site `acme`, which is told of no project and no workflow.
 pub fn config() -> JiraBridgeConfig {
     JiraBridgeConfig {
+        projects: None,
         listen: ([127, 0, 0, 1], 0).into(),
         webhook_secret: SECRET.into(),
         site_id: "acme".into(),

@@ -144,10 +144,15 @@ pub struct Host {
     api: String,
     process: Child,
     http: reqwest::Client,
+    oauth: bool,
 }
 
 impl Host {
     pub async fn start(targets: Vec<Value>) -> Self {
+        Self::with_grant(targets, false).await
+    }
+
+    pub async fn with_grant(targets: Vec<Value>, oauth: bool) -> Self {
         let peers = Arc::new(Mutex::new(Peers {
             identity: "same-link".into(),
             targets,
@@ -161,7 +166,7 @@ impl Host {
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let data = tempfile::tempdir().unwrap();
-        let (address, process) = launch(&api, &data, &peers).await;
+        let (address, process) = launch(&api, &data, &peers, oauth).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         Self {
             peers,
@@ -170,12 +175,13 @@ impl Host {
             api,
             process,
             http,
+            oauth,
         }
     }
 
     pub async fn restart(&mut self) {
         self.process.kill().await.unwrap();
-        (self.address, self.process) = launch(&self.api, &self.data, &self.peers).await;
+        (self.address, self.process) = launch(&self.api, &self.data, &self.peers, self.oauth).await;
     }
 
     pub fn calls(&self, method: &str) -> Vec<Value> {
@@ -239,6 +245,7 @@ impl Host {
 
     pub async fn command(&self, trigger: &str, text: &str) -> Value {
         let form = [
+            ("api_app_id", "A1"),
             ("team_id", "T1"),
             ("user_id", "U1"),
             ("channel_id", "C1"),
@@ -263,7 +270,7 @@ impl Host {
 
     pub async fn event(&self, kind: &str, text: &str) -> Value {
         let event = json!({
-            "type": "event_callback", "team_id": "T1", "event_id": "Ev1",
+            "type": "event_callback", "api_app_id": "A1", "team_id": "T1", "event_id": "Ev1",
             "event": {"type": kind, "user": "U1", "channel": "C1",
                       "thread_ts": "100.001", "ts": "100.002", "text": format!("<@BOT> {text}")}
         });
@@ -273,6 +280,9 @@ impl Host {
     }
 
     pub async fn interact(&self, mut payload: Value) -> Value {
+        if payload.get("api_app_id").is_none() {
+            payload["api_app_id"] = json!("A1");
+        }
         if payload.get("team").is_none() {
             payload["team"] = json!({"id": "T1"});
         }
@@ -286,7 +296,12 @@ impl Host {
     }
 }
 
-async fn launch(api: &str, data: &tempfile::TempDir, peers: &Shared) -> (SocketAddr, Child) {
+async fn launch(
+    api: &str,
+    data: &tempfile::TempDir,
+    peers: &Shared,
+    oauth: bool,
+) -> (SocketAddr, Child) {
     static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _handoff = START.lock().await;
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -311,9 +326,14 @@ async fn launch(api: &str, data: &tempfile::TempDir, peers: &Shared) -> (SocketA
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let credentials = json!({
+    let mut credentials = json!({
         "YUNTA_TOKEN": "relay", "YUNTA_SLACK_SIGNING_SECRET": SECRET, "YUNTA_SLACK_BOT_TOKEN": "xoxb-test",
     });
+    if oauth {
+        credentials["SLACK_APP_ID"] = json!("A1");
+        credentials["SLACK_TEAM_ID"] = json!("T1");
+        credentials["SLACK_BOT_USER_ID"] = json!("BOT");
+    }
     process
         .stdin
         .as_mut()

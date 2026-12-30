@@ -33,12 +33,17 @@ export function projectsIn(scope: ConnectorScope, catalog: ConnectorCatalog) {
 }
 
 /** A draft keeps unavailable selections until the operator removes or replaces them. */
-export function unavailableDestinations(routes: Routes, catalog: ConnectorCatalog) {
+export function unavailableDestinations(
+  routes: Routes,
+  catalog: ConnectorCatalog,
+  allowsAll: boolean,
+) {
   const projects = new Set(catalog.targets.map(targetKey));
   const teams = new Set(catalog.teams.map((team) => team.id));
   const unavailable = new Set<string>();
   for (const [source, scope] of Object.entries(routes)) {
     if (
+      (scope.kind === "all" && !allowsAll) ||
       (scope.kind === "projects" && scope.items.some((item) => !projects.has(targetKey(item)))) ||
       (scope.kind === "teams" && scope.items.some((id) => !teams.has(id))) ||
       !projectsIn(scope, catalog).length

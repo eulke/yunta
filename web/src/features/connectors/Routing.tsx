@@ -5,9 +5,9 @@ import { counted } from "../../lib/words";
 import type {
   ConnectorCatalog,
   ConnectorDescription,
+  ConnectorListResult,
   ConnectorPolicy,
   ConnectorScope,
-  ConnectorSource,
 } from "../../protocol/generated";
 import { type Choice, Filter, matches, Picker, type ProjectChoice, projectChoices } from "./Picker";
 import { Preview } from "./Preview";
@@ -37,21 +37,21 @@ function groupLabel(scope: ConnectorScope, catalog: ConnectorCatalog) {
 
 export function Routing({
   description,
-  catalog,
-  sources,
+  host,
   routes,
   onChange,
   saved,
   unavailable,
 }: {
   description: ConnectorDescription;
-  catalog: ConnectorCatalog;
-  sources: ConnectorSource[];
+  host: ConnectorListResult;
   routes: Routes;
-  onChange: (routes: Routes) => void;
+  onChange: ((routes: Routes) => void) | undefined;
   saved: ConnectorPolicy;
   unavailable: Set<string>;
 }) {
+  const { catalog, allows_all, organization } = host;
+  const { sources } = saved;
   const [byProject, setByProject] = useState(false);
   const [query, setQuery] = useState("");
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -69,7 +69,7 @@ export function Routing({
   const forward = new Map(Object.entries(routes));
   for (const id of forward.keys()) {
     if (names.has(id)) continue;
-    const label = saved.sources.find((source) => source.id === id)?.title ?? id;
+    const label = id;
     names.set(id, label);
     sourceChoices.push({ id, label, unavailable: true });
   }
@@ -98,7 +98,7 @@ export function Routing({
   const close = () => setDialog(null);
   const choose = () => setDialog({ kind: "choose" });
   const apply = (next: Routes) => {
-    onChange(next);
+    onChange?.(next);
     setQuery("");
     close();
   };
@@ -148,22 +148,24 @@ export function Routing({
         </div>
         <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
           {missing ? (
-            <Button
-              size="sm"
-              aria-label={`Remove ${item.label}`}
-              onClick={() =>
-                apply(
-                  "target" in item
-                    ? withSources(routes, item.target, new Set())
-                    : withScope(routes, item.id, null),
-                )
-              }
-            >
-              Remove
-            </Button>
+            onChange ? (
+              <Button
+                size="sm"
+                aria-label={`Remove ${item.label}`}
+                onClick={() =>
+                  apply(
+                    "target" in item
+                      ? withSources(routes, item.target, new Set())
+                      : withScope(routes, item.id, null),
+                  )
+                }
+              >
+                Remove
+              </Button>
+            ) : null
           ) : (
             <>
-              {scope ? (
+              {scope && !unavailable.has(item.id) ? (
                 <Button
                   size="sm"
                   aria-label={`Preview ${item.label}`}
@@ -173,21 +175,23 @@ export function Routing({
                   <Eye className="size-4 max-[389px]:hidden" aria-hidden /> Preview
                 </Button>
               ) : null}
-              <Button
-                ref={(button) => {
-                  if (button) editButtons.current.set(item.id, button);
-                  else editButtons.current.delete(item.id);
-                }}
-                size="sm"
-                variant="ghost"
-                aria-label={edit}
-                title={edit}
-                aria-haspopup="dialog"
-                className="size-9 pointer-coarse:size-11"
-                onClick={() => setDialog({ kind: "edit", item, fromChooser: false })}
-              >
-                <Pencil className="size-4 shrink-0" aria-hidden />
-              </Button>
+              {onChange ? (
+                <Button
+                  ref={(button) => {
+                    if (button) editButtons.current.set(item.id, button);
+                    else editButtons.current.delete(item.id);
+                  }}
+                  size="sm"
+                  variant="ghost"
+                  aria-label={edit}
+                  title={edit}
+                  aria-haspopup="dialog"
+                  className="size-9 pointer-coarse:size-11"
+                  onClick={() => setDialog({ kind: "edit", item, fromChooser: false })}
+                >
+                  <Pencil className="size-4 shrink-0" aria-hidden />
+                </Button>
+              ) : null}
             </>
           )}
         </div>
@@ -201,7 +205,7 @@ export function Routing({
         <h2 className="text-base font-semibold tracking-tight text-ink-primary">
           {links ? `${heading} & Yunta projects` : heading}
         </h2>
-        {origins.length && sources.length && catalog.targets.length ? (
+        {onChange && origins.length && sources.length && catalog.targets.length ? (
           <Button
             ref={addButton}
             size="sm"
@@ -268,13 +272,15 @@ export function Routing({
         <p className="border-y border-border-subtle py-5 text-body text-ink-muted">
           {query
             ? "No matches. Try another name."
-            : !sources.length
-              ? `No ${plural} found. Check account access and refresh ${plural}.`
-              : !catalog.targets.length
-                ? "Add a project in Yunta, then reload these settings to link it."
-                : !Object.keys(saved.routes).length
-                  ? `Choose a ${source} and its Yunta projects to start receiving requests.`
-                  : `No ${plural} linked. Saving without links pauses requests.`}
+            : !onChange
+              ? `No ${plural} linked.`
+              : !sources.length
+                ? `No ${plural} found. Check account access and refresh ${plural}.`
+                : !catalog.targets.length
+                  ? "Add a project in Yunta, then reload these settings to link it."
+                  : !Object.keys(saved.routes).length
+                    ? `Choose a ${source} and its Yunta projects to start receiving requests.`
+                    : `No ${plural} linked. Saving without links pauses requests.`}
         </p>
       )}
       <p className="flex items-start gap-2 text-label font-normal text-ink-muted">
@@ -310,6 +316,7 @@ export function Routing({
           item={dialog.item}
           description={description}
           catalog={catalog}
+          allowsAll={allows_all}
           routes={routes}
           sources={sourceChoices}
           projects={projects}
@@ -326,7 +333,13 @@ export function Routing({
         />
       ) : null}
       {dialog?.kind === "preview" ? (
-        <Preview label={dialog.label} scope={dialog.scope} catalog={catalog} onClose={close} />
+        <Preview
+          label={dialog.label}
+          scope={dialog.scope}
+          organization={organization}
+          catalog={catalog}
+          onClose={close}
+        />
       ) : null}
     </section>
   );

@@ -1,8 +1,9 @@
 //! A managed connection belongs to one Jira Cloud site. Only the site hostname enters the
 //! issue references and project facts. No URL from a project page receives credentials.
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
-use url::{Host, Url};
 use yunta_bridge::managed::{self, Installation};
 use yunta_bridge::program::NotStarted;
 use yunta_bridge::protocol::connectors::{ConnectorDiscovery, ConnectorSource};
@@ -15,7 +16,9 @@ pub(super) struct Credentials {
     #[serde(rename = "YUNTA_JIRA_URL")]
     site: String,
     #[serde(rename = "YUNTA_JIRA_EMAIL")]
-    email: String,
+    email: Option<String>,
+    #[serde(rename = "JIRA_CLOUD_ID")]
+    cloud_id: Option<String>,
     #[serde(rename = "YUNTA_JIRA_API_TOKEN")]
     token: String,
     #[serde(rename = "YUNTA_JIRA_WEBHOOK_SECRET")]
@@ -50,7 +53,7 @@ struct Site {
 }
 
 impl Site {
-    fn parse(address: &str) -> Result<Self, NotStarted> {
+    fn parse(address: &str, cloud_id: Option<&str>) -> Result<Self, NotStarted> {
         let invalid = || NotStarted::option("use a Jira Cloud site address");
         let address = address
             .strip_suffix('/')
@@ -69,16 +72,22 @@ impl Site {
         {
             return Err(invalid());
         }
-        let api = managed::api_url("YUNTA_JIRA_API_URL", &address)?;
-        if api != address {
-            let local = match Url::parse(&api).map_err(|_| invalid())?.host() {
-                Some(Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
-            if !local {
+        let default = if cloud_id.is_some() {
+            "https://api.atlassian.com"
+        } else {
+            &address
+        };
+        let mut api = managed::provider_url("YUNTA_JIRA_API_URL", default)?;
+        if let Some(id) = cloud_id {
+            if id.len() != 36
+                || !id.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                })
+            {
                 return Err(invalid());
             }
+            api.push_str(&format!("/ex/jira/{id}"));
         }
         Ok(Self {
             hostname: host.into(),
@@ -87,15 +96,39 @@ impl Site {
     }
 }
 
+fn valid_project(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Credentials {
+    fn site(&self) -> Result<Site, NotStarted> {
+        if self.email.is_some() == self.cloud_id.is_some() {
+            return Err(NotStarted::option("invalid Jira credentials"));
+        }
+        Site::parse(&self.site, self.cloud_id.as_deref())
+    }
+
     pub(super) fn configure(self, host: Installation) -> Result<Options, NotStarted> {
-        let site = Site::parse(&self.site)?;
+        let site = self.site()?;
+        let invalid = || NotStarted::option("invalid linked Jira projects");
+        let projects = match std::env::var("YUNTA_JIRA_PROJECTS") {
+            Err(std::env::VarError::NotPresent) if self.cloud_id.is_none() => None,
+            Ok(keys) => {
+                let keys: BTreeSet<String> = serde_json::from_str(&keys).map_err(|_| invalid())?;
+                if keys.is_empty() || !keys.iter().all(|key| valid_project(key)) {
+                    return Err(invalid());
+                }
+                Some(keys)
+            }
+            _ => return Err(invalid()),
+        };
         Ok(Options {
+            projects,
             bridge: host.bridge,
             listen: host.listen,
             webhook_secret: Some(self.secret),
             jira_url: Some(site.api),
-            jira_email: Some(self.email),
+            jira_email: self.email,
             jira_api_token: Some(self.token),
             site_id: site.hostname,
             jwt_issuer: None,
@@ -111,12 +144,14 @@ impl Credentials {
     }
 
     pub(super) async fn discover(self) -> Result<ConnectorDiscovery, NotStarted> {
-        let site = Site::parse(&self.site)?;
+        let site = self.site()?;
         let client = managed::client().await?;
         let get = |path: &str| {
-            client
-                .get(format!("{}/rest/api/3/{path}", site.api))
-                .basic_auth(&self.email, Some(&self.token))
+            let request = client.get(format!("{}/rest/api/3/{path}", site.api));
+            match self.email.as_ref() {
+                Some(email) => request.basic_auth(email, Some(&self.token)),
+                None => request.bearer_auth(&self.token),
+            }
         };
         let (user, _) = managed::page::<User>(get("myself")).await?;
         if user.active == Some(false) {
@@ -133,7 +168,7 @@ impl Credentials {
                 return Err(NotStarted::failure("incomplete page of Jira projects"));
             }
             for Project { key, name } in page.values {
-                if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if !valid_project(&key) {
                     return Err(NotStarted::failure("invalid Jira project key"));
                 }
                 sources.push(ConnectorSource {

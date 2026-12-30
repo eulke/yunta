@@ -5,7 +5,9 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 
-import { test as base, type Page } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
+import type { MethodName, MethodParams } from "../src/protocol/generated";
+import { jira, providerApis, publicURL, slack } from "./connectorProviders";
 import {
   type DaemonHandle,
   initGitRepo,
@@ -25,112 +27,111 @@ const archive = (name: string) => {
   return gzipSync(tar, { level: 1 });
 };
 
-/** Only the download site and the tools' public APIs are doubles. The daemon launches the
- * actual programs from checked release archives, in a fresh home for each test. */
-async function providers() {
+function secretService(root: string) {
+  const keys = path.join(root, "keys");
+  const executable = path.join(root, "secret-tool");
+  const config = path.join(root, "stores.json");
+  fs.mkdirSync(keys, { mode: 0o700 });
+  fs.writeFileSync(
+    executable,
+    `#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")/keys"
+op=$1
+shift
+if [ "$op" = store ]; then
+  [ "$1" = --label=Yunta ] || exit 2
+  shift
+fi
+[ "$#" = 2 ] && [ "$1" = yunta-connector ] || exit 2
+case "$2" in ""|*/*|.*|-*) exit 2 ;; esac
+case "$op" in
+  store) set -C; cat > "$2" ;;
+  lookup) [ -f "$2" ] || exit 1; cat "$2" ;;
+  clear) [ -f "$2" ] || exit 1; rm "$2" ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  fs.writeFileSync(
+    config,
+    JSON.stringify({
+      deployment: "browser-test",
+      standalone: { kind: "secret_service", executable },
+    }),
+    { mode: 0o600 },
+  );
+  return {
+    config,
+    count: () => fs.readdirSync(keys).length,
+    lock: (locked: boolean) => fs.chmodSync(executable, locked ? 0o600 : 0o700),
+  };
+}
+
+async function providers(root: string) {
+  const store = secretService(root);
+  const trust = path.join(root, "trusted-releases");
+  fs.writeFileSync(trust, "", { mode: 0o600 });
+  const apis = providerApis();
   const files = new Map<string, Buffer>();
   const target = process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
   const version = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf-8")).version;
-  const release = `/v${version}`;
   let corrupt = false;
-  const comments: string[] = [];
-  const modals: {
-    view: { blocks: { block_id: string; element?: { type: string; action_id: string } }[] };
-  }[] = [];
-  const listener = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const reply = (body: unknown, status = 200) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
-    };
-    const resource = url.pathname;
-    if (resource === `${release}/checksums.txt`) {
-      res.end(
-        [...files]
-          .map(([file, data]) => `${createHash("sha256").update(data).digest("hex")}  ${file}`)
-          .join("\n"),
-      );
-    } else if (resource.startsWith(`${release}/`)) {
-      const program = files.get(path.basename(resource));
-      if (program) res.end(corrupt ? "broken" : program);
-      else reply({}, 404);
-    } else if (resource === "/user" || resource === "/user/repos") {
-      if (req.headers.authorization !== "Bearer sample-access") {
-        reply({ message: "Unauthenticated" }, 401);
-      } else if (resource === "/user") {
-        reply({ login: "helper" });
-      } else {
-        reply([{ full_name: "acme/shop" }, { full_name: "acme/tools" }]);
-      }
-    } else if (resource.endsWith("/comments")) {
-      if (req.method === "GET") return reply([]);
-      const parts = [];
-      for await (const chunk of req) parts.push(chunk);
-      comments.push(Buffer.concat(parts).toString());
-      reply(
-        { id: comments.length, html_url: `https://example.com/comment/${comments.length}` },
-        201,
-      );
-    } else if (resource === "/auth.test") {
-      reply({
-        ok: true,
-        team_id: "T01",
-        user_id: "U01",
-        bot_id: "B01",
-        team: "Acme",
-        user: "yunta",
-      });
-    } else if (resource === "/conversations.list") {
-      reply({
-        ok: true,
-        channels: [
-          { id: "C01", name: "support" },
-          { id: "C02", name: "company" },
-        ],
-      });
-    } else if (resource === "/views.open" || resource.startsWith("/chat.")) {
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      if (resource === "/views.open") modals.push(JSON.parse(Buffer.concat(parts).toString()));
-      reply({ ok: true, view: { id: `VROOT${modals.length}` }, ts: "100.001" });
-    } else if (resource === "/rest/api/3/myself") {
-      reply({ accountId: "bot", active: true, displayName: "Yunta Bot" });
-    } else if (resource === "/rest/api/3/project/search") {
-      reply({ isLast: true, values: [{ key: "WEB", name: "Website" }] });
-    } else {
-      reply({}, 404);
+  const listener = createServer((req, res) => {
+    const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (pathname.startsWith(`/v${version}/`)) {
+      const program = files.get(path.basename(pathname));
+      if (!program) res.writeHead(404).end();
+      else if (corrupt) {
+        // Only change the gzip timestamp. Extraction and the support probe still succeed.
+        const replacement = Buffer.from(program);
+        replacement.writeUInt32LE(program.readUInt32LE(4) ? 0 : 1, 4);
+        res.end(replacement);
+      } else res.end(program);
+      return;
     }
+    apis.handle(req, res, pathname).catch(() => res.writeHead(500).end());
   });
-  await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(0, "127.0.0.1", resolve);
+  });
   const address = listener.address();
   if (!address || typeof address === "string") throw new Error("Missing provider port");
   const baseURL = `http://127.0.0.1:${address.port}`;
   return {
     env: {
       YUNTA_RELEASES_URL: baseURL,
-      GITHUB_API_URL: baseURL,
-      YUNTA_SLACK_API_URL: baseURL,
-      YUNTA_JIRA_API_URL: baseURL,
+      YUNTA_CONNECTOR_STORES: store.config,
+      YUNTA_CONNECTOR_TRUST: trust,
+      YUNTA_PUBLIC_URL: publicURL,
+      GITHUB_API_URL: `${baseURL}/github`,
+      YUNTA_SLACK_API_URL: `${baseURL}/slack`,
+      YUNTA_JIRA_API_URL: `${baseURL}/jira`,
     },
-    comments,
-    modals,
+    ...apis,
+    store,
     release(name: string) {
       const file = `yunta-bridge-${name}-${version}-${arch}-${target}.tar.gz`;
-      files.set(file, archive(name));
+      const data = archive(name);
+      files.set(file, data);
+      fs.appendFileSync(trust, `${createHash("sha256").update(data).digest("hex")}  ${file}\n`);
     },
     corrupt(value: boolean) {
       corrupt = value;
     },
     close() {
-      listener.closeAllConnections();
       listener.close();
+      listener.closeAllConnections();
     },
   };
 }
 
 export async function githubEvent(
-  port: number,
+  destination: number | { url: URL; forwarded: boolean },
   event: string,
   payload: unknown,
   delivery: string,
@@ -138,9 +139,12 @@ export async function githubEvent(
 ) {
   const body = JSON.stringify(payload);
   const signature = createHmac("sha256", secret).update(body).digest("hex");
-  return fetch(`http://127.0.0.1:${port}/github/webhook`, {
+  const direct = typeof destination === "number";
+  const url = direct ? `http://127.0.0.1:${destination}/github/webhook` : destination.url;
+  return fetch(url, {
     method: "POST",
     headers: {
+      ...(!direct && destination.forwarded ? { "x-forwarded-proto": "https" } : {}),
       "content-type": "application/json",
       "x-github-event": event,
       "x-github-delivery": delivery,
@@ -153,7 +157,7 @@ export async function githubEvent(
 export async function slackRequest(port: number, fields: Record<string, string>) {
   const body = new URLSearchParams(fields).toString();
   const timestamp = Math.floor(Date.now() / 1000);
-  const digest = createHmac("sha256", "signed-requests")
+  const digest = createHmac("sha256", slack.YUNTA_SLACK_SIGNING_SECRET)
     .update(`v0:${timestamp}:${body}`)
     .digest("hex");
   const path = "payload" in fields ? "interactions" : "commands";
@@ -171,7 +175,7 @@ export async function slackRequest(port: number, fields: Record<string, string>)
   return text ? JSON.parse(text) : undefined;
 }
 
-export async function rpc(page: Page, method: string, params: unknown = {}) {
+export async function rpc<M extends MethodName>(page: Page, method: M, params: MethodParams<M>) {
   return page.evaluate(
     async ({ method, params }) => {
       const response = await fetch("/rpc", {
@@ -205,6 +209,32 @@ nodes:
   execFileSync("git", ["commit", "-qm", "Configure project"], { cwd: root });
 }
 
+function checkCustody(home: string, log: string, privateKey: string) {
+  const markers = [
+    privateKey.slice(40, 85),
+    "sample-signing",
+    "sample-replacement",
+    "fixture-installation-token-",
+    slack.SLACK_CLIENT_SECRET,
+    slack.YUNTA_SLACK_SIGNING_SECRET,
+    "fixture-consent-code",
+    "fixture-bot-access-",
+    "fixture-bot-refresh-",
+    jira.JIRA_CLIENT_SECRET,
+    jira.YUNTA_JIRA_WEBHOOK_SECRET,
+    "fixture-jira-access",
+  ];
+  const files = fs
+    .readdirSync(home, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name));
+  for (const file of [...files, log]) {
+    const data = fs.readFileSync(file);
+    if (markers.some((marker) => data.includes(marker)))
+      throw new Error(`Plaintext connector credential in ${path.relative(home, file)}`);
+  }
+}
+
 interface ConnectorHost {
   tools: Awaited<ReturnType<typeof providers>>;
   home: string;
@@ -215,18 +245,27 @@ interface ConnectorHost {
 export const test = base.extend<{ host: ConnectorHost }>({
   host: async ({ page }, use, info) => {
     const root = makeShortTmpDir("yc-");
-    const tools = await providers();
+    const tools = await providers(root).catch((error) => {
+      fs.rmSync(root, { recursive: true, force: true });
+      throw error;
+    });
+    const logPath = path.join(root, "daemon.log");
     const repoDir = path.join(root, "shop");
     const mobile = path.join(root, "mobile");
     const homeDir = path.join(root, "home");
     let daemon: DaemonHandle | null = null;
-    const restart = async () => {
+    const stop = async () => {
       await stopLocalDaemon(daemon);
+      if (daemon) checkCustody(homeDir, logPath, tools.github.GITHUB_PRIVATE_KEY);
+      daemon = null;
+    };
+    const restart = async () => {
+      await stop();
       const ready = await startLocalDaemon({
         repoDir,
         homeDir,
         sockPath: path.join(root, "d.sock"),
-        logPath: path.join(root, "daemon.log"),
+        logPath,
         providers: tools.env,
       });
       daemon = ready.handle;
@@ -239,12 +278,16 @@ export const test = base.extend<{ host: ConnectorHost }>({
       await restart();
       await use({ tools, mobile, home: homeDir, restart });
     } finally {
-      await stopLocalDaemon(daemon);
-      tools.close();
-      if (info.status !== info.expectedStatus && fs.existsSync(path.join(root, "daemon.log"))) {
-        await info.attach("daemon", { path: path.join(root, "daemon.log") });
+      try {
+        await stop();
+        if (info.status !== info.expectedStatus && fs.existsSync(logPath)) {
+          await info.attach("daemon", { path: logPath });
+        }
+        expect(tools.deniedRoutes, "Unexpected provider credentials or token scope").toEqual([]);
+      } finally {
+        tools.close();
+        fs.rmSync(root, { recursive: true, force: true });
       }
-      fs.rmSync(root, { recursive: true, force: true });
     }
   },
 });

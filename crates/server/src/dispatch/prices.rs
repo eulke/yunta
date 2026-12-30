@@ -149,7 +149,7 @@ holds_no_price!(
     BoxRunResult,
     BridgeListResult,
     yunta_protocol::connectors::ConnectorChoicesResult,
-    yunta_protocol::connectors::ConnectorDiscovery,
+    yunta_protocol::connectors::ConnectorAuthorization,
     yunta_protocol::connectors::ConnectorListResult,
     yunta_protocol::connectors::ConnectorPreviewResult,
     DaemonStatusView,

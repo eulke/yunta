@@ -114,12 +114,26 @@ export function Delivery({
   settings: ConnectorSettings;
   remote: boolean;
 }) {
-  if (!settings.listeners.length) return null;
+  const [first] = settings.listeners;
+  if (!first) return null;
+  const shared = settings.authentication === "installation";
   const publicHost =
     remote &&
     window.location.protocol === "https:" &&
     settings.listeners.every(({ callback }) => callback?.startsWith("/hooks/"));
   const names = new Map(settings.policy.sources.map(({ id, title }) => [id, title]));
+  function endpoints(base: string, source?: string) {
+    return description.endpoints.map(({ label, path }) => (
+      <div key={path} className="space-y-1.5">
+        <p className="text-label text-ink-body">{label}</p>
+        <CopyLine
+          key={base + path}
+          value={base + path}
+          label={`${label} address${source ? ` for ${source}` : ""}`}
+        />
+      </div>
+    ));
+  }
   return (
     <section className="space-y-3 border-t border-border-subtle pt-5">
       <h2
@@ -130,12 +144,19 @@ export function Delivery({
         Delivery
       </h2>
       <p className="max-w-prose text-body text-ink-muted">
-        {publicHost
-          ? `Copy each address into ${description.title}. Make sure ${description.title} can reach this server.`
-          : `Use a public HTTPS address in ${description.title} and forward it to the local address shown for each endpoint.`}{" "}
+        {shared
+          ? publicHost
+            ? `Set this webhook once in your ${description.title} app. It covers all linked ${description.sources}.`
+            : `Use one webhook for your ${description.title} app. Add this path to the public HTTPS address of your Yunta host.`
+          : publicHost
+            ? `Copy each address into ${description.title}. Make sure ${description.title} can reach this server.`
+            : `Use a public HTTPS address in ${description.title} and forward it to the local address shown for each endpoint.`}{" "}
         Yunta verifies delivery when it receives a signed request.
       </p>
       <SetupLink description={description} />
+      {shared && first.callback?.startsWith("/hooks/")
+        ? endpoints(`${publicHost ? window.location.origin : ""}${first.callback}`)
+        : null}
       <ul className="divide-y divide-border-subtle">
         {settings.listeners.map((listener) => {
           const source = listener.source ? (names.get(listener.source) ?? listener.source) : null;
@@ -154,21 +175,14 @@ export function Delivery({
                   </span>
                 </p>
               </div>
-              {description.endpoints.map(({ label, path }) => {
-                const address = publicHost
-                  ? `${window.location.origin}${listener.callback}${path}`
-                  : `http://127.0.0.1:${listener.port}${path}`;
-                return (
-                  <div key={path} className="space-y-1.5">
-                    <p className="text-label text-ink-body">{label}</p>
-                    <CopyLine
-                      key={address}
-                      value={address}
-                      label={`${label} address${source ? ` for ${source}` : ""}`}
-                    />
-                  </div>
-                );
-              })}
+              {!shared
+                ? endpoints(
+                    publicHost
+                      ? `${window.location.origin}${listener.callback}`
+                      : `http://127.0.0.1:${listener.port}`,
+                    source ?? undefined,
+                  )
+                : null}
             </li>
           );
         })}

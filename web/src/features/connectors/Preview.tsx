@@ -10,11 +10,13 @@ import { projectCount, targetKey, targetLabel } from "./routes";
 export function Preview({
   label,
   scope,
+  organization,
   catalog,
   onClose,
 }: {
   label: string;
   scope: ConnectorScope;
+  organization: string | null | undefined;
   catalog: ConnectorCatalog;
   onClose: () => void;
 }) {
@@ -26,16 +28,18 @@ export function Preview({
     if (failure) return;
     const request = new AbortController();
     const { signal } = request;
-    yuntaClient.call("connector.preview", scope, { signal }).then(
-      (result) => {
-        if (!signal.aborted) setTargets(result.targets);
-      },
-      (error) => {
-        if (!signal.aborted) setFailure(error);
-      },
-    );
+    yuntaClient
+      .call("connector.preview", organization ? { organization, scope } : { scope }, { signal })
+      .then(
+        (result) => {
+          if (!signal.aborted) setTargets(result.targets);
+        },
+        (error) => {
+          if (!signal.aborted) setFailure(error);
+        },
+      );
     return () => request.abort();
-  }, [scope, failure]);
+  }, [organization, scope, failure]);
   return (
     <ModalDialog
       open

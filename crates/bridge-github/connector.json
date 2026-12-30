@@ -1,30 +1,64 @@
 {
   "name": "github",
   "title": "GitHub",
+  "authentication": "installation",
+  "action": "Connect with GitHub",
+  "access_key": "GITHUB_TOKEN",
+  "signature_key": "YUNTA_GITHUB_WEBHOOK_SECRET",
+  "binding": {
+    "fact": "repository",
+    "variable": "YUNTA_GITHUB_REPOSITORY"
+  },
+  "callback": {
+    "identity": "/installation/id",
+    "source": "/repository/id"
+  },
   "description": "Start runs from issues and post progress in comments.",
-  "help": "https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks#creating-a-repository-webhook",
-  "permission": "List repositories, read issue and pull request events, and post comments as the token owner.",
+  "help": "https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app",
+  "permission": "Read issues and pull requests, and post comments in repositories you grant to this GitHub App.",
   "source": "repository",
   "sources": "repositories",
   "mode": "links",
   "per_source": true,
   "api_env": "GITHUB_API_URL",
-  "headers": ["x-hub-signature-256", "x-github-delivery", "x-github-event"],
+  "headers": [
+    "x-hub-signature-256",
+    "x-github-delivery",
+    "x-github-event"
+  ],
   "fields": [
     {
-      "key": "GITHUB_TOKEN",
-      "label": "Personal access token",
-      "kind": "secret",
-      "hint": "Use a bot account. Grant read and write access to Issues and Pull requests for the repositories you choose."
+      "key": "GITHUB_APP_ID",
+      "label": "App ID",
+      "kind": "identifier",
+      "hint": "Find the app ID in the GitHub App settings.",
+      "reusable": true
+    },
+    {
+      "key": "GITHUB_PRIVATE_KEY",
+      "label": "Private key",
+      "kind": "private_key",
+      "hint": "Choose the PEM file from your GitHub App.",
+      "reusable": true
     },
     {
       "key": "YUNTA_GITHUB_WEBHOOK_SECRET",
       "label": "Webhook secret",
       "kind": "secret",
-      "hint": "Use the same secret on each repository webhook. Select application/json, Issues, Issue comments, Pull requests and Pull request reviews."
+      "hint": "Use the same secret in the GitHub App webhook settings.",
+      "reusable": true
+    },
+    {
+      "key": "GITHUB_INSTALLATION_ID",
+      "label": "Installation ID",
+      "kind": "identifier",
+      "hint": "Open the installed app in GitHub. Copy the number at the end of its settings URL."
     }
   ],
   "endpoints": [
-    { "label": "Repository webhook", "path": "/github/webhook" }
+    {
+      "label": "App webhook",
+      "path": "/github/webhook"
+    }
   ]
 }
