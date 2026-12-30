@@ -662,13 +662,23 @@ nodes:
         mcp_daemon.stop().await;
     }
 
+    /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/packs.rs`
     #[tokio::test]
     async fn cli_init_check_config_and_pack_discovery_work_end_to_end() {
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, _forge) = setup_daemon(tmp.path(), "init-cfg").await;
         let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
 
-        // `yunta init --force` installs bundled starter pack and writes valid config.
+        let packs = engine.project_root().join(".yunta/packs");
+        let preview = run_cli_with_transport(&argv(&["init", "--dry-run"]), &tx).await;
+        assert_eq!(preview.exit_code, 0, "{}", preview.stderr);
+        assert!(
+            preview.stdout.contains("workflow-builder"),
+            "{}",
+            preview.stdout
+        );
+        assert!(!packs.join("workflow-builder").exists());
+
         let init = run_cli_with_transport(&argv(&["init", "--force"]), &tx).await;
         assert_eq!(init.exit_code, 0, "init failed: {}", init.stderr);
         assert!(
@@ -678,7 +688,7 @@ nodes:
             init.stdout
         );
 
-        // `yunta list` discovers starter pack workflows in aligned Surco output.
+        assert!(init.stdout.contains("workflow-builder"), "{}", init.stdout);
         let list = run_cli_with_transport(&argv(&["list"]), &tx).await;
         assert_eq!(list.exit_code, 0, "list failed: {}", list.stderr);
         assert!(
@@ -691,6 +701,15 @@ nodes:
             "list output: {}",
             list.stdout
         );
+        assert!(
+            list.stdout.contains("yunta/workflow-builder"),
+            "list output: {}",
+            list.stdout
+        );
+        let check = run_cli_with_transport(&argv(&["check", "yunta/workflow-builder"]), &tx).await;
+        assert_eq!(check.exit_code, 0, "{}", check.stderr);
+        let audit = run_cli_with_transport(&argv(&["pack", "audit"]), &tx).await;
+        assert_eq!(audit.exit_code, 0, "{}", audit.stderr);
         assert!(
             !list.stdout.trim_start().starts_with('{'),
             "list must not dump raw JSON"
@@ -777,6 +796,111 @@ nodes:
         assert!(doc_human.stdout.contains("Providers"));
         assert!(doc_human.stdout.contains("Configuration"));
 
+        daemon.stop().await;
+    }
+
+    /// Reached by: `packs/workflow-builder/workflows/workflow-builder.yaml`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn workflow_builder_saves_only_the_accepted_revision_under_a_new_name() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "builder").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let project = engine.project_root().join(".yunta");
+        let config = project.join("config.yaml");
+        let original = std::fs::read(&config).unwrap();
+        let init = run_cli_with_transport(&argv(&["init"]), &tx).await;
+        assert_eq!(init.exit_code, 0, "{}", init.stderr);
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AskQuestions,
+            TestProviderTrace::new(),
+        ));
+        let start = run_cli_with_transport(
+            &argv(&[
+                "--json",
+                "run",
+                "yunta/workflow-builder",
+                "Check the README.",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(start.exit_code, 3, "{}", start.stderr);
+        let run: Value = serde_json::from_str(&start.stdout).unwrap();
+        let id = run["id"].as_str().unwrap();
+        assert_eq!(run["target"]["writable_paths"], json!([]));
+        assert_eq!(run["decisions"][0]["kind"], "questions");
+        let answers = tmp.path().join("answers.json");
+        std::fs::write(
+            &answers,
+            r#"{"q-bool":true,"q-choice":"strict","q-text":"Check the README."}"#,
+        )
+        .unwrap();
+        let answered = run_cli_with_transport(
+            &argv(&[
+                "--json",
+                "decide",
+                id,
+                "answer",
+                "--answers",
+                answers.to_str().unwrap(),
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(answered.exit_code, 0, "{}", answered.stderr);
+        let review: Value = serde_json::from_str(&answered.stdout).unwrap();
+        assert_eq!(review["run"]["decisions"][1]["node"], "review");
+        let save = argv(&["new", "check-readme", "--from-run", id]);
+        let path = project.join("workflows/check-readme.yaml");
+        assert_ne!(run_cli_with_transport(&save, &tx).await.exit_code, 0);
+        assert!(!path.exists());
+
+        let yaml = r#"version: 1
+nodes:
+  check:
+    kind: command
+    script: test -s README.md
+    on_failure: { command: ask }
+"#;
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfillWithText { value: yaml.into() },
+            TestProviderTrace::new(),
+        ));
+        let revise = run_cli_with_transport(
+            &argv(&[
+                "--json",
+                "decide",
+                id,
+                "revise",
+                "--text",
+                "Require a nonempty file.",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(revise.exit_code, 0, "{}", revise.stderr);
+        let accept = run_cli_with_transport(&argv(&["--json", "decide", id, "accept"]), &tx).await;
+        assert_eq!(accept.exit_code, 0, "{}", accept.stderr);
+        assert!(!path.exists());
+
+        let saved = run_cli_with_transport(&save, &tx).await;
+        assert_eq!(saved.exit_code, 0, "{} {}", saved.stdout, saved.stderr);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+        let duplicate = run_cli_with_transport(&save, &tx).await;
+        assert_ne!(duplicate.exit_code, 0);
+        assert!(
+            duplicate.stderr.contains("another name"),
+            "{}",
+            duplicate.stderr
+        );
+        assert!(!duplicate.stderr.contains("--force"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
         daemon.stop().await;
     }
 

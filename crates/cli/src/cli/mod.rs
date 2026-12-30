@@ -35,7 +35,9 @@ pub use self::platform::{
 };
 #[cfg(unix)]
 pub use self::runs::PracticeArgs;
-pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs, WorkflowAction};
+pub use self::runs::{
+    CheckArgs, DecideArgs, EventsAction, EventsArgs, NewArgs, RunArgs, WorkflowAction,
+};
 
 /// Yunta: a workflow engine for software teams working with coding agents.
 #[derive(Debug, Clone, Parser)]
@@ -123,7 +125,7 @@ pub enum Command {
 
     /// Prepare the repository for Yunta.
     Init {
-        /// Overwrite existing config and starter pack.
+        /// Overwrite existing config and default packs.
         #[arg(short, long)]
         force: bool,
         /// Preview the detected providers and `.yunta/config.yaml` without writing files.
@@ -150,23 +152,8 @@ pub enum Command {
         action: TeamAction,
     },
 
-    /// Create a workflow from a skeleton.
-    New {
-        /// Workflow name without `.yaml` extension.
-        workflow: String,
-        /// Skeleton shape to generate.
-        #[arg(long, value_enum, default_value_t = WorkflowShape::OneNode)]
-        shape: WorkflowShape,
-        /// Overwrite an existing workflow via checked save.
-        #[arg(short, long)]
-        force: bool,
-        /// Save in the personal layer (`~/.yunta/workflows`).
-        #[arg(short, long, conflicts_with = "project")]
-        global: bool,
-        /// Save in another registered project.
-        #[arg(long, value_name = "NAME")]
-        project: Option<String>,
-    },
+    /// Create a workflow from a skeleton or run.
+    New(NewArgs),
 
     /// Show a workflow's inputs, gates, and revision.
     Show {

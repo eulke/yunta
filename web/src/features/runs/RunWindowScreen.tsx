@@ -15,6 +15,7 @@ import { useKeyboardInset } from "../../lib/keyboardInset";
 import { settleAfterPress } from "../../lib/settleAfterPress";
 import { isShown } from "../../lib/ui-helpers";
 import type { ThreadEntry } from "../../protocol/generated";
+import { WORKFLOW_BUILDER } from "../workflowBuilder";
 import { Box, writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import { isVisit } from "./earlier";
@@ -44,6 +45,7 @@ import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
 import { useRunKeys } from "./useRunKeys";
 import { type SteadyScroll, useSteadyScroll } from "./useSteadyScroll";
 import { useWaysOut } from "./useWaysOut";
+import { DRAFT_SWITCH, DraftSwitch, WorkflowBuilder } from "./WorkflowBuilder";
 
 /** Under this width the evidence and the side chat take the whole window, one at a time. */
 const ONE_AT_A_TIME = "(width < 680px)";
@@ -80,6 +82,7 @@ export function RunWindowScreen({
   useMarkOpened(live, evidence.open);
 
   const pane = useRef<HTMLDivElement>(null);
+  const [draftOpen, setDraftOpen] = useState(false);
   const scroll = useSteadyScroll();
   const { history } = useRouter();
   const [left] = useState(() => (live.left?.entry === entryOf(history) ? live.left : null));
@@ -106,6 +109,7 @@ export function RunWindowScreen({
   const screen = useMemo<RunScreen>(() => {
     /** What covers the thread goes, so that the thread and the box show. */
     const uncover = () => {
+      if (!isShown(pane.current)) flushSync(() => setDraftOpen(false));
       if (!matches(ONE_AT_A_TIME)) return;
       flushSync(hide);
       closeChat();
@@ -181,7 +185,15 @@ export function RunWindowScreen({
 
   const { leads, pickHere } = useWaysOut(screen, runs);
   const foot = useRef<HTMLElement>(null);
-  useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat });
+  const closeDraft = () => {
+    if (!draftOpen) return false;
+    const trigger = document.getElementById(DRAFT_SWITCH);
+    if (!trigger || !isShown(trigger)) return false;
+    setDraftOpen(false);
+    focusOn(trigger);
+    return true;
+  };
+  useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat, closeDraft });
 
   const press = (event: PointerEvent) => {
     const at = event.target instanceof Element ? event.target : null;
@@ -191,6 +203,24 @@ export function RunWindowScreen({
   const pick = (item: MenuAct) => {
     if (!pickHere(item)) live.act({ kind: "pick", item });
   };
+  const builder = useOfWindow(live, (m) => m.run?.workflow === WORKFLOW_BUILDER);
+  const conversation = (
+    <>
+      <Header
+        leads={leads}
+        onPick={pick}
+        draftSwitch={
+          builder && <DraftSwitch showing={draftOpen} toggle={() => setDraftOpen(!draftOpen)} />
+        }
+      />
+      <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
+      <footer ref={foot} className="run-foot" tabIndex={-1}>
+        <div className="run-col">
+          <Box />
+        </div>
+      </footer>
+    </>
+  );
   return (
     <RunScreenContext value={screen}>
       <OpenRows value={rows}>
@@ -199,15 +229,11 @@ export function RunWindowScreen({
             className="run-window"
             data-evidence={evidence.open !== null}
             data-chat={chatIsOpen}
+            data-builder={builder || undefined}
+            data-draft-open={builder ? draftOpen : undefined}
             onPointerDownCapture={press}
           >
-            <Header leads={leads} onPick={pick} />
-            <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
-            <footer ref={foot} className="run-foot" tabIndex={-1}>
-              <div className="run-col">
-                <Box />
-              </div>
-            </footer>
+            {builder ? <WorkflowBuilder>{conversation}</WorkflowBuilder> : conversation}
             {evidence.open ? (
               <EvidencePane
                 evidence={evidence.open}

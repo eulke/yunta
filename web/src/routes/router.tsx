@@ -18,6 +18,7 @@ import {
   tryChunkReloadRecovery,
 } from "../components/StateNotice";
 import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
+import type { WorkflowCatalogSearch } from "../features/editor/WorkflowsListPage";
 import type { HealthSearchParams } from "../features/health/HealthPage";
 import { InboxPage } from "../features/inbox/InboxPage";
 import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/KnowledgePage";
@@ -368,9 +369,18 @@ const knowledgeRoute = createRoute({
 const editorRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/editor",
+  validateSearch: (search): WorkflowCatalogSearch => {
+    const fromRun = coerceStringParam(search.fromRun)?.trim();
+    return {
+      ...(search.create !== undefined
+        ? { create: search.create === "true" || search.create === true }
+        : {}),
+      ...(fromRun ? { fromRun } : {}),
+    };
+  },
   component: () => (
     <Suspense fallback={<RouteFallback label="Loading workflows" />}>
-      <LazyWorkflowsListPage />
+      <LazyWorkflowsListPage {...editorRoute.useSearch()} />
     </Suspense>
   ),
 });

@@ -44,6 +44,7 @@ yunta open
 
 ## Learn more
 
+- [Build your own workflow](docs/guides/writing-workflows.md#build-a-workflow-from-an-example) with `yunta/workflow-builder`. Start with a task you repeat and review the draft before you save it.
 - **[Interactive manual](https://eulke.github.io/yunta/)** — Full docs, workflow gallery, and CLI reference ([Markdown](docs/index.md) · [`llms.txt`](https://eulke.github.io/yunta/llms.txt))
 - **[Multi-phase walkthrough](docs/example.md)** — Trace a real fix from read-only plan through scoped edits, protected tests, and review
 - **[Configure a repository](docs/guides/configure.md)** — Connect Claude Code, Codex, or Antigravity and your test command

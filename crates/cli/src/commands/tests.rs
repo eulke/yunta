@@ -742,6 +742,143 @@ async fn a_full_status_says_what_each_step_used() {
     assert!(full.stdout.contains("Cost by step"), "{}", full.stdout);
 }
 
+fn verified_workflow(outputs: Value) -> Value {
+    let mut receipt = json!(yunta_domain::document::Receipt::example());
+    receipt["workflow_outputs"] = outputs;
+    json!({
+        "run_id": RunId::example(), "ok": true, "reasons": [],
+        "receipt_digest": yunta_domain::id::Digest::example(), "receipt": receipt,
+    })
+}
+
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/cli/src/commands/workflows.rs`
+#[tokio::test]
+async fn new_from_run_saves_the_checked_source_in_the_destination_project() {
+    let source = "# Reviewed\nversion: 1\nnodes:\n  check: { kind: command, run: test }\n";
+    let place = json!({"kind": "other_project", "project": "ledger"});
+    let saved = json!({"name": "review", "place": place, "revision": "abc"});
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(verified_workflow(json!({"workflow": source}))),
+        Ok(json!({"ok": true, "diagnostics": []})),
+        Ok(saved.clone()),
+    ]);
+    let id = RunId::example();
+    let args = argv(&[
+        "new",
+        "review",
+        "--from-run",
+        id.short_id(),
+        "--project",
+        "ledger",
+        "--json",
+    ]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap(), saved);
+    assert_eq!(
+        tx.recorded(),
+        [
+            (Method::RunVerify, json!({"run_id": id.short_id()})),
+            (
+                Method::WorkflowCheck,
+                json!({"source": source, "project": "ledger"})
+            ),
+            (
+                Method::WorkflowSave,
+                json!({
+                    "name": "review", "place": place, "source": source, "expected": {"kind": "absent"},
+                })
+            ),
+        ]
+    );
+}
+
+/// Reached by: `crates/cli/src/commands/workflows.rs`
+#[tokio::test]
+async fn new_from_run_requires_a_verified_text_output() {
+    let id = RunId::example();
+    let args = argv(&["new", "review", "--from-run", id.as_str()]);
+    let mut failed = verified_workflow(json!({"workflow": "version: 1"}));
+    failed["ok"] = json!(false);
+    failed["reasons"] = json!(["Invalid receipt"]);
+    let mut missing = verified_workflow(json!({}));
+    missing["receipt"] = Value::Null;
+    let mut wrong = verified_workflow(json!({"workflow": "version: 1"}));
+    wrong["receipt"]["run"] = json!(RunId::from_parts(1, 1));
+    for report in [
+        failed,
+        missing,
+        wrong,
+        json!({}),
+        verified_workflow(json!({"other": "version: 1"})),
+        verified_workflow(json!({"workflow": " \n "})),
+        verified_workflow(json!({"workflow": {"version": 1}})),
+    ] {
+        let tx = RecordingTransport::new(report);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_ne!(out.exit_code, 0, "{out:?}");
+        assert_eq!(tx.recorded(), [(Method::RunVerify, json!({"run_id": id}))]);
+    }
+}
+
+/// Reached by: `crates/cli/src/commands/workflows.rs`, `crates/tui/src/editor.rs`
+#[tokio::test]
+async fn new_from_run_shows_check_diagnostics_without_saving() {
+    let id = RunId::example();
+    let args = argv(&["new", "review", "--from-run", id.as_str()]);
+    let draft = verified_workflow(json!({"workflow": "nodes: ["}));
+    let invalid = json!({"ok": false, "diagnostics": [{
+        "rule": "syntax", "message": "Invalid YAML", "fix": "Close the list",
+    }]});
+    for json in [false, true] {
+        let mut args = args.clone();
+        if json {
+            args.push("--json".into());
+        }
+        let tx = RecordingTransport::with_responses(vec![Ok(draft.clone()), Ok(invalid.clone())]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 2, "{out:?}");
+        if json {
+            let report = serde_json::from_str::<Value>(&out.stdout).unwrap();
+            assert_eq!(report["diagnostics"][0]["rule"], "syntax");
+            assert_eq!(report["diagnostics"][0]["line"], 1);
+        } else {
+            assert!(out.stderr.contains("nodes: ["), "{out:?}");
+            assert!(out.stderr.contains("Close the list"), "{out:?}");
+        }
+        assert!(!tx
+            .recorded()
+            .iter()
+            .any(|(m, _)| *m == Method::WorkflowSave));
+    }
+    for response in [
+        Ok(json!({"ok": true})),
+        Err(ProtocolError::internal("offline")),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![Ok(draft.clone()), response]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_ne!(out.exit_code, 0, "{out:?}");
+        assert!(!tx
+            .recorded()
+            .iter()
+            .any(|(m, _)| *m == Method::WorkflowSave));
+    }
+}
+
+/// Reached by: `crates/cli/src/cli/runs.rs`
+#[tokio::test]
+async fn new_from_run_rejects_force_and_explicit_shapes() {
+    let id = RunId::example();
+    for flag in ["--force", "--shape=one-node", "--shape=tasks"] {
+        let tx = RecordingTransport::new(json!({}));
+        let args = argv(&["new", "review", "--from-run", id.as_str(), flag]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 2, "{flag}: {out:?}");
+        assert!(out.stderr.contains("cannot be used with"), "{out:?}");
+        assert!(tx.recorded().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn check_config_accepts_optional_path_for_default_layer_validation() {
     let tx = RecordingTransport::new(json!({ "ok": true, "diagnostics": [] }));

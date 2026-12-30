@@ -22,7 +22,7 @@ Give each agent step a role. To ship a model you test with the pack, add a defau
 
 ## Install, update, and audit packs
 
-Install a bundled pack by name or a local pack by directory. The [workflow gallery](../gallery.md) shows what each bundled workflow does and links to its definition.
+`yunta init` installs `starter` and `workflow-builder` by default. Install another bundled pack by name or a local pack by directory. The [workflow gallery](../gallery.md) shows what each bundled workflow does and links to its definition.
 
 ```sh
 yunta pack add fragua

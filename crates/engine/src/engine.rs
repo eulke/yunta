@@ -3635,10 +3635,8 @@ impl Engine {
         &self.person_root
     }
 
-    /// Initializes `.yunta/config.yaml`, `.yunta/workflows/`, and the bundled `starter` pack.
-    ///
-    /// When `dry_run` is `true`, performs zero disk writes (skips directory creation,
-    /// `.yunta/config.yaml`, and starter pack installation) and returns a preview [`ProjectInitView`].
+    /// Initializes the project configuration, workflows directory, and default packs.
+    /// A dry run previews the configuration and pack names without writing to disk.
     pub fn init_project(
         &self,
         force: bool,
@@ -3647,27 +3645,32 @@ impl Engine {
         let mut view = self
             .workflows
             .init_project(force, dry_run, &self.host_paths)?;
+        let builder_slug = "workflow-builder";
         if dry_run {
             view.starter_pack = Some("starter".to_string());
             view.detail = Some(format!(
-                "dry run: would initialize {} (provider: {}, test: `{}`)",
+                "dry run: would initialize {} (provider: {}, test: `{}`, packs: starter, {builder_slug})",
                 view.project_root, view.primary_provider, view.test_command
             ));
         } else {
             let starter = self.packs.install_bundled_starter(force)?;
-            let pack_ref = format!("{}@{}", starter.name, starter.version);
+            let builder = self
+                .packs
+                .install_bundled_pack(builder_slug, false, force, None)?;
+            let starter_ref = format!("{}@{}", starter.name, starter.version);
+            let packs = format!("{starter_ref}, {}@{}", builder.name, builder.version);
             view.detail = Some(if view.wrote_config {
                 format!(
-                    "{} (provider: {}, test: `{}`, pack: {pack_ref})",
+                    "{} (provider: {}, test: `{}`, packs: {packs})",
                     view.project_root, view.primary_provider, view.test_command
                 )
             } else {
                 format!(
-                    "{} (existing config kept, pack: {pack_ref})",
+                    "{} (existing config kept, packs: {packs})",
                     view.project_root
                 )
             });
-            view.starter_pack = Some(pack_ref);
+            view.starter_pack = Some(starter_ref);
         }
         Ok(view)
     }

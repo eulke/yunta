@@ -60,6 +60,8 @@ pub enum ProtocolTestMode {
     AutoFulfillWithPlanGuard { command: String },
     /// Submit the supplied assignment through the same validation as a planner.
     AutoFulfillWithPlan { plan: Box<PlanDocument> },
+    /// Submit the supplied text for each declared text output.
+    AutoFulfillWithText { value: String },
     /// Publish a distinct proposal, then patch only its description on a return visit.
     RevisePlan,
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
@@ -1282,6 +1284,10 @@ fn build_output_value(
         "int" => json!(1),
         "bool" => json!(true),
         "paths" => json!([first_existing_file(tree)]),
+        "text" => match mode {
+            ProtocolTestMode::AutoFulfillWithText { value } => json!(value),
+            _ => json!("Completed workflow step."),
+        },
         _ => json!("Completed workflow step."),
     }
 }

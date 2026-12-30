@@ -43,6 +43,9 @@ it("keeps the project layer and the named agent profile when opening its fallbac
 
 it.each([
   ["the receipt of a run", RUN, "?record=receipt", { record: "receipt" }],
+  ["the workflow builder", "/editor", "?create=true", { create: true }],
+  ["a finished run in the workflow builder", "/editor", "?fromRun=001", { fromRun: "001" }],
+  ["the catalog without creation", "/editor", "?create=false", { create: false }],
   ["the form that raises its limit", RUN, "?raise=limit", { raise: "limit" }],
   [
     "a decision at the lines of a place",
