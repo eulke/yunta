@@ -24,6 +24,8 @@ Open **Settings → Connectors** under **Integrations**. With local Yunta the co
 4. Open the gear and select **Set up delivery**. Copy the addresses from **Delivery** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Delivery verified** means the connector receives a signed request.
 5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 
+If Yunta cannot access the credential store, unlock the keychain on the computer that runs Yunta. On a server, ask the administrator to check the [organization's store](connector-administration.md#configure-the-store). Choose **Reload settings** to check the connection before entering credentials again.
+
 ### GitHub
 
 Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) on the selected repositories in a user or organization account. Use a user or organization installation. Enterprise-wide installations cannot limit a token to a single repository. Grant read and write access to issues and pull requests. Enter the app ID, select the app's PEM private key and enter its webhook secret and installation ID. Choose **Connect with GitHub**. Yunta requests metadata access for discovery and a separate write token for each linked repository.

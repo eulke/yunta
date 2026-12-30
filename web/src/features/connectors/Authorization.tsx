@@ -27,8 +27,16 @@ async function takeCredentials(form: HTMLFormElement) {
 }
 
 // An authorization error can echo a submitted field or a pending ID, including in its diagnostic fields.
-function authorizationError(error: unknown) {
+function authorizationError(error: unknown, remote: boolean) {
   const { code, rule } = presentError(error).technical;
+  if (rule === "connector_vault" || rule === "connector_vault_config")
+    return {
+      code,
+      problem: "Yunta can’t access the credential store.",
+      fix: remote
+        ? "Ask your server administrator to check the store’s configuration and permissions, then try again."
+        : "Unlock the store on this computer and allow Yunta to use it, then try again.",
+    };
   if (rule === "connector_identity")
     return { code, problem: "The account doesn’t match. Check the app and account you selected." };
   if (code === "refused" || code === "invalid")
@@ -173,7 +181,7 @@ export function Authorization({
       if (signal.aborted) return;
       pendingId.current = undefined;
       setConsent("ready");
-      onError(authorizationError(error));
+      onError(authorizationError(error, host.remote));
     } finally {
       if (!signal.aborted) {
         request.current = null;
