@@ -73,8 +73,10 @@
   .run-window[data-chat="false"][data-evidence="false"][data-draft-open="true"] {
     grid-template-rows: auto minmax(0, 1fr) 0;
   }
-  .run-window[data-chat="false"][data-evidence="false"][data-draft-open="true"]
-    :is(.run-foot, .run-thread-pane) {
+  .run-window[data-chat="false"][data-evidence="false"][data-draft-open="true"] > .run-foot {
+    display: none;
+  }
+  .run-window[data-chat="false"][data-evidence="false"][data-draft-open="true"] > .run-thread-pane {
     visibility: hidden;
     overflow: hidden;
   }

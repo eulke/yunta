@@ -106,8 +106,9 @@ test("interviews, revises, previews and saves the accepted workflow", async ({ p
     if (narrow) await page.getByRole("button", { name: "View draft" }).click();
     await expect(view("Valid")).toBeVisible();
   };
+  const backToChat = page.getByRole("button", { name: "Conversation" });
   const conversation = async () => {
-    if (narrow) await page.getByRole("button", { name: "Conversation" }).click();
+    if (narrow) await backToChat.click();
   };
   const source = preview.getByRole("textbox", { name: "Workflow YAML" });
   await showDraft();
@@ -136,6 +137,10 @@ test("interviews, revises, previews and saves the accepted workflow", async ({ p
   await expect(preview).toContainText("ask for help");
   await view("Start over").click();
   await view("If it passes").click();
+  await expect(view("Check again · 2 left")).toBeVisible();
+  if (narrow) await expect(backToChat).toBeInViewport({ ratio: 1 });
+  await expect(view("Map")).toBeInViewport({ ratio: 1 });
+  await capture(page, "builder-case");
   await view("Check again · 2 left").click();
   await view("If it passes").click();
   await view("Check again · 1 left").click();
@@ -144,6 +149,8 @@ test("interviews, revises, previews and saves the accepted workflow", async ({ p
   await view("Accept").click();
   await expect(preview).toContainText("End of this path.");
   await view("Close").click();
+  await expect(view("Try a case")).toBeFocused();
+  if (narrow) await expect(backToChat).toBeInViewport({ ratio: 1 });
   await conversation();
 
   await accept.click();
