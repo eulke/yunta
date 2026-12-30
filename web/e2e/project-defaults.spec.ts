@@ -1,7 +1,7 @@
 // Reached by: `crates/domain/src/settings.rs`, `crates/server/src/dispatch/defaults.rs`, `web/src/features/settings/`.
 import fs from "node:fs";
 import path from "node:path";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { capture } from "./capture";
 import { rpc } from "./connectorHost";
 import { initGitRepo } from "./daemon";
@@ -110,25 +110,30 @@ test("an owner changes side chat once, both checkouts follow and only one opts o
   const switchEdge = () => toggle.evaluate((el) => el.getBoundingClientRect().right);
   const edge = await switchEdge();
   await capture(page, "switch-follows");
+  // A locator click can scroll a covered switch back into view before the assertion.
+  const pressCenter = async (control: Locator) => {
+    const box = await control.boundingBox();
+    if (!box) throw new Error("The setting has no visible control");
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    if (test.info().project.use.hasTouch) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+  };
+  await follow.scrollIntoViewIfNeeded();
   const viewport = page.viewportSize();
   if (viewport && viewport.width >= 1024) {
-    // Place the control just above the fold. Locator clicks can scroll it back into view.
-    const { x, y, width, height } = await follow.evaluate((el) =>
-      el.getBoundingClientRect().toJSON(),
-    );
-    await page.setViewportSize({ width: viewport.width, height: Math.ceil(y + height + 24) });
-    await page.mouse.click(x + width / 2, y + height / 2);
-  } else {
-    await follow.uncheck();
+    const bottom = await follow.evaluate((el) => el.getBoundingClientRect().bottom);
+    await page.setViewportSize({ width: viewport.width, height: Math.ceil(bottom + 24) });
   }
+  await pressCenter(follow);
   await expect(toggle).toBeEnabled();
   await expect(toggle).toBeChecked();
   await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
   await expect(toggle).toBeInViewport({ ratio: 1 });
-  if (viewport) await page.setViewportSize(viewport);
   await capture(page, "switch-editable");
-  await toggle.click();
+  await pressCenter(toggle);
   await expect(toggle).not.toBeChecked();
+  if (viewport) await page.setViewportSize(viewport);
   await toggle.scrollIntoViewIfNeeded();
   expect(await overflowOf(page)).toBeLessThanOrEqual(1);
   await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();

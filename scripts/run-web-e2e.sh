@@ -38,6 +38,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A status probe replaces an idle daemon if Cargo relinks its executable during a walk.
+# Keep the CLI, its sibling tools and the web app fixed for the whole run.
+BIN_DIR="$(dirname "$YUNTA_BIN")"
+mkdir -p "$TMP_ROOT/bin"
+for tool in "$YUNTA_BIN" "$BIN_DIR"/fake-* "$BIN_DIR"/yunta-bridge-*; do
+  [[ -f "$tool" && -x "$tool" ]] || continue
+  ln -L "$tool" "$TMP_ROOT/bin/" 2>/dev/null || cp "$tool" "$TMP_ROOT/bin/"
+done
+YUNTA_BIN="$TMP_ROOT/bin/${YUNTA_BIN##*/}"
+cp -R "$WEB_DIST/." "$TMP_ROOT/web"
+export YUNTA_WEB_DIST="$TMP_ROOT/web"
+
 HOME_DIR="$TMP_ROOT/home"
 REPO_DIR="$TMP_ROOT/repo"
 DATA_DIR="$TMP_ROOT/data"
@@ -151,7 +163,6 @@ BASE_URL="http://127.0.0.1:$PORT"
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     HOME="$HOME_DIR" \
     YUNTA_SOCKET="$SOCK_PATH" \
-    YUNTA_WEB_DIST="$WEB_DIST" \
     YUNTA_ORG_CONFIG="$ORG_CONFIG" \
     "$YUNTA_BIN" daemon start \
       --socket "$SOCK_PATH" \

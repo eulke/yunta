@@ -42,8 +42,13 @@ export interface Yunta {
   events(run: string): string;
 }
 
-/** `test` for the walks over `project`. It skips them where the daemon or the doubles are not built. */
+/** A dedicated browser run must exercise its agent walks. Standalone Playwright can skip them. */
 export function testOver({ config, workflows = {}, files = {} }: Project) {
+  if (process.env.YUNTA_E2E_BIN && !HAS_DOUBLES) {
+    throw new Error(
+      "Build the test agents with `cargo build --locked -p yunta-testkit --bins`. Keep fake-claude and fake-codex next to the yunta executable.",
+    );
+  }
   const test = base.extend<{ yunta: Yunta }>({
     yunta: async ({ page }, use, testInfo) => {
       const root = makeShortTmpDir("yunta-own-");
