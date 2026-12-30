@@ -2692,6 +2692,7 @@ async fn run_daemon_start(
         oidc_verifier,
         price_lists: Some(Arc::new(yunta_engine::prices::HttpsListClient::new(
             &ca_bundle,
+            include_str!("../data/public-prices-url.txt").trim(),
         ))),
         ca_bundle,
         gateway: gateway_cfg,

@@ -858,6 +858,10 @@ fn less_its_policy(mut status: Value) -> Value {
 struct Asks(Mutex<Vec<String>>);
 
 impl ListClient for Asks {
+    fn public_url(&self) -> &str {
+        "https://public.example/prices.json"
+    }
+
     fn ask<'a>(
         &'a self,
         address: &'a str,
@@ -899,7 +903,7 @@ async fn a_daemon_asks_for_its_prices_where_a_person_says() {
         PATIENCE,
     );
     let workers = workers.unwrap();
-    until("the first question", || !lists.0.lock().unwrap().is_empty()).await;
+    lists.is_asked_at(lists.public_url()).await;
 
     let config = json!({
         "scope": "person",
