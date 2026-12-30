@@ -27,6 +27,7 @@ use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
 use yunta_render::agent_profile_settings::{
     AgentProfileRef, AgentProfileRow, AgentProfileSettings, FROM_OTHER_LAYERS,
 };
+use yunta_render::settings_navigation::section;
 use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
@@ -85,7 +86,7 @@ pub(crate) fn render_settings(
         SettingsScope::Project,
         SettingsScope::Organization,
     ];
-    let scope_spans: Vec<Span<'static>> = scopes
+    let mut scope_spans: Vec<Span<'static>> = scopes
         .iter()
         .flat_map(|s| {
             let label = format!(" {} ", s.as_str());
@@ -97,6 +98,9 @@ pub(crate) fn render_settings(
             [Span::styled(label, st), Span::raw(" ")]
         })
         .collect();
+    if structured && !app.editing_settings {
+        scope_spans.push(Span::styled("  / find or jump", theme.tone(Tone::Accent)));
+    }
     lines.push(Line::from(scope_spans));
     lines.push(Line::default());
 
@@ -289,9 +293,12 @@ pub(crate) fn render_settings(
     let title = if structured {
         let count = cfg.fields.form.as_ref().map_or(0, |f| f.fields.len());
         let tag = if cfg.saving { " [saving]" } else { dirty_tag };
+        let task = cfg
+            .fields
+            .selected()
+            .map_or("General", |field| section(&field.section));
         format!(
-            " Settings · {}{tag} · {}/{} ",
-            scope.as_str(),
+            " Settings · {task}{tag} · {}/{} ",
             cfg.fields.cursor + 1,
             count
         )
@@ -330,7 +337,9 @@ pub(crate) fn render_settings(
         .collect();
     frame.render_widget(Paragraph::new(visible).block(block), body_area);
 
-    let mode = if app.editing_settings {
+    let mode = if matches!(app.editing_field, Some(Edit::Search(_))) {
+        "FIND"
+    } else if app.editing_settings {
         "EDIT"
     } else {
         "SETTINGS"
@@ -350,9 +359,18 @@ pub(crate) fn render_settings(
     } else if structured && is_admin {
         match cfg.fields.selected().and_then(agent_profile_line) {
             Some(AgentProfileLine::AgentProfile(_)) => "Enter open  f identity  w save  ? keys",
-            Some(AgentProfileLine::Add) => "Enter add agent profile  w save  Tab scope  ? keys",
+            Some(AgentProfileLine::Add) => "Enter add profile  w save  Tab scope  ? keys",
+            None if cfg
+                .fields
+                .selected()
+                .is_some_and(|field| field.kind == "add_assignment") =>
+            {
+                "Enter assign role  w save  Tab scope  ? keys"
+            }
             None => "Enter edit  x reset  w save  Tab scope  ? keys",
         }
+    } else if structured {
+        "↑↓ move  Tab scope  r reload  y YAML  ? keys"
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
         "y fields  e $EDITOR  w save  Tab scope  ? keys"
     } else if app.editing_settings {
@@ -373,7 +391,8 @@ pub(crate) fn render_settings(
         "Tab scope | e $EDITOR | i line | w save CAS | j/k scroll | r reload | ? keys"
     };
     let hints = with_keys(hints, theme);
-    render_status_bar(frame, status_area, mode, scope.as_str(), &hints, theme);
+    let status_scope = if structured { "" } else { scope.as_str() };
+    render_status_bar(frame, status_area, mode, status_scope, &hints, theme);
     if let Some(row) = selected {
         // The border of the list and the sign of the cursor go before a line.
         let anchor = cell_at(body_area, 3, row + 1);
@@ -792,13 +811,14 @@ fn render_fields(
         if app.is_admin() {
             let keys = match row_of(field) {
                 Some(row) if row.agent_profile == AgentProfileRef::New => {
-                    "/ find   x cancel profile   Tab scope   y YAML"
+                    "x cancel profile   Tab scope   y YAML"
                 }
-                Some(row) if !row.inherited => "/ find   + profile   x remove   Tab scope   y YAML",
+                Some(row) if !row.inherited => "+ profile   x remove   Tab scope   y YAML",
+                Some(_) => "+ profile   Tab scope   y YAML",
                 _ if app.settings_scope == SettingsScope::Person => {
-                    "/ find   + profile   c command   p price   a field   y YAML"
+                    "+ profile   c command   p price   a field   y YAML"
                 }
-                _ => "/ find   + profile   c command   a field   y YAML",
+                _ => "+ profile   c command   a field   y YAML",
             };
             bottom.push(Line::styled(
                 truncate_to_width(keys, width, theme.ellipsis()),

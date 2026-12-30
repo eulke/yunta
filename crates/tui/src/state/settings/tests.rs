@@ -71,6 +71,44 @@ fn values(app: &TuiApp) -> &Value {
     &app.project_config.fields.form.as_ref().unwrap().values
 }
 
+/// A search with no words jumps between sections. Typing still finds individual fields, and
+/// neither action changes the layer, even with read-only access.
+/// Reached by: `crates/render/src/settings_navigation.rs`, `crates/tui/src/state/settings/controls.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_search_visits_sections_and_fields() {
+    let mut app = fixture();
+    let source = app.project_config.source.clone();
+    for role in [Role::Admin, Role::Approver] {
+        app.apply_news(News::ConnectedRole(Some(role)));
+        let before = screen(&mut app);
+        assert!(before.contains("/ find or jump"), "{before}");
+        assert!(
+            before.lines().last().unwrap_or_default().contains("? keys"),
+            "{before}"
+        );
+        type_text(&mut app, "/");
+        let open = screen(&mut app);
+        assert!(open.contains("Choose a section"), "{open}");
+        assert!(
+            open.contains("Commands") && open.contains("Environment"),
+            "{open}"
+        );
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        let seen = screen(&mut app);
+        assert!(seen.contains("commands.lint"), "{seen}");
+        type_text(&mut app, "/");
+        key(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app).contains("commands.lint"));
+        find(&mut app, "limits.visits");
+        let seen = screen(&mut app);
+        assert!(seen.contains("limits.visits"), "{seen}");
+        assert!(!app.project_config.dirty);
+        assert_eq!(app.project_config.source, source);
+        assert_eq!(app.settings_scope, SettingsScope::Project);
+    }
+}
+
 /// Editing identity keeps the model and fallback list, and sends only the checked layer on save.
 /// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/tui/src/views/agent_profiles.rs`, `crates/tui/src/state.rs`
 #[test]
@@ -79,6 +117,10 @@ fn agent_profile_identity_uses_the_settings_draft() {
     find(&mut app, "agent_profiles.build");
     let before = screen(&mut app);
     assert!(before.contains("f identity"), "{before}");
+    assert!(
+        before.contains("Tab scope") && before.contains("? keys"),
+        "{before}"
+    );
     type_text(&mut app, "f");
     let open = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_ascii());
     assert!(open.contains("Edit identity for build"), "{open}");

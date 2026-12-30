@@ -298,8 +298,8 @@ fn the_keys_alone_limit_a_new_run() -> Outcome {
 fn the_keys_alone_change_a_limit_in_settings() -> Outcome {
     let mut desk = examples()?;
     desk.press(&primary(","))?;
-    desk.tabs_to("settings-section-Limits")?;
-    desk.press("enter")?;
+    desk.tabs_to("settings-section")?;
+    desk.press("enter l enter")?;
     let edit = "settings-edit-limits.cost_per_run";
     desk.tabs_to(edit)?;
     desk.press("enter")?;

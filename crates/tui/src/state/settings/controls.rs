@@ -1,10 +1,12 @@
 //! Pickers read the current preview on every keystroke. A reference list owns
 //! its rows until Enter applies the whole sequence as one edit.
+//! Before the first search word, the results jump to sections in the same field list.
 
 use super::agent_profiles::AgentProfileLine;
 use super::*;
 use crate::settings::{field_choices, readable, Choices};
 use yunta_domain::id::{CommandName, SecretName};
+use yunta_render::settings_navigation::{section, sections};
 
 pub(crate) struct Menu {
     pub rows: Vec<Row>,
@@ -53,6 +55,24 @@ impl Edit {
     }
 }
 
+fn section_results(form: &ConfigForm, selected: usize) -> Menu {
+    let headings = form.fields.iter().map(|field| field.section.as_str());
+    let choices = sections(headings);
+    let hint = format!(
+        "Choose a section ({}/{}) or type to find a field.",
+        selected + 1,
+        choices.len()
+    );
+    let rows = choices
+        .into_iter()
+        .map(|(name, at)| Row {
+            label: name.to_owned(),
+            action: Selection::Focus(at),
+        })
+        .collect();
+    Menu { rows, hint }
+}
+
 fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut rows = Vec::new();
@@ -86,7 +106,8 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
             }
             _ => String::new(),
         };
-        let text = format!("{} {label} {path} {value}", field.section).to_lowercase();
+        let task = section(&field.section);
+        let text = format!("{task} {} {label} {path} {value}", field.section).to_lowercase();
         if terms.iter().all(|word| text.contains(word)) {
             rows.push(Row {
                 label: format!("{label} · {path}"),
@@ -111,6 +132,7 @@ impl TuiApp {
         let text = self.settings_edit_line.as_str().trim();
         let query = text.to_lowercase();
         let (field, existing) = match edit {
+            Edit::Search(at) if query.is_empty() => return Some(section_results(form, *at)),
             Edit::Search(_) => return Some(field_results(fields, form, &query)),
             Edit::Pick { field, .. } => (field, &[][..]),
             Edit::Order {

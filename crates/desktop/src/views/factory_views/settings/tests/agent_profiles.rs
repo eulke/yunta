@@ -36,7 +36,7 @@ fn open(cx: &mut TestAppContext) -> Settings {
         editor.saved_source = SOURCE.into();
     });
     s.ui.simulate_accessibility_activation();
-    s.click("settings-section-Agent profiles");
+    s.choose_section("settings-section-Agent profiles");
     s
 }
 
@@ -238,7 +238,7 @@ fn a_new_agent_profile_keeps_its_own_identity_through_name_and_model_choices(
 #[gpui::test]
 fn agent_profile_identity_has_one_home_in_settings(cx: &mut TestAppContext) {
     let mut s = open(cx);
-    s.click("settings-section-Other");
+    s.choose_section("settings-section-Other");
     s.enter("settings-search", "Agent profiles");
     assert!(s.ui.debug_bounds(BUILDER).is_some());
     for key in ["icon", "personality"] {
@@ -423,7 +423,7 @@ fn the_untouched_field_follows_a_refreshed_draft(cx: &mut TestAppContext) {
     );
     s.click(BUILDER);
     s.click("agent-profile-icon-sprout");
-    s.click("settings-section-General");
+    s.choose_section("settings-section-General");
     let change = s
         .draft()
         .source

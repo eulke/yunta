@@ -6157,6 +6157,9 @@ fn navigation_keeps_workflows_and_delivery_distinct(cx: &mut TestAppContext) {
 /// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views.rs`
 #[gpui::test]
 fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestAppContext) {
+    use yunta_desktop::geometry::{
+        DEFAULT_MAIN_HEIGHT, DEFAULT_MAIN_WIDTH, MIN_MAIN_WINDOW_HEIGHT, MIN_MAIN_WINDOW_WIDTH,
+    };
     use yunta_desktop::workspace::ConfigScope;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6193,6 +6196,25 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     let editor =
         |ui: &VisualTestContext| store.read_with(ui, |s, _| s.config_editors[&layer].clone());
     click(&mut ui, "nav-settings");
+    for (width, height) in [
+        (MIN_MAIN_WINDOW_WIDTH, MIN_MAIN_WINDOW_HEIGHT),
+        (DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT),
+    ] {
+        ui.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        ui.run_until_parked();
+        let page = ui.debug_bounds("settings-body").unwrap();
+        for id in [
+            "settings-section",
+            "settings-search",
+            "settings-edit-project.base",
+        ] {
+            let item = ui.debug_bounds(id).expect(id);
+            assert!(
+                page.contains(&item.center()),
+                "{id} at {item:?} outside {page:?}"
+            );
+        }
+    }
     let original = editor(&ui);
     click(&mut ui, "settings-set-defaults.ask-always");
     let changed = editor(&ui);
@@ -6201,6 +6223,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert_eq!(original.saved_source, changed.saved_source);
     click(&mut ui, "settings-reset-defaults.ask");
     assert!(!editor(&ui).draft_source.contains("always"));
+    click(&mut ui, "settings-section");
     click(&mut ui, "settings-section-Limits");
     click(&mut ui, "settings-edit-limits.cost_per_run");
     ui.simulate_input("invalid");
@@ -6210,6 +6233,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert!(ui.debug_bounds("settings-save-btn").is_none());
     assert_eq!(editor(&ui).saved_source, original.saved_source);
     click(&mut ui, "settings-cancel");
+    click(&mut ui, "settings-section");
     click(&mut ui, "settings-section-Commands");
     click(&mut ui, "settings-add-commands");
     ui.simulate_input("backup");

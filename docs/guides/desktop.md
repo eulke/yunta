@@ -150,7 +150,7 @@ Open **Model** under the text. Each provider lists the newest version of each fa
 
 Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project in New run. **Person** applies to the local host. A remote server keeps personal configuration private. **Organization** shows the policy in read-only mode. Editing requires administrator access.
 
-1. Find a setting by name or choose a section. With a scope tab focused, use the left and right arrows to switch layers. Unapplied fields stay with their project and scope.
+1. Select the layer with the left and right arrows on its tab. Open **Settings section** beside search, move with the up and down arrows and press **Enter**. Typing in search finds fields across sections of that layer. Choosing a section clears the search. Unapplied edits stay with their project and layer.
 2. Pick a value or choose **Edit**. Check the inherited value, the effective result, and any restrictions the daemon reports. **Reset** or **Inherit** removes an override. Clearing a number keeps the editor open. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
 3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.

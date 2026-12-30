@@ -8,6 +8,7 @@ mod controls;
 mod editor;
 mod leeway;
 mod lines;
+mod sections;
 mod written;
 
 use super::*;
@@ -22,6 +23,7 @@ use yunta_domain::config::{AgentProfile, KnownCli};
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 use yunta_protocol::methods::ProjectUsageView;
 use yunta_render::role_assignments;
+use yunta_render::settings_navigation::section;
 
 type Layer = (ConfigScope, Option<String>);
 
@@ -40,6 +42,8 @@ pub(super) struct Panel {
     search: Entity<TextInput>,
     pub(super) scope_focus: FocusHandle,
     section: String,
+    section_focus: FocusHandle,
+    sections: Option<sections::Open>,
     pub(super) advanced: bool,
     pending: BTreeMap<Layer, Editor>,
     error: Option<String>,
@@ -62,6 +66,8 @@ impl Panel {
             search,
             scope_focus: cx.focus_handle().tab_stop(true),
             section: "General".into(),
+            section_focus: cx.focus_handle().tab_stop(true),
+            sections: None,
             advanced: false,
             pending: BTreeMap::new(),
             error: None,
@@ -99,6 +105,7 @@ impl Panel {
 
     pub(super) fn switch_scope(&mut self, cx: &mut Context<FactoryWorkspaceView>) {
         self.advanced = false;
+        self.sections = None;
         self.search.update(cx, |i, cx| i.clear(cx));
         self.error = None;
     }
@@ -292,6 +299,16 @@ fn hint(text: impl Into<SharedString>, t: &DesktopTheme) -> gpui::Div {
         .child(text.into())
 }
 
+fn field_heading(field: &ConfigField) -> Option<&'static str> {
+    match field.section.as_str() {
+        LIMITS => Some(LimitPart::of(field).title()),
+        "Workspace" => Some("Branches and files"),
+        "Environment" => Some("Network, variables and skills"),
+        "Prices" => Some("Prices"),
+        _ => None,
+    }
+}
+
 fn selected(
     btn: gpui::Stateful<gpui::Div>,
     selected: bool,
@@ -365,12 +382,15 @@ impl FactoryWorkspaceView {
         let mut fields = form.into_iter().flat_map(|form| &form.fields);
         let of_it = fields.find(|field| field.leeway.is_some());
         self.settings.query(cx).is_empty()
-            && of_it.is_some_and(|field| field.section == self.settings.section)
+            && of_it.is_some_and(|field| section(&field.section) == self.settings.section)
     }
 
     /// Tells the agent profiles and the leeway where they are before the page paints.
     pub(super) fn place_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
+        if !is_open || !self.settings.section_focus.is_focused(window) {
+            self.settings.sections = None;
+        }
         let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
         if let Some(at) = at.flatten() {
             if let SettingsAt::FallbacksOf(agent_profile) = at {
@@ -379,6 +399,7 @@ impl FactoryWorkspaceView {
                 });
             }
             self.settings.section = AGENT_PROFILES.into();
+            self.settings.sections = None;
             self.settings.advanced = false;
             self.settings
                 .search
@@ -1053,81 +1074,9 @@ impl FactoryWorkspaceView {
         if let Some(error) = &self.settings.error {
             body = body.child(div().text_color(t.tone_danger_fg()).child(error.clone()));
         }
-        body = body.child(
-            div()
-                .debug_selector(|| "settings-search".into())
-                .child(self.settings.search.clone()),
-        );
         let is_policy = scope == ConfigScope::Organization;
-        if !is_policy {
-            let mut tabs = row(t).gap(t.space(Space::Xxs));
-            let of_the_leeway = form.fields.iter().find(|field| field.leeway.is_some());
-            let of_the_leeway = of_the_leeway.map(|field| field.section.as_str());
-            let mut sections = Vec::new();
-            for section in form
-                .fields
-                .iter()
-                .take(1)
-                .map(|field| field.section.as_str())
-                .chain([AGENT_PROFILES])
-                .chain(RECORDS.iter().map(|record| record.id().0))
-                .chain(
-                    form.fields
-                        .iter()
-                        .skip(1)
-                        .map(|field| field.section.as_str()),
-                )
-                .chain(["Other"])
-            {
-                if !sections.contains(&section) {
-                    sections.push(section);
-                }
-            }
-            for section in sections {
-                let id = format!("settings-section-{section}");
-                let current = query.is_empty() && self.settings.section == section;
-                let name = section.to_string();
-                let is_unfinished = (section == AGENT_PROFILES
-                    && self.agent_profiles.read(cx).is_unfinished(cx))
-                    || (Some(section) == of_the_leeway && self.leeway.read(cx).is_unfinished(cx));
-                let label = if is_unfinished {
-                    format!("{section} · unfinished")
-                } else {
-                    section.to_string()
-                };
-                let tab = small_btn(
-                    &id,
-                    &label,
-                    true,
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.section = name.clone();
-                        this.settings.switch_scope(cx);
-                        cx.notify();
-                    }),
-                )
-                .debug_selector(move || id.clone());
-                tabs = tabs.child(
-                    tab.border_0()
-                        .rounded(t.radius(RadiusStep::Sm))
-                        .py(t.space(Space::Xs))
-                        .bg(if current {
-                            t.control_selected()
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .text_color(if current {
-                            t.tone_accent_fg()
-                        } else {
-                            t.ink_body()
-                        })
-                        .when(current, |tab| tab.font_weight(gpui::FontWeight::SEMIBOLD)),
-                );
-            }
-            body = body.child(tabs);
-        }
+        body = body.child(self.settings_navigation(form, !query.is_empty(), t, cx));
         let mut results = 0;
-        let mut last_part = None;
         let mut other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
             other_fields(form)
         } else {
@@ -1143,9 +1092,8 @@ impl FactoryWorkspaceView {
         }
         let is_shown = |field: &&ConfigField| {
             if query.is_empty() {
-                return is_policy || field.section == self.settings.section;
+                return is_policy || section(&field.section) == self.settings.section;
             }
-            let part = (field.section == LIMITS).then(|| LimitPart::of(field).title());
             let options = field.leeway.iter().flat_map(|leeway| &leeway.options);
             let path = field.path.join(".");
             let words = [
@@ -1154,7 +1102,8 @@ impl FactoryWorkspaceView {
                 &path,
                 &field.description,
                 &field.section,
-                part.unwrap_or_default(),
+                section(&field.section),
+                field_heading(field).unwrap_or_default(),
             ];
             let words = words
                 .into_iter()
@@ -1162,15 +1111,31 @@ impl FactoryWorkspaceView {
             let words: Vec<&str> = words.collect();
             words.join(" ").to_lowercase().contains(&query)
         };
+        if !is_policy {
+            for record in RECORDS {
+                if query.is_empty() && self.settings.section != record.id().0 {
+                    continue;
+                }
+                if let Some(list) = self.record_list(record, &form.values, &query, editable, t, cx)
+                {
+                    body = body.child(list);
+                    results += 1;
+                }
+            }
+        }
+        let mut last_heading = None;
+        let mut has_prices = false;
         for line in lines_of(fields) {
             let Some(first) = line.first().filter(|_| line.iter().any(is_shown)) else {
                 continue;
             };
-            let part = is_limits.then(|| LimitPart::of(first));
-            if part != last_part {
-                let title = part.map(LimitPart::title).unwrap_or_default();
-                body = body.child(super::super::components::heading(title, 15., t));
-                last_part = part;
+            if !is_policy && query.is_empty() {
+                let heading = field_heading(first);
+                if let Some(title) = heading.filter(|_| heading != last_heading) {
+                    body = body.child(super::super::components::heading(title, 15., t));
+                }
+                last_heading = heading;
+                has_prices |= first.section == "Prices";
             }
             body = body.child(match &first.row {
                 Some(name) => {
@@ -1185,7 +1150,7 @@ impl FactoryWorkspaceView {
             });
             results += 1;
         }
-        if query.is_empty() && self.settings.section == "Prices" && !is_policy {
+        if has_prices {
             body = body.child(
                 row(t)
                     .child(hint("To set the price of a model that has none, open", t))
@@ -1206,18 +1171,6 @@ impl FactoryWorkspaceView {
         if self.shows_agent_profiles(store, cx) && self.agent_profiles.read(cx).is_found(cx) {
             body = body.child(self.agent_profiles.clone());
             results += 1;
-        }
-        if !is_policy {
-            for record in RECORDS {
-                if query.is_empty() && self.settings.section != record.id().0 {
-                    continue;
-                }
-                if let Some(list) = self.record_list(record, &form.values, &query, editable, t, cx)
-                {
-                    body = body.child(list);
-                    results += 1;
-                }
-            }
         }
         if results == 0 {
             body = body.child(hint(

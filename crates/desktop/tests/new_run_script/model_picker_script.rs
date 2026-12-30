@@ -541,9 +541,9 @@ impl Desk {
                 same(&self.fallbacks(), stated, "what takes over");
             }
             PickerStep::CanSave { can } => {
-                let tab = self.at("settings-section-Agent profiles").label;
+                let note = self.at("settings-section").description;
                 same(
-                    &!tab.ends_with("unfinished"),
+                    &!note.contains("Agent profiles"),
                     can,
                     "whether it can be saved",
                 );
@@ -616,6 +616,7 @@ fn settings_desk(
     }
     desk.click("nav-settings");
     desk.click(&format!("settings-scope-{}", scope_of(place).api_scope()));
+    desk.click("settings-section");
     desk.click("settings-section-Agent profiles");
     desk
 }

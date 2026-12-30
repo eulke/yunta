@@ -18,6 +18,7 @@
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `role_assignments`: Workflow roles and profile choices in native Settings.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
+//! - `settings_navigation`: Section names and their order in the native Settings pickers.
 //! - `agent_profile_settings`: The agent profiles in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `usage`: What every screen says of what was used: the meter and its parts, who pays, each model, each step, and the plans behind them.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
@@ -40,6 +41,7 @@ pub mod provider_probe;
 pub mod relay;
 pub mod role_assignments;
 pub mod run_window;
+pub mod settings_navigation;
 pub mod stories;
 pub mod usage;
 pub mod views;

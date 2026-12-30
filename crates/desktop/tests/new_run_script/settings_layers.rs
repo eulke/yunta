@@ -42,6 +42,7 @@ fn the_settings_of_a_person_are_read_beside_their_project(cx: &mut TestAppContex
     let project = desk.daemon.script.project.name.clone();
     desk.click("nav-settings");
     desk.click("settings-scope-person");
+    desk.click("settings-section");
     desk.click("settings-section-Permissions");
     let asked = asked.lock().unwrap().last().cloned();
     assert_eq!(asked, Some(("person".to_owned(), Some(project))));
