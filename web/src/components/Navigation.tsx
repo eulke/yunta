@@ -152,9 +152,9 @@ export function MoreMenu({
         <button
           type="button"
           aria-label={mobile ? "More" : "More destinations"}
-          className={`${mobile ? "flex min-h-11 flex-col justify-center gap-1 py-1 text-[0.7rem]" : `${focus ? "inline-flex" : "hidden lg:inline-flex"} gap-1 p-1.5 text-label hover:bg-ctrl-highlight`} items-center rounded-sm cursor-pointer ${active ? "text-tone-accent-fg font-medium" : "text-ink-muted"}`}
+          className={`${mobile ? "flex min-h-11 flex-col justify-center gap-1 py-1 text-[0.7rem]" : `${focus ? "inline-flex" : "hidden @min-[64rem]/shell:inline-flex"} gap-1 p-1.5 text-label hover:bg-ctrl-highlight`} items-center rounded-sm cursor-pointer ${active ? "text-tone-accent-fg font-medium" : "text-ink-muted"}`}
         >
-          {!mobile && <span className="hidden xl:inline">More</span>}
+          {!mobile && <span className="hidden @min-[80rem]/shell:inline">More</span>}
           <MoreHorizontal className={mobile ? "size-[18px]" : "size-4"} />
           {mobile && <span>More</span>}
         </button>

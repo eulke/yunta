@@ -78,6 +78,56 @@ test("reads a plan, follows it and writes on it", async ({ page, yunta }, info) 
   await accessible(page);
   await capture(page, "plan");
 
+  if (info.project.name === "chromium-desktop") {
+    const viewport = page.viewportSize();
+    for (const [width, height] of [
+      [568, 320],
+      [667, 375],
+      [640, 400],
+    ]) {
+      await page.setViewportSize({ width, height });
+      const thread = page.locator(".run-thread-pane");
+      await expect(thread, `history at ${width} × ${height}`).toBeVisible();
+      for (const name of [/^Ask for changes/, /^Approve plan/]) {
+        const action = box.getByRole("button", { name });
+        await action.focus();
+        await expect(action).toBeInViewport({ ratio: 1 });
+        // A fixed navigation bar can cover an answer that is still in the viewport.
+        await action.click({ trial: true });
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "200%";
+    });
+    expect(await overflowOf(page)).toBeLessThanOrEqual(0);
+    await page.evaluate(() => {
+      document.documentElement.style.removeProperty("font-size");
+    });
+    if (viewport) await page.setViewportSize(viewport);
+
+    // A partially scrolled file link can receive focus behind the sticky plan index.
+    const files = card.locator(".plan-facts dd > button").first();
+    await files.evaluate((button) => {
+      const pane = button.closest(".run-scroll");
+      if (!pane) throw new Error("Missing run history");
+      const rect = button.getBoundingClientRect();
+      pane.scrollTop += rect.top - pane.getBoundingClientRect().top + rect.height / 2;
+    });
+    await files.focus();
+    await expect(files).toBeFocused();
+    expect(
+      await files.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return (
+          width >= 24 &&
+          height >= 24 &&
+          button.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+        );
+      }),
+    ).toBe(true);
+  }
+
   // The number of a step opens it beside the card, and closing it gives the place back.
   const chip = card.getByRole("button", { name: "Step 1", exact: true }).first();
   await chip.click();

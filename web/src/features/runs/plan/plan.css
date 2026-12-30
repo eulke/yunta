@@ -146,6 +146,10 @@
 .plan-card > header + .plan-block {
   border-top: 0;
 }
+/* Keep a keyboard target and its focus ring clear of the sticky index. */
+.plan-block :is(button, a, summary, input, select, textarea) {
+  scroll-margin-block: 52px 4px;
+}
 .plan-block > h3 {
   margin-bottom: 10px;
   font-size: 15px;
@@ -472,6 +476,8 @@
   color: var(--s-ink-primary);
 }
 .plan-facts dd > button {
+  min-width: 24px;
+  min-height: 24px;
   text-decoration: underline;
   text-decoration-color: var(--s-border-default);
   text-underline-offset: 3px;
@@ -2250,6 +2256,11 @@ button.plan-checked:hover {
   .plan-card > header:has(> span):has(> nav) {
     align-items: baseline;
     padding-top: 10px;
+  }
+  .plan-card:has(> header > span + nav)
+    .plan-block
+    :is(button, a, summary, input, select, textarea) {
+    scroll-margin-block-start: 84px;
   }
   .plan-card > header > span + nav {
     flex-basis: 100%;

@@ -400,6 +400,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(mobileNav.querySelector("button")?.textContent).toBe("More");
 
     const switcher = await screen.findByLabelText("Active project");
+    expect(switcher.getAttribute("title")).toBe("Default project");
     expect(screen.getAllByText(/ at /).map((project) => project.textContent)).toEqual([
       "its own at /repos/home",
       "payments-api at /repos/payments",
@@ -408,6 +409,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     fireEvent.change(switcher, { target: { value: "payments-api" } });
 
     await waitFor(() => {
+      expect(switcher.getAttribute("title")).toBe("payments-api");
       expect(callSpy).toHaveBeenCalledWith("run.list", { all: false, project: "payments-api" });
     });
     window.localStorage.removeItem("yunta.web.activeProject");

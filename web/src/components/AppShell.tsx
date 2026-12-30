@@ -228,12 +228,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           ? "Connecting"
           : "Offline";
 
+  // A run uses the available height, including the space the navigation actually occupies.
+  const pageLayout = isRunRoute
+    ? "flex flex-col min-h-0"
+    : isFocusRoute
+      ? ""
+      : `pb-[calc(4.5rem+env(safe-area-inset-bottom))] @min-[64rem]/shell:pb-8 ${isNewRunRoute ? "flex flex-col max-[560px]:pb-0" : ""}`;
+
   return (
     <div
-      className={`bg-surface-base text-ink-body flex flex-col ${isRunRoute ? "h-dvh" : "min-h-dvh"}`}
+      className={`@container/shell bg-surface-base text-ink-body flex flex-col ${isRunRoute ? "h-dvh" : "min-h-dvh"}`}
     >
-      <header className="sticky top-0 z-30 h-[52px] lg:h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 xl:px-8 flex items-center justify-between gap-1 sm:gap-2 xl:gap-3">
-        <div className="flex items-center gap-2 xl:gap-4 min-w-0">
+      <header
+        className={`sticky top-0 z-30 min-h-[52px] @min-[64rem]/shell:min-h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 @min-[80rem]/shell:px-8 flex items-center justify-between gap-1 sm:gap-2 @min-[80rem]/shell:gap-3 ${isRunRoute && workspaceReady && !unavailable ? "[@media(max-height:440px)]:hidden" : ""}`}
+      >
+        <div className="flex items-center gap-2 @min-[80rem]/shell:gap-4 min-w-0 shrink-0">
           <Link to="/inbox" className="shrink-0 hover:opacity-90">
             <img
               src={yuntaLogo}
@@ -244,7 +253,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             />
           </Link>
 
-          <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
+          <nav aria-label="Primary" className="hidden @min-[64rem]/shell:flex items-center gap-1">
             <SectionLinks needs={needs} />
           </nav>
         </div>
@@ -270,16 +279,19 @@ export function AppShell({ children }: { children: ReactNode }) {
               className="inline-flex min-w-0 shrink-0 max-w-32 items-center gap-1.5 rounded-sm px-2 py-1 text-label text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
             >
               <Layers className="h-4 w-4 shrink-0" />
-              <span className="hidden xl:block truncate">{workspace?.name ?? "Workspaces"}</span>
+              <span className="hidden @min-[80rem]/shell:block truncate">
+                {workspace?.name ?? "Workspaces"}
+              </span>
             </button>
           ) : null}
           {projectOptions.length > 0 || activeProject ? (
             <select
               aria-label="Active project"
+              title={projectLabel(activeProject)}
               value={activeProject ?? ""}
               onChange={(e) => selectProject(e.target.value || null, activeWorkspace)}
               disabled={unavailable}
-              className="min-w-0 max-w-20 sm:max-w-36 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
+              className="min-w-0 max-w-32 sm:max-w-36 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
             >
               {projectChoices.offered.map(({ name }) => (
                 <option key={name} value={name ?? ""}>
@@ -333,7 +345,11 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="inline-flex shrink-0 items-center gap-1.5 text-caption text-ink-muted"
           >
             <span className={`h-1.5 w-1.5 rounded-full ${wsTone}`} aria-hidden="true" />
-            <span className={connectionState === "connected" ? "sr-only" : "hidden xl:inline"}>
+            <span
+              className={
+                connectionState === "connected" ? "sr-only" : "hidden @min-[80rem]/shell:inline"
+              }
+            >
               {wsLabel}
             </span>
           </span>
@@ -417,9 +433,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      <div
-        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))]"} ${isFocusRoute || isRunRoute ? "" : "lg:pb-8"} ${isRunRoute ? "min-h-0 lg:pb-0" : ""} ${fillsWindow ? "flex flex-col max-[560px]:pb-0" : ""}`}
-      >
+      <div className={`flex-1 min-w-0 ${pageLayout}`}>
         {initQuery.isError ? (
           <main className="mx-auto w-full max-w-2xl px-4 py-10 space-y-4">
             <div className="space-y-1">
@@ -443,7 +457,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className={`print:hidden fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${fillsWindow ? "max-[560px]:hidden" : ""}`}
+          className={`print:hidden ${isRunRoute ? "shrink-0 [@media(max-height:540px)]:hidden" : "fixed bottom-0 inset-x-0"} z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] @min-[64rem]/shell:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${fillsWindow ? "max-[560px]:hidden" : ""}`}
         >
           <SectionLinks mobile needs={needs} />
           <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />

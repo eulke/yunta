@@ -13,7 +13,7 @@ The first visit to an empty local Inbox offers three starting points. **Try an e
 
 **Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work.
 
-The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a run or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**.
+The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a run or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**. In a short window, a run hides the navigation bars to keep the history and decision controls in view. Use the back arrow beside the run title to leave.
 
 Use **Workflows** to browse installed packs and local definitions, create a workflow or open a definition in Studio. Use **Runs** to follow executions and **Delivery** to manage the merge queue, requests and initiatives.
 
