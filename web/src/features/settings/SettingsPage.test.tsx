@@ -586,12 +586,14 @@ describe("SettingsPage", () => {
       }
     }
     fireEvent.change(input, { target: { value: "-" } });
-    fireEvent.click(screen.getByRole("button", { name: "General" }));
-    await userEvent.click(screen.getByRole("link", { name: "Personal defaults" }));
+    await userEvent.click(screen.getByRole("tab", { name: "General" }));
+    await userEvent.selectOptions(screen.getByLabelText("Settings for"), "person");
     await screen.findByRole("dialog", { name: /Discard unsaved/ });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(await screen.findByRole("button", { name: "Fix Step visits" }));
-    expect(screen.getByLabelText<HTMLInputElement>("Step visits").value).toBe("-");
+    const restored = await screen.findByLabelText<HTMLInputElement>("Step visits");
+    expect(restored.value).toBe("-");
+    expect(document.activeElement).toBe(restored);
     expect(call).not.toHaveBeenCalledWith(
       "config.edit",
       expect.objectContaining({ edits: expect.anything() }),
@@ -621,7 +623,7 @@ describe("SettingsPage", () => {
     fireEvent.change(input, { target: { value: "-" } });
     expect(input.value).toBe("-");
     expect(input.getAttribute("aria-invalid")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    await userEvent.click(screen.getByRole("tab", { name: "General" }));
     fireEvent.click(screen.getByRole("button", { name: "Fix retries" }));
     expect(screen.getByLabelText<HTMLInputElement>("retries").value).toBe("-");
     fireEvent.change(screen.getByLabelText("retries"), { target: { value: "0" } });
@@ -666,21 +668,22 @@ describe("SettingsPage", () => {
     );
     const user = userEvent.setup();
     const navigation = within(await screen.findByRole("navigation", { name: "Settings" }));
-    await navigation.findByRole("link", { name: "Linked accounts" });
+    await navigation.findByRole("link", { name: "Server policy" });
     expect(navigation.getAllByRole("heading").map((heading) => heading.textContent)).toEqual([
-      "General",
       "Configuration",
       "Integrations",
+      "Preferences",
+      "Administration",
     ]);
     expect(navigation.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
-      "/settings/access",
-      "/settings/appearance",
       "/settings/project",
       "/settings/execution",
       "/settings/delivery",
-      "/settings/person",
       "/settings/connectors",
       "/settings/accounts",
+      "/settings/access",
+      "/settings/appearance",
+      "/settings/policy",
     ]);
     const current = navigation.getByRole("link", { name: "Connection & access" });
     current.focus();
@@ -695,7 +698,15 @@ describe("SettingsPage", () => {
     expect(call).not.toHaveBeenCalledWith("config.get", expect.anything());
     expect(call).toHaveBeenCalledWith("organization.list", {});
     expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
-    await user.click(navigation.getByRole("link", { name: "Personal defaults" }));
+    expect(navigation.queryByRole("link", { name: "Personal defaults" })).toBeNull();
+    await user.click(navigation.getByRole("link", { name: "Project" }));
+    await user.selectOptions(await screen.findByLabelText("Settings for"), "person");
+    await waitFor(() =>
+      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe("person"),
+    );
+    expect(navigation.getByRole("link", { name: "Project" }).getAttribute("aria-current")).toBe(
+      "page",
+    );
     await screen.findByLabelText("Base branch");
     expect(screen.queryByLabelText("Theme")).toBeNull();
     expect(current.getAttribute("aria-current")).toBeNull();
@@ -1122,9 +1133,9 @@ describe("SettingsPage", () => {
       ),
     );
     fireEvent.change(input, { target: { value: "bad" } });
-    fireEvent.click(screen.getByRole("button", { name: "Commands" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Commands" }));
     expect(await screen.findByText(/Invalid base branch/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    await userEvent.click(screen.getByRole("tab", { name: "General" }));
     expect((screen.getByLabelText("Base branch") as HTMLInputElement).value).toBe("bad");
     expect(
       (screen.getByRole("button", { name: "Advanced YAML" }) as HTMLButtonElement).disabled,
@@ -1181,7 +1192,7 @@ describe("SettingsPage", () => {
     const button = (name: string | RegExp) =>
       screen.getByRole<HTMLButtonElement>("button", { name });
     const openAgentProfiles = async () =>
-      userEvent.click(await screen.findByRole("button", { name: "Agent profiles" }));
+      userEvent.click(await screen.findByRole("tab", { name: "Agent profiles" }));
     const takingTheDraft = ["Save", "Review changes"];
 
     it("change with one edit for each key, whatever their name has in it", async () => {
@@ -1214,8 +1225,8 @@ describe("SettingsPage", () => {
       expect(screen.getByText(/needs a name and a model/)).toBeTruthy();
 
       // Another category does not drop it.
-      await userEvent.click(button("Workflow roles"));
-      await userEvent.click(button("Agent profiles"));
+      await userEvent.click(screen.getByRole("tab", { name: "Workflow roles" }));
+      await userEvent.click(screen.getByRole("tab", { name: "Agent profiles" }));
       const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Profile name" });
       expect(name.value).toBe("docs");
       await userEvent.type(name, "{Enter}");
@@ -1256,7 +1267,7 @@ describe("SettingsPage", () => {
       await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
       await userEvent.keyboard("{Escape}");
       expect(await screen.findByText("This model is not allowed")).toBeTruthy();
-      await userEvent.click(button("Workflow roles"));
+      await userEvent.click(screen.getByRole("tab", { name: "Workflow roles" }));
       await userEvent.click(button("Fix model"));
       expect(document.activeElement).toBe(button(/^Model for builder: Latest Sonnet/));
       await userEvent.click(button("Undo pending edits"));
@@ -1372,7 +1383,7 @@ describe("SettingsPage", () => {
         undefined,
         "?layer=project",
       );
-      fireEvent.click(await screen.findByRole("button", { name: section }));
+      await userEvent.click(await screen.findByRole("tab", { name: section }));
       fireEvent.click(screen.getByRole("button", { name: `Add ${entry}` }));
       fireEvent.change(screen.getByLabelText("Name"), { target: { value: "checks" } });
       fireEvent.change(screen.getByLabelText(field), { target: { value } });
@@ -1891,7 +1902,7 @@ describe("SettingsPage", () => {
       if (method === "config.edit")
         return {
           source: (params as ConfigEditParams).source,
-          fields: [BRANCH],
+          fields: [BASE, BRANCH],
           values: {},
         } as never;
       if (method === "workspace.preview") {
@@ -1915,6 +1926,15 @@ describe("SettingsPage", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderSettings("project", queryClient);
 
+    fireEvent.click(await screen.findByText("Effective settings and limits"));
+    // Clicking Promote level opens 2-step confirmation modal instead of immediately calling RPC.
+    fireEvent.click(screen.getByRole("button", { name: /promote level/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /promote project adoption level/i })).toBeTruthy();
+    });
+    expect(callSpy).not.toHaveBeenCalledWith("adoption.promote", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Environment" }));
     // Fallback to workspace.preview resolves branch & worktree when loadDomainWasm rejects.
     await waitFor(() => {
       expect(screen.getByText("yunta/fragua/01arz3nd")).toBeTruthy();
@@ -1928,13 +1948,6 @@ describe("SettingsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Unknown key `bogus` in config.yaml.")).toBeTruthy();
     });
-
-    // Clicking Promote level opens 2-step confirmation modal instead of immediately calling RPC.
-    fireEvent.click(screen.getByRole("button", { name: /promote level/i }));
-    await waitFor(() => {
-      expect(screen.getByRole("dialog", { name: /promote project adoption level/i })).toBeTruthy();
-    });
-    expect(callSpy).not.toHaveBeenCalledWith("adoption.promote", expect.anything());
   });
 });
 
@@ -2087,7 +2100,7 @@ describe("Resolved settings controls", () => {
       within(screen.getByRole("region", { name: "Environment settings" }))
         .getByRole("link", { name: "Personal defaults" })
         .getAttribute("href"),
-    ).toBe("/settings/person");
+    ).toBe("/settings/person#environment");
     expect(variable.value).toBe("RESTRICTED");
     expect(Array.from(variable.list?.options ?? [], (option) => option.value)).toEqual(["ALLOWED"]);
     expect(screen.getByText(/Effective None/)).toBeTruthy();
@@ -2299,7 +2312,7 @@ describe("Resolved settings controls", () => {
       "admin",
       "execution",
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Prices" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "Providers" }));
     const read = screen.getByLabelText<HTMLInputElement>("internal-coder-2: Cache read");
     expect(read.value).toBe("0.10");
     fireEvent.change(read, { target: { value: "0" } });
@@ -2595,7 +2608,7 @@ describe("What a step does outside its plan", () => {
       call,
       written,
       user: userEvent.setup({ delay: null }),
-      save: screen.getByRole<HTMLButtonElement>("button", { name: "Save" }),
+      save: () => screen.getByRole<HTMLButtonElement>("button", { name: "Save" }),
     };
   }
   const way = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
@@ -2658,8 +2671,8 @@ describe("What a step does outside its plan", () => {
   ])("writes that it %s, and reads it back", async (_, own, does, value, name, lines) => {
     const { user, save, call } = await mountLayer(own);
     await does(user);
-    await waitFor(() => expect(save.disabled).toBe(false));
-    await user.click(save);
+    await waitFor(() => expect(save().disabled).toBe(false));
+    await user.click(save());
     await waitFor(() => expect(call.mock.calls.some(([m]) => m === "config.save")).toBe(true));
     const saved = call.mock.calls.find(([method]) => method === "config.save")?.[1];
     expect((saved as { source: string }).source).toContain(
@@ -2737,14 +2750,14 @@ describe("What a step does outside its plan", () => {
       expect(describedBy(field).textContent).toBe(NEEDS);
     }
     await user.type(place(1), "  ");
-    expect(save.disabled).toBe(true);
+    expect(save().disabled).toBe(true);
     await user.type(files(), "4");
     expect(screen.queryByText(NEEDS)).toBeNull();
     await waitFor(() => expect(written()).toEqual([{ ask_after_files: 4 }]));
-    await waitFor(() => expect(save.disabled).toBe(false));
+    await waitFor(() => expect(save().disabled).toBe(false));
     await user.clear(files());
     expect(describedBy(files()).textContent).toBe(NEEDS);
-    expect(save.disabled).toBe(true);
+    expect(save().disabled).toBe(true);
   });
 
   it("goes back to what the others say", async () => {
@@ -2788,7 +2801,7 @@ describe("What a step does outside its plan", () => {
       expect(way(name).checked).toBe(true);
     }
     await waitFor(() => expect(written().at(-1), "the last one it stood on").toBe("go_on"));
-    await waitFor(() => expect(save.disabled, "the daemon answered").toBe(false));
+    await waitFor(() => expect(save().disabled, "the daemon answered").toBe(false));
     await user.keyboard("{ArrowDown}");
     expect(cases().map((line) => line.value)).toEqual(["migrations/**", "4"]);
   });

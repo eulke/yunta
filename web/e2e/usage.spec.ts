@@ -1,3 +1,4 @@
+import { settingsTopic } from "./settingsTopics";
 // What a run uses and where it stops, against a real daemon with a scripted provider.
 
 import { expect, type Page } from "@playwright/test";
@@ -117,10 +118,7 @@ test("a limit of Settings holds for the next run, and the one of a run takes its
 }) => {
   await yunta.start(CLIS);
   await page.goto(yunta.at("/settings/project"), { waitUntil: "networkidle" });
-  const category = page.getByLabel("Configuration category");
-  await expect(category).toBeAttached();
-  if (await category.isVisible()) await category.selectOption({ label: "Limits" });
-  else await page.getByRole("button", { name: "Limits", exact: true }).first().click();
+  await settingsTopic(page, "Limits");
   await page.getByRole("textbox", { name: "Each run: Cost" }).fill("1");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect.poll(() => yunta.config()).toContain('limits: {"cost_per_run":"$1"}');

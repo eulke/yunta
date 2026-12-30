@@ -1,5 +1,5 @@
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
-import { Search } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import {
   type ReactNode,
   useEffect,
@@ -8,7 +8,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { IF_IT_CANNOT_RUN } from "../models/agentProfileSettings";
 import { AgentProfiles, isFoundBy } from "./AgentProfiles";
@@ -16,14 +15,23 @@ import { type Group as ExecutionGroup, ExecutionSettings, groups } from "./Execu
 import { OutsidePlanSetting } from "./OutsidePlanSetting";
 import { RoleAssignments } from "./RoleAssignments";
 import { linesOf, SettingRow } from "./SettingRow";
-import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
+import { SettingsTabs } from "./SettingsTabs";
+import { ExtraValues, SettingValue } from "./SettingsValues";
 import { displayValue } from "./settingsChoices";
+import {
+  type SettingsSurface,
+  type SettingsTopic,
+  sectionSurface,
+  topicOf,
+  topicsFor,
+} from "./settingsTopics";
 import type { AgentProfilesOfLayer } from "./useAgentProfileSettings";
 import { at, type Change, record, samePath } from "./useSettingsForm";
 
 /** What the configuration names one by one, each in a section of its own. */
 type Group = "agent_profiles" | "assignments" | ExecutionGroup;
-export type SettingsSurface = "general" | "execution" | "delivery";
+
+export type { SettingsSurface } from "./settingsTopics";
 
 export const named: Group[] = [
   "agent_profiles",
@@ -148,6 +156,8 @@ export function SettingsFields({
   canEdit,
   change,
   workspacePreview,
+  projectAccess,
+  overview,
 }: {
   surface: SettingsSurface;
   showPersonal: boolean;
@@ -159,19 +169,14 @@ export function SettingsFields({
   personal: boolean;
   canEdit: boolean;
   change: Change;
+  projectAccess?: ReactNode;
+  overview?: ReactNode;
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
   const delivery = form.fields.filter((field) => field.section === "Delivery");
   const execution = surface === "execution";
-  const fields =
-    surface === "delivery"
-      ? delivery
-      : form.fields.filter(
-          (field) => field.section !== "Delivery" && (field.section === "Prices") === execution,
-        );
-  const categories = named.filter((group) =>
-    execution ? group !== "commands" : group === "commands",
-  );
+  const fields = form.fields.filter((field) => sectionSurface(field.section) === surface);
+  const categories = named.filter((group) => sectionSurface(titleOf(group)) === surface);
   const extra = otherSettings(values, form.fields, [
     ["forge", "connector"],
     ["forge", "remote"],
@@ -188,7 +193,13 @@ export function SettingsFields({
   const { takes_over_from: profile, layer } = useSearch({ strict: false });
   const leadsToAgentProfiles = execution && (hash === "profiles" || profile !== undefined);
   const sectionRef = useRef<HTMLDivElement>(null);
-  const [chosen, choose] = useState(leadsToAgentProfiles ? titleOf("agent_profiles") : sections[0]);
+  const topics = topicsFor(sections);
+  const [otherOpen, showOther] = useState(false);
+  const [expanded, expand] = useState<Partial<Record<ExecutionGroup, string>>>({});
+  const requested = execution && profile !== undefined ? "profiles" : hash;
+  const selected =
+    topics.find((t) => t.key === requested)?.key ?? topicOf(sections[0] ?? "General");
+  const localTab = useRef(false);
   const [filter, setFilter] = useState("");
   const navigate = useNavigate();
   // The form is read by the time an effect runs, so the list of an agent profile can open.
@@ -211,8 +222,7 @@ export function SettingsFields({
     });
   });
   useEffect(() => {
-    if (!leadsToAgentProfiles) return;
-    choose(titleOf("agent_profiles"));
+    if (!leadsToAgentProfiles || (localTab.current && profile === undefined)) return;
     setFilter("");
     const opened = profile !== undefined && openList(profile) ? profile : undefined;
     // The rows are on screen by the next frame.
@@ -231,13 +241,16 @@ export function SettingsFields({
   useEffect(() => {
     if (execution && searching) profiles.settings.ask((model) => model.shown());
   }, [execution, searching, profiles.settings]);
-  const selected = chosen && sections.includes(chosen) ? chosen : sections[0];
-  const pick = (section: string) => {
-    choose(section);
+  const selectTopic = (key: SettingsTopic["key"]) => {
+    localTab.current = true;
     setFilter("");
+    if (hash !== key) {
+      void navigate({ to: ".", hash: key, search: true, resetScroll: false });
+    }
     const panel = sectionRef.current;
     if (panel && panel.getBoundingClientRect().top < 0) panel.scrollIntoView({ block: "start" });
   };
+  const pick = (section: string) => selectTopic(topicOf(section));
   const pendingFocus = useRef<string[]>(undefined);
   const lastRequest = useRef<string[]>(undefined);
   useLayoutEffect(() => {
@@ -246,9 +259,18 @@ export function SettingsFields({
     const group = named.find((key) => key === focusPath[0]);
     const field = fields.find((item) => samePath(focusPath, item.path));
     pendingFocus.current = focusPath;
-    choose(group ? titleOf(group) : (field?.section ?? "Other settings"));
-    setFilter(group ? (focusPath[1] ?? "") : "");
-  }, [focusPath, fields]);
+    const entry = focusPath[1];
+    if ((group === "commands" || group === "providers") && entry) {
+      expand((current) => ({ ...current, [group]: entry }));
+    }
+    const section = group ? titleOf(group) : (field?.section ?? "Other settings");
+    const to = topicOf(section);
+    if (hash !== to) {
+      void navigate({ to: ".", hash: to, search: true, resetScroll: false });
+    }
+    if (section === "Other settings") showOther(true);
+    setFilter("");
+  }, [focusPath, fields, navigate, hash]);
   useLayoutEffect(() => {
     const path = pendingFocus.current;
     if (!path) return;
@@ -287,26 +309,9 @@ export function SettingsFields({
     searching &&
     (delivery.some(isFound) ||
       matches("Delivery", "Pull request settings", "PRs", "forge.connector", "repository"));
-  const visible = linesOf(fields)
+  const visible = linesOf(searching ? form.fields : fields)
     .filter((line) => line.some(isFound))
     .flat();
-  const showAgentLink =
-    !execution &&
-    searching &&
-    (matches(
-      "Agent profiles",
-      "Workflow roles",
-      "Providers",
-      "Prices",
-      "Assignments",
-      ...Object.values(nestedLabels.agent_profiles),
-      ...executionTerms("providers", values),
-      ...Object.keys(form.catalog?.assignments ?? {}),
-    ) ||
-      (form.catalog?.agent_profiles ?? []).some((profile) =>
-        matches(profile.name, profile.provider, profile.model ?? ""),
-      ) ||
-      form.fields.some((field) => field.section === "Prices" && isFound(field)));
   const nested = (group: Group) =>
     Boolean(query) &&
     (group === "assignments"
@@ -319,10 +324,13 @@ export function SettingsFields({
         )
       : group === "agent_profiles"
         ? matches("Identity", IF_IT_CANNOT_RUN, ...Object.values(nestedLabels.agent_profiles)) ||
-          profiles.settings.model.profiles().some(isFoundBy(query))
+          (execution
+            ? profiles.settings.model.profiles().some(isFoundBy(query))
+            : form.catalog?.agent_profiles.some(({ name, provider, model }) =>
+                matches(name, provider, model ?? ""),
+              ))
         : matches(...executionTerms(group, values)));
-  const results = sections.filter((section) => {
-    if (!query) return section === selected;
+  const matchesSection = (section: string) => {
     const group = named.find((key) => titleOf(key) === section);
     const intro =
       group === undefined || group === "agent_profiles" || group === "assignments"
@@ -332,7 +340,18 @@ export function SettingsFields({
     return section === "Other settings"
       ? matches(section, ...Object.keys(extra))
       : visible.some((f) => f.section === section);
-  });
+  };
+  const results = sections.filter((section) =>
+    searching ? matchesSection(section) : topicOf(section) === selected,
+  );
+  const links = searching
+    ? topicsFor(
+        [...named.map(titleOf), ...form.fields.map((field) => field.section)].filter((section) => {
+          const owner = sectionSurface(section);
+          return owner !== surface && owner !== "delivery" && matchesSection(section);
+        }),
+      )
+    : [];
   function renderField(field: ConfigField) {
     const key = field.path.join(".");
     if (field.leeway) {
@@ -397,209 +416,221 @@ export function SettingsFields({
       </div>
     );
   }
+  const showAccess =
+    projectAccess &&
+    ((!query && selected === "general") ||
+      (searching &&
+        matches(
+          "Pull requests",
+          "Repository",
+          "Incoming requests",
+          "Connect an account",
+          "Project connections",
+        )));
   return (
-    <div
-      ref={sectionRef}
-      className="grid min-w-0 gap-4 scroll-mt-48 [overflow-wrap:anywhere] lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-6"
-    >
-      <div className="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-1 lg:sticky lg:top-40 lg:max-h-[calc(100dvh-15rem)] lg:self-start lg:overflow-y-auto lg:p-0.5">
-        <div className="relative">
-          <Search
-            className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted"
-            aria-hidden
-          />
-          <input
-            className={`${inputStyle} pl-8`}
-            type="search"
-            aria-label="Search settings"
-            placeholder="Find a setting"
-            value={filter}
-            onChange={(e) => setFilter(e.currentTarget.value)}
-          />
-        </div>
-        <nav aria-label="Configuration categories" className="hidden lg:block">
-          {sections.map((section) => (
-            <button
-              type="button"
-              key={section}
-              onClick={() => pick(section)}
-              aria-current={!query && section === selected ? "true" : undefined}
-              className="w-full cursor-pointer rounded-md px-2.5 py-2 text-left text-label text-ink-body hover:bg-ctrl-highlight aria-current:bg-ctrl-highlight aria-current:font-semibold aria-current:text-ink-primary"
-            >
-              {section}
-            </button>
-          ))}
-        </nav>
-        <select
-          aria-label="Configuration category"
-          className={`${inputStyle} lg:hidden`}
-          value={query ? "" : selected}
-          onChange={(e) => pick(e.currentTarget.value)}
-        >
-          {query ? (
-            <option disabled value="">
-              Search results
-            </option>
-          ) : null}
-          {sections.map((section) => (
-            <option key={section} value={section}>
-              {section}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="min-w-0 space-y-4">
-        {query ? (
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 text-label text-ink-muted"
-            role="status"
-          >
-            <span>
-              {results.length || showDeliveryLink || showAgentLink
-                ? `Matching categories · ${results.length + Number(showDeliveryLink) + Number(showAgentLink)}`
-                : "No matching settings"}
-            </span>
-            <Button size="sm" variant="ghost" onClick={() => setFilter("")}>
-              Clear search
-            </Button>
-          </div>
-        ) : null}
-        {showAgentLink && (
-          <Link
-            to="/settings/$scope"
-            params={{ scope: "execution" }}
-            search={{ layer: personal ? "person" : "project" }}
-            className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
-          >
-            Open agent settings
-          </Link>
-        )}
-        {showDeliveryLink ? (
-          <Link
-            to="/settings/$scope"
-            params={{ scope: "delivery" }}
-            search={personal ? { layer: "person" } : {}}
-            className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
-          >
-            Open delivery settings
-          </Link>
-        ) : null}
-        {results.map((section) => {
-          const group = named.find((key) => titleOf(key) === section);
-          const sectionFields = visible.filter((field) => field.section === section);
-          return (
-            <section key={section} aria-label={`${section} settings`} className="min-w-0">
-              <fieldset className="min-w-0" disabled={!canEdit && !group}>
-                {group ? (
-                  <>
-                    {group === "assignments" ? (
-                      <RoleAssignments
-                        catalog={form.catalog}
-                        values={values}
-                        personal={personal}
-                        canEdit={canEdit}
-                        change={change}
-                        openProfiles={() => pick(titleOf("agent_profiles"))}
-                        query={query}
-                      />
-                    ) : group === "agent_profiles" ? (
-                      <AgentProfiles
-                        profiles={profiles}
-                        search={query}
-                        canEdit={canEdit}
-                        onAdd={() => pick(section)}
-                      />
-                    ) : (
-                      <ExecutionSettings
-                        group={group}
-                        onCreate={() => pick(section)}
-                        catalog={form.catalog}
-                        query={nested(group) ? query : undefined}
-                        values={values}
-                        effective={effective}
-                        personal={personal}
-                        change={change}
-                        canEdit={canEdit}
-                      />
-                    )}
-                    {sectionFields.length ? (
-                      <fieldset
-                        disabled={!canEdit}
-                        className="min-w-0 divide-y divide-border-subtle"
-                      >
-                        {sectionFields.map(renderField)}
-                      </fieldset>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <h3 className="text-body font-semibold text-ink-primary">{section}</h3>
-                    {section === "Other settings" ? (
-                      <ExtraValues values={extra} change={change} />
-                    ) : section === "Limits" ? (
-                      <div className="space-y-4 pt-3">
-                        {LIMIT_SECTIONS.map((title) => {
-                          const limits = linesOf(
-                            sectionFields.filter((field) => limitSection(field) === title),
-                          );
-                          if (!limits.length) return null;
-                          const explicit = limits.filter((line) =>
-                            line.some((field) => at(values, field.path) !== undefined),
-                          ).length;
-                          return (
-                            <section key={title} aria-label={title}>
-                              <div className="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-2">
-                                <h4 className="text-label font-semibold text-ink-primary">
-                                  {title}
-                                </h4>
-                                <span className="text-caption text-ink-muted">
-                                  {explicit} of {limits.length} set here
-                                </span>
-                              </div>
-                              <div className="divide-y divide-border-subtle">
-                                {limits.map(renderLine)}
-                              </div>
-                            </section>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-border-subtle">
-                        {linesOf(sectionFields).map(renderLine)}
-                      </div>
-                    )}
-                  </>
-                )}
-              </fieldset>
-              {section === "Workspace"
-                ? workspacePreview(template("branch"), template("worktree"))
-                : null}
-              {section === "Prices" ? (
-                <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
-                  To set the price of a model that has none, open{" "}
-                  <Link className="text-tone-accent-fg underline" to="/providers">
-                    Providers
-                  </Link>
-                  .
-                </p>
-              ) : null}
-              {section === "Environment" && !personal && showPersonal ? (
-                <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
-                  To set the proxy and CA bundle on this machine, open{" "}
+    <div ref={sectionRef} className="min-w-0 scroll-mt-40 [overflow-wrap:anywhere]">
+      <SettingsTabs
+        topics={topics}
+        active={selected}
+        choose={selectTopic}
+        filter={filter}
+        setFilter={setFilter}
+        matches={
+          results.length + Number(showDeliveryLink) + links.length + Number(Boolean(showAccess))
+        }
+      >
+        <div className="min-w-0 space-y-6">
+          {showAccess ? projectAccess : null}
+          {links.length > 0 && (
+            <div className="divide-y divide-border-subtle">
+              {links.map(({ key, label, surface: destination }) => {
+                const layer = personal ? "person" : "project";
+                const agents = destination === "execution";
+                return (
                   <Link
-                    className="text-tone-accent-fg underline"
+                    key={key}
                     to="/settings/$scope"
-                    params={{ scope: "person" }}
+                    params={{ scope: agents ? "execution" : layer }}
+                    search={agents ? { layer } : {}}
+                    hash={key}
+                    className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
                   >
-                    Personal defaults
+                    {agents ? "Agents" : "Project"} · {label}
                   </Link>
-                  .
-                </p>
-              ) : null}
-            </section>
-          );
-        })}
-      </div>
+                );
+              })}
+            </div>
+          )}
+          {showDeliveryLink ? (
+            <Link
+              to="/settings/$scope"
+              params={{ scope: "delivery" }}
+              search={personal ? { layer: "person" } : {}}
+              className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
+            >
+              Open delivery settings
+            </Link>
+          ) : null}
+          {results.map((section) => {
+            const group = named.find((key) => titleOf(key) === section);
+            const sectionFields = visible.filter((field) => field.section === section);
+            return (
+              <section key={section} aria-label={`${section} settings`} className="min-w-0">
+                <fieldset className="min-w-0" disabled={!canEdit && !group}>
+                  {group ? (
+                    <>
+                      {group === "assignments" ? (
+                        <RoleAssignments
+                          catalog={form.catalog}
+                          values={values}
+                          personal={personal}
+                          canEdit={canEdit}
+                          change={change}
+                          openProfiles={() => pick(titleOf("agent_profiles"))}
+                          query={query}
+                        />
+                      ) : group === "agent_profiles" ? (
+                        <AgentProfiles
+                          profiles={profiles}
+                          search={query}
+                          canEdit={canEdit}
+                          onAdd={() => pick(section)}
+                        />
+                      ) : (
+                        <ExecutionSettings
+                          group={group}
+                          onCreate={() => pick(section)}
+                          expanded={expanded[group]}
+                          expand={(name) => expand((current) => ({ ...current, [group]: name }))}
+                          catalog={form.catalog}
+                          query={nested(group) ? query : undefined}
+                          values={values}
+                          effective={effective}
+                          personal={personal}
+                          change={change}
+                          canEdit={canEdit}
+                        />
+                      )}
+                      {sectionFields.length ? (
+                        <fieldset
+                          disabled={!canEdit}
+                          className="min-w-0 divide-y divide-border-subtle"
+                        >
+                          {sectionFields.map(renderField)}
+                        </fieldset>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      {section !== "Other settings" && (
+                        <h3
+                          className={
+                            query ||
+                            section === "Workspace" ||
+                            section === "Prices" ||
+                            (section === "Environment" && sections.includes("Workspace"))
+                              ? "text-body font-semibold text-ink-primary"
+                              : "sr-only"
+                          }
+                        >
+                          {section === "Workspace"
+                            ? "Branches and worktrees"
+                            : section === "Prices"
+                              ? "Model prices"
+                              : section}
+                        </h3>
+                      )}
+                      {section === "Other settings" ? (
+                        <>
+                          <button
+                            type="button"
+                            aria-expanded={otherOpen || searching}
+                            onClick={() => showOther(!otherOpen)}
+                            hidden={searching}
+                            className="flex w-full items-center justify-between border-t border-border-subtle py-4 text-body font-medium text-ink-primary"
+                          >
+                            Other settings
+                            <ChevronDown
+                              className={`size-4 ${otherOpen ? "rotate-180" : ""}`}
+                              aria-hidden
+                            />
+                          </button>
+                          {searching && (
+                            <h3 className="text-body font-semibold text-ink-primary">
+                              Other settings
+                            </h3>
+                          )}
+                          {otherOpen || searching ? (
+                            <ExtraValues values={extra} change={change} />
+                          ) : null}
+                        </>
+                      ) : section === "Limits" ? (
+                        <div className="space-y-4 pt-3">
+                          {LIMIT_SECTIONS.map((title) => {
+                            const limits = linesOf(
+                              sectionFields.filter((field) => limitSection(field) === title),
+                            );
+                            if (!limits.length) return null;
+                            const explicit = limits.filter((line) =>
+                              line.some((field) => at(values, field.path) !== undefined),
+                            ).length;
+                            return (
+                              <section key={title} aria-label={title}>
+                                <div className="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-2">
+                                  <h4 className="text-label font-semibold text-ink-primary">
+                                    {title}
+                                  </h4>
+                                  <span className="text-caption text-ink-muted">
+                                    {explicit} of {limits.length} set here
+                                  </span>
+                                </div>
+                                <div className="divide-y divide-border-subtle">
+                                  {limits.map(renderLine)}
+                                </div>
+                              </section>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-border-subtle">
+                          {linesOf(sectionFields).map(renderLine)}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </fieldset>
+                {section === "Workspace"
+                  ? workspacePreview(template("branch"), template("worktree"))
+                  : null}
+                {section === "Prices" ? (
+                  <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
+                    To set the price of a model that has none, open{" "}
+                    <Link className="text-tone-accent-fg underline" to="/providers">
+                      Providers
+                    </Link>
+                    .
+                  </p>
+                ) : null}
+                {section === "Environment" && !personal && showPersonal ? (
+                  <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
+                    To set the proxy and CA bundle on this machine, open{" "}
+                    <Link
+                      className="text-tone-accent-fg underline"
+                      to="/settings/$scope"
+                      params={{ scope: "person" }}
+                      hash="environment"
+                    >
+                      Personal defaults
+                    </Link>
+                    .
+                  </p>
+                ) : null}
+              </section>
+            );
+          })}
+          {!searching && selected === "general" && overview}
+        </div>
+      </SettingsTabs>
     </div>
   );
 }

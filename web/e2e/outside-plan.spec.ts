@@ -54,7 +54,8 @@ test("is set for a project in Settings, and read back", async ({ page, yunta }) 
   await reads(page, '[data-setting-path*="outside_plan"]');
   await capture(page, "settings-outside-plan");
   await save.click();
-  await expect(save).toBeDisabled();
+  await expect(page.getByText("Configuration saved.")).toBeVisible();
+  await expect(save).toHaveCount(0);
   expect(yunta.config()).toContain("{ ask_in: [migrations/**], ask_after_files: 4 }");
 
   await page.reload({ waitUntil: "networkidle" });

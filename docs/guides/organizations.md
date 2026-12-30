@@ -94,7 +94,7 @@ No organization has a limit until an administrator sets one. Each limit takes a 
 - **Nobody resumes those runs on their own.** When the next day or month starts, or when an administrator raises the limit, a person resumes each run they still want.
 - **A change holds at once,** also for the runs at work.
 
-In the web app, open **Settings → Connection & access → Server policy**. Under **Limits**, each line shows the project closest to it. `yunta policy status` shows the same. The daemon that runs a project counts what it spends. Add `execution: remote_only` when every run has to count on the team server.
+In the web app, open **Settings → Server policy**. Under **Limits**, each line shows the project closest to it. `yunta policy status` shows the same. The daemon that runs a project counts what it spends. Add `execution: remote_only` when every run has to count on the team server.
 
 ### Hide prices
 
@@ -111,7 +111,7 @@ Most organizations try a version before everyone uses it. List in `models_allow`
 { "models_allow": ["claude-opus-5-5", "claude-haiku-5-5", "codex/gpt-6.2-sol"] }
 ```
 
-A version that comes out stays off until someone adds it, and stops nobody meanwhile: an agent profile that follows `Latest Opus` runs the newest Opus you allow. Screens show the others as not allowed, and `yunta provider models` marks them. In the web app, **Settings → Connection & access → Server policy → Allowed models** writes this list for you.
+A version that comes out stays off until someone adds it, and stops nobody meanwhile: an agent profile that follows `Latest Opus` runs the newest Opus you allow. Screens show the others as not allowed, and `yunta provider models` marks them. In the web app, **Settings → Server policy → Allowed models** writes this list for you.
 
 - **What an entry names:** an exact ID (`claude-opus-5-6`), a family (`opus`) or `*` for every model, after its provider when you want only that one: `claude/opus`, `codex/*`. What stands before the first slash is always the provider. The ID of a CLI there means every profile that runs that CLI, and the name of a profile means that profile alone. An exact ID also covers that version under the ID a cloud or a gateway gives it, such as `us.anthropic.claude-opus-5-6-v1:0`.
 - **Providers no entry speaks of** are off, for `yunta box run --provider` too. A provider that only one project defines counts as well, so allow it by its name or by the ID of its CLI. An entry without a provider speaks of all of them.

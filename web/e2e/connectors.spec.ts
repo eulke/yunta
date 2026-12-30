@@ -1287,7 +1287,9 @@ test("Jira keeps credentials on the original site and links only a discovered pr
   await button("Connect with Atlassian").click();
   await expect(page.getByText("Jira connected.", { exact: true })).toBeVisible({ timeout: 20_000 });
   await page.getByRole("link", { name: "Project settings", exact: true }).click();
-  await button("Link Jira projects").click();
+  await (await incomingRequests(page))
+    .getByRole("button", { name: "Link Jira projects", exact: true })
+    .click();
   await page.getByRole("checkbox", { name: "Website (WEB)", exact: true }).check();
   await button("Save links").click();
   await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });

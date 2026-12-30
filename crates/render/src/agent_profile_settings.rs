@@ -353,9 +353,7 @@ impl AgentProfileSettings {
             Some(project) => format!("in {project}"),
             None => "in every project".to_owned(),
         };
-        format!(
-            "Workflows request roles. Assign profiles and choose each profile’s model, personality and icon {place}."
-        )
+        format!("Choose the model, identity and fallback for each profile {place}.")
     }
 
     /// The form of the draft, with the catalog the daemon resolved for it. One without a catalog

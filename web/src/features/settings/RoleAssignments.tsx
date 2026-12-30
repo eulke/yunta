@@ -7,6 +7,7 @@ import type {
   ConfigScope,
 } from "../../protocol/generated";
 import { roleNameProblem } from "../models/roleName";
+import { SettingsGroupHeading } from "./SettingsGroupHeading";
 import { inputStyle } from "./SettingsValues";
 import { at, type Change, record } from "./useSettingsForm";
 
@@ -137,19 +138,21 @@ export function RoleAssignments({
   );
   return (
     <div className="min-w-0 space-y-3 text-label">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-body font-semibold text-ink-primary">Workflow roles</h3>
+      <SettingsGroupHeading
+        id="roles"
+        title="Workflow roles"
+        intro={
+          personal
+            ? "Choose which profile handles each role across your projects."
+            : "Choose a profile to override a role’s default for this project."
+        }
+      >
         {canEdit && profiles.length > 0 && (
           <Button size="sm" onClick={() => setAdding(true)}>
             <Plus className="size-3.5" aria-hidden /> Assign role
           </Button>
         )}
-      </div>
-      <p className="max-w-prose text-ink-muted">
-        {personal
-          ? "Choose a profile for each role across your projects. A project can override your choice."
-          : "Choose a profile for a role in this project. Other projects keep their settings."}
-      </p>
+      </SettingsGroupHeading>
       {!catalog ? (
         <p className="text-ink-muted">Resolve the configuration error to see available profiles.</p>
       ) : !profiles.length && canEdit ? (

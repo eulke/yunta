@@ -1101,7 +1101,7 @@
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows request roles. Assign profiles and choose each profile’s model, personality and icon in payments-api."
+          "words": "Choose the model, identity and fallback for each profile in payments-api."
         },
         {
           "step": "agent_profiles_show",
@@ -1158,7 +1158,7 @@
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows request roles. Assign profiles and choose each profile’s model, personality and icon in every project."
+          "words": "Choose the model, identity and fallback for each profile in every project."
         }
       ]
     },

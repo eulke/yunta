@@ -20,7 +20,7 @@ Open **Settings → Connectors** under **Integrations**. With local Yunta the co
 
 1. Choose your organization and open the connector. Choose **Connect another** to add a separate account. Each connection keeps its own credentials, links, access and status. When you use the same GitHub or Slack app, choose its registration to skip entering its keys again.
 2. Connect the account using the instructions below. Yunta checks the account and lists the sources it can read. Opening the connection again never displays its saved secrets.
-3. Set the account’s **Preferences** if available. Choose **Save changes**. Use **Settings → Project → Project connections** to choose the repositories or issue trackers that can send requests to the active project. For shared channels, set the audience on the channel in Connectors. A preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
+3. Set the account’s **Preferences** if available. Choose **Save changes**. Use **Settings → Project → Incoming requests** to choose the repositories or issue trackers that can send requests to the active project. For shared channels, set the audience on the channel in Connectors. A preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
 4. Open the gear and select **Set up webhooks**. Copy the addresses from **Webhooks** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Webhook verified** means the connector receives a signed request.
 5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 
@@ -52,7 +52,7 @@ Set up the command and event addresses. In the [Slack app settings](https://docs
 
 ### Jira
 
-Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Open **Settings → Project → Project connections** and choose **Link Jira projects**. Select the Jira Cloud projects that can send requests here, then choose **Save links**.
+Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Open **Settings → Project → Incoming requests** and choose **Link Jira projects**. Select the Jira Cloud projects that can send requests here, then choose **Save links**.
 
 ### Use or remove a connection
 

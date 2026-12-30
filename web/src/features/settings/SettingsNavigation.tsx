@@ -9,16 +9,16 @@ import {
   Monitor,
   Palette,
   Plug,
-  UserRound,
+  Shield,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
-import { type SettingsScope, settingsSections } from "./sections";
+import { type SettingsScope, visibleSettings } from "./sections";
 
 const icons = {
   access: Monitor,
   appearance: Palette,
-  person: UserRound,
+  policy: Shield,
   project: FolderGit2,
   execution: Bot,
   delivery: GitPullRequest,
@@ -31,13 +31,13 @@ export function SettingsNavigation({
   scope,
   canLink,
   canManageOrganization,
-  personal,
+  serverAdmin,
   blocked,
 }: {
   scope: SettingsScope;
   canLink: boolean;
   canManageOrganization: boolean;
-  personal: boolean;
+  serverAdmin: boolean;
   blocked: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -51,35 +51,35 @@ export function SettingsNavigation({
     });
     return () => cancelAnimationFrame(frame);
   }, [blocked]);
+  const current = scope === "person" ? "project" : scope;
   const links = (
     <nav aria-label="Settings" className="space-y-6">
-      {settingsSections.map(({ group, links }) => (
-        <section key={group}>
-          <h2 className="mb-1.5 px-2.5 text-caption font-medium text-ink-muted">{group}</h2>
-          {links.map(([key, label]) => {
-            if (key === "person" && !personal) return null;
-            if (key === "organization" && !canManageOrganization) return null;
-            if (key === "accounts" && !canLink) return null;
-            const Icon = icons[key];
-            return (
-              <Link
-                key={key}
-                to="/settings/$scope"
-                params={{ scope: key }}
-                aria-current={key === scope ? "page" : undefined}
-                onClick={() => {
-                  leavingMenu.current = open && key !== scope;
-                  setOpen(false);
-                }}
-                className="my-0.5 flex min-h-11 min-[841px]:min-h-9.5 pointer-coarse:min-h-11 items-center gap-2.5 rounded-md px-2.5 text-body text-ink-body hover:bg-ctrl-highlight active:bg-ctrl-active aria-[current=page]:bg-tone-accent-bg aria-[current=page]:font-semibold aria-[current=page]:text-tone-accent-fg focus-visible:outline-2 focus-visible:outline-border-focus"
-              >
-                <Icon className="size-[17px] shrink-0" aria-hidden />
-                {label}
-              </Link>
-            );
-          })}
-        </section>
-      ))}
+      {visibleSettings({ canLink, canManageOrganization, serverAdmin }).map(({ group, links }) => {
+        return (
+          <section key={group}>
+            <h2 className="mb-1.5 px-2.5 text-caption font-medium text-ink-muted">{group}</h2>
+            {links.map(([key, label]) => {
+              const Icon = icons[key];
+              return (
+                <Link
+                  key={key}
+                  to="/settings/$scope"
+                  params={{ scope: key }}
+                  aria-current={key === current ? "page" : undefined}
+                  onClick={() => {
+                    leavingMenu.current = open && key !== scope;
+                    setOpen(false);
+                  }}
+                  className="my-0.5 flex min-h-11 min-[841px]:min-h-9.5 pointer-coarse:min-h-11 items-center gap-2.5 rounded-md px-2.5 text-body text-ink-body hover:bg-ctrl-highlight active:bg-ctrl-active aria-[current=page]:bg-tone-accent-bg aria-[current=page]:font-semibold aria-[current=page]:text-tone-accent-fg focus-visible:outline-2 focus-visible:outline-border-focus"
+                >
+                  <Icon className="size-[17px] shrink-0" aria-hidden />
+                  {label}
+                </Link>
+              );
+            })}
+          </section>
+        );
+      })}
     </nav>
   );
 

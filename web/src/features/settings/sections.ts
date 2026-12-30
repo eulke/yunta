@@ -1,19 +1,10 @@
-export const settingsSections = [
-  {
-    group: "General",
-    links: [
-      ["access", "Connection & access"],
-      ["appearance", "Appearance"],
-    ],
-  },
+const settingsSections = [
   {
     group: "Configuration",
     links: [
       ["project", "Project"],
       ["execution", "Agents"],
       ["delivery", "Delivery"],
-      ["person", "Personal defaults"],
-      ["organization", "Organization"],
     ],
   },
   {
@@ -23,12 +14,54 @@ export const settingsSections = [
       ["accounts", "Linked accounts"],
     ],
   },
+  {
+    group: "Preferences",
+    links: [
+      ["access", "Connection & access"],
+      ["appearance", "Appearance"],
+    ],
+  },
+  {
+    group: "Administration",
+    links: [
+      ["organization", "Organization"],
+      ["policy", "Server policy"],
+    ],
+  },
 ] as const;
 
-export type SettingsScope = (typeof settingsSections)[number]["links"][number][0] | "policy";
+type SettingsLink = (typeof settingsSections)[number]["links"][number];
+type Destination = SettingsLink[0];
+
+export type SettingsAccess = {
+  canManageOrganization: boolean;
+  canLink: boolean;
+  serverAdmin: boolean;
+};
+
+/** The menu and the command palette expose the same pages. */
+export function visibleSettings(access: SettingsAccess) {
+  const visible = ([key]: SettingsLink) => {
+    switch (key) {
+      case "organization":
+        return access.canManageOrganization;
+      case "policy":
+        return access.serverAdmin;
+      case "accounts":
+        return access.canLink;
+      default:
+        return true;
+    }
+  };
+  return settingsSections
+    .map(({ group, links }) => ({ group, links: links.filter(visible) }))
+    .filter(({ links }) => links.length);
+}
+
+export type SettingsScope = Destination | "person";
 
 export function settingsScope(value: string): SettingsScope {
-  if (value === "policy") return "policy";
+  if (value === "person") return "person";
   for (const { links } of settingsSections) {
     for (const [scope] of links) if (scope === value) return scope;
   }

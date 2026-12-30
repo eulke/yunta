@@ -25,7 +25,7 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and defaults; they cannot elevate their own access, view or edit the rules that start work, or remove the workspace.
 - **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit [workspace automations](bridges.md#route-work-with-workspace-automations), with the labels and facts of each bridge the server knows; automations stay hidden from delegated workspace administrators and regular members.
 - **Organizations & Teams** appear in **Settings → Organization** when you manage an existing organization. To create the first one as a server administrator, open the workspace picker and choose **Create organization**. [Saving the first organization or workspace](organizations.md#organizations-teams-and-delegated-workspace-administration) activates workspace access checks across the server. Solo use requires neither. Owners manage their organization’s name, owners, teams and workspaces. Server administrators assign registered projects.
-- **Integrations** in **Settings** gives you [Connectors](bridges.md#install-a-connector-in-settings) for apps and [Linked accounts](bridges.md#link-the-accounts-of-people) for the people who use them. The program runs on the host. Each connected account belongs to the selected scope. Administrators set [connector policy](connector-administration.md#control-and-audit-access) under **Connection & access → Server policy**.
+- **Integrations** in **Settings** gives you [Connectors](bridges.md#install-a-connector-in-settings) for apps and [Linked accounts](bridges.md#link-the-accounts-of-people) for the people who use them. The program runs on the host. Each connected account belongs to the selected scope. Administrators set [connector policy](connector-administration.md#control-and-audit-access) under **Settings → Server policy**.
 - **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project, and says beside the total how many of them failed. A run that a person stopped stands apart. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **New run** keeps a separate draft for each person, workspace and project.
 - **Switch project** opens a searchable list in the header. Each project points to a checkout on the computer running Yunta. A workspace groups projects and controls access. The same project can appear in several workspaces. Choose the project in the workspace you want to use.
 - **Add project** shows how to register a checkout. For example, run `yunta project add shop /srv/shop` on the server, choose **Refresh** and select **shop**. A remote session uses the checkout on the server.
@@ -34,25 +34,31 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 
 ## Edit settings
 
+Choose the active project in the header, then open **More → Settings**. Choose a page by what you want to change. In **Project** and **Agents**, switch sections with the tabs above the fields. When space is tight, choose a section from the list beside **Search**. Your edits stay in the draft when you switch sections. You can bookmark a section or return to it with your browser’s Back button.
+
+When you connect locally with `yunta open`, **Settings for** lets you choose **This project** or **Personal defaults** for all projects on this computer. The choice appears beside the settings it affects. **Save** applies to that layer. If you switch layers with pending edits, you can cancel and keep editing. Saving configuration files requires administrator access.
+
 In **Settings → Project → Incoming requests**, choose the [repositories and issue trackers](bridges.md#install-a-connector-in-settings) that can send requests to the active project. **Connect an account** opens **Settings → Connectors** for the same owner. You can also open **Project settings** from the **Projects** tab in a workspace.
 
 Open **Settings → Delivery** to [choose the pull request provider](../reference/cli-and-config.md#select-a-pull-request-connector) and edit Git and merge settings. Switch projects in the header to see the repository Yunta detects for each one. Choose **Project settings** to review and enable pull requests for that checkout.
 
-Choose **Settings → Project** for other repository settings or **Settings → Personal defaults** for your local machine through `yunta open`. Saving configuration files requires administrator access. Changes under **General → Appearance** take effect immediately in this browser.
+Changes under **Settings → Appearance** take effect immediately in this browser.
 
-In **Fields**, pick a category or search for a setting, agent profile, role or model ID. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
+Search for a setting, agent profile, role or model ID. A result on another page opens the matching section in the same layer. Press **Escape** to clear the search. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
 
 - In **Settings → Agents**, [choose agent profiles and assign workflow roles](#choose-agent-profiles-and-assign-workflow-roles).
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
 - In **Limits**, the first lines say what a run, a session and the side chat may use, and what a plan leaves for what comes after it. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
-- In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
-- **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
+- In **Project → Environment**, open **Branches and worktrees** to edit naming templates. Sample values show how the names resolve. Only the templates go into the configuration.
+- **YAML** and **Fields** in **Project** share a draft. If the form cannot read your configuration, repair the source in **YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
 Yunta checks your draft as you edit. **Save** checks it again before writing anything. If a value needs attention, correct it in the same draft. **Review changes** shows the settings you edit and the items you add or remove. Choose **Show YAML changes** for the exact lines. If you edit YAML directly, the comparison opens on those lines. If someone else edits the file, choose **Review conflict** before reloading or confirming an overwrite.
 
 ### Choose agent profiles and assign workflow roles
 
 Open **Settings → Agents**. On a local connection, choose **Personal defaults** to reuse profiles and assignments across projects or **This project** to change them for one repository. A shared server uses its own settings and the active project’s configuration.
+
+Under **Providers**, set how Yunta starts a custom provider. **Side chat** controls questions about a run.
 
 Under **Agent profiles**, each row shows a profile’s model rule, the current version and what takes over **If it can't run**.
 
@@ -68,7 +74,7 @@ The row shows where each assignment comes from. Without an assignment, a role us
 
 ### Set the organization's limits
 
-In **Settings → Connection & access → Server policy**, choose the highest adoption level projects can use. Under **Limits**, write what each run, each day and each month of a project may use, as a cost, tokens, or both. An empty field is no limit. The bar shows the project closest to it ([what happens at the limit](organizations.md#limit-what-projects-spend)). Under **Allowed models**, choose **All**, **Some** or **None** for each provider. **Some** lists its versions, so a new one stays off until you check it ([how a policy names models](organizations.md#allow-models)). Review the policy before you choose **Save signed policy** and confirm activation.
+In **Settings → Server policy**, choose the highest adoption level projects can use. Under **Limits**, write what each run, each day and each month of a project may use, as a cost, tokens, or both. An empty field is no limit. The bar shows the project closest to it ([what happens at the limit](organizations.md#limit-what-projects-spend)). Under **Allowed models**, choose **All**, **Some** or **None** for each provider. **Some** lists its versions, so a new one stays off until you check it ([how a policy names models](organizations.md#allow-models)). Review the policy before you choose **Save signed policy** and confirm activation.
 
 ## Start a run
 

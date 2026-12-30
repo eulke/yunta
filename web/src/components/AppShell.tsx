@@ -512,6 +512,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
             available={workspaceReady && !unavailable}
+            canLink={initQuery.data?.can_link_accounts === true}
+            isAdmin={hasMinimumRole(role, "admin")}
             mayStartRun={mayLaunch}
           />
         </Suspense>

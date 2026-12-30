@@ -5,6 +5,7 @@ import { rpc } from "./connectorHost";
 import { newRunOf } from "./newRun";
 import { agent, testOver } from "./ownDaemon";
 import { accessible, overflowOf } from "./runWindow";
+import { settingsTopic } from "./settingsTopics";
 
 const source = `version: 1
 defaults:
@@ -34,13 +35,6 @@ async function capture(page: Page, project: string, name: string) {
       animations: "disabled",
       scale: "css",
     });
-}
-
-async function openRoles(page: Page) {
-  const category = page.getByLabel("Configuration category");
-  await expect(category).toBeAttached();
-  if (await category.isVisible()) await category.selectOption({ label: "Workflow roles" });
-  else await page.getByRole("button", { name: "Workflow roles", exact: true }).click();
 }
 
 async function save(page: Page) {
@@ -103,7 +97,7 @@ test("one assignment applies across projects and a project can override and rese
     .click();
   await page.keyboard.press("Escape");
   await save(page);
-  await openRoles(page);
+  await settingsTopic(page, "Workflow roles");
   await page.getByRole("button", { name: "Assign role" }).click();
   const dialog = page.getByRole("dialog", { name: "Assign a workflow role" });
   await dialog.getByLabel("Workflow role", { exact: true }).fill("reviewer");
@@ -116,7 +110,7 @@ test("one assignment applies across projects and a project can override and rese
   await save(page);
   expect(yunta.config()).not.toContain("assignments");
   await agents("project");
-  await openRoles(page);
+  await settingsTopic(page, "Workflow roles");
   await expect(profile).toHaveValue("auditor");
   await expect(page.getByRole("button", { name: "Reset reviewer" })).toHaveCount(0);
   await capture(page, info.project.name, "inherited");
@@ -133,7 +127,7 @@ test("one assignment applies across projects and a project can override and rese
   await expect(preview).toContainText(/reviewer.*team.*project assignment.*Opus/i);
   await capture(page, info.project.name, "project");
   await agents("project");
-  await openRoles(page);
+  await settingsTopic(page, "Workflow roles");
   await page.getByRole("button", { name: "Reset reviewer" }).click();
   await expect(profile).toHaveValue("auditor");
   await save(page);

@@ -372,7 +372,7 @@ export class AgentProfileSettings {
   /** What the screen says before the table. */
   lead(): string {
     const place = this.project === null ? "in every project" : `in ${this.project}`;
-    return `Workflows request roles. Assign profiles and choose each profile’s model, personality and icon ${place}.`;
+    return `Choose the model, identity and fallback for each profile ${place}.`;
   }
 
   /**

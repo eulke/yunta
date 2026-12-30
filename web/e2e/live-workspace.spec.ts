@@ -6,6 +6,7 @@ import { capture } from "./capture";
 import { mintLocalOpenUrl } from "./daemon";
 import { newRunOf } from "./newRun";
 import { accessible, lostOnScreen, overflowOf, runWindow } from "./runWindow";
+import { settingsTopic } from "./settingsTopics";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
 const AUTH_URL = process.env.YUNTA_E2E_AUTH_URL ?? "";
@@ -309,11 +310,15 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
     await page.goto(`${BASE_URL}/settings/project`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: /project settings/i })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Project", level: 1, exact: true }),
+    ).toBeVisible();
     await capture(page, "settings-project");
 
     await page.goto(`${BASE_URL}/settings/policy`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: /policy ceilings/i })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Server policy", level: 1, exact: true }),
+    ).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
@@ -624,10 +629,7 @@ nodes:
     const updated = `${current.trimEnd()}\n${marker}\n`;
     await editor.fill(updated);
     await page.getByRole("button", { name: "Fields", exact: true }).click();
-    await expect(page.getByLabel("Configuration category")).toBeAttached();
-    if (await page.getByLabel("Configuration category").isVisible())
-      await page.getByLabel("Configuration category").selectOption("Workspace");
-    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await settingsTopic(page, "Environment");
     const template = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
     await page.getByLabel("Branch template", { exact: true }).fill(template);
     await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
@@ -642,10 +644,7 @@ nodes:
     });
 
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByLabel("Configuration category")).toBeAttached();
-    if (await page.getByLabel("Configuration category").isVisible())
-      await page.getByLabel("Configuration category").selectOption("Workspace");
-    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await settingsTopic(page, "Environment");
     await expect(page.getByLabel("Branch template", { exact: true })).toHaveValue(template);
     await page.getByRole("button", { name: "Advanced YAML" }).click();
     await expect(page.getByLabel("project configuration YAML")).toHaveValue(

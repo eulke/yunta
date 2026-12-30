@@ -44,7 +44,7 @@ Install and authenticate a [supported provider CLI](../compatibility.md#provider
 3. Under **Settings → Project → Commands**, set `test` to the command that tests your repository.
 4. Check the effective values, review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
 
-**Advanced YAML** opens the same draft. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
+In **Settings → Project**, **YAML** opens the same draft as the fields for the selected layer. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
 
 ```yaml config=project
 version: 1

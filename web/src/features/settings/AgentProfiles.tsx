@@ -44,6 +44,7 @@ import { LookForNew, ModelList, ModelSection } from "../models/ModelList";
 import { CHOOSE_A_MODEL, type PickerAction, SEARCH_MODELS, shownRows } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
 import { AgentProfileIdentity } from "./AgentProfileIdentity";
+import { SettingsGroupHeading } from "./SettingsGroupHeading";
 import type { AgentProfilesOfLayer } from "./useAgentProfileSettings";
 import "../models/profile-control.css";
 import "./profiles.css";
@@ -91,10 +92,11 @@ export function AgentProfiles({
   };
   return (
     <div className="profiles">
-      <div className="profiles-head">
-        <h3 tabIndex={-1} data-group-title="profiles">
-          Agent profiles
-        </h3>
+      <SettingsGroupHeading
+        id="profiles"
+        title="Agent profiles"
+        intro={<span className="profiles-lead">{model.lead()}</span>}
+      >
         {canEdit ? (
           <Button
             ref={add}
@@ -109,8 +111,7 @@ export function AgentProfiles({
             {ADD_PROFILE}
           </Button>
         ) : null}
-      </div>
-      <p className="profiles-lead">{model.lead()}</p>
+      </SettingsGroupHeading>
       {rows.length === 0 ? (
         <p className="profiles-none">No agent profiles yet.</p>
       ) : (

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfigCatalog } from "../../protocol/generated";
 import { ExecutionSettings, type Group } from "./ExecutionSettings";
+import type { Change } from "./useSettingsForm";
 
 const catalog: ConfigCatalog = {
   providers: [
@@ -16,10 +18,12 @@ const catalog: ConfigCatalog = {
   commands: ["lint"],
 };
 
-function open(group: Group, values: unknown) {
-  const change = vi.fn();
-  render(
+function List({ group, values, change }: { group: Group; values: unknown; change: Change }) {
+  const [expanded, expand] = useState<string>();
+  return (
     <ExecutionSettings
+      expanded={expanded}
+      expand={expand}
       group={group}
       canEdit
       values={values}
@@ -27,8 +31,12 @@ function open(group: Group, values: unknown) {
       catalog={catalog}
       personal={false}
       change={change}
-    />,
+    />
   );
+}
+function open(group: Group, values: unknown) {
+  const change = vi.fn();
+  render(<List group={group} values={values} change={change} />);
   return change;
 }
 afterEach(cleanup);

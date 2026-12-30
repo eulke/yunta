@@ -10,6 +10,7 @@ import {
   cliOptions,
   ProviderFields,
 } from "./ExecutionFields";
+import { SettingsGroupHeading } from "./SettingsGroupHeading";
 import { inputStyle } from "./SettingsValues";
 import { at, type Change, record } from "./useSettingsForm";
 
@@ -18,14 +19,13 @@ export const groups = {
     title: "Providers",
     label: "provider",
     icon: Cpu,
-    intro:
-      "Set how Yunta launches a provider. You can use a built-in CLI without creating a custom profile.",
+    intro: "Add a custom provider or use a built-in CLI.",
   },
   commands: {
     title: "Commands",
     label: "command",
     icon: Terminal,
-    intro: "Define named commands that workflows can run. Saving a command never executes it.",
+    intro: "Name commands for workflows to run. Saving a command never runs it.",
   },
 };
 export type Group = keyof typeof groups;
@@ -147,6 +147,8 @@ export function ExecutionSettings({
   effective,
   catalog,
   query = "",
+  expanded,
+  expand,
   onCreate,
   personal,
   change,
@@ -157,6 +159,8 @@ export function ExecutionSettings({
   effective: Config | null;
   catalog?: ConfigCatalog | null | undefined;
   query?: string | undefined;
+  expanded: string | undefined;
+  expand: (name: string) => void;
   onCreate?: (() => void) | undefined;
   personal: boolean;
   change: Change;
@@ -165,7 +169,6 @@ export function ExecutionSettings({
   const [adding, setAdding] = useState(false);
   const createdRow = useRef<HTMLButtonElement>(null);
   const focusNewRow = useRef(false);
-  const [expanded, expand] = useState<string | null>(null);
   const items = record(at(values, [group]));
   const { title, label, icon: Icon, intro } = groups[group];
   const resolved = catalog
@@ -185,22 +188,14 @@ export function ExecutionSettings({
       : expanded;
   return (
     <div className="min-w-0 space-y-3 text-label">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3
-          tabIndex={-1}
-          data-group-title={group}
-          className="text-body font-semibold text-ink-primary"
-        >
-          {title}
-        </h3>
+      <SettingsGroupHeading id={group} title={title} intro={intro}>
         {canEdit ? (
           <Button size="sm" onClick={() => setAdding(true)}>
             <Plus className="size-3.5" />
             Add {label}
           </Button>
         ) : null}
-      </div>
-      <p className="text-ink-muted">{intro}</p>
+      </SettingsGroupHeading>
       {group === "providers" && !personal ? (
         <p className="text-caption text-ink-muted">
           Gateway access and startup permissions come from trusted settings on the host.

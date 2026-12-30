@@ -90,7 +90,7 @@ yunta workspace preview \
   --title 'Add Idempotency Keys'
 ```
 
-Look for the key and the slug of the title in the result. Try again without the key to check the optional part. In **Settings → Project**, preview your convention before saving it under `workspace.branch.template`.
+Look for the key and the slug of the title in the result. Try again without the key to check the optional part. In **Settings → Project → Environment**, preview your convention before saving it under `workspace.branch.template`.
 
 ## Templates and helpers
 

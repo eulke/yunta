@@ -1,18 +1,12 @@
 import { useNavigate } from "@tanstack/react-router";
-import { Command } from "cmdk";
-import {
-  Building2,
-  FileCode2,
-  GitBranch,
-  GitPullRequest,
-  Play,
-  Search,
-  SunMoon,
-} from "lucide-react";
+import { Command, useCommandState } from "cmdk";
+import { FileCode2, GitBranch, Play, Search, Settings, SunMoon } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
 import { useWorkflowCatalog } from "../features/editor/workflowCatalog";
 import { capital } from "../features/models/words";
 import { useOrganizationAccess } from "../features/organizations/useOrganizationAccess";
+import { type SettingsAccess, visibleSettings } from "../features/settings/sections";
+import { topics } from "../features/settings/settingsTopics";
 import { shortRunId } from "../lib/format";
 import { type Answerer, answererOf, markOf, markWord } from "../lib/marks";
 import { useActiveProject } from "../lib/project";
@@ -30,10 +24,14 @@ export function CommandPalette({
   open,
   onOpenChange,
   mayStartRun,
+  canLink,
+  isAdmin,
   available,
 }: {
   open: boolean;
   available: boolean;
+  canLink: boolean;
+  isAdmin: boolean;
   onOpenChange: (open: boolean) => void;
   /** Whether the person may start a run in the project selected. */
   mayStartRun: boolean;
@@ -41,7 +39,7 @@ export function CommandPalette({
   const navigate = useNavigate();
   const { activeProject, activeWorkspace } = useActiveProject();
   const enabled = open && available;
-  const { canManage } = useOrganizationAccess(enabled);
+  const { canManage, permissions } = useOrganizationAccess(enabled);
   const {
     data: runsData,
     isError: runsIsError,
@@ -146,27 +144,16 @@ export function CommandPalette({
                     Delivery / {label}
                   </PaletteItem>
                 ))}
-                <PaletteItem
-                  icon={<GitPullRequest className="size-4" />}
-                  value="Settings / Delivery pull requests PRs forge Git merge"
-                  onSelect={() => {
-                    onOpenChange(false);
-                    void navigate({ to: "/settings/$scope", params: { scope: "delivery" } });
-                  }}
-                >
-                  Settings / Delivery
-                </PaletteItem>
-                {canManage ? (
-                  <PaletteItem
-                    icon={<Building2 className="size-4" />}
-                    onSelect={() => {
-                      onOpenChange(false);
-                      void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
+                {enabled && (
+                  <SettingsCommands
+                    access={{
+                      canLink,
+                      canManageOrganization: canManage,
+                      serverAdmin: isAdmin && permissions.canCreate,
                     }}
-                  >
-                    Settings / Organizations &amp; teams
-                  </PaletteItem>
-                ) : null}
+                    close={() => onOpenChange(false)}
+                  />
+                )}
               </Command.Group>
               {workflows.length > 0 && (
                 <Command.Group
@@ -285,6 +272,47 @@ export function CommandPalette({
         </RadixDialog.Content>
       </RadixDialog.Portal>
     </RadixDialog.Root>
+  );
+}
+
+/** Keep the initial list short. Search exposes the pages and direct links to their sections. */
+function SettingsCommands({ access, close }: { access: SettingsAccess; close: () => void }) {
+  const navigate = useNavigate();
+  const query = useCommandState((state) => state.search.trim().toLowerCase());
+  if (!query) return null;
+  return visibleSettings(access).flatMap(({ links }) =>
+    links.flatMap(([scope, label]) => {
+      const section = scope === "project" ? "general" : scope;
+      const matches = topics.filter(
+        (topic) => topic.surface === section && section !== "delivery" && query !== "settings",
+      );
+      return [undefined, ...matches].map((topic) => {
+        const name = topic ? `Settings / ${label} / ${topic.label}` : `Settings / ${label}`;
+        const terms =
+          scope === "delivery"
+            ? " pull requests PRs forge Git merge"
+            : scope === "organization"
+              ? " teams"
+              : "";
+        return (
+          <PaletteItem
+            key={name}
+            value={name + terms}
+            icon={<Settings className="size-4" aria-hidden />}
+            onSelect={() => {
+              close();
+              void navigate({
+                to: "/settings/$scope",
+                params: { scope },
+                ...(topic && { hash: topic.key }),
+              });
+            }}
+          >
+            {name}
+          </PaletteItem>
+        );
+      });
+    }),
   );
 }
 

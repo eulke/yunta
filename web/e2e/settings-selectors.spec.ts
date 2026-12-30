@@ -11,20 +11,13 @@ import {
   stopLocalDaemon,
 } from "./daemon";
 import { accessible } from "./runWindow";
+import { settingsTopic } from "./settingsTopics";
 
 function unobscured(element: Element) {
   const rect = element.getBoundingClientRect();
   return element.contains(
     document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
   );
-}
-
-async function category(page: Page, name: string) {
-  const picker = page.getByLabel("Configuration category");
-  await expect(page.getByRole("heading", { name: /^(Project|Agents)$/ })).toBeVisible();
-  await expect(picker).toBeAttached();
-  if (await picker.isVisible()) await picker.selectOption({ label: name });
-  else await page.getByRole("button", { name, exact: true }).first().click();
 }
 
 async function capture(page: Page, project: string, step: string) {
@@ -109,7 +102,7 @@ agent_profiles:
     await yaml.fill(before);
     await expect(yaml).toHaveAttribute("aria-invalid", "false");
     await page.getByRole("button", { name: "Fields", exact: true }).click();
-    await category(page, "Commands");
+    await settingsTopic(page, "Commands");
     await page.getByRole("button", { name: /lint.*echo/ }).click();
     const cmd = page.getByLabel("Command", { exact: true });
     await expect(cmd).toHaveValue("echo one\necho two");
@@ -123,7 +116,7 @@ agent_profiles:
       .click();
     if (await menu.isVisible()) await expect(menu).toBeFocused();
     await expect(cmd).toHaveValue("");
-    await category(page, "Limits");
+    await settingsTopic(page, "Limits");
     await page.getByRole("button", { name: "Fix command · lint" }).click();
     await expect(cmd).toBeFocused();
     await expect(cmd).toBeInViewport();
@@ -131,7 +124,7 @@ agent_profiles:
     await cmd.fill(script);
     await expect(save).toBeEnabled();
     await capture(page, info.project.name, "command");
-    await category(page, "Limits");
+    await settingsTopic(page, "Limits");
     const visits = page.getByLabel("Step visits", { exact: true });
     await expect(visits).toHaveValue("3");
     await visits.selectText();
@@ -166,14 +159,14 @@ agent_profiles:
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeInViewport();
     expect(fs.readFileSync(config, "utf8")).toContain("# Keep the project note");
     await page.reload({ waitUntil: "networkidle" });
-    await category(page, "Limits");
+    await settingsTopic(page, "Limits");
     await expect(visits).toHaveValue("4");
     await choose("Agents");
     const layer = page.getByRole("combobox", { name: "Settings for" });
     await expect(layer).toHaveValue("person");
     await layer.selectOption("project");
     await expect(layer).toHaveValue("project");
-    await category(page, "Agent profiles");
+    await settingsTopic(page, "Agent profiles");
     const identity = page.getByRole("button", { name: "Edit identity for builder" });
     const personality = page.getByRole("textbox", { name: "Personality" });
     const guidance = "State your assumptions.\nAsk for evidence before making a claim.";
@@ -204,17 +197,17 @@ agent_profiles:
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
     await page.reload({ waitUntil: "networkidle" });
     await expect(layer).toHaveValue("project");
-    await category(page, "Agent profiles");
+    await settingsTopic(page, "Agent profiles");
     await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
     await identity.click();
     await expect(page.getByRole("radio", { name: "Owl" })).toBeChecked();
     await expect(personality).toHaveValue(guidance);
     await page.keyboard.press("Escape");
     await choose("Project");
-    await category(page, "Commands");
+    await settingsTopic(page, "Commands");
     await page.getByRole("button", { name: /lint.*echo/ }).click();
     await expect(cmd).toHaveValue(script);
-    await category(page, "Limits");
+    await settingsTopic(page, "Limits");
     await visits.fill("5");
     await expect(save).toBeEnabled();
     const external = `${fs.readFileSync(config, "utf8")}\n# External change\n`;
