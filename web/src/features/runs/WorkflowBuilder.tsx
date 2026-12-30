@@ -98,34 +98,33 @@ function DraftPanel({ builder }: { builder: Builder }) {
       {query.isFetching ? "Checking…" : check.ok ? "Valid" : "Check failed"}
     </button>
   );
+  const issues = !check.ok && (
+    <section className="builder-issues flex-none mx-3 mb-3" aria-label="Draft issues">
+      <h3>What needs to change</h3>
+      {builder.problems.map((problem) => (
+        <p key={problem} className="whitespace-pre-line">
+          {problem}
+        </p>
+      ))}
+      {builder.fixNote && (
+        <p>
+          Leave the note blank and choose <strong>Request a fix</strong> in the conversation to
+          review the first error before sending it. You can also write your own note.
+        </p>
+      )}
+    </section>
+  );
   return (
-    <>
-      <Suspense fallback={<LoadingSkeleton rows={4} label="Opening workflow preview" />}>
-        <Preview
-          key={source}
-          source={source}
-          status={status}
-          example={builder.example ?? null}
-          name={builder.saved?.name ?? builder.name.trim()}
-        />
-      </Suspense>
-      {!check.ok ? (
-        <section className="builder-issues" aria-label="Draft issues">
-          <h3>What needs to change</h3>
-          {check.diagnostics.map((issue) => (
-            <p key={`${issue.rule}:${issue.line}:${issue.column}:${issue.message}`}>
-              {issue.line ? <strong>Line {issue.line}. </strong> : null}
-              {issue.message} {issue.fix}
-            </p>
-          ))}
-          {draft.kind === "review" && (
-            <p>
-              Describe the fix in the conversation and choose <strong>Request changes</strong>.
-            </p>
-          )}
-        </section>
-      ) : null}
-    </>
+    <Suspense fallback={<LoadingSkeleton rows={4} label="Opening workflow preview" />}>
+      <Preview
+        key={source}
+        source={source}
+        status={status}
+        issues={issues}
+        example={builder.example ?? null}
+        name={builder.saved?.name ?? builder.name.trim()}
+      />
+    </Suspense>
   );
 }
 

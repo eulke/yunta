@@ -63,11 +63,13 @@ type View = (typeof views)[number][0];
 export function WorkflowDraftPreview({
   source,
   status,
+  issues,
   example,
   name,
 }: {
   source: string;
   status: ReactNode;
+  issues?: ReactNode;
   example?: WorkflowExample | null;
   name?: string;
 }) {
@@ -140,7 +142,7 @@ export function WorkflowDraftPreview({
         </div>
       ) : !engine.data ? (
         <LoadingSkeleton label="Loading workflow map" />
-      ) : (
+      ) : issues ? null : (
         <p className="p-4" role="status">
           {issue
             ? `Line ${issue.start_line}, column ${issue.start_col}. ${issue.message}. ${issue.fix}`
@@ -148,6 +150,7 @@ export function WorkflowDraftPreview({
           Open YAML to inspect the draft.
         </p>
       )}
+      {issues}
       {example && graph && view !== "yaml" ? (
         <WorkflowComparison example={example} graph={graph} />
       ) : null}

@@ -542,13 +542,12 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
   const builder = useContext(BuilderContext);
   const why = useId();
   const { press, label, to, main, recommended } = button;
-  const blocked =
-    press.kind === "option" &&
-    press.option === "accept" &&
-    box.to.kind === "decision" &&
-    box.to.decision === builder?.review?.id
-      ? builder.blocked
+  const reviewOption =
+    press.kind === "option" && box.to.kind === "decision" && box.to.decision === builder?.review?.id
+      ? press.option
       : null;
+  const blocked = reviewOption === "accept" ? builder?.blocked : null;
+  const fixNote = reviewOption === "revise" && !box.text ? builder?.fixNote : null;
   const off = box.off?.text ?? button.off ?? blocked;
   const asks = press.kind === "ask_in_side_chat";
   const route = to && DIRECTION[to.direction];
@@ -567,6 +566,7 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
       onMouseDown={keepFocus}
       onClick={() => {
         if (blocked) return;
+        if (fixNote && !off) live.act({ kind: "write", text: fixNote });
         live.act({ kind: "press", press });
         // What it lacks is words, so that is where the person goes.
         if (button.off !== null && press.kind !== "option") writeInTheBox();
@@ -584,7 +584,7 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
       ) : (
         <>
           <span>
-            {label}
+            {fixNote ? "Request a fix" : label}
             {recommended ? (
               <span className="run-recommended">
                 <ThumbsUp aria-hidden />

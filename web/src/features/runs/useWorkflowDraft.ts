@@ -135,6 +135,17 @@ export function useWorkflowDraft(run: RunView) {
         ? presentInline(save.error)
         : save.error.message
       : null;
+  const problems =
+    draft && !draft.check.ok
+      ? draft.check.diagnostics.map(({ line, column, message, fix }) => {
+          const at = line ? `Line ${line}${column ? `, column ${column}` : ""}. ` : "";
+          return `${at}${message}${fix ? `\n${fix}` : ""}`;
+        })
+      : [];
+  const fixNote =
+    draft?.kind === "review" && !query.isFetching && problems[0]
+      ? `Fix the draft and keep my choices. Yunta found this error.\n\n${problems[0]}`
+      : null;
   const blocked = !ready
     ? null
     : query.isFetching
@@ -142,7 +153,7 @@ export function useWorkflowDraft(run: RunView) {
       : !draft
         ? "Wait for a verified draft or request changes."
         : !draft.check.ok
-          ? "Request changes to fix the draft before you accept it."
+          ? "The draft needs a fix before you can accept it."
           : null;
   const maySubmit =
     canSave && !!draft && !blocked && !!cleaned && !nameError && !save.isPending && !save.isSuccess;
@@ -154,6 +165,8 @@ export function useWorkflowDraft(run: RunView) {
     ready,
     query,
     draft,
+    problems,
+    fixNote,
     accepted: draft?.kind === "verified",
     example: example.data,
     blocked,
