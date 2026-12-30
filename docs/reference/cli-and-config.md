@@ -120,6 +120,8 @@ forge:
 
 Omit `repo` to read the repository name from the selected Git remote. The project can opt out with `kind: none`. It cannot select a different program or grant itself access. Change the trusted selector and the corresponding link to use another provider with the same [workflow](language.md#follow-a-pull-request). Restart the daemon after changing the selector.
 
+Link the project name the run uses. A web run in the daemon's default project uses `default`. The CLI can register the same folder under another name. Link both names if both need access. If the daemon cannot look up the run's project, background checks and deadlines wait for a later round. `yunta sync` reports the lookup error.
+
 Each operation needs one active connection for the project and repository. A suspended, expired or ambiguous link stops access. A connection restricted to individual users cannot authorize unattended polling. The daemon requests a short-lived grant for that repository. Git fetch and push still need their own transport credentials.
 
 The default `kind: github` uses the built-in GitHub connector with a trusted `forge.token` or the daemon's GitHub credentials. Selecting an installed program disables that fallback.

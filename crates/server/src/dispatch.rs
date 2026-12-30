@@ -14,6 +14,8 @@
 //! stable non-`default` slugs in `ControlStore` so runs remain pinned across daemon restarts,
 //! and fall back to `"default"` only when no `project_root` was supplied (while global and
 //! person-scoped RPCs fall back to `"default"` for unregistered or removed local contexts).
+//! The engine cache uses the project name and verifies its canonical folder on every lookup.
+//! A second name for a checkout can share its files but has its own connector permissions.
 //! Explicit non-default project lookups fail closed with `not_found`, while store-backed
 //! historical run reads and cleanup (`run.get`, `run.events`, `run.stop`, `run.close`,
 //! `run.delete`) remain available without touching local git branches when a run's repository
@@ -361,7 +363,6 @@ pub struct Dispatcher {
     public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
-    local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
     project_register_lock: yunta_blocking::Mutex<()>,
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
@@ -487,8 +488,6 @@ impl Dispatcher {
 
         let project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
-        let local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
         let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
             initial_webhook_secrets,
         )));
@@ -497,7 +496,6 @@ impl Dispatcher {
             let redactor_policy = Arc::clone(&policy);
             let redactor_engine = Arc::downgrade(&engine);
             let redactor_project_engines = Arc::clone(&project_engines);
-            let redactor_local_engines = Arc::clone(&local_root_engines);
             struct OutboxRedactorCache {
                 patterns: Vec<String>,
                 values: Vec<String>,
@@ -515,20 +513,13 @@ impl Dispatcher {
                     .lock()
                     .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
                     .unwrap_or_default();
-                // Snapshot engine `Arc`s out of the dispatcher maps before collecting each
-                // engine's config/cached secrets so no dispatcher map lock nests with engine locks.
+                // Release the project cache lock before collecting each
+                // engine's config and cached secrets to avoid nesting engine locks.
                 let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = Vec::new();
                 if let Some(eng) = redactor_engine.upgrade() {
                     engines.push(eng);
                 }
                 if let Ok(guard) = redactor_project_engines.lock() {
-                    for eng in guard.values() {
-                        if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
-                            engines.push(Arc::clone(eng));
-                        }
-                    }
-                }
-                if let Ok(guard) = redactor_local_engines.lock() {
                     for eng in guard.values() {
                         if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
                             engines.push(Arc::clone(eng));
@@ -687,7 +678,6 @@ impl Dispatcher {
             public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
             project_engines,
-            local_root_engines,
             project_register_lock: yunta_blocking::Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),
@@ -749,9 +739,6 @@ impl Dispatcher {
         add(&self.engine);
         if let Ok(of_projects) = self.project_engines.lock() {
             of_projects.values().for_each(&mut add);
-        }
-        if let Ok(of_roots) = self.local_root_engines.lock() {
-            of_roots.values().for_each(&mut add);
         }
         engines.into_values().collect()
     }
@@ -1285,15 +1272,9 @@ impl Dispatcher {
         let policy = Arc::clone(&self.policy);
         let engine = Arc::clone(&self.engine);
         let project_engines = Arc::clone(&self.project_engines);
-        let local_root_engines = Arc::clone(&self.local_root_engines);
         match tokio::task::spawn_blocking(move || {
             policy.reload_from_store_and_apply(|active_pol| {
-                propagate_policy_to_engine_maps(
-                    &engine,
-                    &project_engines,
-                    &local_root_engines,
-                    active_pol,
-                );
+                propagate_policy_to_engines(&engine, &project_engines, active_pol);
             })
         })
         .await
@@ -1320,11 +1301,6 @@ impl Dispatcher {
     pub(crate) fn invalidate_all_adoption_caches(&self) {
         self.engine.invalidate_adoption_cache();
         if let Ok(engines) = self.project_engines.lock() {
-            for eng in engines.values() {
-                eng.invalidate_adoption_cache();
-            }
-        }
-        if let Ok(engines) = self.local_root_engines.lock() {
             for eng in engines.values() {
                 eng.invalidate_adoption_cache();
             }
@@ -1676,11 +1652,14 @@ impl Dispatcher {
         Arc::new(tokio::sync::Mutex::new(()))
     }
 
+    fn is_default_root(&self, canonical_root: &Path) -> bool {
+        let root = self.engine.project_root();
+        root == canonical_root || root.canonicalize().is_ok_and(|path| path == canonical_root)
+    }
+
     fn evict_cached_engines_for_root(&self, root: &Path) {
         let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let default_canon = std::fs::canonicalize(self.engine.project_root())
-            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canon == default_canon
+        if self.is_default_root(&canon)
             && !yunta_engine::workflows::is_unsafe_implicit_init_root(
                 self.engine.project_root(),
                 self.engine.person_root(),
@@ -1688,9 +1667,6 @@ impl Dispatcher {
             )
         {
             self.default_engine_stale.store(true, Ordering::Release);
-        }
-        if let Ok(mut map) = self.local_root_engines.lock() {
-            map.remove(&canon);
         }
         if let Ok(mut map) = self.project_engines.lock() {
             map.retain(|_, eng| {
@@ -1708,9 +1684,6 @@ impl Dispatcher {
             &self.engine.host_paths().home,
         ) {
             self.default_engine_stale.store(true, Ordering::Release);
-        }
-        if let Ok(mut map) = self.local_root_engines.lock() {
-            map.clear();
         }
         if let Ok(mut map) = self.project_engines.lock() {
             map.clear();
@@ -2253,7 +2226,7 @@ impl Dispatcher {
                         ),
                     ));
                 }
-                let prev_path = {
+                {
                     let _reg_guard = self.project_register_lock.lock().map_err(|_| {
                         tracing::error!("project registration lock poisoned");
                         ProtocolError::new(
@@ -2278,18 +2251,13 @@ impl Dispatcher {
                     if name != "default" {
                         self.has_non_default_projects.store(true, Ordering::Release);
                     }
-                    prev
-                };
+                }
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
                 if let Ok(mut engines) = self.project_engines.lock() {
                     engines.remove(&name);
                 }
-                if let Some(old_root) = prev_path {
-                    self.evict_local_root_cache(Path::new(&old_root));
-                }
-                self.evict_local_root_cache(Path::new(&path));
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{name}={path}")),
@@ -2301,7 +2269,7 @@ impl Dispatcher {
                     ProtocolError::invalid("missing_name", "No project name was provided.")
                         .with_fix("Pass `name` to remove a project.")
                 })?;
-                let (prev_path, removed) = {
+                let removed = {
                     let _reg_guard = self.project_register_lock.lock().map_err(|_| {
                         tracing::error!("project registration lock poisoned");
                         ProtocolError::new(
@@ -2311,27 +2279,17 @@ impl Dispatcher {
                         )
                         .with_fix("Retry the operation.")
                     })?;
-                    let prev = self
-                        .engine
-                        .store_arc()
-                        .get_project(&name)
-                        .map_err(store_err)?;
                     self.require_unbound_project(&name)?;
-                    let rem = self
-                        .engine
+                    self.engine
                         .store_arc()
                         .remove_project(&name)
-                        .map_err(store_err)?;
-                    (prev, rem)
+                        .map_err(store_err)?
                 };
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
                 if let Ok(mut engines) = self.project_engines.lock() {
                     engines.remove(&name);
-                }
-                if let Some(old_root) = prev_path {
-                    self.evict_local_root_cache(Path::new(&old_root));
                 }
                 if !removed {
                     return Err(ProtocolError::not_found("project", &name));
@@ -5300,10 +5258,9 @@ impl Dispatcher {
                     self.gateway.is_enabled(),
                     notify_pair,
                     |active_pol| {
-                        propagate_policy_to_engine_maps(
+                        propagate_policy_to_engines(
                             &self.engine,
                             &self.project_engines,
-                            &self.local_root_engines,
                             active_pol,
                         );
                     },
@@ -7527,9 +7484,9 @@ impl Dispatcher {
         let mut by_project: BTreeMap<String, BTreeSet<RunId>> = BTreeMap::new();
         for run in runs {
             if run.status == RunStatus::Waiting && run.decisions.iter().any(|d| d.open) {
-                let proj = self
-                    .resolve_run_spend_project(&run.id)
-                    .unwrap_or_else(|| "default".to_string());
+                let Some(proj) = self.resolve_run_spend_project(&run.id) else {
+                    continue;
+                };
                 by_project.entry(proj).or_default().insert(run.id);
             }
         }
@@ -7593,9 +7550,9 @@ impl Dispatcher {
         came
     }
 
-    /// Polls external forge gates on waiting runs when each owning project's `forge.poll`
-    /// interval has elapsed. Runs whose pull requests were approved, merged, or closed go on in
-    /// tasks of their own. Returns how many runs the forge answered about.
+    /// Polls waiting runs when their project's `forge.poll` interval elapses. Unknown
+    /// owners wait for the next round. A run whose gate answers goes on in its own
+    /// task. Returns how many runs the forge answered about.
     pub async fn tick_external_forge_gates(&self) -> usize {
         let Ok(runs) = self.engine.list_runs() else {
             return 0;
@@ -7604,9 +7561,9 @@ impl Dispatcher {
         let mut by_project: BTreeMap<String, Vec<RunId>> = BTreeMap::new();
         for run in runs {
             if run.status == RunStatus::Waiting && run.pull_request.is_some() {
-                let proj = self
-                    .resolve_run_spend_project(&run.id)
-                    .unwrap_or_else(|| "default".to_string());
+                let Some(proj) = self.resolve_run_spend_project(&run.id) else {
+                    continue;
+                };
                 by_project.entry(proj).or_default().push(run.id);
             }
         }
@@ -8101,14 +8058,6 @@ impl Dispatcher {
         }
     }
 
-    fn evict_local_root_cache(&self, root: &Path) {
-        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if let Ok(mut guard) = self.local_root_engines.lock() {
-            guard.remove(&canon);
-            guard.remove(root);
-        }
-    }
-
     fn active_default_engine(&self) -> Arc<yunta_engine::engine::Engine> {
         if self.default_engine_stale.load(Ordering::Acquire) {
             if let Ok(refreshed) = self.engine_for_local_root(self.engine.project_root()) {
@@ -8126,21 +8075,22 @@ impl Dispatcher {
     ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
         let canon =
             std::fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
-        let default_canon = std::fs::canonicalize(self.engine.project_root())
-            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canon == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
+        if self.is_default_root(&canon) {
+            if self.default_engine_stale.load(Ordering::Acquire) {
+                return self.engine_at_project(crate::project_names::DEFAULT, &canon);
+            }
             return Ok(Arc::clone(&self.engine));
         }
-        if let Ok(guard) = self.local_root_engines.lock() {
-            if let Some(cached) = guard.get(&canon) {
-                return Ok(Arc::clone(cached));
-            }
-        }
-        let spawned = Arc::new(self.engine.for_project_root(canon.clone())?);
-        if let Ok(mut guard) = self.local_root_engines.lock() {
-            guard.insert(canon, Arc::clone(&spawned));
-        }
-        Ok(spawned)
+        self.local_project_engine(&canon).map(|(_, engine)| engine)
+    }
+
+    fn local_project_engine(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        let (project, _) = self.resolve_or_predict_local_project_id(canonical_root)?;
+        let engine = self.engine_at_project(&project, canonical_root)?;
+        Ok((project, engine))
     }
 
     /// Computes the deterministic project slug for `canonical_root` without mutating the store:
@@ -8219,10 +8169,7 @@ impl Dispatcher {
             }
             candidate
         };
-        let eng = self.engine_for_local_root(canonical_root)?;
-        if let Ok(mut guard) = self.project_engines.lock() {
-            guard.insert(project_id.clone(), Arc::clone(&eng));
-        }
+        let eng = self.engine_at_project(&project_id, canonical_root)?;
         Ok((project_id, eng))
     }
 
@@ -8269,9 +8216,7 @@ impl Dispatcher {
                 if register_if_new {
                     self.ensure_local_project_registered(canon)
                 } else {
-                    let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
-                    let eng = self.engine_for_local_root(canon)?;
-                    Ok((proj, eng))
+                    self.local_project_engine(canon)
                 }
             }
             Some(LocalProjectContext::Unregistered(canon))
@@ -8291,9 +8236,7 @@ self.engine.person_root(),
             Some(LocalProjectContext::Unregistered(canon))
                 if self.is_registered_project_path(canon)? =>
             {
-                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
-                let eng = self.engine_for_local_root(canon)?;
-                Ok((proj, eng))
+                self.local_project_engine(canon)
             }
             Some(LocalProjectContext::Unregistered(canon)) => Err(ProtocolError::refused(
                 "unregistered_project_root",
@@ -8323,9 +8266,7 @@ self.engine.person_root(),
                 if yunta_engine::workflows::is_git_toplevel(canon)
                     || self.is_registered_project_path(canon)? =>
             {
-                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
-                let eng = self.engine_for_local_root(canon)?;
-                Ok((proj, eng))
+                self.local_project_engine(canon)
             }
             Some(LocalProjectContext::Unregistered(canon))
                 if !yunta_engine::workflows::is_unsafe_implicit_init_root(
@@ -8334,9 +8275,7 @@ self.engine.person_root(),
                     &self.engine.host_paths().home,
                 ) && self.is_registered_project_path(canon)? =>
             {
-                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
-                let eng = self.engine_for_local_root(canon)?;
-                Ok((proj, eng))
+                self.local_project_engine(canon)
             }
             None | Some(LocalProjectContext::Bound(_) | LocalProjectContext::Unregistered(_)) => {
                 Ok(("default".to_string(), self.active_default_engine()))
@@ -8393,13 +8332,7 @@ self.engine.person_root(),
                 &format!("{norm} ({root})"),
             ));
         }
-        let canon_root = std::fs::canonicalize(&root_path).unwrap_or(root_path);
-        let default_canon = std::fs::canonicalize(self.engine.project_root())
-            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canon_root == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        Ok(Some(canon_root))
+        Ok(Some(std::fs::canonicalize(&root_path).unwrap_or(root_path)))
     }
 
     fn engine_for_project(
@@ -8410,8 +8343,18 @@ self.engine.person_root(),
         let Some(canon_root) = self.peer_project_root(norm)? else {
             return Ok(self.active_default_engine());
         };
+        self.engine_at_project(norm, &canon_root)
+    }
+
+    /// Two project names can share one checkout while carrying different connector
+    /// permissions. Only reuse an engine when both the name and the folder match.
+    fn engine_at_project(
+        &self,
+        project: &str,
+        canon_root: &Path,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
         if let Ok(guard) = self.project_engines.lock() {
-            if let Some(cached) = guard.get(norm) {
+            if let Some(cached) = guard.get(project) {
                 let cached_canon = std::fs::canonicalize(cached.project_root())
                     .unwrap_or_else(|_| cached.project_root().to_path_buf());
                 if cached_canon == canon_root {
@@ -8419,9 +8362,16 @@ self.engine.person_root(),
                 }
             }
         }
-        let spawned = self.engine_for_local_root(&canon_root)?;
+        // Folder-scoped state such as provider quota notices uses the daemon's
+        // original path even when the CLI reaches it through a symlink.
+        let root = if self.is_default_root(canon_root) {
+            self.engine.project_root()
+        } else {
+            canon_root
+        };
+        let spawned = Arc::new(self.engine.for_project_root(project, root.to_owned())?);
         if let Ok(mut guard) = self.project_engines.lock() {
-            guard.insert(norm.to_string(), Arc::clone(&spawned));
+            guard.insert(project.to_owned(), Arc::clone(&spawned));
         }
         Ok(spawned)
     }
@@ -8444,12 +8394,10 @@ self.engine.person_root(),
         run_id: &RunId,
     ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
         self.ensure_run_exists(run_id)?;
-        if let Some(proj) = self.resolve_run_spend_project(run_id) {
-            if proj != "default" {
-                return self.engine_for_project(&proj);
-            }
-        }
-        Ok(self.active_default_engine())
+        let project = self
+            .project_of_run(run_id)?
+            .ok_or_else(|| ProtocolError::not_found("run_project", run_id.as_str()))?;
+        self.engine_for_project(&project)
     }
 
     fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
@@ -9575,19 +9523,13 @@ fn random_draft_lease_holder_id() -> Result<String, ProtocolError> {
     Ok(format!("wfd-{}", const_hex::encode(rnd)))
 }
 
-fn propagate_policy_to_engine_maps(
+fn propagate_policy_to_engines(
     default_engine: &Arc<yunta_engine::engine::Engine>,
     project_engines: &Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
-    local_root_engines: &Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
     active_pol: Option<yunta_domain::policy::OrgPolicy>,
 ) {
     default_engine.set_active_policy(active_pol.clone());
     if let Ok(engines) = project_engines.lock() {
-        for eng in engines.values() {
-            eng.set_active_policy(active_pol.clone());
-        }
-    }
-    if let Ok(engines) = local_root_engines.lock() {
         for eng in engines.values() {
             eng.set_active_policy(active_pol.clone());
         }

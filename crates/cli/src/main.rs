@@ -2312,7 +2312,7 @@ async fn run_daemon_start(
     );
     let connector_forges = production.connectors.clone();
     let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> = Arc::new(production);
-    let forge = forge_factory.build_for_project(&project_root);
+    let forge = forge_factory.build_for_project("default", &project_root);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
     let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
@@ -3165,6 +3165,7 @@ impl ProductionForgeFactory {
 
     fn linked_repository(
         &self,
+        project_id: &str,
         root: &std::path::Path,
         trusted: &yunta_domain::config::ForgeConfig,
         name: &str,
@@ -3186,7 +3187,7 @@ impl ProductionForgeFactory {
         let (_, repository) = project.repository_origin(remote.as_deref())?;
         Some(
             self.connectors
-                .for_project(provider, root.to_owned(), repository),
+                .for_project(provider, project_id.to_owned(), root, repository),
         )
     }
 }
@@ -3195,6 +3196,7 @@ impl ProductionForgeFactory {
 impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
     fn build_for_project(
         &self,
+        project_id: &str,
         project_root: &std::path::Path,
     ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
         use std::sync::Arc;
@@ -3204,7 +3206,7 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
         let trusted = self.trusted();
         if let Some(name) = trusted.kind.strip_prefix("connector:") {
             return self
-                .linked_repository(project_root, &trusted, name)
+                .linked_repository(project_id, project_root, &trusted, name)
                 .unwrap_or_else(|| {
                     Arc::new(UnconfiguredForge::new(
                         "The selected connector needs an enabled project and a linked repository.",
@@ -3422,7 +3424,7 @@ mod tests {
             host_paths,
             yunta_engine::trust::DaemonCaBundle::default(),
         );
-        let denied_forge = production.build_for_project(&project_dir);
+        let denied_forge = production.build_for_project("default", &project_dir);
         assert!(denied_forge.git_credentials("none").is_none());
         let err = denied_forge.default_branch().unwrap_err();
         assert!(
@@ -3457,7 +3459,7 @@ mod tests {
             .unwrap_err();
         assert!(opt_out_err.contains("is not supported"));
 
-        let opted_out = production.build_for_project(&project_dir);
+        let opted_out = production.build_for_project("default", &project_dir);
         assert!(opted_out
             .git_credentials("github")
             .is_some_and(|credentials| {
@@ -3492,7 +3494,7 @@ mod tests {
         );
         let config = project.join(".yunta/config.yaml");
         std::fs::write(&config, "version: 1\nforge:\n  repo: org/group/shop\n").unwrap();
-        let installed = factory.build_for_project(&project);
+        let installed = factory.build_for_project("default", &project);
         assert!(matches!(
             installed.default_branch(),
             Err(ForgeError::Transport(_))
@@ -3504,7 +3506,7 @@ mod tests {
                 format!("version: 1\nforge:\n  kind: {kind}\n  repo: org/shop\n"),
             )
             .unwrap();
-            let denied = factory.build_for_project(&project);
+            let denied = factory.build_for_project("default", &project);
             assert!(denied
                 .default_branch()
                 .unwrap_err()
@@ -3555,7 +3557,7 @@ mod tests {
         use yunta_forge::port::ForgeFactory;
         let forge =
             ProductionForgeFactory::new(machine_cfg, person_dir, host_paths, no_trust_store)
-                .build_for_project(&project_dir);
+                .build_for_project("default", &project_dir);
         let err = forge.default_branch().unwrap_err().to_string();
         assert!(
             err.contains("org-config.yaml") && err.contains("yunta daemon restart"),

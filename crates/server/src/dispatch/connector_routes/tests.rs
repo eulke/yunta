@@ -771,7 +771,7 @@ async fn all_includes_every_eligible_project_beyond_the_first_hundred() {
 
     struct Forges(AtomicUsize);
     impl ForgeFactory for Forges {
-        fn build_for_project(&self, _: &std::path::Path) -> Arc<dyn ForgePort> {
+        fn build_for_project(&self, _: &str, _: &std::path::Path) -> Arc<dyn ForgePort> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Arc::new(InMemoryForge::new())
         }

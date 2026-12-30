@@ -2183,7 +2183,11 @@ impl Engine {
     /// project-scoped [`ForgePort`] via the configured [`ForgeFactory`] and sharing this
     /// engine's control store, blob store, run-indexed runtime state maps, clock, policy,
     /// ID counter, provider factory, and event sinks.
-    pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
+    pub fn for_project_root(
+        &self,
+        project: &str,
+        project_root: PathBuf,
+    ) -> Result<Self, ProtocolError> {
         if crate::workflows::is_unsafe_implicit_init_root(
             &project_root,
             &self.person_root,
@@ -2200,12 +2204,18 @@ impl Engine {
         let workspace = self.workspace.for_repo(project_root.clone());
         let workflows = WorkflowStore::new(project_root.clone(), self.person_root.clone());
         let packs = PackManager::new(project_root.clone(), self.person_root.clone());
-        let knowledge = Arc::new(KnowledgeRegistry::new(
-            project_root.clone(),
-            self.data_dir.join("knowledge-mirrors"),
-        ));
+        // A named view of this checkout sees the same mounted sources. Its
+        // connector still needs a separate port with the named project's grants.
+        let knowledge = if project_root == self.project_root {
+            Arc::clone(&self.knowledge)
+        } else {
+            Arc::new(KnowledgeRegistry::new(
+                project_root.clone(),
+                self.data_dir.join("knowledge-mirrors"),
+            ))
+        };
         let forge_factory = self.forge_factory.lock().map_err(|_| lock_err())?.clone();
-        let forge = forge_factory.build_for_project(&project_root);
+        let forge = forge_factory.build_for_project(project, &project_root);
         Ok(Self {
             project_root,
             person_root: self.person_root.clone(),

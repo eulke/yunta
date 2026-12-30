@@ -1366,7 +1366,11 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         .store_arc()
         .upsert_project("secondary", secondary_repo.to_str().unwrap())
         .unwrap();
-    let secondary_engine = Arc::new(engine.for_project_root(secondary_repo.clone()).unwrap());
+    let secondary_engine = Arc::new(
+        engine
+            .for_project_root("secondary", secondary_repo.clone())
+            .unwrap(),
+    );
 
     let quick_req = RunRequest {
         workspace: None,

@@ -70,7 +70,7 @@ impl Daemon {
     /// Another project of the same daemon.
     fn project(&self, name: &str, folder: &str, branch: &str) -> Engine {
         let root = repository(self.tmp.path(), &self.git, name, folder, branch);
-        self.shop.for_project_root(root).unwrap()
+        self.shop.for_project_root(name, root).unwrap()
     }
 }
 

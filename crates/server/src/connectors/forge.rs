@@ -45,10 +45,14 @@ impl ForgeRegistry {
     pub fn for_project(
         &self,
         provider: BridgeName,
-        root: PathBuf,
+        project: String,
+        root: &Path,
         repository: String,
     ) -> Arc<dyn ForgePort> {
         let registry = self.clone();
+        // A link can outlive a symlink to the checkout. Bind this port to the
+        // folder the factory selected, even if the alias later moves with the project.
+        let checkout = root.canonicalize().ok();
         Arc::new(ProgramForge::new(
             provider.clone(),
             repository.clone(),
@@ -61,7 +65,8 @@ impl ForgeRegistry {
                     .ok_or_else(unavailable)?;
                 let link = Link {
                     provider: &provider,
-                    root: &root,
+                    project: &project,
+                    root: checkout.as_deref().ok_or_else(refused)?,
                     repository: &repository,
                 };
                 yunta_blocking::run(|| {
@@ -124,15 +129,20 @@ impl ForgeListener {
     pub(crate) fn authorized(
         &self,
         daemon: &Dispatcher,
+        project: &str,
         root: &Path,
         port: &dyn ForgePort,
     ) -> bool {
         let Some((provider, repository)) = port.connector() else {
             return false;
         };
+        let Ok(checkout) = root.canonicalize() else {
+            return false;
+        };
         let link = Link {
             provider,
-            root,
+            project,
+            root: &checkout,
             repository,
         };
         link.resolve(daemon).is_ok_and(|(entry, source)| {
@@ -143,30 +153,30 @@ impl ForgeListener {
 
 struct Link<'a> {
     provider: &'a BridgeName,
+    project: &'a str,
     root: &'a Path,
     repository: &'a str,
 }
 
 impl Link<'_> {
-    fn project(&self, daemon: &Dispatcher) -> Result<String, ForgeError> {
-        let root = self.root.canonicalize().map_err(|_| refused())?;
-        let projects = daemon
-            .engine()
-            .store_arc()
-            .list_projects()
-            .map_err(|_| unavailable())?;
-        let mut ids = projects.into_iter().filter_map(|(id, path)| {
-            (Path::new(&path).canonicalize().ok().as_ref() == Some(&root)).then_some(id)
-        });
-        match (ids.next(), ids.next()) {
-            (Some(id), None) => Ok(id),
-            (None, None)
-                if daemon.engine().project_root().canonicalize().ok().as_ref() == Some(&root) =>
-            {
-                Ok("default".into())
-            }
-            _ => Err(refused()),
+    /// A project can move after the engine creates the port. Check its name and
+    /// folder together, even if another registered name still points to the old folder.
+    fn check_project(&self, daemon: &Dispatcher) -> Result<(), ForgeError> {
+        let current = if self.project == crate::project_names::DEFAULT {
+            daemon.engine().project_root().to_owned()
+        } else {
+            daemon
+                .engine()
+                .store_arc()
+                .get_project(self.project)
+                .map_err(|_| unavailable())?
+                .map(PathBuf::from)
+                .ok_or_else(refused)?
+        };
+        if current.canonicalize().map_err(|_| refused())? != self.root {
+            return Err(refused());
         }
+        Ok(())
     }
 
     fn resolve(&self, daemon: &Dispatcher) -> Result<(Connection, String), ForgeError> {
@@ -181,7 +191,7 @@ impl Link<'_> {
             .as_ref()
             .filter(|_| manifest.forge && manifest.per_source)
             .ok_or_else(refused)?;
-        let project = self.project(daemon)?;
+        self.check_project(daemon)?;
         let mut selected = None;
         let registry = service.registry().map_err(|_| unavailable())?;
         for entry in registry.entries.into_values().filter(|entry| {
@@ -203,7 +213,7 @@ impl Link<'_> {
                     .connector_catalog(entry.organization.as_deref())
                     .map_err(|_| refused())?;
                 let targets = resolve_scope(&catalog, scope).map_err(|_| refused())?;
-                if !targets.iter().any(|target| target.project == project) {
+                if !targets.iter().any(|target| target.project == self.project) {
                     continue;
                 }
                 if selected.is_some() {

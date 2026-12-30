@@ -83,7 +83,7 @@ nodes:
 struct MemoryForgeFactory;
 
 impl ForgeFactory for MemoryForgeFactory {
-    fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+    fn build_for_project(&self, _: &str, _project_root: &Path) -> Arc<dyn ForgePort> {
         let forge = InMemoryForge::new();
         forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
             number: 99,

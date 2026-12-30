@@ -94,7 +94,7 @@ impl PerProjectMemoryForgeFactory {
 }
 
 impl ForgeFactory for PerProjectMemoryForgeFactory {
-    fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort> {
+    fn build_for_project(&self, _: &str, project_root: &Path) -> Arc<dyn ForgePort> {
         self.forge_for(project_root)
     }
 }
@@ -419,7 +419,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -429,7 +429,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     engine_a.set_forge_factory(Arc::clone(&factory) as Arc<dyn ForgeFactory>);
 
     // Child engine for repo_b receives repo_b's own forge and shares run-indexed runtime maps.
-    let engine_b = engine_a.for_project_root(repo_b.clone()).unwrap();
+    let engine_b = engine_a.for_project_root("repo-b", repo_b.clone()).unwrap();
     let pr_b = engine_b
         .forge()
         .open_pull_request(
@@ -564,7 +564,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -941,7 +941,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -1445,7 +1445,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 repo_a.clone(),
                 person.clone(),
                 data.clone(),
-                factory.build_for_project(&repo_a),
+                factory.build_for_project("default", &repo_a),
                 fixed_clock(),
                 true,
                 yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -1573,7 +1573,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 repo_b.clone(),
                 person.clone(),
                 data.clone(),
-                factory.build_for_project(&repo_b),
+                factory.build_for_project("default", &repo_b),
                 fixed_clock(),
                 true,
                 yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -2253,7 +2253,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         built: Mutex<Vec<Arc<InMemoryForge>>>,
     }
     impl ForgeFactory for FreshPerBuildForgeFactory {
-        fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+        fn build_for_project(&self, _: &str, _project_root: &Path) -> Arc<dyn ForgePort> {
             let f = Arc::new(InMemoryForge::new());
             self.built.lock().unwrap().push(Arc::clone(&f));
             f
@@ -2268,7 +2268,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
     let refresh_factory = Arc::new(FreshPerBuildForgeFactory {
         built: Mutex::new(Vec::new()),
     });
-    let initial_forge = refresh_factory.build_for_project(&refresh_repo);
+    let initial_forge = refresh_factory.build_for_project("default", &refresh_repo);
     let refresh_eng = Arc::new(
         Engine::open(
             refresh_repo.clone(),
@@ -2469,7 +2469,7 @@ server:
             repo_a.clone(),
             person.clone(),
             evict_data,
-            evict_factory.build_for_project(&repo_a),
+            evict_factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),

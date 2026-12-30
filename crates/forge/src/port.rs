@@ -278,8 +278,8 @@ pub trait ForgePort: Send + Sync {
 
 /// Factory constructing a project-scoped [`ForgePort`] for a given repository root.
 pub trait ForgeFactory: Send + Sync {
-    /// Builds the [`ForgePort`] adapter targeting `project_root`.
-    fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort>;
+    /// The registered project owns its grants. Several projects can share a folder.
+    fn build_for_project(&self, project: &str, project_root: &Path) -> Arc<dyn ForgePort>;
 }
 
 /// [`ForgeFactory`] always returning the same pre-built [`ForgePort`] instance
@@ -298,7 +298,7 @@ impl StaticForgeFactory {
 }
 
 impl ForgeFactory for StaticForgeFactory {
-    fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+    fn build_for_project(&self, _project: &str, _project_root: &Path) -> Arc<dyn ForgePort> {
         Arc::clone(&self.forge)
     }
 }

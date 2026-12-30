@@ -1475,6 +1475,59 @@ async fn a_deadline_that_passed_while_the_run_was_stopped_counts_when_it_goes_on
     goes_on_to_its_end(&fx, &waiting.id).await;
 }
 
+fn hide_projects(fx: &Fixture) -> rusqlite::Connection {
+    let database = rusqlite::Connection::open(fx.tmp.path().join("data/yunta.db")).unwrap();
+    database
+        .execute_batch("ALTER TABLE run_starters RENAME TO hidden")
+        .unwrap();
+    database
+}
+
+/// A missing project lookup cannot turn a poll or a manual sync into a request
+/// to the default connector. The next round can still use the restored binding.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_forge_read_waits_for_the_runs_project_to_be_known() {
+    let fx = fixture();
+    let run = start(&fx.disp, json!({"workflow": "watch"})).await.unwrap();
+    let database = hide_projects(&fx);
+    let polled = fx.disp.tick_external_forge_gates().await;
+    let manual = rpc(&fx.disp, "run.sync", json!({"run_id": run.id})).await;
+    database
+        .execute_batch("ALTER TABLE hidden RENAME TO run_starters")
+        .unwrap();
+    assert_eq!(
+        (polled, manual.err().map(|err| err.code)),
+        (0, Some(ErrorCode::Internal))
+    );
+    assert_eq!(fx.engine.get_run(&run.id).unwrap().revision, run.revision);
+
+    fx.forge
+        .set_state(run.pull_request.unwrap().number, PullRequestState::Approved)
+        .unwrap();
+    assert_eq!(fx.disp.tick_external_forge_gates().await, 1);
+    goes_on_to_its_end(&fx, &run.id).await;
+}
+
+/// The clock also waits for the owning project before resuming a timed out gate.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_forge_deadline_waits_for_the_runs_project_to_be_known() {
+    let fx = fixture();
+    let run = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    let database = hide_projects(&fx);
+    fx.now.store(DEADLINE_MS, Ordering::SeqCst);
+    let expired = fx.disp.tick_expired_decisions_at(DEADLINE_MS).await;
+    database
+        .execute_batch("ALTER TABLE hidden RENAME TO run_starters")
+        .unwrap();
+    assert_eq!(expired, 0);
+    assert_eq!(fx.disp.tick_expired_decisions_at(DEADLINE_MS).await, 1);
+    goes_on_to_its_end(&fx, &run.id).await;
+}
+
 /// The forge's answer counts also when something else is written on the run at that instant, here
 /// a grant.
 ///

@@ -105,6 +105,8 @@ nodes:
     expect(saved).toMatchObject({ result: { ok: true } });
   };
   await link(true);
+  // A local CLI can register the same folder under a different project name.
+  expect((await rpc(page, "project.add", { name: "shop", path: repo })).error).toBeUndefined();
   const start = await rpc(page, "run.start", { workflow: "track" });
   expect(start).toMatchObject({ result: { status: "waiting", pull_request: { number: 42 } } });
   const run_id = start.result.id;
@@ -162,6 +164,13 @@ nodes:
     decisions: [{ resolved_option: "green" }],
   });
   expect(host.tools.forge.observations).toBeGreaterThan(reads);
+
+  // Only default has a link. A named run cannot borrow the default engine's grant.
+  const unlinked = await rpc(page, "run.start", { project: "shop", workflow: "track" });
+  expect(unlinked.result).toMatchObject({
+    failures: [{ node: "publish", kind: "forge" }],
+  });
+  expect(unlinked.result.pull_request).toBeUndefined();
   expect(host.tools.forge.changes).toEqual(["publish", "check", "ready"]);
   expect(host.tools.githubScopes()).toEqual(["acme", "acme/shop"]);
 });

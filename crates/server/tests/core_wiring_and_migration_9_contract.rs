@@ -3365,7 +3365,7 @@ async fn merge_queue_round_robin_prevents_waiting_project_starvation_contract() 
         forge_b: Arc<InMemoryForge>,
     }
     impl yunta_forge::port::ForgeFactory for PairFactory {
-        fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort> {
+        fn build_for_project(&self, _: &str, project_root: &Path) -> Arc<dyn ForgePort> {
             if project_root == self.repo_a {
                 Arc::clone(&self.forge_a) as Arc<dyn ForgePort>
             } else {

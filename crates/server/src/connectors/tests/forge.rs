@@ -12,7 +12,12 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
     fs::create_dir_all(root).unwrap();
     let registry = super::super::ForgeRegistry::default();
     registry.attach(&d);
-    let forge = registry.for_project(entry.provider.clone(), root.to_owned(), "alpha".into());
+    let forge = registry.for_project(
+        entry.provider.clone(),
+        "default".into(),
+        root,
+        "alpha".into(),
+    );
     let check = forge.clone();
     let result = tokio::task::spawn_blocking(move || {
         assert_eq!(check.default_branch().unwrap(), "trunk");
@@ -70,7 +75,7 @@ async fn ci_comparisons_and_discussion_survive_independent_permission_gaps() {
     fs::create_dir_all(root).unwrap();
     let registry = super::super::ForgeRegistry::default();
     registry.attach(&d);
-    let forge = registry.for_project(entry.provider, root.to_owned(), "alpha".into());
+    let forge = registry.for_project(entry.provider, "default".into(), root, "alpha".into());
     let provider = program(&d);
     fs::write(provider.root.join("refuse-checks"), []).unwrap();
     let needs = PullRequestNeeds {
@@ -117,7 +122,12 @@ async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
     fs::create_dir_all(root).unwrap();
     let registry = ForgeRegistry::default();
     registry.attach(&d);
-    let port = registry.for_project(entry.provider.clone(), root.into(), "alpha".into());
+    let port = registry.for_project(
+        entry.provider.clone(),
+        "default".into(),
+        root,
+        "alpha".into(),
+    );
     let bridge = AuthContext::remote_principal(FIRST.into(), Role::BridgeRelay, None);
     let listener = |source: &str| AuthContext {
         transport: Transport::Connector {
@@ -128,11 +138,11 @@ async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
     };
     let alpha = listener("alpha");
     let notice = ForgeListener::from_auth(&alpha).unwrap();
-    assert!(notice.authorized(&d, root, port.as_ref()));
-    assert!(!notice.authorized(&d, root, &InMemoryForge::new()));
+    assert!(notice.authorized(&d, "default", root, port.as_ref()));
+    assert!(!notice.authorized(&d, "default", root, &InMemoryForge::new()));
     assert!(!ForgeListener::from_auth(&listener("beta"))
         .unwrap()
-        .authorized(&d, root, port.as_ref()));
+        .authorized(&d, "default", root, port.as_ref()));
     let method = "connector.pull_request_changed";
     let params = json!({"pull_requests":{"https://forge.example/app/pull/5":5}});
     for auth in [
@@ -163,6 +173,78 @@ async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
             Ok(())
         })
         .unwrap();
-    assert!(!notice.authorized(&d, root, port.as_ref()));
+    assert!(!notice.authorized(&d, "default", root, port.as_ref()));
     assert!(call(&d, &alpha, method, params).await.is_err());
+}
+
+/// Project links stay with the selected name when several names share the same folder.
+/// A cached port also loses access as soon as its project moves to another folder.
+///
+/// Reached by: `crates/server/src/connectors/forge.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_repository_link_never_authorizes_another_name_of_the_folder() {
+    use yunta_protocol::connectors::{ConnectorScope, ConnectorTarget};
+
+    let (tmp, d) = installed(Installation).await;
+    let mut entry = create_entry(&d, FIRST, None).await;
+    let root = d.engine().project_root();
+    fs::create_dir_all(root).unwrap();
+    let store = d.engine().store_arc();
+    for name in ["shop", "billing"] {
+        store.upsert_project(name, root.to_str().unwrap()).unwrap();
+    }
+    let target = ConnectorTarget {
+        project: "shop".into(),
+        workspace: None,
+    };
+    entry
+        .policy
+        .routes
+        .insert("alpha".into(), ConnectorScope::Projects([target].into()));
+    entry.bump().unwrap();
+    d.connectors
+        .update(|book| {
+            book.entries.insert(entry.id.clone(), entry.clone());
+            Ok(())
+        })
+        .unwrap();
+    let registry = ForgeRegistry::default();
+    registry.attach(&d);
+    let alias = tmp.path().join("checkout");
+    symlink(root, &alias).unwrap();
+    let port = |project: &str| {
+        registry.for_project(
+            entry.provider.clone(),
+            project.into(),
+            &alias,
+            "alpha".into(),
+        )
+    };
+    let shop = port("shop");
+    assert_eq!(shop.default_branch().unwrap(), "trunk");
+    let path = program(&d).root.join("calls");
+    let calls = fs::read(&path).unwrap();
+    for project in ["billing", "default", "unknown"] {
+        assert!(matches!(
+            port(project).default_branch(),
+            Err(ForgeError::AuthRefused(_))
+        ));
+    }
+    let moved = tmp.path().join("elsewhere");
+    fs::create_dir_all(&moved).unwrap();
+    store
+        .upsert_project("shop", moved.to_str().unwrap())
+        .unwrap();
+    assert!(matches!(
+        shop.default_branch(),
+        Err(ForgeError::AuthRefused(_))
+    ));
+    // Even if both paths point to the new folder, this port belongs to the old checkout.
+    fs::remove_file(&alias).unwrap();
+    symlink(&moved, &alias).unwrap();
+    assert!(matches!(
+        shop.default_branch(),
+        Err(ForgeError::AuthRefused(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), calls);
 }

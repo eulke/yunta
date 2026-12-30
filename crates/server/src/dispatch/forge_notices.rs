@@ -74,7 +74,7 @@ impl Dispatcher {
         let project = self.project_of_run(run).ok()??;
         let engine = self.engine_for_project(&project).ok()?;
         listener
-            .authorized(self, engine.project_root(), engine.forge_port())
+            .authorized(self, &project, engine.project_root(), engine.forge_port())
             .then_some(engine)
     }
 
