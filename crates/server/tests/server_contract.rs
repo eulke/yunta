@@ -613,6 +613,10 @@ async fn a_client_of_an_earlier_protocol_is_refused_at_initialize() {
     assert!(current.error.is_none(), "{:?}", current.error);
 }
 
+/// The bridge role can send a repository notice only on its listener's private
+/// connection. Every HTTPS token, including the bridge's own, receives a refusal.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/server/src/connectors.rs`
 #[tokio::test]
 async fn authz_matrix_walks_every_method_and_role_over_https() {
     let (_tmp, _forge, disp) = setup_server_fixture();
@@ -675,7 +679,12 @@ async fn authz_matrix_walks_every_method_and_role_over_https() {
                 }
             }
             let res = client.call_raw(method.name(), json!({})).await;
-            if role.can_invoke(method) {
+            let listener_only = method == Method::ConnectorPullRequestChanged;
+            if listener_only {
+                assert_eq!(method.min_role(), Role::BridgeRelay);
+                assert_eq!(role.can_invoke(method), *role == Role::BridgeRelay);
+            }
+            if role.can_invoke(method) && !listener_only {
                 if let Err(err) = res {
                     assert_ne!(
                         err.code,

@@ -47,6 +47,125 @@ async function capture(page: Page, project: string, step: string) {
   ).toBeLessThanOrEqual(1);
 }
 
+test("a run follows CI only while its repository is connected in Settings", async ({
+  page,
+  host,
+}, info) => {
+  test.skip(info.project.name !== "chromium-desktop", "Run the process lifecycle once.");
+  test.setTimeout(120_000);
+  const name = "github";
+  const repo = path.join(path.dirname(host.home), "shop");
+  const workflow = ".yunta/workflows/track.yaml";
+  fs.writeFileSync(
+    path.join(repo, workflow),
+    `version: 1
+defaults:
+  on_failure: {"*": ask}
+nodes:
+  change: {kind: command, permissions: edit, scope: tree, script: "echo checked >> result"}
+  publish: {kind: pull_request, after: [change], title: Check the report, draft: true}
+  prepare: {kind: pull_request, after: [publish], set: {draft: false}}
+  watch:
+    kind: gate
+    after: [prepare]
+    external: pull_request
+    options: [{id: green, on: ci_passed}, {id: closed}, {id: merged}]
+`,
+  );
+  execFileSync("git", ["add", "--", workflow], { cwd: repo });
+  execFileSync("git", ["commit", "-qm", "Follow the pull request"], { cwd: repo });
+  fs.writeFileSync(
+    path.join(host.home, ".yunta/config.yaml"),
+    "prices: { source: off }\nforge: { kind: 'connector:github', repo: acme/shop, poll: 0s }\n",
+    { mode: 0o600 },
+  );
+  host.tools.forge.enable(repo);
+  host.tools.release(name);
+  await host.restart();
+  expect(await rpc(page, "connector.install", { name, revision: 0 })).toMatchObject({
+    result: { ok: true },
+  });
+  const { revision } = await connector(page);
+  const authorized = await rpc(page, "connector.authorize", {
+    name,
+    revision,
+    credentials: host.tools.github,
+  });
+  expect(authorized.result).toMatchObject({ kind: "connected" });
+  const link = async (active: boolean) => {
+    const account = await connection(page);
+    const routes: Record<string, ConnectorScope> = active
+      ? { "123": { kind: "projects", items: [{ project: "default" }] } }
+      : {};
+    const saved = await rpc(page, "connector.configure", {
+      connection: account.id,
+      revision: account.revision,
+      routes,
+    });
+    expect(saved).toMatchObject({ result: { ok: true } });
+  };
+  await link(true);
+  const start = await rpc(page, "run.start", { workflow: "track" });
+  expect(start).toMatchObject({ result: { status: "waiting", pull_request: { number: 42 } } });
+  const run_id = start.result.id;
+  const sync = () => rpc(page, "run.sync", { run_id });
+  expect(await sync()).toMatchObject({
+    result: {
+      status: "waiting",
+      decisions: [{ kind: "pull_request", pull_request_wait: "Waits until CI passes" }],
+    },
+  });
+  await page.goto(new URL(`/runs/${run_id}`, page.url()).href);
+  await expect(page.getByText("Waits until CI passes", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Waiting for an approver", { exact: true })).toHaveCount(0);
+  const notify = async (delivery: string) => {
+    const port = (await connection(page)).listeners[0]?.port;
+    if (!port) throw new Error("Missing repository listener");
+    const branch = { repo: { id: 123 } };
+    const event = {
+      action: "completed",
+      installation: { id: 73 },
+      sender: { login: "github-actions[bot]" },
+      repository: { id: 123, full_name: "acme/shop", html_url: "https://github.com/acme/shop" },
+      check_run: {
+        conclusion: "success",
+        pull_requests: [
+          {
+            number: 42,
+            url: "https://api.github.com/repos/acme/shop/pulls/42",
+            head: branch,
+            base: branch,
+          },
+        ],
+      },
+    };
+    const response = await githubEvent(port, "check_run", event, delivery);
+    expect(await response.json()).toEqual({ ok: true, notified: true });
+  };
+  const get = async () => (await rpc(page, "run.get", { run_id })).result;
+  const initialReads = host.tools.forge.observations;
+  await notify("one-check-passes");
+  await expect
+    .poll(() => host.tools.forge.observations, { timeout: 20_000 })
+    .toBeGreaterThan(initialReads);
+  expect((await get()).status).toBe("waiting");
+  await link(false);
+  host.tools.forge.ci = "SUCCESS";
+  const reads = host.tools.forge.observations;
+  expect((await sync()).error.data.rule).toBe("forge_auth_refused");
+  expect(host.tools.forge.observations).toBe(reads);
+  expect((await get()).status).toBe("waiting");
+  await link(true);
+  await notify("all-checks-pass");
+  await expect.poll(get, { timeout: 20_000 }).toMatchObject({
+    status: "finished",
+    decisions: [{ resolved_option: "green" }],
+  });
+  expect(host.tools.forge.observations).toBeGreaterThan(reads);
+  expect(host.tools.forge.changes).toEqual(["publish", "check", "ready"]);
+  expect(host.tools.githubScopes()).toEqual(["acme", "acme/shop"]);
+});
+
 test("a checked release receives signed requests, survives a restart and leaves linked accounts on removal", async ({
   page,
   host,

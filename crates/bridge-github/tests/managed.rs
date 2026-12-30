@@ -310,7 +310,14 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
         }
         "events.ack" | "delivery.claim" => json!({"ok":true}),
         "workspace.enabled" => json!(false),
-        "run.list" | "run.sync" => {
+        "connector.pull_request_changed" => {
+            assert_eq!(
+                request["params"],
+                json!({"pull_requests":{"https://github.com/acme/shop/pull/9":9}})
+            );
+            json!({"ok":true})
+        }
+        "run.list" => {
             let run = json!({
                 "id":"01ARZ3NDEKTSV4RRFFQ69G5FH0","revision":1,"workflow":"fix","status":"running",
                 "base_sha":"abc1234","head_commit":"def5678","route":{"nodes":[]},
@@ -321,11 +328,7 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
                     "head_branch":"feature","base_branch":"main","state":"open"},
                 "delivery":[],"external_refs":["yc-other:acme/shop#12","https://github.com/acme/shop/pull/9"]
             });
-            if request["method"] == "run.list" {
-                json!({"items":[run]})
-            } else {
-                run
-            }
+            json!({"items":[run]})
         }
         "ingestion.submit" => {
             let item = &request["params"]["envelope"];
@@ -341,7 +344,7 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
 
 /// GitHub signs all installations of the app with one secret. Both IDs have to match
 /// before the bridge records a delivery, and the reply rechecks the repository name.
-/// An unrelated run on the same pull request stays untouched.
+/// For a run owned elsewhere the listener sends only the PR address and number.
 ///
 /// Reached by: `crates/bridge-github/src/discover.rs`, `crates/bridge-github/src/webhook.rs`, `crates/bridge-github/src/lib.rs`, `crates/bridge-github/src/main.rs`
 #[tokio::test]
@@ -465,7 +468,7 @@ async fn only_the_bound_installation_and_repository_can_get_a_reply() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(answer["ignored"], "untracked_pr", "{answer}");
+    assert_eq!(answer, json!({"ok":true, "notified":true}));
     let branch = json!({"repo":{"id":123}});
     let check = json!({
         "installation":{"id":73},
@@ -477,7 +480,7 @@ async fn only_the_bound_installation_and_repository_can_get_a_reply() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(answer["ignored"], "untracked_pr", "{answer}");
+    assert_eq!(answer, json!({"ok":true, "notified":true}));
 }
 
 /// A plain server gets a signed issue for its own rules, without an explicit work request.

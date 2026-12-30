@@ -101,7 +101,7 @@ Each read checks the published repository, branches and commit. A webhook asks f
 
 ### Change an existing pull request
 
-After `publish`, use `kind: pull_request` with `set` to change settings on the published commit. The connector skips settings that already match and checks the result after each change. If a later change fails, earlier changes can remain in effect. Retrying applies the remaining changes. The step leaves the branch, receipt and verification check alone.
+After `publish`, use `kind: pull_request` with `set` to change settings on the published commit. The connector skips settings that already match and checks the result after each change. If a later change fails, earlier changes can remain in effect. GitHub accepts an expected commit when enabling automatic merge. For other settings, a concurrent push can cause a conflict after GitHub applies the change. Check the current pull request before retrying. A retry applies only the remaining changes. The step leaves the branch, receipt and verification check alone.
 
 ```yaml
   submit:

@@ -85876,6 +85876,65 @@
       }
     },
     {
+      "method": "connector.pull_request_changed",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "bridge_relay",
+      "for_bridges": "itself",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A listener asks the host to look again. It supplies no run id or decision evidence.",
+        "properties": {
+          "pull_requests": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Web addresses and numbers from a single verified repository delivery.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "pull_requests"
+        ],
+        "title": "ConnectorPullRequestChangedParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "identity.link",
       "mcp_tool": "identity_link",
       "internal": false,

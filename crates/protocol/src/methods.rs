@@ -134,7 +134,8 @@ impl Role {
             return true;
         }
         match self {
-            Self::Admin => true,
+            // A human role cannot act as a repository listener.
+            Self::Admin => method.min_role() != Self::BridgeRelay,
             Self::Approver => matches!(
                 method.min_role(),
                 Self::Viewer | Self::Runner | Self::Approver
@@ -337,6 +338,7 @@ method_table! {
     ConnectorPreview => "connector.preview",
     ConnectorRemove => "connector.remove",
     ConnectorChoices => "connector.choices",
+    ConnectorPullRequestChanged => "connector.pull_request_changed",
     IdentityLink => "identity.link",
     IdentityUnlink => "identity.unlink",
     IdentityList => "identity.list",
@@ -433,6 +435,7 @@ impl Method {
                 | Self::ConnectorPreview
                 | Self::ConnectorRemove
                 | Self::ConnectorChoices
+                | Self::ConnectorPullRequestChanged
                 | Self::RunLink
                 | Self::WorkerRegister
                 | Self::WorkerClaim
@@ -555,6 +558,8 @@ impl Method {
             | Self::InitiativePause
             | Self::InitiativeResume
             | Self::InitiativeAbort => Role::Runner,
+
+            Self::ConnectorPullRequestChanged => Role::BridgeRelay,
 
             Self::RunGrant
             | Self::RunGrantPreview
@@ -750,6 +755,7 @@ impl Method {
             | Self::BridgeList
             | Self::ConnectorList
             | Self::ConnectorChoices
+            | Self::ConnectorPullRequestChanged
             | Self::BridgeRegister
             | Self::IngestionSubmit
             | Self::WorkRespond
@@ -2458,6 +2464,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ConnectorPreview => (
             schema_val::<ConnectorPreviewParams>(),
             schema_val::<ConnectorPreviewResult>(),
+        ),
+        Method::ConnectorPullRequestChanged => (
+            schema_val::<ConnectorPullRequestChangedParams>(),
+            schema_val::<AckResult>(),
         ),
         Method::ConnectorChoices => (
             schema_val::<ConnectorChoicesParams>(),

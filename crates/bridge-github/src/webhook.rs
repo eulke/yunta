@@ -25,8 +25,9 @@ use serde_json::{json, Value};
 use yunta_bridge::domain::ingestion::{
     ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTriggerActor,
 };
+use yunta_bridge::protocol::connectors::ConnectorPullRequestChangedParams;
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
-use yunta_bridge::protocol::methods::RunSyncParams;
+use yunta_bridge::protocol::methods::{AckResult, RunSyncParams};
 use yunta_bridge::protocol::views::RunView;
 use yunta_bridge::refusal::Commander;
 use yunta_bridge::webhook::{answer, is_signed};
@@ -609,6 +610,22 @@ impl GitHub {
                 opened.entry(pr.number).or_default().push(run);
             }
         }
+        let mut notified = false;
+        if yunta_bridge::managed::is_running() {
+            let pull_requests = requests
+                .iter()
+                .filter(|(_, number)| !opened.contains_key(*number))
+                .map(|(url, number)| (url.clone(), *number))
+                .collect::<BTreeMap<_, _>>();
+            if !pull_requests.is_empty() {
+                let params = ConnectorPullRequestChangedParams { pull_requests };
+                let _: AckResult = self
+                    .bridge
+                    .call("connector.pull_request_changed", &params)
+                    .await?;
+                notified = true;
+            }
+        }
         let mut synced = Vec::new();
         for (number, runs) in opened {
             let Some(run) = about(runs) else { continue };
@@ -628,6 +645,7 @@ impl GitHub {
             synced.push(sync.run_id);
         }
         Ok(match synced.as_slice() {
+            [] if notified => json!({"ok":true, "notified":true}),
             [] => ignored("untracked_pr"),
             [run] => json!({ "ok": true, "synced": true, "run_id": run }),
             _ => json!({ "ok": true, "synced": true, "run_ids": synced }),

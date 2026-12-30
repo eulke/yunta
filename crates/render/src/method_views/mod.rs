@@ -135,6 +135,7 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::ConnectorPreview
         | Method::ConnectorRemove
         | Method::ConnectorChoices
+        | Method::ConnectorPullRequestChanged
         | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim

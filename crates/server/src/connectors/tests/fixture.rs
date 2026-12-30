@@ -193,11 +193,19 @@ fn exchange(manifest: &Manifest, request: Request) -> Reply {
             if let Some(forge) = forge {
                 use yunta_protocol::connectors::exchange::{ForgeAccess, Refusal};
                 writeln!(calls, "grant {source} {forge:?}").unwrap();
-                if Path::new("refuse-checks").is_file()
+                if (Path::new("refuse-checks").is_file()
                     && matches!(
                         forge,
                         ForgeAccess::Observe { ci: true, .. } | ForgeAccess::PublishCheck
-                    )
+                    ))
+                    || (Path::new("refuse-comparison").is_file()
+                        && matches!(
+                            forge,
+                            ForgeAccess::Observe {
+                                mergeability: true,
+                                ..
+                            }
+                        ))
                 {
                     return Reply::Refused {
                         reason: Refusal::Permissions,
@@ -249,7 +257,7 @@ fn connector() {
                     "record":{"number":number,"url":"https://other.example/alpha/changes/5",
                         "head_branch":"work","base_branch":"trunk","head_sha":"abc",
                         "title":"Change","body":"","state":"open","draft":false},
-                    "facts":{"head_sha":"abc","auto_merge":false,"unresolved_threads":2,
+                    "facts":{"head_sha":"abc","auto_merge":false,"unresolved_threads":2,"mergeable":true,
                         "ci":{"head_sha":"abc","evaluated_sha":"abc","state":"passed",
                               "checks":[{"name":"test","state":"passed","url":null}]}}
                 }

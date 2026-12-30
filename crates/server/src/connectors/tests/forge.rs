@@ -63,7 +63,7 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
 
 /// Reached by: `crates/server/src/connectors/forge.rs`, `crates/protocol/src/connectors/exchange.rs`
 #[tokio::test]
-async fn missing_check_permissions_keep_the_discussion_readable_but_never_supply_ci() {
+async fn ci_comparisons_and_discussion_survive_independent_permission_gaps() {
     let (_tmp, d) = installed(Installation).await;
     let entry = create_entry(&d, FIRST, None).await;
     let root = d.engine().project_root();
@@ -81,12 +81,22 @@ async fn missing_check_permissions_keep_the_discussion_readable_but_never_supply
     let observed = forge.observe_pull_request(5, needs).unwrap();
     assert_eq!(observed.facts.unresolved_threads, Some(2));
     assert!(observed.facts.ci.is_none());
+    assert!(observed.facts.mergeable.is_none());
     assert!(provider.root.join("released-alpha").is_file());
     let calls = fs::read_to_string(provider.root.join("calls")).unwrap();
     assert_eq!(calls.matches("grant alpha Observe").count(), 2);
     fixture::redacted(calls.as_bytes());
+    let both = PullRequestNeeds {
+        mergeability: true,
+        ..needs
+    };
+    let observed = forge.observe_pull_request(5, both).unwrap();
+    assert_eq!(observed.facts.mergeable, Some(true));
+    assert!(observed.facts.ci.is_none());
     fs::remove_file(provider.root.join("refuse-checks")).unwrap();
-    let observed = forge.observe_pull_request(5, needs).unwrap();
+    fs::write(provider.root.join("refuse-comparison"), []).unwrap();
+    let observed = forge.observe_pull_request(5, both).unwrap();
+    assert_eq!(observed.facts.mergeable, None);
     assert!(observed
         .facts
         .matches(yunta_domain::pull_request::PullRequestSignal::CiPassed));
@@ -95,4 +105,64 @@ async fn missing_check_permissions_keep_the_discussion_readable_but_never_supply
         forge.default_branch(),
         Err(ForgeError::AuthRefused(_))
     ));
+}
+
+/// A notice can cause a fresh read, never disclose a run or supply its answer.
+/// Reached by: `crates/server/src/connectors.rs`, `crates/server/src/connectors/forge.rs`, `crates/server/src/dispatch/forge_notices.rs`, `crates/protocol/src/bridges.rs`
+#[tokio::test]
+async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
+    let (_dir, d) = installed(Installation).await;
+    let entry = create_entry(&d, FIRST, None).await;
+    let root = d.engine().project_root();
+    fs::create_dir_all(root).unwrap();
+    let registry = ForgeRegistry::default();
+    registry.attach(&d);
+    let port = registry.for_project(entry.provider.clone(), root.into(), "alpha".into());
+    let bridge = AuthContext::remote_principal(FIRST.into(), Role::BridgeRelay, None);
+    let listener = |source: &str| AuthContext {
+        transport: Transport::Connector {
+            revision: entry.revision,
+            source: Some(source.into()),
+        },
+        ..bridge.clone()
+    };
+    let alpha = listener("alpha");
+    let notice = ForgeListener::from_auth(&alpha).unwrap();
+    assert!(notice.authorized(&d, root, port.as_ref()));
+    assert!(!notice.authorized(&d, root, &InMemoryForge::new()));
+    assert!(!ForgeListener::from_auth(&listener("beta"))
+        .unwrap()
+        .authorized(&d, root, port.as_ref()));
+    let method = "connector.pull_request_changed";
+    let params = json!({"pull_requests":{"https://forge.example/app/pull/5":5}});
+    for auth in [
+        &bridge,
+        &AuthContext::local_admin("owner".into()),
+        &listener("absent"),
+    ] {
+        assert!(call(&d, auth, method, params.clone()).await.is_err());
+    }
+    assert_eq!(
+        call(&d, &alpha, method, params.clone()).await.unwrap(),
+        json!({"ok":true})
+    );
+    for extra in [
+        json!({"decision":"approve"}),
+        json!({"run_id":"any"}),
+        json!({"ci":"passed"}),
+    ] {
+        let mut forged = extra;
+        forged["pull_requests"] = params["pull_requests"].clone();
+        assert!(call(&d, &alpha, method, forged).await.is_err());
+    }
+    let mut replacement = entry.clone();
+    replacement.bump().unwrap();
+    d.connectors
+        .update(|book| {
+            book.entries.insert(entry.id.clone(), replacement);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!notice.authorized(&d, root, port.as_ref()));
+    assert!(call(&d, &alpha, method, params).await.is_err());
 }

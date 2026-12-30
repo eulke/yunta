@@ -3,6 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use yunta_domain::id::BridgeName;
 use yunta_domain::pull_request::PullRequestSettings;
 use zeroize::Zeroize;
 
@@ -286,15 +287,21 @@ impl Operation {
 
 /// A host-side port. The callback binds the operation to the selected source and repository.
 pub struct ProgramForge {
+    provider: BridgeName,
+    repository: String,
     call: Box<dyn Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync>,
 }
 
 impl ProgramForge {
     #[must_use]
     pub fn new(
+        provider: BridgeName,
+        repository: String,
         call: impl Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            provider,
+            repository,
             call: Box::new(call),
         }
     }
@@ -350,6 +357,10 @@ fn check_observation(observation: &PullRequestObservation, number: u64) -> Resul
 }
 
 impl ForgePort for ProgramForge {
+    fn connector(&self) -> Option<(&BridgeName, &str)> {
+        Some((&self.provider, &self.repository))
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -517,6 +528,16 @@ mod tests {
     use super::*;
     use crate::port::{InMemoryForge, PullRequestState};
 
+    fn program(
+        call: impl Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync + 'static,
+    ) -> ProgramForge {
+        ProgramForge::new(
+            BridgeName::parse("alternate").expect("provider"),
+            "teams/tools/app".into(),
+            call,
+        )
+    }
+
     fn spec() -> PullRequestSpec {
         PullRequestSpec {
             head_branch: "work".into(),
@@ -535,7 +556,7 @@ mod tests {
         provider.set_repository_url("https://forge.example/teams/tools/app");
         provider.set_default_branch("trunk");
         let backend = provider.clone();
-        let forge = ProgramForge::new(move |operation| {
+        let forge = program(move |operation| {
             let request = Request {
                 token: "private-test-value".into(),
                 source: "alternate".into(),
@@ -648,7 +669,7 @@ mod tests {
         let observed = backend
             .observe_pull_request(pr.number, PullRequestNeeds::default())
             .unwrap();
-        let unchanged = ProgramForge::new(move |_| {
+        let unchanged = program(move |_| {
             Ok(Reply::Reconciled {
                 observation: Box::new(observed.clone()),
             })
@@ -665,7 +686,7 @@ mod tests {
         assert!(unchanged
             .reconcile_pull_request(&retargeted, draft(true))
             .is_err());
-        let never = ProgramForge::new(|_| panic!("an invalid setting reaches the connector"));
+        let never = program(|_| panic!("an invalid setting reaches the connector"));
         assert!(never
             .reconcile_pull_request(&retargeted, PullRequestSettings::default())
             .is_err());
@@ -675,10 +696,10 @@ mod tests {
 
     #[test]
     fn a_different_operation_number_or_revision_cannot_answer_the_request() {
-        let mismatch = ProgramForge::new(|_| Ok(Reply::CommentPosted { number: 4 }));
+        let mismatch = program(|_| Ok(Reply::CommentPosted { number: 4 }));
         assert!(mismatch.default_branch().is_err());
         assert!(mismatch.post_comment(5, "body").is_err());
-        let missing = ProgramForge::new(|_| Ok(Reply::NotFound { number: 4 }));
+        let missing = program(|_| Ok(Reply::NotFound { number: 4 }));
         assert!(matches!(
             missing.get_pull_request(4),
             Err(ForgeError::NotFound { number: 4 })
@@ -689,7 +710,7 @@ mod tests {
         ));
         let provider = InMemoryForge::new();
         let record = provider.open_pull_request(&spec(), "old").unwrap();
-        let opened = ProgramForge::new(move |_| {
+        let opened = program(move |_| {
             Ok(Reply::Opened {
                 record: Box::new(record.clone()),
             })
@@ -699,7 +720,7 @@ mod tests {
             .observe_pull_request(1, PullRequestNeeds::default())
             .unwrap();
         observation.facts.head_sha = "another".into();
-        let stale = ProgramForge::new(move |_| {
+        let stale = program(move |_| {
             Ok(Reply::Observed {
                 observation: Box::new(observation.clone()),
             })
@@ -707,7 +728,7 @@ mod tests {
         assert!(stale
             .observe_pull_request(1, PullRequestNeeds::default())
             .is_err());
-        let merged = ProgramForge::new(|_| {
+        let merged = program(|_| {
             Ok(Reply::Merged {
                 number: 1,
                 expected_head_sha: "stale".into(),

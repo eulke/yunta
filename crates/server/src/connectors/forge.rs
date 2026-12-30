@@ -49,42 +49,95 @@ impl ForgeRegistry {
         repository: String,
     ) -> Arc<dyn ForgePort> {
         let registry = self.clone();
-        Arc::new(ProgramForge::new(move |operation| {
-            let daemon = registry
-                .0
-                .read()
-                .map_err(|_| unavailable())?
-                .upgrade()
-                .ok_or_else(unavailable)?;
-            let link = Link {
-                provider: &provider,
-                root: &root,
-                repository: &repository,
-            };
-            yunta_blocking::run(|| {
-                let run = || runtime(&daemon, &link, operation);
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle)
-                        if handle.runtime_flavor()
-                            == tokio::runtime::RuntimeFlavor::MultiThread =>
-                    {
-                        handle.block_on(run())
+        Arc::new(ProgramForge::new(
+            provider.clone(),
+            repository.clone(),
+            move |operation| {
+                let daemon = registry
+                    .0
+                    .read()
+                    .map_err(|_| unavailable())?
+                    .upgrade()
+                    .ok_or_else(unavailable)?;
+                let link = Link {
+                    provider: &provider,
+                    root: &root,
+                    repository: &repository,
+                };
+                yunta_blocking::run(|| {
+                    let run = || runtime(&daemon, &link, operation);
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle)
+                            if handle.runtime_flavor()
+                                == tokio::runtime::RuntimeFlavor::MultiThread =>
+                        {
+                            handle.block_on(run())
+                        }
+                        _ => std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| {
+                                    tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                        .map_err(|_| unavailable())?
+                                        .block_on(run())
+                                })
+                                .join()
+                                .map_err(|_| unavailable())?
+                        }),
                     }
-                    _ => std::thread::scope(|scope| {
-                        scope
-                            .spawn(|| {
-                                tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|_| unavailable())?
-                                    .block_on(run())
-                            })
-                            .join()
-                            .map_err(|_| unavailable())?
-                    }),
-                }
-            })
-        }))
+                })
+            },
+        ))
+    }
+}
+
+/// The listener identity comes from the private transport, never from webhook fields.
+#[derive(Clone)]
+pub(crate) struct ForgeListener {
+    connection: BridgeName,
+    revision: u64,
+    source: String,
+}
+
+impl ForgeListener {
+    pub(crate) fn from_auth(
+        auth: &super::AuthContext,
+    ) -> Result<Self, yunta_protocol::error::ProtocolError> {
+        let super::Transport::Connector {
+            revision,
+            source: Some(source),
+        } = &auth.transport
+        else {
+            return Err(super::blocked());
+        };
+        if auth.role != super::Role::BridgeRelay || auth.relayed.is_some() {
+            return Err(super::blocked());
+        }
+        Ok(Self {
+            connection: BridgeName::parse(&auth.actor_id).map_err(|_| super::blocked())?,
+            revision: *revision,
+            source: source.clone(),
+        })
+    }
+
+    pub(crate) fn authorized(
+        &self,
+        daemon: &Dispatcher,
+        root: &Path,
+        port: &dyn ForgePort,
+    ) -> bool {
+        let Some((provider, repository)) = port.connector() else {
+            return false;
+        };
+        let link = Link {
+            provider,
+            root,
+            repository,
+        };
+        link.resolve(daemon).is_ok_and(|(entry, source)| {
+            entry.id == self.connection && entry.revision == self.revision && source == self.source
+        })
     }
 }
 
@@ -186,18 +239,19 @@ fn access(operation: &Operation) -> ForgeAccess {
     }
 }
 
-/// A missing optional read permission must leave the other routes usable.
-/// Never change the scope of a write or retry a refused credential.
-fn reduce_read(operation: &mut Operation) -> bool {
+/// After a confirmed permission gap, try each requested read alone before
+/// falling back to the discussion. Providers can grant either one independently.
+fn narrower_read(requested: ForgeAccess, operation: &mut Operation) -> bool {
     let Operation::ObservePullRequest { needs, .. } = operation else {
         return false;
     };
-    if needs.ci {
-        needs.ci = false;
-    } else if needs.mergeability {
-        needs.mergeability = false;
-    } else {
-        return false;
+    match (needs.ci, needs.mergeability) {
+        (true, _) => needs.ci = false,
+        (false, true) => {
+            needs.mergeability = false;
+            needs.ci = matches!(requested, ForgeAccess::Observe { ci: true, .. });
+        }
+        (false, false) => return false,
     }
     true
 }
@@ -222,6 +276,7 @@ async fn runtime(
         }
         Ok(())
     };
+    let requested = access(&operation);
     let scoped = loop {
         current()?;
         match program
@@ -231,7 +286,7 @@ async fn runtime(
             Ok(Some(scoped)) => break scoped,
             Err(err)
                 if err.rule.as_deref() == Some("connector_permissions")
-                    && reduce_read(&mut operation) =>
+                    && narrower_read(requested, &mut operation) =>
             {
                 continue
             }

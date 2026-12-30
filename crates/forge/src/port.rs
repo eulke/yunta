@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yunta_domain::id::Timestamp;
+use yunta_domain::id::{BridgeName, Timestamp};
 use yunta_domain::pull_request::{PullRequestFacts, PullRequestSettings, ReviewState};
 
 /// Error returned by a [`ForgePort`] implementation.
@@ -184,6 +184,12 @@ pub struct PullRequestObservation {
 
 /// Synchronous object-safe forge port implemented by real forge adapters and test doubles.
 pub trait ForgePort: Send + Sync {
+    /// The installed program and repository selected by the host. Only this binding
+    /// can receive notifications from a managed repository listener.
+    fn connector(&self) -> Option<(&BridgeName, &str)> {
+        None
+    }
+
     /// Trusted configuration selects which connector may provide ambient Git credentials.
     fn git_credentials(&self, _trusted_kind: &str) -> Option<GitCredentials> {
         None

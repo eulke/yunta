@@ -459,6 +459,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::ConnectorPreview
         | Method::ConnectorRemove
         | Method::ConnectorChoices
+        | Method::ConnectorPullRequestChanged
         | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim

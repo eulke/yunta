@@ -46,6 +46,7 @@ pub(crate) use records::{Connection, Registry, Review, Status};
 pub(crate) use supervision::supervise;
 
 pub use catalog::{catalog_from_directories, ApprovedPackage};
+pub(crate) use forge::ForgeListener;
 pub use forge::ForgeRegistry;
 
 /// Only a package approved at host startup can replace the normal release lookup.
@@ -371,7 +372,9 @@ impl Connectors {
         method: Method,
         params: &Value,
     ) -> Result<(), ProtocolError> {
-        if method.name().starts_with("connector.")
+        if method == Method::ConnectorPullRequestChanged {
+            ForgeListener::from_auth(auth)?;
+        } else if method.name().starts_with("connector.")
             && !matches!(method, Method::ConnectorList | Method::ConnectorChoices)
             && auth.transport != Transport::Protected
         {
@@ -416,6 +419,11 @@ impl Connectors {
                 Ok(())
             };
         };
+        if method == Method::ConnectorPullRequestChanged
+            && (!self.program(&entry.provider)?.manifest.forge || entry.access.users.is_some())
+        {
+            return Err(blocked());
+        }
         if !entry.bindings.contains_key(id) {
             return Err(blocked());
         }

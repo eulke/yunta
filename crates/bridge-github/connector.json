@@ -14,7 +14,7 @@
     "identity": "/installation/id",
     "source": "/repository/id"
   },
-  "description": "Start runs from issues and post progress in comments.",
+  "description": "Start runs from issues, post updates and follow pull requests.",
   "help": "https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app",
   "permission": "Read issues and pull requests and post comments. When selected as the forge, the app also checks CI and manages pull requests in linked repositories.",
   "source": "repository",

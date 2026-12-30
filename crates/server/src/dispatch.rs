@@ -24,6 +24,7 @@ mod bridges;
 mod connector_access;
 pub(crate) mod connector_routes;
 mod connectors;
+mod forge_notices;
 mod ingestion;
 mod initiative_ops;
 mod organizations;
@@ -365,6 +366,7 @@ pub struct Dispatcher {
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
     last_forge_poll_ms: Mutex<BTreeMap<String, i64>>,
+    forge_notices: forge_notices::Notices,
     daemon_log: Mutex<Vec<String>>,
     /// The trust store the daemon's own clients use, recorded when its background workers start
     /// with it; the system's roots alone until then.
@@ -690,6 +692,7 @@ impl Dispatcher {
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),
             last_forge_poll_ms: Mutex::new(BTreeMap::new()),
+            forge_notices: forge_notices::Notices::default(),
             daemon_log: Mutex::new(Vec::new()),
             daemon_trust: Mutex::new(yunta_engine::trust::DaemonCaBundle::default()),
             secrets,
@@ -2035,6 +2038,9 @@ impl Dispatcher {
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
             "connector.choices" => return self.connector_choices(params, auth),
+            "connector.pull_request_changed" => {
+                return self.queue_forge_reads(auth, parse_params(params)?)
+            }
             name if name.starts_with("connector.") => {
                 return Box::pin(self.connector_method(method, params, auth)).await
             }
@@ -7348,6 +7354,7 @@ impl Dispatcher {
 
         let every = schedule_poll.max(Duration::from_millis(50));
         handles.extend([
+            self.spawn_forge_listener(),
             self.spawn_rounds(every, |daemon| async move {
                 daemon.tick_schedules_at(now_epoch_ms()).await;
             }),

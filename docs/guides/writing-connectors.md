@@ -81,6 +81,14 @@ Declare `forge: true`, `per_source: true` and a binding whose fact names the rep
 
 In forge mode, verify that the stable source ID still names the requested repository. Use the supplied token only for this operation. Report observations at one head and base. Leave unavailable facts unknown. Check the target before every change, leave matching values alone, and read back the result. The workflow decides which facts count as ready. Keep credentials, private errors and provider payloads out of the reply. The host asks the program to release the grant when the operation ends.
 
+A managed repository listener can ask the host to refresh a pull request even when the run starts outside that connection. After verifying the delivery, call `connector.pull_request_changed` on the listener's private RPC connection. Send the published web address and number for each pull request in the delivery.
+
+```json
+{"pull_requests":{"https://forge.example/acme/shop/pull/42":42}}
+```
+
+The host acknowledges receipt without disclosing which runs match. It checks the listener, project link and selected forge before reading fresh evidence. The listener cannot report a verdict or read the run through this method. Leave polling enabled to cover missed deliveries or a daemon restart.
+
 ## Distribute a package
 
 Give the operator the two files, the intended platform, requested access and a verifiable release source. The operator can approve the same package on multiple hosts with different absolute paths. Review each update before installation. See [Approve private packages](connector-administration.md#approve-private-packages) for the update and removal sequence.

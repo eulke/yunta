@@ -318,6 +318,14 @@ pub struct ConnectorAccessParams {
     pub access: ConnectorAccess,
 }
 
+/// A listener asks the host to look again. It supplies no run id or decision evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorPullRequestChangedParams {
+    /// Web addresses and numbers from a single verified repository delivery.
+    pub pull_requests: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorChoicesParams {

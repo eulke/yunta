@@ -1087,6 +1087,10 @@ export type ConnectorPreviewResult = {
   targets: Array<ConnectorTarget>;
 };
 
+export type ConnectorPullRequestChangedParams = {
+  pull_requests: Record<string, number>;
+};
+
 export type ConnectorScope = {
   kind: "all";
 } | {
@@ -6949,6 +6953,7 @@ export const PROTOCOL_METHODS = [
   "connector.preview",
   "connector.remove",
   "connector.choices",
+  "connector.pull_request_changed",
   "identity.link",
   "identity.unlink",
   "identity.list",
@@ -7741,6 +7746,12 @@ export interface MethodMap {
     params: ConnectorChoicesParams;
     result: ConnectorChoicesResult;
     minRole: "runner";
+    errors: ProtocolErrorCode;
+  };
+  "connector.pull_request_changed": {
+    params: ConnectorPullRequestChangedParams;
+    result: AckResult;
+    minRole: "bridge_relay";
     errors: ProtocolErrorCode;
   };
   "identity.link": {
