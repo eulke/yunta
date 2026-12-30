@@ -5,6 +5,10 @@ inputs:
     type: text
     required: true
     description: What task do you repeat, and what does a good result look like?
+  example-run:
+    type: text
+    required: false
+    description: ID of a finished run in this project to compare with the draft.
 outputs: { workflow: nodes.draft.source }
 defaults:
   runner: builder
@@ -29,9 +33,7 @@ nodes:
     after: [draft]
     ask: always
     shows: [nodes.draft.source]
-    message: >-
-      Does this match how you work? Read the draft with yunta read <run-id> --step draft.
-      Request changes with a note or accept it. After accepting, save it with yunta new <name> --from-run <run-id>.
+    message: Does this match how you work? Describe any changes or accept the draft.
     options:
       - { id: accept, label: Accept the draft }
       - { id: revise, label: Request changes, to: draft, max: 3 }

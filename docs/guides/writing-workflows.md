@@ -2,15 +2,31 @@
 
 ## Build a workflow from an example
 
-`yunta init` includes the official `workflow-builder` pack. In an existing project, add it with `yunta pack add workflow-builder`. Connect a [provider for the `builder` runner](configure.md#connect-a-provider-and-a-real-test), then describe a routine in your own words.
+`yunta init` installs the official `workflow-builder` pack. In an existing project, add it with `yunta pack add workflow-builder`. Connect a [provider for the `builder` runner](configure.md#connect-a-provider-and-a-real-test). The builder reads your project and keeps its draft in the run.
+
+### In the app
+
+1. Open **Workflows → New workflow**. Describe a task you repeat, such as “When I add a command, check that it has a usage example and report what's missing.” Choose **Start guided run**.
+2. Answer the builder's questions about what to check, when to stop and where you want a say. You can leave and reopen the run.
+3. Review the **Map**, **Steps** and **YAML**. On a narrow screen, choose **View draft** and switch back with **Conversation**. Where available, **Try a case** lets you walk through choices and failure paths without running commands.
+4. To revise the draft, write a note such as “Include the file and line for each example” and choose **Request changes**. Review the new draft. If a check fails, use the diagnostic to describe the fix.
+5. Choose **Accept the draft**, enter an unused workflow name and choose **Approve & save**. To keep the draft in the receipt and save later, choose **Accept only**. Return to the finished run to save it.
+
+To start with a real example, choose **Build from a run** in **New workflow** or **Build from this run** on a finished run. Review the summary before you send it. It includes the run and workflow IDs, visited steps and selected options. It omits messages, notes and file contents. Open **Compare with** in the preview to see that path alongside the draft.
+
+Yunta verifies the receipt and checks the accepted YAML against the project before saving. Saving never starts a run. On a local server, choose **Use this workflow** to prepare a run or **Open in Studio** to edit the file. On a remote server, saving opens a draft pull request.
+
+To design the steps yourself, choose **Start from scratch** in **New workflow**.
+
+### In the terminal
 
 ```sh
 yunta run yunta/workflow-builder "When I add a command, check that it has a usage example and report what's missing."
 ```
 
-Open the run with `yunta open <run-id>` and answer the questions. The builder can read the project. It leaves your files alone. Review the proposed steps, permissions, and YAML. You can also read the draft in the terminal with `yunta read <run-id> --step draft`.
+Open the run with `yunta open <run-id>` and answer the questions. Read the proposed steps, permissions and YAML with `yunta read <run-id> --step draft`.
 
-Choose **Request changes** and add a note such as “Include the file and line for each example.” Review the revised draft. **Accept the draft** records it in the receipt. To keep it as a project workflow, choose an unused name and save it with the ID of the completed run.
+After you accept the draft, choose an unused name and save it with the ID of the completed run.
 
 ```sh
 yunta new check-examples --from-run <run-id>

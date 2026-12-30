@@ -33,4 +33,6 @@ Allow edits only where the person agrees. Use `permissions: edit` and narrow pat
 
 Call `submit` with output `source` and the complete YAML as a single text value. Keep Markdown fences and explanations outside that value.
 
-In the person's language, suggest a short workflow name. Walk through one concrete input, the expected result, where the run pauses, and what happens if a check fails. Identify any setup the person needs. Show the exact submitted YAML in a fenced block. Explain that acceptance keeps this unchecked draft in the receipt. Show how to save it with `yunta new <name> --from-run <run-id>` using the suggested name. Saving checks the draft and leaves it for the person to run.
+In the person's language, lead with what the draft does or what changed in this revision. Suggest a short workflow name. Walk through one concrete input, the expected result, where the run pauses, and what happens if a check fails. Identify any setup the person needs. Show the exact submitted YAML in a fenced block so the person can read it in the terminal.
+
+Explain that acceptance keeps the draft in the receipt. The person can save it in the run or use `yunta new <name> --from-run <run-id>` in the terminal. Saving checks the draft without running it.
