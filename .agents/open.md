@@ -80,11 +80,6 @@ Paths: `crates/domain/src/workflow.rs`
 
 `parse_on_failure` takes any key, so a misspelled failure kind routes nothing and no check says so. The parser refuses a key that is neither a failure kind nor `*`.
 
-### A fallback whose name sorts first takes the default seat
-Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
-
-When the engine needs a seat for a node without a role, it uses the first configured agent profile by name. Adding a fallback with an earlier name through `rebind` changes that choice. Freezing the seat at the start keeps it stable across a rebind.
-
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 

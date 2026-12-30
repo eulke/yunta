@@ -10994,7 +10994,7 @@ impl Engine {
                     .map(|(_, _, p)| p)
             })
         });
-        let wf = self.recorded_root(run_id, state, &events)?;
+        let wf = self.recorded_root(run_id, &events)?;
         if recorded_pack_origin.is_none()
             && wf_path.is_none()
             && state
@@ -11152,33 +11152,36 @@ impl Engine {
     pub(crate) fn recorded_root(
         &self,
         run_id: &RunId,
-        state: &RunState,
         events: &[Event],
     ) -> Result<Workflow, ProtocolError> {
-        let created = events.iter().find_map(|event| match &event.body {
-            EventBody::RunCreated {
+        for event in events {
+            let EventBody::RunCreated {
                 workflow,
                 workflow_digest,
+                config,
+                ask_always,
+                agent_profile_overrides,
                 ..
-            } => Some((workflow, workflow_digest)),
-            _ => None,
-        });
-        let Some((name, digest)) = created else {
-            return Err(ProtocolError::new(
-                ErrorCode::Internal,
-                Some("evidence_error"),
-                format!("run `{run_id}` is missing its recorded `run_created` event"),
-            ));
-        };
-        let mut root = self.recorded_workflow("root workflow", name.as_str(), digest)?;
-        apply_run_request_overrides_raw(
-            &mut root,
-            &mut BTreeMap::new(),
-            state.ask_always,
-            &state.agent_profile_overrides,
-            &state.config,
-        )?;
-        Ok(root)
+            } = &event.body
+            else {
+                continue;
+            };
+            let mut root =
+                self.recorded_workflow("root workflow", workflow.as_str(), workflow_digest)?;
+            apply_run_request_overrides_raw(
+                &mut root,
+                &mut BTreeMap::new(),
+                *ask_always,
+                agent_profile_overrides,
+                config,
+            )?;
+            return Ok(root);
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("evidence_error"),
+            format!("run `{run_id}` is missing its recorded `run_created` event"),
+        ))
     }
 
     /// The walk of the workflows a live run reaches, those it entered as `recorded` holds them.
@@ -12780,7 +12783,7 @@ impl Engine {
         let checked = self.checked_workflow_for_run(run_id);
         let fallback = checked
             .is_none()
-            .then(|| self.workflow_for_run(run_id))
+            .then(|| self.recorded_root(run_id, &events).ok())
             .flatten();
         let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
         let req = self.request_of(run_id, &events);
@@ -18647,23 +18650,12 @@ impl Engine {
                 workflow_digest,
                 config,
                 effective_level,
-                ask_always,
                 agent_profile_overrides,
                 ..
             } = &ev.body
             {
-                let bytes = self.blobs.get(workflow_digest).ok()?;
-                let src = String::from_utf8(bytes).ok()?;
-                let mut wf = parse_workflow(&src).ok()?;
+                let mut wf = self.recorded_root(run_id, &events_copy).ok()?;
                 let mut dummy_gates = BTreeMap::new();
-                apply_run_request_overrides_raw(
-                    &mut wf,
-                    &mut dummy_gates,
-                    *ask_always,
-                    agent_profile_overrides,
-                    config,
-                )
-                .ok()?;
                 if let Some(ref pol) = active_pol {
                     enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
                 }
@@ -18717,24 +18709,14 @@ impl Engine {
         None
     }
 
-    /// Returns the immutable workflow topology recorded for `run_id`, falling back to
-    /// parsing the recorded `RunCreated` workflow blob directly when disk files moved or changed.
+    /// The root keeps its request's agent profile overrides even when a missing call prevents
+    /// the engine from checking the whole workflow.
     pub fn workflow_for_run(&self, run_id: &RunId) -> Option<Workflow> {
         if let Some(checked) = self.checked_workflow_for_run(run_id) {
             return Some(checked.workflow);
         }
         let events = self.events_for_run(run_id).ok()?;
-        for ev in events {
-            if let EventBody::RunCreated {
-                workflow_digest, ..
-            } = ev.body
-            {
-                let bytes = self.blobs.get(&workflow_digest).ok()?;
-                let src = String::from_utf8(bytes).ok()?;
-                return parse_workflow(&src).ok();
-            }
-        }
-        None
+        self.recorded_root(run_id, &events).ok()
     }
 
     /// Returns the immutable workflow definition owning `node_path` (either the root workflow

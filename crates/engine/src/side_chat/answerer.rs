@@ -12,7 +12,6 @@ use yunta_domain::id::{AgentName, NodeId, NodePath, ProviderId};
 use yunta_domain::launch::{LaunchIssue, SandboxBackend};
 use yunta_domain::model::{says_default, Candidate, Origin};
 use yunta_domain::policy::OrgPolicy;
-use yunta_domain::workflow::Seat;
 use yunta_protocol::side_chat::SideChatRefusal;
 use yunta_protocol::views::RunView;
 use yunta_providers::launch::{check_provider, ProviderRequest, StateAccess};
@@ -22,7 +21,7 @@ use crate::engine::{Engine, HostConfigError};
 use crate::exec_loop::prompt::{resolve_single_agent_profile, ResolvedAgentProfile};
 use crate::model_picks::Providers;
 use crate::model_views::{rule_in_words, UNSAID};
-use crate::reach::default_seat;
+use crate::reach::{default_seat, seats};
 
 pub(super) const NAME_ANOTHER: &str =
     "Name an agent profile of Claude Code or Codex in `side_chat.agent_profile`.";
@@ -210,12 +209,10 @@ impl Engine {
         if let Some(name) = &config.host.side_chat.agent_profile {
             // Whoever named it writes the configuration of today, which a run froze a copy of.
             let live = self.load_config_report_scoped(!state.remote_caller);
-            let named = live
-                .effective
-                .run
-                .agent_profiles
-                .get(name)
-                .or_else(|| config.run.agent_profiles.get(name));
+            let named = [&live.effective.run, &config.run]
+                .into_iter()
+                .find(|run| run.configured_agent_profile(name))
+                .and_then(|run| run.agent_profiles.get(name));
             let agent_profile = match named {
                 Some(named) => as_of_today(name, named, config, &providers),
                 None => ProviderId::parse(name.as_str())
@@ -237,7 +234,7 @@ impl Engine {
                 Err(why) => Err(refused(why)),
             };
         }
-        let own = runs_own(config, state, run, events).ok_or_else(|| {
+        let own = runs_own(self, config, state, run, events).ok_or_else(|| {
             refusal(
                 "side_chat_launch",
                 "The run names no provider this configuration knows.",
@@ -323,6 +320,7 @@ fn light(
 /// The agent profile the run works with: the one of its last session, else of the agent to come, else
 /// the one of a step that names nobody.
 fn runs_own(
+    engine: &Engine,
     config: &Config,
     state: &RunState,
     run: &RunView,
@@ -350,14 +348,24 @@ fn runs_own(
     });
     let of_last = last.and_then(|ran| resolve_single_agent_profile(&ran, config).ok());
     of_last.or_else(|| {
-        let to_come = run.route.next_agent();
-        let seat = to_come.and_then(|stop| stop.roles.first());
-        let seat = seat.cloned().map(Seat::alone);
+        let to_come = run.route.next_agent().and_then(|stop| stop.node.as_ref());
+        let seat = to_come.and_then(|step| {
+            let workflow = engine.workflow_of_step(&run.id, events, state, step)?;
+            let node = workflow.nodes.get(&step.leaf())?;
+            seats(
+                step,
+                node,
+                &workflow.defaults,
+                &state.config,
+                &state.taken_seats,
+            )
+            .into_iter()
+            .next()
+        });
         let seat = seat.or_else(|| default_seat(&config.run))?;
         // A model a person picked for a step is for its agent, and no step has this name.
         let nowhere = || Some(NodePath::from_node(&NodeId::parse("question").ok()?));
-        let step = to_come.and_then(|stop| stop.node.clone());
-        let step = step.or_else(nowhere)?;
+        let step = to_come.cloned().or_else(nowhere)?;
         let start = state.models.start(&config.run, LOADS, &step, &seat)?;
         resolve_single_agent_profile(&start, config).ok()
     })

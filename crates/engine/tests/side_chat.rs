@@ -1869,6 +1869,80 @@ async fn a_gate_a_stopped_run_waited_at_goes_on_waiting_after_it() {
     assert!(page.contains("It has been going for 3m."), "{page}");
 }
 
+/// Before the first session a question follows the agent profile the step is about to use,
+/// even when a different provider has the role's name in the project.
+///
+/// Reached by: `crates/engine/src/side_chat/answerer.rs`, `crates/engine/src/reach.rs`, `crates/domain/src/roles.rs`
+#[tokio::test]
+async fn before_the_first_session_a_question_follows_the_frozen_role() {
+    let workflow = r#"version: 1
+defaults:
+  on_failure: {"*": ask}
+  roles:
+    builder: {cli: claude, model: claude-sonnet-5-6}
+nodes:
+  approve: {kind: gate, ask: always, options: [{id: go}]}
+  build: {kind: agent, after: [approve], role: builder, prompt: Build it, outputs: {summary: text}}
+"#;
+    for assignment in ["", "assignments: {builder: writer}"] {
+        let config = format!(
+            "agent_profiles:\n  builder: {{provider: codex}}\n  writer: {{provider: claude, model: sonnet}}\n{assignment}\n"
+        );
+        let mut world = World::running(workflow, &config, Kept::File).await;
+        assert!(world.run.sessions.is_empty());
+        let next = world.run.route.next_agent().unwrap();
+        assert_eq!(next.only_role().unwrap().as_str(), "builder");
+        let seat = world
+            .run
+            .route
+            .nodes
+            .iter()
+            .find_map(|node| node.seats.first())
+            .unwrap();
+        assert_eq!(seat.cli, Some(KnownCli::Claude));
+        world.the_person_sets(CODEX_KEY);
+        let me = local();
+        let chat = world.asks(&me, "Who works next?").await;
+        assert_eq!(
+            chat.answered_by.as_deref(),
+            Some("Haiku 5.5"),
+            "{assignment}"
+        );
+        let cli = world.cli().await;
+        assert_eq!(cli.spec.model.as_deref(), Some("claude-haiku-5-5"));
+        cli.ends(None).await;
+        world.sees_the_end(&me).await;
+
+        world.the_person_sets(&format!(
+            "side_chat: {{ agent_profile: builder }}\n{CODEX_KEY}"
+        ));
+        let explicit = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
+        assert_eq!(explicit.answered_by.as_deref(), Some("Codex default"));
+
+        if assignment.is_empty() {
+            let events = world.driver.events_for_run(world.id()).unwrap();
+            let private = events
+                .iter()
+                .find_map(|event| match &event.body {
+                    EventBody::RunCreated { config, .. } => config
+                        .agent_profiles
+                        .keys()
+                        .find(|name| config.role_plan.workflow_role(name).is_some()),
+                    _ => None,
+                })
+                .unwrap();
+            world.the_person_sets(&format!("side_chat: {{ agent_profile: {private} }}"));
+            let denied = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
+            assert_eq!(
+                denied.unavailable.as_ref().map(|why| why.code.as_str()),
+                Some("side_chat_agent_profile_unknown"),
+                "private key {private} selected {:?}",
+                denied.answered_by
+            );
+        }
+    }
+}
+
 /// What answers is the run's own provider on its light choice, at the version it lists today. An
 /// organization that does not allow it leaves the run's own model, at its least effort, and one
 /// that allows neither leaves nobody. An earlier answer keeps the name of its own model. A project

@@ -430,7 +430,7 @@ impl Engine {
         picked: Option<&NodePath>,
     ) -> Result<ReachedWorkflows, ProtocolError> {
         let recorded = self.recorded_calls(events)?;
-        let root = self.recorded_root(run_id, state, events)?;
+        let root = self.recorded_root(run_id, events)?;
         let mut reach = self.reach_of_a_run(
             state,
             &recorded,

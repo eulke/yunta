@@ -507,3 +507,53 @@ async fn rebind_refuses_a_project_capture_of_a_personal_assignment() {
     let finished = answer(&engine, &run, "retry", None).await.unwrap();
     assert_eq!(ran(&finished), ["build auditor: Opus 5.6 medium"; 2]);
 }
+
+/// A request supplies the step's default profile. A fallback that sorts first must stay a
+/// fallback when the run reopens without the source of a call it has yet to enter.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/reach.rs`, `crates/engine/src/live_models.rs`, `crates/domain/src/drift.rs`
+#[tokio::test]
+async fn a_rebound_fallback_cannot_take_the_default_seat_on_replay() {
+    let root = format!(
+        "{}  next: {{kind: call, workflow: later, after: [build]}}\n",
+        BUILD.replace("role: builder, ", "")
+    );
+    let project = Project::new(&[("root", &root), ("later", BUILD)]);
+    project.configure("agent_profiles: {builder: {provider: claude, model: opus}}\n");
+    let engine = project.engine(quota_spent(3));
+    let req = use_agent_profile("root", "*", "builder");
+    let report = preflight(&engine, &req);
+    assert!(report.ok(), "{report:#?}");
+    let run = engine.start_run(&req, alice()).await.unwrap();
+    let profiles = "agent_profiles:
+  builder: {provider: claude, model: opus, fallback: [alternate]}
+  alternate: {provider: codex, model: gpt-astra}
+";
+    project.configure(profiles);
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(
+        ran(&run),
+        [
+            "build builder: Opus 5.6 medium",
+            "build builder: Opus 5.6 medium",
+            "build alternate: GPT 6.3 Astra medium",
+        ]
+    );
+    assert_eq!(seats(&run, "build"), ["builder: Opus 5.6 · Medium"]);
+    drop(engine);
+    let later = project.dir("repo/.yunta/workflows/later.yaml");
+    std::fs::remove_file(&later).unwrap();
+    project.configure(&profiles.replace("opus", "haiku"));
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let replayed = engine.get_run(&run.id).unwrap();
+    assert_eq!(seats(&replayed, "build"), seats(&run, "build"));
+    let decision = failure(&engine, &replayed);
+    assert_eq!(decision.stopped_on.unwrap().role.as_str(), "builder");
+    let drift = decision.config_drift.unwrap();
+    assert_eq!(drift.agent_profiles.len(), 1);
+    assert_eq!(drift.agent_profiles[0].agent_profile.as_str(), "builder");
+
+    std::fs::write(later, BUILD).unwrap();
+    let finished = answer(&engine, &replayed, "retry", None).await.unwrap();
+    assert_eq!(finished.status, RunStatus::Finished);
+    assert_eq!(ran(&finished)[3], "build builder: Opus 5.6 medium");
+}
