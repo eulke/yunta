@@ -19,12 +19,13 @@ import { FORM_FIELD_CLASS } from "../workspace/workspaceForms";
 import { Access, AccessReview } from "./Access";
 import { Authorization } from "./Authorization";
 import { CopyLine, Delivery, disclosureClass, OtherHost } from "./Delivery";
+import { Options } from "./Options";
 import { Routing } from "./Routing";
 import { sameRoutes, unavailableDestinations } from "./routes";
 import { pendingDelivery, Status } from "./Status";
 
 type Screen = "links" | "new" | "rotate" | "access";
-type Change = "update" | "remove" | "routes" | ConnectorAction | { access: ConnectorAccess };
+type Change = "update" | "remove" | "configure" | ConnectorAction | { access: ConnectorAccess };
 type Confirmation = "back" | "reload" | "remove" | "revoke" | { select: string };
 
 export function ConnectorDetails({
@@ -57,11 +58,12 @@ export function ConnectorDetails({
 }) {
   const { description, connections } = item;
   const missing = !!connectionId && !account;
-  const { title, name } = description;
+  const { title, name, options: definitions = [] } = description;
   const { catalog, remote } = host;
   const [screen, setScreen] = useState<Screen>("links");
   const [changed, setChanged] = useState(false);
   const [routes, setRoutes] = useState(account?.policy.routes ?? {});
+  const [preferences, setPreferences] = useState(account?.options ?? {});
   const [pending, setPending] = useState<Exclude<Change, object> | "authorize" | "access">();
   const [confirm, setConfirm] = useState<Confirmation>();
   const [linking, setLinking] = useState<"open" | "linked">();
@@ -71,12 +73,17 @@ export function ConnectorDetails({
   const heading = useRef<HTMLHeadingElement>(null);
   const busy = !!pending;
   const stale = !!failure && presentError(failure).technical.code === "conflict";
-  const dirty = changed || (!!account && !sameRoutes(account.policy.routes, routes));
   const locked = item.state === "locked" || host.store === "Unavailable";
   const permitted = !locked && item.allowed;
   const canConnect = permitted && host.can_manage;
-  const canChange = account && account.state !== "revoking" && !account.permissions.approve;
-  const canEdit = canChange && item.allowed && account.permissions.edit_routes;
+  const canChange = !!account && account.state !== "revoking" && !account.permissions.approve;
+  const canEditRoutes = canChange && item.allowed && account.permissions.edit_routes;
+  const canEditOptions = canChange && item.allowed && account.permissions.manage;
+  const showRoutes = canEditRoutes || (account && Object.keys(account.policy.routes).length > 0);
+  const routesChanged = canEditRoutes && !sameRoutes(account.policy.routes, routes);
+  const optionsChanged =
+    canEditOptions && definitions.some(({ key }) => preferences[key] !== account.options?.[key]);
+  const dirty = changed || routesChanged || optionsChanged;
   const editableAccess = canChange && account.permissions.delegate && account.access;
   const unavailable = unavailableDestinations(routes, catalog, host.allows_all);
   const sourceIds = new Set(account?.policy.sources.map((source) => source.id));
@@ -137,8 +144,16 @@ export function ConnectorDetails({
         result = await yuntaClient.call("connector.remove", program, options);
       else if (account) {
         const target = { connection: account.id, revision: account.revision };
-        if (change === "routes")
-          result = await yuntaClient.call("connector.routes", { ...target, routes }, options);
+        if (change === "configure")
+          result = await yuntaClient.call(
+            "connector.configure",
+            {
+              ...target,
+              ...(routesChanged && { routes }),
+              ...(optionsChanged && { options: preferences }),
+            },
+            options,
+          );
         else if (typeof change === "object")
           result = await yuntaClient.call(
             "connector.access",
@@ -157,7 +172,7 @@ export function ConnectorDetails({
       const notices = {
         remove: `${title} uninstalled.`,
         update: `${title} updated.`,
-        routes: "Links saved.",
+        configure: optionsChanged ? "Settings saved." : "Links saved.",
         access: "Connection access saved.",
         refresh: "Sources refreshed.",
         suspend: "Connection suspended.",
@@ -429,7 +444,7 @@ export function ConnectorDetails({
                   </a>
                 ) : null}
                 <div className="flex flex-wrap items-center gap-2">
-                  {canEdit &&
+                  {canEditRoutes &&
                   permitted &&
                   account.state !== "locked" &&
                   account.state !== "reconnect" ? (
@@ -460,7 +475,7 @@ export function ConnectorDetails({
                   ) : null}
                 </div>
               </section>
-              {canEdit || Object.keys(account.policy.routes).length ? (
+              {showRoutes || definitions.length ? (
                 <fieldset
                   disabled={disabled}
                   className="min-w-0 space-y-5 border-t border-border-subtle pt-5"
@@ -477,27 +492,38 @@ export function ConnectorDetails({
                       before saving.
                     </p>
                   ) : null}
-                  <Routing
-                    description={description}
-                    host={host}
-                    routes={routes}
-                    saved={account.policy}
-                    unavailable={unavailable}
-                    onChange={canEdit ? setRoutes : undefined}
-                  />
-                  {dirty && canEdit ? (
+                  {showRoutes ? (
+                    <Routing
+                      description={description}
+                      host={host}
+                      routes={routes}
+                      saved={account.policy}
+                      unavailable={unavailable}
+                      onChange={canEditRoutes ? setRoutes : undefined}
+                    />
+                  ) : null}
+                  {definitions.length ? (
+                    <Options
+                      options={definitions}
+                      values={preferences}
+                      onChange={canEditOptions ? setPreferences : undefined}
+                    />
+                  ) : null}
+                  {routesChanged || optionsChanged ? (
                     <div className="flex flex-wrap items-center gap-3">
                       <Button
                         variant="primary"
-                        disabled={missingSource || !!unavailable.size}
-                        aria-busy={pending === "routes"}
-                        onClick={() => void perform("routes")}
+                        disabled={routesChanged && (missingSource || !!unavailable.size)}
+                        aria-busy={pending === "configure"}
+                        onClick={() => void perform("configure")}
                       >
-                        {pending === "routes" ? "Saving…" : "Save changes"}
+                        {pending === "configure" ? "Saving…" : "Save changes"}
                       </Button>
                       {host.requires_approval ? (
                         <p className="text-label text-ink-muted">
-                          An approver must review link changes.
+                          {optionsChanged
+                            ? "An approver must review these changes."
+                            : "An approver must review link changes."}
                         </p>
                       ) : null}
                     </div>

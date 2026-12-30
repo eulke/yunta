@@ -7,7 +7,7 @@
 //! use, and left whoever writes another one with fewer means than ours.
 //!
 //! Settings entrusts credentials to a program. It authenticates the archive independently of the
-//! mirror before it unpacks the program or runs the support check.
+//! mirror or checks both pins of a private package before running the support check.
 
 mod trust;
 
@@ -110,14 +110,21 @@ impl Installed {
     }
 
     /// Settings records the SHA-256 of the executable it installs for every subsequent launch.
-    pub async fn install_release(
+    pub async fn install_managed(
         &self,
         name: &BridgeName,
         release: &Release,
+        package: Option<yunta_server::connectors::ApprovedPackage>,
     ) -> Result<[u8; 32], String> {
-        let program = release.program(name, Verification::Provenance).await?;
+        let version = package
+            .as_ref()
+            .map_or(release.version.as_str(), |p| p.version());
+        let program = match &package {
+            Some(package) => package.program().await?,
+            None => release.program(name, Verification::Provenance).await?,
+        };
         let digest = Sha256::digest(&program).into();
-        self.keep(name, program, Some(&release.version))
+        self.keep(name, program, Some(version))
             .await
             .map(|_| digest)
             .map_err(|why| why.to_string())
@@ -516,7 +523,7 @@ mod tests {
 
     #[test]
     fn no_bridge_takes_the_name_of_a_command() {
-        for taken in ["list", "install", "remove", "forget", "help"] {
+        for taken in ["list", "catalog", "install", "remove", "forget", "help"] {
             assert!(is_a_command(&name(taken)), "{taken}");
         }
         assert!(!is_a_command(&name("chat")));

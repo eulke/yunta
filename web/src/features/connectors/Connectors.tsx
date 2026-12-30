@@ -36,17 +36,38 @@ const drawings = import.meta.glob<string>("../../../../crates/bridge-*/mark.svg"
   import: "default",
 });
 
-function Mark({ name, large = false }: { name: string; large?: boolean }) {
-  const path = `../../../../crates/bridge-${name}/mark.svg`;
-  const src = marks[path];
-  const ink = drawings[path]?.includes("currentColor")
-    ? "[[data-theme=dark]_&]:invert dark:[:root:not([data-theme])_&]:invert"
-    : "";
+function Mark({ item, large = false }: { item: ConnectorView; large?: boolean }) {
+  const [failed, setFailed] = useState<string>();
+  const { name, icon_png } = item.description;
+  const native = item.publisher == null ? `../../../../crates/bridge-${name}/mark.svg` : undefined;
+  const src = native ? marks[native] : icon_png && `data:image/png;base64,${icon_png}`;
+  const ink =
+    native && drawings[native]?.includes("currentColor")
+      ? "[[data-theme=dark]_&]:invert dark:[:root:not([data-theme])_&]:invert"
+      : "";
   const size = large ? "size-10 sm:size-11.5" : "size-8 sm:size-10";
-  return src ? (
-    <img src={src} className={`${size} ${ink} shrink-0 object-contain`} alt="" />
+  return src && src !== failed ? (
+    <img
+      src={src}
+      className={`${size} ${ink} shrink-0 object-contain`}
+      alt=""
+      onError={() => setFailed(src)}
+    />
   ) : (
-    <Plug className={`${size} text-ink-muted`} aria-hidden />
+    <Plug className={`${size} shrink-0 text-ink-muted`} aria-hidden />
+  );
+}
+
+function publisherId(item: ConnectorView) {
+  return item.publisher ? `connector-publisher-${item.description.name}` : undefined;
+}
+
+function Publisher({ item }: { item: ConnectorView }) {
+  if (!item.publisher) return null;
+  return (
+    <span id={publisherId(item)} className="text-label font-normal text-ink-muted">
+      Published by {item.publisher}
+    </span>
   );
 }
 
@@ -258,12 +279,18 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     const header = (
       <>
         <div className="flex items-center gap-3 border-b border-border-subtle pb-5 sm:gap-4 sm:pb-6">
-          <Mark name={description.name} large />
+          <Mark item={current} large />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <h1 ref={heading} tabIndex={-1} className="focus:outline-none">
+              <h1
+                ref={heading}
+                tabIndex={-1}
+                aria-describedby={publisherId(current)}
+                className="focus:outline-none"
+              >
                 {description.title}
               </h1>
+              <Publisher item={current} />
               {state !== "installed" ? <Status state={state} /> : null}
             </div>
             <p className="mt-1 text-body text-ink-muted" role="status">
@@ -409,19 +436,20 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                     key={name}
                     className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 py-4 min-[541px]:gap-x-4 min-[541px]:py-5"
                   >
-                    <Mark name={name} />
-                    <div className="min-w-0 max-[540px]:contents">
+                    <Mark item={item} />
+                    <div className="min-w-0 [overflow-wrap:anywhere] max-[540px]:contents">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 max-[540px]:flex-col max-[540px]:items-start">
                         <h3 className="text-base font-semibold leading-snug tracking-tight text-ink-primary">
                           {title}
                         </h3>
+                        <Publisher item={item} />
                         <Status state={state === "installed" && single ? single.state : state} />
                       </div>
                       <p className="col-[2/-1] text-ink-muted text-label font-normal leading-normal min-[541px]:mt-1 min-[541px]:text-body">
                         {description.description}
                       </p>
                       {connections.length ? (
-                        <p className="col-[2/-1] text-label font-normal text-ink-body [overflow-wrap:anywhere] min-[541px]:mt-1.5">
+                        <p className="col-[2/-1] text-label font-normal text-ink-body min-[541px]:mt-1.5">
                           {single ? (
                             <>
                               {single.account}
@@ -445,6 +473,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                       size="sm"
                       className="col-start-3 row-start-1 min-w-[5.625rem] sm:min-h-9 sm:min-w-25"
                       aria-label={`${action} ${title}`}
+                      aria-describedby={publisherId(item)}
                       aria-busy={pending}
                       disabled={!!installing}
                       onClick={() => void open(item)}

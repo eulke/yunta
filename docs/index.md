@@ -70,6 +70,7 @@ You can start, follow, and answer the same run from any client, or from a tool y
 - [Claude Code and Codex (MCP)](guides/mcp.md) — Trigger and monitor Yunta workflows directly from your coding assistant.
 - [Connect GitHub, Jira, and Slack](guides/bridges.md) in Settings. Choose the projects you work on from each tool and get updates there.
 - [Run connectors on a shared host](guides/connector-administration.md). Verify releases, choose credential stores and delegate access.
+- [Add your own connector to Settings](guides/writing-connectors.md). Try a working example and define a card, fields and preferences.
 - [Write your own bridge](guides/writing-bridges.md) — Connect any other tool with a program in any language.
 
 ## Knowledge and team operations

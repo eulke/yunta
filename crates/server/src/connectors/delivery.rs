@@ -1,5 +1,5 @@
 //! Remote delivery uses the existing HTTPS origin. Only a live binding and a path from the
-//! bundled manifest can name a destination. The listener checks the original signed bytes.
+//! approved manifest can name a destination. The listener checks the original signed bytes.
 //! Neither Yunta session headers nor response cookies cross this boundary.
 
 use std::time::Duration;
@@ -12,7 +12,9 @@ use serde_json::Value;
 use yunta_engine::trust::{http_client_builder, DaemonCaBundle};
 use yunta_protocol::error::ProtocolError;
 
-use super::{CallbackSelector, Connectors};
+use yunta_protocol::connectors::manifest::CallbackSelector;
+
+use super::Connectors;
 
 struct Destination {
     account: Option<String>,
@@ -29,47 +31,45 @@ fn identifier(value: &Value, path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-impl CallbackSelector {
-    fn destination(&self, body: &[u8]) -> Option<Destination> {
-        if let Ok(event) = serde_json::from_slice::<Value>(body) {
-            if self
-                .challenge
-                .as_deref()
-                .is_some_and(|kind| event.get("type").and_then(Value::as_str) == Some(kind))
-            {
-                return Some(Destination {
-                    account: None,
-                    source: String::new(),
-                });
-            }
+fn select(selector: &CallbackSelector, body: &[u8]) -> Option<Destination> {
+    if let Ok(event) = serde_json::from_slice::<Value>(body) {
+        if selector
+            .challenge
+            .as_deref()
+            .is_some_and(|kind| event.get("type").and_then(Value::as_str) == Some(kind))
+        {
             return Some(Destination {
-                account: Some(identifier(&event, &self.identity)?),
-                source: match &self.source {
-                    Some(path) => identifier(&event, path)?,
-                    None => String::new(),
-                },
+                account: None,
+                source: String::new(),
             });
         }
-        let nested = self.form_identity.as_ref()?;
-        let field = self.identity.strip_prefix('/')?;
-        let mut account = None;
-        for (key, value) in url::form_urlencoded::parse(body) {
-            let id = if key == field && !value.is_empty() {
-                value.into_owned()
-            } else if key == "payload" {
-                identifier(&serde_json::from_str(&value).ok()?, nested)?
-            } else {
-                continue;
-            };
-            if account.replace(id).is_some() {
-                return None;
-            }
-        }
-        Some(Destination {
-            account: Some(account?),
-            source: String::new(),
-        })
+        return Some(Destination {
+            account: Some(identifier(&event, &selector.identity)?),
+            source: match &selector.source {
+                Some(path) => identifier(&event, path)?,
+                None => String::new(),
+            },
+        });
     }
+    let nested = selector.form_identity.as_ref()?;
+    let field = selector.identity.strip_prefix('/')?;
+    let mut account = None;
+    for (key, value) in url::form_urlencoded::parse(body) {
+        let id = if key == field && !value.is_empty() {
+            value.into_owned()
+        } else if key == "payload" {
+            identifier(&serde_json::from_str(&value).ok()?, nested)?
+        } else {
+            continue;
+        };
+        if account.replace(id).is_some() {
+            return None;
+        }
+    }
+    Some(Destination {
+        account: Some(account?),
+        source: String::new(),
+    })
 }
 
 /// The listener checks the signature and can wait for a provider when acknowledging a request.
@@ -115,7 +115,7 @@ impl Connectors {
             .find(|e| e.path.strip_prefix('/') == Some(path))
             .ok_or(missing)?;
         let destination = match &manifest.callback {
-            Some(selector) => selector.destination(&body).ok_or(missing)?,
+            Some(selector) => select(selector, &body).ok_or(missing)?,
             None => Destination {
                 account: None,
                 source: String::new(),

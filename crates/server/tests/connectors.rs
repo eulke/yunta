@@ -61,7 +61,7 @@ impl Host {
         daemon.attach_self(&daemon);
         let config = DaemonRuntimeConfig {
             env_backend_pref: Some("inmemory".into()),
-            connector_installer: Some(|root, name| {
+            connector_installer: Some(|root, name, _| {
                 Box::pin(async move {
                     let dir = root.join("bridges");
                     fs::create_dir_all(&dir).unwrap();
@@ -268,7 +268,7 @@ async fn remote_management_requires_a_host_admin_and_tls() -> Result<(), Protoco
             connection_rule,
         );
         forbidden(
-            client.call_raw("connector.routes", routes(id, 1)).await,
+            client.call_raw("connector.configure", routes(id, 1)).await,
             connection_rule,
         );
         forbidden(
@@ -316,15 +316,17 @@ async fn remote_management_requires_a_host_admin_and_tls() -> Result<(), Protoco
         "workspace_access",
     );
     forbidden(
-        scoped.call_raw("connector.routes", routes(id, 2)).await,
+        scoped.call_raw("connector.configure", routes(id, 2)).await,
         "project_scope_denied",
     );
     let stale = viewer
-        .call_raw("connector.routes", routes(id, 1))
+        .call_raw("connector.configure", routes(id, 1))
         .await
         .unwrap_err();
     assert_eq!(stale.code, ErrorCode::Conflict);
-    let linked = viewer.call_raw("connector.routes", routes(id, 2)).await?;
+    let linked = viewer
+        .call_raw("connector.configure", routes(id, 2))
+        .await?;
     assert_eq!(linked["ok"], true);
     let list = admin.call_raw("connector.list", json!({})).await?;
     let program = item(&list, name);
@@ -358,7 +360,8 @@ async fn remote_management_requires_a_host_admin_and_tls() -> Result<(), Protoco
     for (method, actor, action, allowed) in [
         ("connector.authorize", "owner", "authorize", true),
         ("connector.control", "reader", "revoke", false),
-        ("connector.routes", "reader", "routes", true),
+        ("connector.configure", "reader", "configure", false),
+        ("connector.configure", "reader", "configure", true),
         ("connector.control", "owner", "revoke", true),
     ] {
         assert!(
@@ -368,7 +371,7 @@ async fn remote_management_requires_a_host_admin_and_tls() -> Result<(), Protoco
                 && row["connector"]["provider"] == name
                 && row["connector"]["connection"] == *id
                 && row["connector"]["action"] == action),
-            "missing {method} audit for {actor}"
+            "missing {method} audit for {actor} ({action}, allowed={allowed})"
         );
     }
     for reply in [other, linked, list, audit] {
@@ -396,7 +399,7 @@ async fn https_delivers_only_to_a_live_declared_callback() -> Result<(), Protoco
         .await?;
     fixture::assert_redacted(&grant);
     let id = &grant["connection"];
-    admin.call_raw("connector.routes", routes(id, 1)).await?;
+    admin.call_raw("connector.configure", routes(id, 1)).await?;
     let list = admin.call_raw("connector.list", json!({})).await?;
     let program = item(&list, name);
     let connection = &program["connections"][0];

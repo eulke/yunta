@@ -31,6 +31,7 @@ pub(super) enum Owner {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Installation {
+    pub approval: Option<[u8; 32]>,
     pub version: String,
     pub digest: [u8; 32],
     #[serde(skip)]
@@ -117,7 +118,12 @@ impl Program {
 
     pub(super) fn compatible(&self, installation: &Installation) -> bool {
         !installation.rejected.load(Ordering::Relaxed)
-            && installation.version == env!("CARGO_PKG_VERSION")
+            && installation.approval == self.approval()
+            && self
+                .package
+                .as_ref()
+                .is_none_or(|p| p.digest == installation.digest)
+            && installation.version == self.version()
             && self
                 .executable()
                 .symlink_metadata()

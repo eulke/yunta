@@ -16,11 +16,11 @@ Assume the team connects the project, installs the starter pack, and links your 
 
 ## Install a connector in Settings
 
-Open **Settings → Connectors** under **Integrations**. With local Yunta the connector runs on this computer while it stays awake and online. With a server it runs there, even after you close the browser. A server administrator [sets up the host](connector-administration.md) and chooses **Install** once per connector.
+Open **Settings → Connectors** under **Integrations**. With local Yunta the connector runs on this computer while it stays awake and online. With a server it runs there, even after you close the browser. A server administrator [sets up the host](connector-administration.md) and chooses **Install** once per connector. [Private packages](writing-connectors.md) show the publisher named by your administrator. Check the publisher before entering account details.
 
 1. Choose your organization and open the connector. Choose **Connect another** to add a separate account. Each connection keeps its own credentials, links, access and status. When you use the same GitHub or Slack app, choose its registration to skip entering its keys again.
 2. Connect the account using the instructions below. Yunta checks the account and lists the sources it can read. Opening the connection again never displays its saved secrets.
-3. Link sources to projects and choose **Save changes**. The preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
+3. Link sources to projects. If the connector offers **Preferences**, choose which events or features you want. Select **Save changes**. The preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
 4. Open the gear and select **Set up delivery**. Copy the addresses from **Delivery** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Delivery verified** means the connector receives a signed request.
 5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 

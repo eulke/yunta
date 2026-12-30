@@ -78,6 +78,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta policy [status\|save <file>]` | Inspect or update signed organization policy ceilings, with the project closest to its limit of the day and of the month |
 | `yunta schedule <list\|set\|fire\|remove>` | Manage restart-idempotent UTC cron schedules |
 | `yunta webhook <list\|set\|remove>` | Manage HMAC-SHA256 signed outbound webhooks |
+| `yunta bridge catalog --publisher <author> <directory>...` | Print a candidate [private catalog](../guides/writing-connectors.md) without running the supplied programs |
 | `yunta bridge install <name\|path>`, `remove <name>` | Install a [bridge](../guides/bridges.md) of the release or a program of your own on this computer, or remove one |
 | `yunta bridge list`, `forget <name>` | List the bridges here and on the server, or have the server forget one with every account linked to it |
 | `yunta bridge <name> [options]` | Run a bridge with options of its own, which `--help` after its name lists |
@@ -216,6 +217,7 @@ Yunta asks each installed Claude Code, Codex, and Antigravity for its own models
 | `YUNTA_ORG_CONFIG` | Daemon | Explicit path to the organization configuration layer |
 | `YUNTA_LOG` | Daemon | Structured JSON log filter for `<data_dir>/logs/daemon.log*` |
 | `YUNTA_RELEASES_URL` | **Settings → Connectors** and `yunta bridge install` | Mirror containing the release archives under `<url>/v<version>/`. Use HTTPS, loopback HTTP or a local URL such as `file:///opt/yunta/releases`. The standalone CLI also reads `checksums.txt`. Settings requires independent [release verification](../guides/connector-administration.md#verify-an-installation). |
+| `YUNTA_CONNECTOR_CATALOG` | Daemon | Absolute path to the [operator-approved packages](../guides/connector-administration.md#approve-private-packages). Omit for the built-in catalog. |
 | `YUNTA_CONNECTOR_TRUST` | Daemon | Absolute path to a protected file of archive digests, distributed separately from the mirror. |
 | `YUNTA_CONNECTOR_GH` | Daemon | Absolute path to the trusted GitHub CLI for attestation verification when no pin file is configured. |
 | `YUNTA_CONNECTOR_STORES` | Daemon | Absolute path to the private [credential store configuration](../guides/connector-administration.md#configure-the-store). Each organization uses its own entry. |

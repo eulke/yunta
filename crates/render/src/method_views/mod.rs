@@ -129,7 +129,7 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::ConnectorInstall
         | Method::ConnectorAuthorize
         | Method::ConnectorComplete
-        | Method::ConnectorRoutes
+        | Method::ConnectorConfigure
         | Method::ConnectorControl
         | Method::ConnectorAccess
         | Method::ConnectorPreview

@@ -137,14 +137,23 @@ async fn an_organization_controls_its_own_connections_without_installing_host_pr
     )
     .await
     .is_err());
-    call(
-        &d,
-        &editor,
-        "connector.routes",
-        json!({"connection":FIRST,"revision":2,"routes":{}}),
-    )
-    .await
-    .unwrap();
+    let preferences = json!({"connection":FIRST,"revision":2,"options":{}});
+    let links = json!({"connection":FIRST,"revision":2,"routes":{}});
+    let manager = person("manager");
+    assert!(
+        call(&d, &editor, "connector.configure", preferences.clone())
+            .await
+            .is_err()
+    );
+    assert!(call(&d, &manager, "connector.configure", links.clone())
+        .await
+        .is_err());
+    call(&d, &manager, "connector.configure", preferences)
+        .await
+        .unwrap();
+    call(&d, &editor, "connector.configure", links)
+        .await
+        .unwrap();
     assert!(
         call(&d, &nora, "connector.control", action(FIRST, 2, "suspend"))
             .await
@@ -261,7 +270,7 @@ async fn a_proposed_reviewer_cannot_approve_their_own_elevation() {
     call(
         &d,
         &person("editor"),
-        "connector.routes",
+        "connector.configure",
         json!({"connection":FIRST,"revision":3,"routes":{}}),
     )
     .await

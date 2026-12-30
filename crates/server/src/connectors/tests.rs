@@ -89,7 +89,7 @@ fn open(root: &Path) -> Arc<Dispatcher> {
     d.attach_self(&d);
     d.connectors
         .enable(
-            |root, name| {
+            |root, name, _| {
                 Box::pin(async move {
                     use sha2::{Digest, Sha256};
                     let bin = root.join("bridges");
@@ -170,6 +170,8 @@ async fn create_entry(d: &Dispatcher, id: &str, org: Option<&str>) -> Connection
     all.protect(&stage, &grant).await.unwrap();
     let found = program.discover(&grant).await.unwrap();
     let mut entry = Connection {
+        approval: stage.secret.approval,
+        options: Default::default(),
         id: name(id),
         provider: program.name().clone(),
         organization: org.map(str::to_owned),

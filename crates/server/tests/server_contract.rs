@@ -618,7 +618,7 @@ async fn authz_matrix_walks_every_method_and_role_over_https() {
     let (_tmp, _forge, disp) = setup_server_fixture();
     let host = DaemonRuntimeConfig {
         env_backend_pref: Some("inmemory".into()),
-        connector_installer: Some(|_, _| panic!("empty parameters cannot install a program")),
+        connector_installer: Some(|_, _, _| panic!("empty parameters cannot install a program")),
         ..Default::default()
     };
     configure_dispatcher(disp.engine(), &disp, &host).unwrap();

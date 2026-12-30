@@ -4,6 +4,7 @@
 //! checks both before resolving any linked person.
 
 mod authorization;
+mod catalog;
 mod consent;
 mod delivery;
 mod exchange;
@@ -23,11 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use yunta_domain::id::BridgeName;
 use yunta_domain::policy::ConnectorLimits;
+use yunta_protocol::connectors::manifest::ConnectorManifest as Manifest;
 use yunta_protocol::connectors::*;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
@@ -43,38 +44,17 @@ pub(crate) use consent::Completion;
 pub(crate) use records::{Connection, Registry, Review, Status};
 pub(crate) use supervision::supervise;
 
-/// The installer authenticates the release and returns the SHA-256 digest of the
-/// executable it installs. Neither the caller nor the mirror supplies a command.
-pub type Installer = fn(PathBuf, BridgeName) -> BoxFuture<'static, Result<[u8; 32], String>>;
+pub use catalog::{catalog_from_directories, ApprovedPackage};
 
-#[derive(Deserialize)]
-struct Manifest {
-    #[serde(flatten)]
-    description: ConnectorDescription,
-    api_env: String,
-    access_key: String,
-    signature_key: String,
-    binding: Option<SourceBinding>,
-    callback: Option<CallbackSelector>,
-    per_source: bool,
-    headers: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct SourceBinding {
-    fact: String,
-    variable: String,
-}
-
-#[derive(Deserialize)]
-struct CallbackSelector {
-    identity: String,
-    source: Option<String>,
-    form_identity: Option<String>,
-    challenge: Option<String>,
-}
+/// Only a package approved at host startup can replace the normal release lookup.
+pub type Installer = fn(
+    PathBuf,
+    BridgeName,
+    Option<ApprovedPackage>,
+) -> BoxFuture<'static, Result<[u8; 32], String>>;
 
 struct Program {
+    package: Option<ApprovedPackage>,
     manifest: Manifest,
     root: PathBuf,
     saved: RwLock<Option<Arc<Saved>>>,
@@ -158,11 +138,11 @@ impl Connectors {
         store: Arc<ControlStore>,
         policy: Arc<PolicyManager>,
     ) -> Result<Self, ProtocolError> {
-        let manifests: Vec<Manifest> =
-            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/connectors.json")))
-                .map_err(|_| ProtocolError::internal("Invalid bundled connector description."))?;
+        let catalog = std::env::var_os("YUNTA_CONNECTOR_CATALOG").map(PathBuf::from);
+        let manifests = catalog::load(catalog.as_deref())
+            .map_err(|why| ProtocolError::invalid("connector_catalog", why))?;
         let mut programs = BTreeMap::new();
-        for manifest in manifests {
+        for (manifest, package) in manifests {
             let name = manifest.description.name.clone();
             let root = data.join("connectors").join(name.as_str());
             let saved = Saved::read(&root)
@@ -173,14 +153,13 @@ impl Connectors {
                 .map(Arc::new);
             let program = Program {
                 manifest,
+                package,
                 root,
                 saved: RwLock::new(saved),
                 writer: Mutex::default(),
                 children: Mutex::default(),
             };
-            if programs.insert(name, program).is_some() {
-                return Err(ProtocolError::internal("Duplicate bundled connector name."));
-            }
+            programs.insert(name, program);
         }
         Ok(Self {
             host: OnceLock::new(),
@@ -280,7 +259,7 @@ impl Connectors {
             && self.allowed(&entry.provider, entry.organization.as_deref())
             && self
                 .program(&entry.provider)
-                .is_ok_and(|program| program.installed())
+                .is_ok_and(|program| program.installed() && entry.approval == program.approval())
     }
 
     #[cfg(test)]

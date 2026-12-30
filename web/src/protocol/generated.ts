@@ -913,6 +913,11 @@ export type ConnectorChange = {
   revision: number;
 };
 
+export type ConnectorChoice = {
+  label: string;
+  value: string;
+};
+
 export type ConnectorChoicesParams = {
   facts: Record<string, Fact>;
   operation?: string | null | undefined;
@@ -929,6 +934,22 @@ export type ConnectorCompleteParams = {
   pending_id: string;
 };
 
+export type ConnectorConfigureParams = {
+  connection: BridgeName;
+  options?: Record<string, ConnectorValue> | null | undefined;
+  revision: number;
+  routes?: Record<string, ConnectorScope> | null | undefined;
+};
+
+export type ConnectorControl = {
+  default: boolean;
+  kind: "toggle";
+} | {
+  choices: Array<ConnectorChoice>;
+  default: string;
+  kind: "select";
+};
+
 export type ConnectorControlParams = {
   action: ConnectorAction;
   connection: BridgeName;
@@ -943,8 +964,10 @@ export type ConnectorDescription = {
   endpoints: Array<ConnectorEndpoint>;
   fields: Array<ConnectorField>;
   help: string;
+  icon_png?: string | null | undefined;
   mode: ConnectorMode;
   name: BridgeName;
+  options?: Array<ConnectorOption> | undefined;
   permission: string;
   source: string;
   sources: string;
@@ -1003,6 +1026,13 @@ export type ConnectorListener = {
 
 export type ConnectorMode = "links" | "groups";
 
+export type ConnectorOption = {
+  control: ConnectorControl;
+  hint: string;
+  key: string;
+  label: string;
+};
+
 export type ConnectorOrganization = {
   id: string;
   name: string;
@@ -1030,12 +1060,6 @@ export type ConnectorPreviewResult = {
   targets: Array<ConnectorTarget>;
 };
 
-export type ConnectorRoutesParams = {
-  connection: BridgeName;
-  revision: number;
-  routes: Record<string, ConnectorScope>;
-};
-
 export type ConnectorScope = {
   kind: "all";
 } | {
@@ -1054,6 +1078,7 @@ export type ConnectorSettings = {
   expires_at_ms: number;
   id: BridgeName;
   listeners: Array<ConnectorListener>;
+  options?: Record<string, ConnectorValue> | undefined;
   permissions: ConnectorPermissions;
   policy: ConnectorPolicy;
   proposed_access?: ConnectorAccess | null | undefined;
@@ -1081,11 +1106,14 @@ export type ConnectorTeam = {
   targets: Array<ConnectorTarget>;
 };
 
+export type ConnectorValue = boolean | string;
+
 export type ConnectorView = {
   allowed: boolean;
   can_remove: boolean;
   connections: Array<ConnectorSettings>;
   description: ConnectorDescription;
+  publisher?: string | null | undefined;
   revision: number;
   state: ConnectorState;
 };
@@ -6836,7 +6864,7 @@ export const PROTOCOL_METHODS = [
   "connector.install",
   "connector.authorize",
   "connector.complete",
-  "connector.routes",
+  "connector.configure",
   "connector.control",
   "connector.access",
   "connector.preview",
@@ -7600,8 +7628,8 @@ export interface MethodMap {
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
-  "connector.routes": {
-    params: ConnectorRoutesParams;
+  "connector.configure": {
+    params: ConnectorConfigureParams;
     result: AckResult;
     minRole: "viewer";
     errors: ProtocolErrorCode;

@@ -188,17 +188,18 @@ impl Dispatcher {
                     Completion::Reply(reply) => to_val(reply),
                 }
             }
-            "connector.routes" => {
-                let p: ConnectorRoutesParams = private_params(params)?;
+            "connector.configure" => {
+                let p: ConnectorConfigureParams = private_params(params)?;
                 self.edit_connection(auth, &p.connection, p.revision, |entry, rights, _| {
-                    if !rights.edit_routes
+                    if (p.routes.is_some() && !rights.edit_routes)
+                        || (p.options.is_some() && !rights.manage)
                         || entry.removing()
                         || !service.allowed(&entry.provider, entry.organization.as_deref())
                     {
                         return Err(denied());
                     }
                     let catalog = self.connector_catalog(entry.organization.as_deref())?;
-                    service.link(entry, &auth.actor_id, p.routes, &catalog)
+                    service.configure(entry, &auth.actor_id, p.routes, p.options, &catalog)
                 })?;
                 Some(p.connection)
             }

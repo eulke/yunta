@@ -1,6 +1,8 @@
 # Write your own bridge
 
-A bridge connects Yunta to a tool your team uses: a tracker, a chat, an alert system or one that only you have. It is a program of yours, in any language, that talks to a Yunta server over HTTP. Yunta has no list of bridges and knows nothing of the tool. [The ones for GitHub, Jira and Slack](bridges.md) use what this page describes and nothing else.
+A bridge connects Yunta to a tool your team uses. Write a program in any language that talks to a Yunta server over HTTP. This guide covers the requests you send from that program.
+
+To offer the program in Settings, [write a connector](writing-connectors.md). The host manages installation, credential exchange, settings and delivery. To run the program yourself, start with a bridge token.
 
 | You want to | The server offers |
 | --- | --- |

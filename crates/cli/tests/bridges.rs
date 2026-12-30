@@ -206,7 +206,7 @@ async fn installer_process() {
     let mirror = Release::of_this_version(Some(source));
     let name = BridgeName::parse("chat").unwrap();
     let result = Installed::in_data(&root)
-        .install_release(&name, &mirror)
+        .install_managed(&name, &mirror, None)
         .await;
     std::fs::write(root.join("result"), serde_json::to_vec(&result).unwrap()).unwrap();
 }

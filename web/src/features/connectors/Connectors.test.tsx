@@ -230,6 +230,52 @@ afterEach(() => {
 });
 
 describe("Connector programs", () => {
+  it("identifies a catalog publisher and shows its PNG before installation and credential entry", async () => {
+    const icon =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const beacon = {
+      ...program({
+        ...tracker,
+        name: "beacon",
+        title: "Beacon",
+        icon_png: icon,
+        fields: [field("BEACON_CLIENT_SECRET", "Beacon secret", "secret")],
+      }),
+      publisher: "Example Labs",
+    };
+    const { calls, saved } = page(
+      fixture(program(forge), program(chat), program(tracker), { ...beacon, state: "available" }),
+    );
+    const description = "Published by Example Labs";
+    const install = await screen.findByRole("button", { name: "Install Beacon", description });
+    expect(screen.getByAltText<HTMLImageElement>("").src).toBe(`data:image/png;base64,${icon}`);
+    saved(fixture(beacon));
+    fireEvent.click(install);
+    const secret = await screen.findByLabelText<HTMLInputElement>("Beacon secret");
+    expect(calls("connector.install")).toEqual([{ name: "beacon", revision: 23 }]);
+    expect(screen.getByRole("heading", { name: "Beacon", description })).toBeTruthy();
+    expect(screen.getByAltText<HTMLImageElement>("").src).toBe(`data:image/png;base64,${icon}`);
+    expect(secret.type).toBe("password");
+  });
+
+  it("keeps a missing or broken catalog icon from borrowing a built-in mark", async () => {
+    const github = program({ ...forge, name: "github", title: "GitHub" });
+    const { rpc } = page(fixture(github));
+    expect(await screen.findByAltText("")).toBeTruthy();
+    const addon = { ...github, publisher: "Example Labs" };
+    rpc.mockResolvedValueOnce(fixture(addon));
+    click("Refresh connectors");
+    await screen.findByText("Published by Example Labs");
+    expect(screen.queryByAltText("")).toBeNull();
+    rpc.mockResolvedValueOnce(
+      fixture({ ...addon, description: { ...addon.description, icon_png: "broken" } }),
+    );
+    click("Refresh connectors");
+    fireEvent.error(await screen.findByAltText(""));
+    expect(screen.queryByAltText("")).toBeNull();
+    expect(button("Set up GitHub").disabled).toBe(false);
+  });
+
   it("installs the listed program, authorizes once and saves links separately", async () => {
     const { rpc, calls, dirty, saved, accounts } = page(
       fixture({ ...program(forge), state: "available" }),
@@ -272,7 +318,7 @@ describe("Connector programs", () => {
     ]);
     expect(dirty).toHaveBeenLastCalledWith(false);
     expect(screen.queryByLabelText("Webhook secret")).toBeNull();
-    expect(calls("connector.routes")).toEqual([]);
+    expect(calls("connector.configure")).toEqual([]);
     click("Add link");
     change("Search repositories", "core");
     expect(screen.queryByRole("button", { name: "team/site" })).toBeNull();
@@ -287,7 +333,7 @@ describe("Connector programs", () => {
     click("Save changes");
     await screen.findByText("Links saved.");
     expect(screen.getByRole("link", { name: "Set up delivery" })).toBeTruthy();
-    expect(calls("connector.routes")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
+    expect(calls("connector.configure")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
     expect(screen.queryByRole("button", { name: "Uninstall Forge" })).toBeNull();
     click("Linked accounts");
     expect(accounts).toHaveBeenCalledOnce();
@@ -447,7 +493,7 @@ describe("Connection links", () => {
     saved(fixture(program(forge, connection(routes))));
     click("Save changes");
     await screen.findByText("Links saved.");
-    expect(calls("connector.routes")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
+    expect(calls("connector.configure")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
   });
 
   it("limits an organization’s channels and previews to its own projects", async () => {
@@ -530,16 +576,16 @@ describe("Connection links", () => {
     expect(screen.getByText(/Preview only/)).toBeTruthy();
     click("Done");
     expect(calls("connector.preview")).toEqual([{ scope: projects(east) }]);
-    expect(calls("connector.routes")).toEqual([]);
+    expect(calls("connector.configure")).toEqual([]);
     const routes = { a: projects(east), b: projects(west), c: projects(west, ui) };
     saved(fixture(program(forge, connection(routes))));
     click("Save changes");
     await screen.findByText("Links saved.");
-    expect(calls("connector.routes")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
+    expect(calls("connector.configure")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
     expect(rpc.mock.calls.map(([name]) => name)).toEqual([
       "connector.list",
       "connector.preview",
-      "connector.routes",
+      "connector.configure",
       "connector.list",
     ]);
   });
@@ -583,7 +629,7 @@ describe("Connection links", () => {
     rpc.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(host);
     click("Save changes");
     await screen.findByText("Links saved.");
-    expect(calls("connector.routes")).toEqual([
+    expect(calls("connector.configure")).toEqual([
       {
         connection: "yc-main",
         revision: 8,
@@ -593,6 +639,157 @@ describe("Connection links", () => {
           c: { kind: "all" },
         },
       },
+    ]);
+  });
+});
+
+describe("Connection preferences", () => {
+  const configurable: ConnectorDescription = {
+    ...forge,
+    options: [
+      {
+        key: "drafts",
+        label: "Include drafts",
+        hint: "Receive requests from draft issues.",
+        control: { kind: "toggle", default: false },
+      },
+      {
+        key: "updates",
+        label: "Post updates",
+        hint: "Choose when to comment on an issue.",
+        control: {
+          kind: "select",
+          default: "always",
+          choices: [
+            { value: "always", label: "After every run" },
+            { value: "failure", label: "Only on failure" },
+          ],
+        },
+      },
+    ],
+  };
+  const options = { drafts: true, updates: "failure" };
+
+  it("lets a manager save the full set of preferences without links or route access", async () => {
+    const account = connection({}, { options, permissions: { ...permissions, manage: true } });
+    const host = { ...fixture(program(configurable, account)), can_manage: false };
+    const { calls, dirty, saved } = page(host);
+    await open("Configure Forge");
+    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    const drafts = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: "Include drafts",
+      description: "Receive requests from draft issues.",
+    });
+    const updates = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Post updates",
+      description: "Choose when to comment on an issue.",
+    });
+    expect(drafts.checked).toBe(true);
+    expect(updates.selectedOptions[0]?.textContent).toBe("Only on failure");
+    toggle("Include drafts");
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    expect(button("Suspend").disabled).toBe(true);
+    click("Reload");
+    click("Cancel");
+    expect(drafts.checked).toBe(false);
+    toggle("Include drafts");
+    expect(dirty).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+    change("Post updates", "always");
+    const next = { drafts: true, updates: "always" };
+    saved({ ...host, items: [program(configurable, { ...account, revision: 9, options: next })] });
+    click("Save changes");
+    await screen.findByText("Settings saved.");
+    expect(calls("connector.configure")).toStrictEqual([
+      { connection: "yc-main", revision: 8, options: next },
+    ]);
+    expect(dirty).toHaveBeenLastCalledWith(false);
+  });
+
+  it("saves links and preferences together and keeps them out of credential entry", async () => {
+    const account = connection({ a: projects(west) }, { options });
+    const { calls, saved } = page(fixture(program(configurable, account)));
+    await open("Configure Forge");
+    click("Change credentials");
+    expect(screen.queryByLabelText("Include drafts")).toBeNull();
+    expect(screen.queryByLabelText("Post updates")).toBeNull();
+    click("Cancel");
+    toggle("Include drafts");
+    click("Add link");
+    click("team/site");
+    toggle("west / ui");
+    click("Apply");
+    const routes = { a: projects(west), b: projects(ui) };
+    const next = { drafts: false, updates: "failure" };
+    saved(fixture(program(configurable, connection(routes, { revision: 9, options: next }))));
+    click("Save changes");
+    await screen.findByText("Settings saved.");
+    expect(calls("connector.configure")).toStrictEqual([
+      { connection: "yc-main", revision: 8, routes, options: next },
+    ]);
+  });
+
+  it("lets a route editor save only links while preferences stay read-only", async () => {
+    const account = connection({}, { options, permissions: { ...permissions, edit_routes: true } });
+    const { calls, saved } = page(fixture(program(configurable, account)));
+    await open("Configure Forge");
+    expect(screen.getByLabelText("Include drafts").matches(":disabled")).toBe(true);
+    expect(screen.getByLabelText("Post updates").matches(":disabled")).toBe(true);
+    click("Add link");
+    click("team/core");
+    toggle("west / api");
+    click("Apply");
+    const routes = { a: projects(west) };
+    saved(fixture(program(configurable, connection(routes, { options }))));
+    click("Save changes");
+    await screen.findByText("Links saved.");
+    expect(calls("connector.configure")).toStrictEqual([
+      { connection: "yc-main", revision: 8, routes },
+    ]);
+  });
+
+  it("shows an approver the saved values even when there are no links", async () => {
+    const pending = connection(
+      {},
+      {
+        options,
+        state: "awaiting_approval",
+        permissions: { ...permissions, approve: true },
+      },
+    );
+    page({ ...fixture(program(configurable, pending)), can_manage: false });
+    await open("Configure Forge");
+    const drafts = screen.getByLabelText<HTMLInputElement>("Include drafts");
+    const updates = screen.getByLabelText<HTMLSelectElement>("Post updates");
+    expect(drafts.checked).toBe(true);
+    expect(updates.value).toBe("failure");
+    expect(drafts.matches(":disabled")).toBe(true);
+    expect(updates.matches(":disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+    expect(button("Approve").disabled).toBe(false);
+  });
+
+  it("submits only preferences for approval when an unchanged link is unavailable", async () => {
+    const account = connection({ removed: projects(west) }, { options });
+    const host = { ...fixture(program(configurable, account)), requires_approval: true };
+    const { calls, saved } = page(host);
+    await open("Configure Forge");
+    expect(screen.getByText(/can’t access every linked repository/)).toBeTruthy();
+    toggle("Include drafts");
+    expect(screen.getByText(/approver must review these changes/)).toBeTruthy();
+    const next = { drafts: false, updates: "failure" };
+    const pending = {
+      ...account,
+      options: next,
+      revision: 9,
+      state: "awaiting_approval",
+    } satisfies ConnectorSettings;
+    saved({ ...host, items: [program(configurable, pending)] });
+    click("Save changes");
+    await screen.findByText("Awaiting approval");
+    expect(screen.queryByText("Settings saved.")).toBeNull();
+    expect(calls("connector.configure")).toStrictEqual([
+      { connection: "yc-main", revision: 8, options: next },
     ]);
   });
 });
@@ -683,7 +880,7 @@ describe("Account authorization", () => {
         credentials: { FORGE_SIGNING_KEY: "new-signature" },
       },
     ]);
-    expect(calls("connector.routes")).toEqual([]);
+    expect(calls("connector.configure")).toEqual([]);
   });
 
   it("keeps a credential draft until the operator confirms discarding it", async () => {
@@ -1153,7 +1350,7 @@ describe("Connection permissions", () => {
       { connection: "yc-main", revision: 9, access: { ...limited, users: [] } },
       { connection: "yc-main", revision: 10, access: { ...access, editors: ["alice", "bob"] } },
     ]);
-    expect(calls("connector.routes")).toEqual([]);
+    expect(calls("connector.configure")).toEqual([]);
   });
 
   it.each(["Approve", "Reject"])(
@@ -1379,7 +1576,9 @@ describe("Connection permissions", () => {
     saved(fixture(program(forge, a, connection(routes, b))));
     click("Save changes");
     await screen.findByText("Links saved.");
-    expect(calls("connector.routes")).toEqual([{ connection: "yc-second", revision: 8, routes }]);
+    expect(calls("connector.configure")).toEqual([
+      { connection: "yc-second", revision: 8, routes },
+    ]);
     expect(screen.getByLabelText<HTMLSelectElement>("Connection").value).toBe("yc-second");
   });
 
@@ -1407,7 +1606,7 @@ describe("Connection permissions", () => {
     confirmAction("Discard and reload");
     await screen.findByText("team/core");
     expect(screen.queryByText(/west \/ ui/)).toBeNull();
-    expect(calls("connector.routes")).toHaveLength(1);
+    expect(calls("connector.configure")).toHaveLength(1);
     expect(dirty).toHaveBeenLastCalledWith(false);
   });
 });

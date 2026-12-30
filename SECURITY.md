@@ -28,7 +28,7 @@ An agent session executes unreviewed code guided by a model that may have read u
 
 ## Connectors on the Yunta host
 
-A server administrator with access to all projects installs programs from the bundled catalog. The host verifies the release workflow and tag commit or an independently provisioned archive digest. Each launch uses a private copy of the verified executable. Protect the host account, executable paths and trust configuration. Connectors run as the host account outside the workflow sandbox.
+A server administrator with access to all projects installs programs from the built-in catalog and [operator-approved packages](docs/guides/connector-administration.md#approve-private-packages). For an official release, the host verifies the release workflow and tag commit or an independently provisioned archive digest. For an external package, the operator verifies the publisher and approves both the manifest and executable digests. A publisher label records the operator's attribution. It carries no independent certification. Each launch uses a private copy of the verified executable. Protect the host account, executable paths and trust configuration. Connectors run as the host account outside the workflow sandbox.
 
 Use a local session or HTTPS. Organization owners and authorized delegates manage individual connections. [Configure separate stores and workload identities](docs/guides/connector-administration.md) on a server. Missing or locked storage blocks credential writes. The control database contains account metadata, links, access rules and opaque references. Protect backups of that metadata and any encrypted envelopes. Keep keys, workload identity files and provider CLI caches outside agent mounts.
 

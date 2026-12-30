@@ -18,7 +18,7 @@ use yunta::commands::{
 };
 #[cfg(unix)]
 use yunta::commands::{
-    daemon_install_manifest_with_spec, install_bridge, remove_bridge,
+    connector_catalog, daemon_install_manifest_with_spec, install_bridge, remove_bridge,
     resolve_stable_service_binary, run_bridge, DaemonServiceSpec, DAEMON_SERVICE_LABEL,
     DAEMON_SUPERVISED_ENV, FALLBACK_SERVICE_PATH,
 };
@@ -134,6 +134,16 @@ async fn run_command() -> ExitCode {
                 postgres_schema.clone(),
             )
             .await;
+        }
+        #[cfg(unix)]
+        Some(Command::Bridge {
+            action:
+                BridgeAction::Catalog {
+                    directories,
+                    publisher,
+                },
+        }) => {
+            return emit_cli_output(&connector_catalog(directories, publisher, &flags));
         }
         #[cfg(unix)]
         Some(Command::Bridge {
@@ -2664,11 +2674,11 @@ async fn run_daemon_start(
     }
 
     let runtime_cfg = DaemonRuntimeConfig {
-        connector_installer: Some(|data, name| {
+        connector_installer: Some(|data, name, package| {
             Box::pin(async move {
                 let release = Release::of_this_version(env_non_empty("YUNTA_RELEASES_URL"));
                 Installed::in_data(&data)
-                    .install_release(&name, &release)
+                    .install_managed(&name, &release, package)
                     .await
             })
         }),

@@ -28,6 +28,17 @@ fn verify_error() -> ProtocolError {
 }
 
 impl Program {
+    pub(super) fn version(&self) -> &str {
+        self.manifest
+            .program_version
+            .as_deref()
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+    }
+
+    pub(super) fn approval(&self) -> Option<[u8; 32]> {
+        self.package.as_ref().map(|p| p.approval)
+    }
+
     pub(super) fn name(&self) -> &BridgeName {
         &self.manifest.description.name
     }
@@ -160,6 +171,7 @@ impl Connectors {
                     )
                     && !registry.uses(name);
                 ConnectorView {
+                    publisher: program.package.as_ref().map(|p| p.publisher.clone()),
                     description: program.manifest.description.clone(),
                     revision: saved.as_deref().map_or(0, |s| s.revision),
                     state,
@@ -198,13 +210,20 @@ impl Connectors {
             program.remove_files()?;
         }
         private_dir(&program.root.join("bridges"))?;
-        let digest = install(program.root.clone(), change.name).await.map_err(|_| {
+        let approval = program.approval();
+        if !self.registry()?.accepts_package(&change.name, approval) {
+            return Err(invalid(
+                "Restore the approved package and revoke its connections before replacing it.",
+            ));
+        }
+        let digest = install(program.root.clone(), change.name, program.package.clone()).await.map_err(|_| {
             ProtocolError::new(ErrorCode::Unavailable, Some("connector_download"),
                 "Yunta cannot verify the release. Check the host's release verification settings and try again.")
         })?;
         self.require_leader()?;
         let installation = Installation {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            approval,
+            version: program.version().to_owned(),
             digest,
             rejected: Default::default(),
         };

@@ -235,6 +235,7 @@ impl Program {
             ));
         }
         let mut entry = Connection {
+            approval: stage.secret.approval,
             id: stage.secret.connection.clone(),
             provider: self.name().clone(),
             organization: stage.secret.organization.clone(),
@@ -251,6 +252,17 @@ impl Program {
             authorized_at_ms: now_ms(),
             expires_at_ms: grant.expires_at_ms,
             credential: stage.secret.reference.clone(),
+            options: current.map_or_else(
+                || {
+                    self.manifest
+                        .description
+                        .options
+                        .iter()
+                        .map(|o| (o.key.clone(), o.control.initial()))
+                        .collect()
+                },
+                |e| e.options.clone(),
+            ),
             policy: ConnectorPolicy {
                 sources: found.sources,
                 routes,

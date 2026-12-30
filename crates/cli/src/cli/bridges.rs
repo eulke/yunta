@@ -14,6 +14,16 @@ use yunta_domain::id::BridgeName;
 pub enum BridgeAction {
     /// List the bridges installed here and the ones the server knows.
     List,
+    /// Print a candidate Settings catalog for review without running any connector.
+    #[cfg(unix)]
+    Catalog {
+        /// Author or organization to show in Settings.
+        #[arg(long)]
+        publisher: String,
+        /// Directories with connector.json and the corresponding program.
+        #[arg(required = true)]
+        directories: Vec<std::path::PathBuf>,
+    },
     /// Install a bridge of this release, or a program of your own.
     #[cfg(unix)]
     Install {

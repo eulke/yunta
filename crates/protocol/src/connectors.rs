@@ -1,9 +1,10 @@
-//! Settings manages programs on the host that runs Yunta. Only a bundled description names
-//! a program it may install. A registration tells Yunta about an external program but never
+//! Settings manages programs on the host that runs Yunta. Only the bundled catalog
+//! and packages approved by the host can name a program it may install. A registration tells Yunta about an external program but never
 //! authorizes running it. A provider returns sources and their facts. Callers choose among
 //! those sources by id and can never write their facts or read credentials back.
 
 pub mod exchange;
+pub mod manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,9 @@ use yunta_domain::ingestion::Facts;
 pub struct ConnectorDescription {
     pub name: BridgeName,
     pub title: String,
+    /// A small, base64-encoded PNG. No network fetch or active content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<String>,
     pub description: String,
     pub help: String,
     pub permission: String,
@@ -27,10 +31,72 @@ pub struct ConnectorDescription {
     pub sources: String,
     pub mode: ConnectorMode,
     pub fields: Vec<ConnectorField>,
+    /// Public behavior choices. Credentials belong in the write-only registration fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ConnectorOption>,
     pub endpoints: Vec<ConnectorEndpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorOption {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    pub control: ConnectorControl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConnectorControl {
+    Toggle {
+        default: bool,
+    },
+    Select {
+        default: String,
+        choices: Vec<ConnectorChoice>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorChoice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(untagged)]
+pub enum ConnectorValue {
+    Toggle(bool),
+    Choice(String),
+}
+
+pub type ConnectorOptions = BTreeMap<String, ConnectorValue>;
+
+impl ConnectorControl {
+    #[must_use]
+    pub fn initial(&self) -> ConnectorValue {
+        match self {
+            Self::Toggle { default } => ConnectorValue::Toggle(*default),
+            Self::Select { default, .. } => ConnectorValue::Choice(default.clone()),
+        }
+    }
+
+    #[must_use]
+    pub fn accepts(&self, value: &ConnectorValue) -> bool {
+        match (self, value) {
+            (Self::Toggle { .. }, ConnectorValue::Toggle(_)) => true,
+            (Self::Select { choices, .. }, ConnectorValue::Choice(selected)) => {
+                choices.iter().any(|c| &c.value == selected)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConsentEndpoint {
     pub url: String,
     pub scope: String,
@@ -47,6 +113,7 @@ pub enum ConnectorMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectorField {
     #[serde(default)]
     pub reusable: bool,
@@ -66,6 +133,7 @@ pub enum ConnectorFieldKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectorEndpoint {
     pub label: String,
     pub path: String,
@@ -192,10 +260,14 @@ pub enum ConnectorAuthorization {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ConnectorRoutesParams {
+pub struct ConnectorConfigureParams {
     pub connection: BridgeName,
     pub revision: u64,
-    pub routes: BTreeMap<String, ConnectorScope>,
+    /// Omitting a section preserves it. Each supplied section has its own permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<BTreeMap<String, ConnectorScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ConnectorOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -273,7 +345,7 @@ pub struct ConnectorListener {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub port: u16,
-    /// Relative HTTPS prefix on a remote host. Append one of the bundled endpoint paths.
+    /// Path for HTTPS delivery on the host. Append the endpoint path from the approved manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<String>,
     pub running: bool,
@@ -318,6 +390,8 @@ pub enum ConnectorAuthentication {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorSettings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: ConnectorOptions,
     pub id: BridgeName,
     pub revision: u64,
     pub account: String,
@@ -338,6 +412,9 @@ pub struct ConnectorSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorView {
+    /// The host attributes each external package. A package cannot choose this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
     pub description: ConnectorDescription,
     pub state: ConnectorState,
     pub revision: u64,

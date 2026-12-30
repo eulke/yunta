@@ -83738,6 +83738,67 @@
             ],
             "type": "object"
           },
+          "ConnectorChoice": {
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "label"
+            ],
+            "type": "object"
+          },
+          "ConnectorControl": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "default": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "toggle",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "default"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "choices": {
+                    "items": {
+                      "$ref": "#/$defs/ConnectorChoice"
+                    },
+                    "type": "array"
+                  },
+                  "default": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "select",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "default",
+                  "choices"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "ConnectorDescription": {
             "properties": {
               "action": {
@@ -83774,11 +83835,25 @@
               "help": {
                 "type": "string"
               },
+              "icon_png": {
+                "description": "A small, base64-encoded PNG. No network fetch or active content.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mode": {
                 "$ref": "#/$defs/ConnectorMode"
               },
               "name": {
                 "$ref": "#/$defs/BridgeName"
+              },
+              "options": {
+                "description": "Public behavior choices. Credentials belong in the write-only registration fields.",
+                "items": {
+                  "$ref": "#/$defs/ConnectorOption"
+                },
+                "type": "array"
               },
               "permission": {
                 "type": "string"
@@ -83810,6 +83885,7 @@
             "type": "object"
           },
           "ConnectorEndpoint": {
+            "additionalProperties": false,
             "properties": {
               "label": {
                 "type": "string"
@@ -83825,6 +83901,7 @@
             "type": "object"
           },
           "ConnectorField": {
+            "additionalProperties": false,
             "properties": {
               "hint": {
                 "type": "string"
@@ -83863,7 +83940,7 @@
           "ConnectorListener": {
             "properties": {
               "callback": {
-                "description": "Relative HTTPS prefix on a remote host. Append one of the bundled endpoint paths.",
+                "description": "Path for HTTPS delivery on the host. Append the endpoint path from the approved manifest.",
                 "type": [
                   "string",
                   "null"
@@ -83908,6 +83985,30 @@
                 "type": "string"
               }
             ]
+          },
+          "ConnectorOption": {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "$ref": "#/$defs/ConnectorControl"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label",
+              "hint",
+              "control"
+            ],
+            "type": "object"
           },
           "ConnectorOrganization": {
             "properties": {
@@ -84069,6 +84170,12 @@
                 },
                 "type": "array"
               },
+              "options": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ConnectorValue"
+                },
+                "type": "object"
+              },
               "permissions": {
                 "$ref": "#/$defs/ConnectorPermissions"
               },
@@ -84195,6 +84302,16 @@
             ],
             "type": "object"
           },
+          "ConnectorValue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
           "ConnectorView": {
             "properties": {
               "allowed": {
@@ -84211,6 +84328,13 @@
               },
               "description": {
                 "$ref": "#/$defs/ConnectorDescription"
+              },
+              "publisher": {
+                "description": "The host attributes each external package. A package cannot choose this name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "revision": {
                 "format": "uint64",
@@ -84232,6 +84356,7 @@
             "type": "object"
           },
           "ConsentEndpoint": {
+            "additionalProperties": false,
             "properties": {
               "client_field": {
                 "type": "string"
@@ -84639,7 +84764,7 @@
       }
     },
     {
-      "method": "connector.routes",
+      "method": "connector.configure",
       "mcp_tool": null,
       "internal": true,
       "min_role": "viewer",
@@ -84738,6 +84863,16 @@
               "project"
             ],
             "type": "object"
+          },
+          "ConnectorValue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -84745,6 +84880,15 @@
         "properties": {
           "connection": {
             "$ref": "#/$defs/BridgeName"
+          },
+          "options": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ConnectorValue"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "revision": {
             "format": "uint64",
@@ -84755,15 +84899,18 @@
             "additionalProperties": {
               "$ref": "#/$defs/ConnectorScope"
             },
-            "type": "object"
+            "description": "Omitting a section preserves it. Each supplied section has its own permission.",
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
           "connection",
-          "revision",
-          "routes"
+          "revision"
         ],
-        "title": "ConnectorRoutesParams",
+        "title": "ConnectorConfigureParams",
         "type": "object"
       },
       "result_schema": {

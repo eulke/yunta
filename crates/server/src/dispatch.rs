@@ -1756,7 +1756,7 @@ impl Dispatcher {
                         | Method::ConnectorComplete
                         | Method::ConnectorControl
                         | Method::ConnectorAccess
-                        | Method::ConnectorRoutes
+                        | Method::ConnectorConfigure
                         | Method::OrganizationRemove
                         | Method::TeamSave
                         | Method::TeamRemove

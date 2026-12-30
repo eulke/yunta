@@ -331,7 +331,7 @@ method_table! {
     ConnectorInstall => "connector.install",
     ConnectorAuthorize => "connector.authorize",
     ConnectorComplete => "connector.complete",
-    ConnectorRoutes => "connector.routes",
+    ConnectorConfigure => "connector.configure",
     ConnectorControl => "connector.control",
     ConnectorAccess => "connector.access",
     ConnectorPreview => "connector.preview",
@@ -427,7 +427,7 @@ impl Method {
                 | Self::ConnectorInstall
                 | Self::ConnectorAuthorize
                 | Self::ConnectorComplete
-                | Self::ConnectorRoutes
+                | Self::ConnectorConfigure
                 | Self::ConnectorControl
                 | Self::ConnectorAccess
                 | Self::ConnectorPreview
@@ -511,7 +511,7 @@ impl Method {
             | Self::ConnectorList
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
-            | Self::ConnectorRoutes
+            | Self::ConnectorConfigure
             | Self::ConnectorControl
             | Self::ConnectorAccess
             | Self::ConnectorPreview
@@ -650,7 +650,7 @@ impl Method {
             | Self::ConnectorInstall
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
-            | Self::ConnectorRoutes
+            | Self::ConnectorConfigure
             | Self::ConnectorControl
             | Self::ConnectorAccess
             | Self::ConnectorPreview
@@ -2443,8 +2443,8 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<ConnectorCompleteParams>(),
             schema_val::<ConnectorAuthorization>(),
         ),
-        Method::ConnectorRoutes => (
-            schema_val::<ConnectorRoutesParams>(),
+        Method::ConnectorConfigure => (
+            schema_val::<ConnectorConfigureParams>(),
             schema_val::<AckResult>(),
         ),
         Method::ConnectorControl => (

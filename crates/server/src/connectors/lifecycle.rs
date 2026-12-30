@@ -1,4 +1,4 @@
-//! Routes, access grants and suspension are metadata changes. A revocation
+//! Routes, public options, access grants and suspension are metadata changes. A revocation
 //! first fences the listener and then retries provider and store cleanup in order.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use yunta_domain::id::BridgeName;
 use yunta_protocol::connectors::exchange::Grant;
 use yunta_protocol::connectors::{
     ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorMode,
-    ConnectorPermissions, ConnectorScope, ConnectorSettings, ConnectorState,
+    ConnectorOptions, ConnectorPermissions, ConnectorScope, ConnectorSettings, ConnectorState,
 };
 use yunta_protocol::error::ProtocolError;
 
@@ -62,6 +62,7 @@ impl Connectors {
                 .clone(),
             state,
             policy: entry.policy.clone(),
+            options: entry.options.clone(),
             listeners,
             access: (permissions.delegate || proposed_access.is_some())
                 .then(|| entry.access.clone()),
@@ -74,16 +75,35 @@ impl Connectors {
         })
     }
 
-    pub(crate) fn link(
+    pub(crate) fn configure(
         &self,
         entry: &mut Connection,
         actor: &str,
-        routes: BTreeMap<String, ConnectorScope>,
+        routes: Option<BTreeMap<String, ConnectorScope>>,
+        options: Option<ConnectorOptions>,
         catalog: &ConnectorCatalog,
     ) -> Result<(), ProtocolError> {
         let limits = self.limits();
         let program = self.program(&entry.provider)?;
-        for (id, scope) in &routes {
+        if entry.approval != program.approval() {
+            return Err(blocked());
+        }
+        if routes.is_none() && options.is_none() {
+            return Err(invalid("Supply links or connector settings."));
+        }
+        let declarations = &program.manifest.description.options;
+        if let Some(values) = &options {
+            if declarations.len() != values.len()
+                || !declarations
+                    .iter()
+                    .all(|o| values.get(&o.key).is_some_and(|v| o.control.accepts(v)))
+            {
+                return Err(invalid(
+                    "Choose one of the available values for each connector setting.",
+                ));
+            }
+        }
+        for (id, scope) in routes.iter().flatten() {
             if !entry.policy.sources.iter().any(|s| &s.id == id) {
                 return Err(invalid(
                     "This source is unavailable. Refresh the connection and try again.",
@@ -105,12 +125,19 @@ impl Connectors {
                 ));
             }
         }
-        if entry.policy.routes == routes {
+        if routes.as_ref().is_none_or(|v| v == &entry.policy.routes)
+            && options.as_ref().is_none_or(|v| v == &entry.options)
+        {
             return Ok(());
         }
         entry.bump()?;
-        entry.policy.routes = routes;
-        entry.bindings = program.bindings(entry, &entry.policy, false)?;
+        if let Some(routes) = routes {
+            entry.policy.routes = routes;
+            entry.bindings = program.bindings(entry, &entry.policy, false)?;
+        }
+        if let Some(values) = options {
+            entry.options = values;
+        }
         entry.propose(actor, &limits)
     }
 
@@ -296,9 +323,11 @@ impl Connectors {
         let registry = self.registry()?;
         let secret = &stage.secret;
         let active = registry.entries.get(&secret.connection);
-        let result = self.revoke_unused(&stage.provider, active, grant).await;
+        let result = self
+            .revoke_unused(&stage.secret.provider, active, grant)
+            .await;
         let event = ConnectorAudit {
-            provider: stage.provider.clone(),
+            provider: stage.secret.provider.clone(),
             organization: secret.organization.clone(),
             connection: Some(secret.connection.clone()),
             revision: active.map_or(0, |entry| entry.revision),
@@ -309,7 +338,7 @@ impl Connectors {
     }
 
     async fn retire_previous(&self, item: &Retirement) -> Result<(), ProtocolError> {
-        let program = self.program(&item.provider)?;
+        let program = self.program(&item.secret.provider)?;
         let _writer = program.writer.lock().await;
         self.require_leader()?;
         let registry = self.registry()?;
@@ -321,7 +350,7 @@ impl Connectors {
             match self.read_grant(secret).await {
                 Ok(grant) if now_ms() < grant.expires_at_ms => {
                     self.revoke_unused(
-                        &item.provider,
+                        &item.secret.provider,
                         registry.entries.get(&secret.connection),
                         &grant,
                     )
@@ -359,7 +388,7 @@ impl Connectors {
             }
             let result = self.retire_previous(&item).await;
             let event = ConnectorAudit {
-                provider: item.provider,
+                provider: item.secret.provider,
                 organization: item.secret.organization,
                 connection: Some(item.secret.connection),
                 revision: item.revision,

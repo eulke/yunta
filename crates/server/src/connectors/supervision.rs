@@ -108,7 +108,7 @@ impl Connectors {
     async fn recover(&self, stage: &Stage) -> Result<(), ProtocolError> {
         // The program lock covers every live exchange. Once it is free, even a
         // cancelled task on this host leaves a recoverable journal entry.
-        let program = self.program(&stage.provider)?;
+        let program = self.program(&stage.secret.provider)?;
         let Ok(_writer) = program.writer.try_lock() else {
             return Ok(());
         };
@@ -167,7 +167,7 @@ impl Connectors {
         for stage in registry.staged.values() {
             if let Err(error) = self.recover(stage).await {
                 let event = ConnectorAudit {
-                    provider: stage.provider.clone(),
+                    provider: stage.secret.provider.clone(),
                     organization: stage.secret.organization.clone(),
                     connection: Some(stage.secret.connection.clone()),
                     revision: registry

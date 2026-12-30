@@ -112,7 +112,7 @@ impl Program {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for key in ["YUNTA_CA_CERT", &self.manifest.api_env] {
+        for key in std::iter::once("YUNTA_CA_CERT").chain(self.manifest.api_env.as_deref()) {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
@@ -137,7 +137,8 @@ impl Program {
             .iter()
             .chain(credentials)
             .filter(|(key, _)| {
-                key.ends_with("_TOKEN")
+                key.as_str() == self.manifest.access_key
+                    || key.ends_with("_TOKEN")
                     || key.ends_with("_SECRET")
                     || self.manifest.description.fields.iter().any(|field| {
                         field.key == **key
@@ -399,6 +400,12 @@ impl Program {
                 "--reader",
                 &Self::reader(entry, source),
             ]);
+        if !entry.options.is_empty() {
+            cmd.env(
+                "YUNTA_CONNECTOR_SETTINGS",
+                serde_json::to_string(&entry.options).map_err(|_| unavailable())?,
+            );
+        }
         if !source.is_empty() {
             cmd.env("YUNTA_CONNECTOR_SOURCE", source);
         }

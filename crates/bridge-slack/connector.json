@@ -1,4 +1,5 @@
 {
+  "format": "yunta.connector/1",
   "name": "slack",
   "title": "Slack",
   "authentication": "authorization_code",

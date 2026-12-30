@@ -45,7 +45,7 @@ use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 use yunta_render::plan::card::Reading;
 
 #[cfg(unix)]
-pub use self::bridges::{install_bridge, remove_bridge, run_bridge};
+pub use self::bridges::{connector_catalog, install_bridge, remove_bridge, run_bridge};
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
 use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction, WorkflowAction};
@@ -453,7 +453,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::ConnectorInstall
         | Method::ConnectorAuthorize
         | Method::ConnectorComplete
-        | Method::ConnectorRoutes
+        | Method::ConnectorConfigure
         | Method::ConnectorControl
         | Method::ConnectorAccess
         | Method::ConnectorPreview

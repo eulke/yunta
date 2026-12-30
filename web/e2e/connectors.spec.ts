@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
 import type { ConnectorListResult, ConnectorScope, ConnectorView } from "../src/protocol/generated";
 import { githubEvent, rpc, slackRequest, test } from "./connectorHost";
 import { consentRedirect, jira, slack, slackScope } from "./connectorProviders";
+import { YUNTA_BIN } from "./daemon";
 import { accessible } from "./runWindow";
 
 async function connector(page: Page, name = "github"): Promise<ConnectorView> {
@@ -90,7 +93,7 @@ test("a checked release receives signed requests, survives a restart and leaves 
     ConnectorScope
   >;
   const save = (revision: number, routes: Record<string, ConnectorScope>) =>
-    rpc(page, "connector.routes", { connection: account.id, revision, routes });
+    rpc(page, "connector.configure", { connection: account.id, revision, routes });
   const saves = await Promise.all([save(account.revision, routes), save(account.revision, routes)]);
   expect(saves.filter((result) => result.result?.ok)).toHaveLength(1);
   expect(saves.find((result) => result.error)?.error.data.rule).toBe("connector_revision");
@@ -510,7 +513,7 @@ test("a signed policy survives restart, restricts installation and blocks self-a
   });
   expect(authorized.result).toMatchObject({ kind: "connected" });
   const account = await connection(page);
-  const proposed = await rpc(page, "connector.routes", {
+  const proposed = await rpc(page, "connector.configure", {
     connection: account.id,
     revision: account.revision,
     routes: { "123": { kind: "projects", items: [{ project: "default" }] } },
@@ -798,7 +801,7 @@ test("Jira keeps credentials on the original site and links only a discovered pr
   });
   await capture(page, info.project.name, "jira");
   const target = { connection: settings.id, revision: settings.revision };
-  const unknown = await rpc(page, "connector.routes", {
+  const unknown = await rpc(page, "connector.configure", {
     ...target,
     routes: { "acme.atlassian.net/OTHER": { kind: "projects", items: [{ project: "default" }] } },
   });
@@ -817,5 +820,128 @@ test("Jira keeps credentials on the original site and links only a discovered pr
   expect(await connection(page, "jira")).toEqual(settings);
   await revoke(page);
   expect((await connector(page, "jira")).connections).toEqual([]);
+  expect(host.tools.store.count()).toBe(0);
+});
+
+test("the host admits a reviewed external package without a new web build", async ({
+  page,
+  host,
+}, info) => {
+  test.setTimeout(90_000);
+  const name = "beacon";
+  const label = "Published by Example Labs";
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await expect(button("Install Beacon")).toHaveCount(0);
+  const base = path.dirname(host.home);
+  const dir = path.join(base, "Approved tools");
+  const config = path.join(base, "catalog.json");
+  const binary = path.join(dir, "yunta-bridge-beacon");
+  fs.cpSync(path.resolve("../examples/connectors/beacon"), dir, { recursive: true });
+  const prepare = (publisher: string) =>
+    fs.writeFileSync(
+      config,
+      execFileSync(YUNTA_BIN, ["bridge", "catalog", "--publisher", publisher, dir]),
+      { mode: 0o600 },
+    );
+  prepare("Example Labs");
+  Object.assign(host.tools.env, { YUNTA_CONNECTOR_CATALOG: config });
+  await host.restart();
+  const install = button("Install Beacon");
+  await expect(install).toHaveAccessibleDescription(label);
+  await expect(page.locator('img[src^="data:image/png;base64,"]').first()).toHaveJSProperty(
+    "naturalWidth",
+    64,
+  );
+  await capture(page, info.project.name, "external");
+  const listed = await connector(page, name);
+  expect(listed.publisher).toBe("Example Labs");
+  expect(JSON.stringify(listed)).not.toContain(base);
+  const original = fs.readFileSync(binary);
+  fs.appendFileSync(binary, "\n");
+  const denied = await rpc(page, "connector.install", { name, revision: listed.revision });
+  expect(denied.error.data.rule).toBe("connector_download");
+  fs.writeFileSync(binary, original);
+  await install.click();
+  await expect(
+    page.getByRole("heading", { name: "Beacon", exact: true }),
+  ).toHaveAccessibleDescription(label);
+  await capture(page, info.project.name, "external-setup");
+  const secret = "demo-webhook-secret";
+  await page.getByLabel("Client ID", { exact: true }).fill("beacon-demo");
+  await page.getByLabel("Client secret", { exact: true }).fill("demo-client-secret");
+  await page.getByLabel("Webhook secret", { exact: true }).fill(secret);
+  await button("Connect demo account").click();
+  await expect(page.getByText("Beacon connected.", { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await button("Add link").click();
+  await button("Harbor").click();
+  await page.getByRole("checkbox", { name: "default", exact: true }).check();
+  await button("Apply").click();
+
+  const preferences = page.getByRole("combobox", { name: "Events to receive", exact: true });
+  const required = page.getByRole("checkbox", { name: "Require a project", exact: true });
+  await expect(preferences).toHaveValue("all");
+  await expect(required).not.toBeChecked();
+  await preferences.selectOption({ label: "Alerts only" });
+  await required.check();
+  await button("Save changes").click();
+  await expect(page.getByText("Settings saved.", { exact: true })).toBeVisible({ timeout: 20_000 });
+  const settings = await connection(page, name);
+  expect(settings.state).toBe("running");
+  expect(settings.options).toEqual({ events: "alerts", require_project: true });
+  expect(JSON.stringify(settings)).not.toContain(secret);
+  for (const options of [
+    { events: "other", require_project: true },
+    { events: "all", require_project: "true" },
+    { events: "all", require_project: true, unexpected: "text" },
+    { events: "all" },
+  ]) {
+    const invalid = await rpc(page, "connector.configure", {
+      connection: settings.id,
+      revision: settings.revision,
+      routes: {},
+      options,
+    });
+    expect(invalid.error.data.rule).toBe("connector_settings");
+  }
+  expect((await connection(page, name)).policy.routes).toEqual(settings.policy.routes);
+  const listener = settings.listeners[0];
+  if (!listener?.callback) throw new Error("Missing demo callback");
+  const url = new URL(`${listener.callback}/beacon/events`, page.url());
+  const payload = JSON.stringify({ project: "HARBOR", kind: "alert" });
+  const deliver = (body: string, signed = body) =>
+    fetch(url, {
+      method: "POST",
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-beacon-signature": `sha256=${createHmac("sha256", secret).update(signed).digest("hex")}`,
+      },
+      body,
+    });
+  expect((await deliver("modified", payload)).status).toBe(401);
+  expect((await deliver(JSON.stringify({ project: "HARBOR", kind: "note" }))).status).toBe(204);
+  expect((await deliver(JSON.stringify({ kind: "alert" }))).status).toBe(422);
+  expect((await connection(page, name)).listeners[0]?.received).toBe(false);
+  expect((await deliver(payload)).status).toBe(202);
+  await expect(page.getByText("Delivery verified", { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+  await capture(page, info.project.name, "external-linked");
+  prepare("Other publisher");
+  await host.restart();
+  const replacement = await connector(page, name);
+  expect(replacement.state).toBe("needs_update");
+  const blocked = await rpc(page, "connector.install", { name, revision: replacement.revision });
+  expect(blocked.error.data.rule).toBe("connector_settings");
+  prepare("Example Labs");
+  await host.restart();
+  await button("Configure Beacon").click();
+  await expect(preferences).toHaveValue("alerts");
+  await expect(required).toBeChecked();
+  await revoke(page);
+  await button("Uninstall Beacon").click();
+  await page.getByRole("dialog").getByRole("button", { name: "Uninstall Beacon" }).click();
+  await expect(button("Install Beacon")).toBeVisible();
   expect(host.tools.store.count()).toBe(0);
 });

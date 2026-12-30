@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::id::BridgeName;
 use yunta_domain::policy::ConnectorLimits;
 use yunta_protocol::connectors::{
-    ConnectorAccess, ConnectorAuthentication, ConnectorPolicy, ConnectorScope,
+    ConnectorAccess, ConnectorAuthentication, ConnectorOptions, ConnectorPolicy, ConnectorScope,
 };
 use yunta_protocol::error::ProtocolError;
 use zeroize::Zeroizing;
@@ -33,12 +33,12 @@ pub(crate) struct Registry {
 pub(crate) struct Retirement {
     pub revoke: bool,
     pub secret: Secret,
-    pub provider: BridgeName,
     pub revision: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Connection {
+    pub approval: Option<[u8; 32]>,
     pub id: BridgeName,
     pub provider: BridgeName,
     pub organization: Option<String>,
@@ -54,6 +54,7 @@ pub(crate) struct Connection {
     pub expires_at_ms: u64,
     pub credential: Reference,
     pub policy: ConnectorPolicy,
+    pub options: ConnectorOptions,
     pub access: ConnectorAccess,
     pub bindings: BTreeMap<String, Binding>,
     pub status: Status,
@@ -90,6 +91,8 @@ pub(crate) enum Status {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Secret {
+    pub provider: BridgeName,
+    pub approval: Option<[u8; 32]>,
     pub organization: Option<String>,
     pub connection: BridgeName,
     pub reference: Reference,
@@ -100,7 +103,6 @@ pub(crate) struct Stage {
     pub secret: Secret,
     pub generation: String,
     pub kind: Intent,
-    pub provider: BridgeName,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +115,8 @@ pub(crate) enum Intent {
 impl Connection {
     pub fn secret(&self) -> Secret {
         Secret {
+            provider: self.provider.clone(),
+            approval: self.approval,
             connection: self.id.clone(),
             organization: self.organization.clone(),
             reference: self.credential.clone(),
@@ -210,10 +214,29 @@ impl Registry {
                 .any(|s| s.secret.organization.as_deref() == Some(organization))
     }
 
+    fn packages(&self) -> impl Iterator<Item = (&BridgeName, Option<[u8; 32]>)> {
+        let pending = self
+            .staged
+            .values()
+            .map(|s| &s.secret)
+            .chain(self.retired.iter().map(|r| &r.secret));
+        self.entries
+            .values()
+            .map(|e| (&e.provider, e.approval))
+            .chain(pending.map(|s| (&s.provider, s.approval)))
+    }
+
+    pub(super) fn accepts_package(
+        &self,
+        provider: &BridgeName,
+        approval: Option<[u8; 32]>,
+    ) -> bool {
+        self.packages()
+            .all(|(name, approved)| name != provider || approved == approval)
+    }
+
     pub fn uses(&self, provider: &BridgeName) -> bool {
-        self.entries.values().any(|e| &e.provider == provider)
-            || self.staged.values().any(|s| &s.provider == provider)
-            || self.retired.iter().any(|s| &s.provider == provider)
+        self.packages().any(|(name, _)| name == provider)
     }
 
     pub fn abandon(&mut self, id: &BridgeName) {
@@ -221,7 +244,6 @@ impl Registry {
             self.retired.push(Retirement {
                 revoke: true,
                 secret: stage.secret,
-                provider: stage.provider,
                 revision: self.entries.get(id).map_or(0, |entry| entry.revision),
             });
         }
@@ -229,14 +251,13 @@ impl Registry {
 
     pub fn publish(&mut self, entry: Connection) -> Result<(), ProtocolError> {
         let stage = self.staged.remove(&entry.id).ok_or_else(conflict)?;
-        if stage.secret != entry.secret() || stage.provider != entry.provider {
+        if stage.secret != entry.secret() {
             return Err(conflict());
         }
         if let Some(previous) = self.entries.insert(entry.id.clone(), entry) {
             self.retired.push(Retirement {
                 revoke: true,
                 secret: previous.secret(),
-                provider: previous.provider,
                 revision: previous.revision,
             });
         }
@@ -294,6 +315,8 @@ impl Connectors {
         let generation = random_id()?;
         let stage = Stage {
             secret: Secret {
+                provider: provider.clone(),
+                approval: self.program(provider)?.approval(),
                 organization: organization.map(str::to_owned),
                 connection: id.clone(),
                 reference: self
@@ -302,10 +325,10 @@ impl Connectors {
             },
             generation,
             kind,
-            provider: provider.clone(),
         };
         self.update(|registry| {
-            if registry.entries.get(id).map(|e| e.revision) != revision
+            if !registry.accepts_package(provider, stage.secret.approval)
+                || registry.entries.get(id).map(|e| e.revision) != revision
                 || registry.staged.contains_key(id)
             {
                 return Err(conflict());
@@ -359,6 +382,9 @@ impl Connectors {
     }
 
     pub(super) async fn read_grant(&self, secret: &Secret) -> Result<Grant, ProtocolError> {
+        if self.program(&secret.provider)?.approval() != secret.approval {
+            return Err(blocked());
+        }
         let bytes = self
             .credentials()?
             .read(

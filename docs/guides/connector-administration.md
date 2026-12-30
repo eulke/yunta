@@ -87,11 +87,22 @@ For a mirror or an offline deployment, set `YUNTA_CONNECTOR_TRUST` to an absolut
 
 The host records the digest of the installed executable and verifies the bytes it runs. If verification fails, restore the trusted program before reconnecting. An externally managed bridge stays under its operator's control.
 
+## Approve private packages
+
+To include an external connector, review the [program and manifest](writing-connectors.md) as code that runs under the daemon account. Settings only renders declared fields. The installed program can access the host and the registrations you authorize for it. Use a dedicated restricted host identity and accept only trusted authors.
+
+1. Check the source or verify the publisher's release through an independent channel. Put the package outside working repositories in a directory the daemon can read. Include its interpreter or dependencies in your review.
+2. Generate a candidate with `yunta bridge catalog --publisher 'Example Labs' /opt/connectors/beacon`. The command accepts multiple directories from the same publisher. For different publishers, combine their entries under the same [catalog](../../crates/protocol/schemas/connector-catalog.json). Review each pair of digests. The publisher label comes from this file.
+3. Keep the approved file outside every package directory. Use a regular file with mode `0600`, one hard link and an owner of root or the daemon account. Allow only administrators to change the file or its parent directory. Set `YUNTA_CONNECTOR_CATALOG` to its absolute path before starting the daemon. On a cluster, use the same approvals on each host. Local directory paths can differ.
+4. Restart the daemon. Settings lists the approved cards next to the built-in catalog. The host checks each manifest at startup. An invalid entry prevents startup. Installation checks the program digest and its reported name and release before replacing an installed copy. The organization policy still limits which connectors can run.
+
+To replace a package or change its credited publisher, revoke its connections and uninstall the program while the original approval is active. Review the replacement and restart with the updated catalog. If you replace the entry too early, restore the matching package and approval to finish revocation. Removing the catalog entry alone leaves the stored authorizations in place.
+
 ## Control and audit access
 
 **Connection access** separates the people who can request work, edit links, manage the connection, replace credentials and approve changes. Use a person, a group such as `group:operations` or a team such as `team:payments`. A person also needs a linked external account and permission to run work in each project. Restrict **All projects** with **Require specific projects or teams**.
 
-**Require approval from another person** pauses the connection during review. A current approver checks the destinations and any proposed access changes. The requester cannot approve. A proposed approver receives no new rights during review. **Reconnect after (days)** limits the age of the authorization even when automatic token renewal succeeds.
+**Require approval from another person** pauses the connection during review. Managers can edit the connector's preferences. A current approver checks the destinations, preferences and any proposed access changes. The requester cannot approve. A proposed approver receives no new rights during review. **Reconnect after (days)** limits the age of the authorization even when automatic token renewal succeeds.
 
 Use `audit.export` to examine the actor, action, provider, organization, connection, revision and outcome. Yunta omits credentials and consent codes. Protect audit exports and backups because they identify people, accounts and projects.
 
