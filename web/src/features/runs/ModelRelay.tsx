@@ -1,7 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useContext, useId, useState } from "react";
-import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
 import { AgentName } from "../models/AgentName";
 import { ModelFigure } from "../models/ModelFigure";
@@ -74,7 +73,6 @@ export function ModelRelay({
               <WhoTakesOver
                 of={listOf}
                 project={live.model.run?.project ?? null}
-                workspace={live.model.run?.target?.workspace}
                 onLeave={() => leavesBy(id)}
               />
             </>
@@ -94,27 +92,19 @@ export function relayId(id: string): string {
 function WhoTakesOver({
   of,
   project: ofTheRun,
-  workspace,
   onLeave,
 }: {
   of: string;
   project: string | null;
-  workspace: string | null | undefined;
   onLeave: () => void;
 }) {
-  const { activeProject, setActiveProject } = useActiveProject();
-  const project = ofTheRun === "default" ? null : ofTheRun;
   return (
     <Link
       to="/settings/$scope"
-      params={{ scope: "execution" }}
-      search={{ layer: "project", takes_over_from: of }}
+      params={{ scope: "project" }}
+      search={{ project: ofTheRun ?? "default", takes_over_from: of }}
       hash="profiles"
-      onClick={() => {
-        onLeave();
-        // Settings writes the project in use, and a run can be of another one.
-        if (project !== activeProject) setActiveProject(project, workspace);
-      }}
+      onClick={onLeave}
     >
       Choose who takes over
     </Link>

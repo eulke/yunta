@@ -141,7 +141,7 @@ export function Routing({
       </div>
       {showCatalog && !catalog.targets.length ? (
         <p className="text-body text-ink-muted">
-          Add a project in Yunta to link {plural} from Project settings.
+          Add a project in Yunta to link {plural} in Settings → Projects.
         </p>
       ) : null}
       {showCatalog && (unavailable.size > 0 || missing.length > 0) ? (
@@ -255,7 +255,7 @@ export function Routing({
         <Info aria-hidden className="mt-0.5 size-4 shrink-0" />
         {groups
           ? "Each person only sees projects they can run in Yunta."
-          : `This account can read these ${plural}. Choose which ones send requests in Project settings.`}
+          : `This account can read these ${plural}. Choose which ones send requests in Settings → Projects.`}
       </p>
       {dialog?.kind === "choose" && (
         <ModalDialog

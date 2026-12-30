@@ -7,6 +7,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 mod agent_profiles;
+mod choices;
 mod leeway;
 
 /// What a screen reader gets of one thing of the window.
@@ -345,11 +346,13 @@ fn native_adoption_choices_respect_blocked_options_and_number_types(cx: &mut Tes
         form.fields = vec![serde_json::from_value(json!({
             "label":"Adoption","path":["adoption","level"],"section":"General","kind":"number",
             "options":["0","1","2","3"],"description":"Review policy","effective":"1",
-            "rules":{"blocked":{"3":"Organization caps this project at 2."},"max":2}
+            "rules":{"blocked":{"3":"Organization caps this project at 2."},"min":1,"max":2}
         }))
         .unwrap()];
     });
     s.click("settings-set-adoption.level-3");
+    assert_eq!(s.draft().values["adoption"]["level"], 1);
+    s.click("settings-set-adoption.level-0");
     assert_eq!(s.draft().values["adoption"]["level"], 1);
     s.click("settings-set-adoption.level-2");
     assert_eq!(s.draft().values["adoption"]["level"], 2);
@@ -494,7 +497,7 @@ fn native_limit_and_scope_navigation_preserve_unapplied_input(cx: &mut TestAppCo
     assert_eq!(
         s.store
             .read_with(&s.ui, |store, _| store.active_settings_scope),
-        ConfigScope::Person
+        ConfigScope::Shared
     );
     s.ui.simulate_keystrokes("right");
     s.ui.run_until_parked();
@@ -516,7 +519,7 @@ fn native_command_selects_environment_and_secret_references(cx: &mut TestAppCont
     );
     s.enter("settings-search", "secret names");
     s.click("settings-edit-commands-check");
-    s.click("settings-choice-environment-1");
+    s.click("settings-choice-environment-0");
     s.enter("settings-field-secrets", "bad name");
     s.click("settings-secrets-add");
     s.click("settings-apply");
@@ -594,6 +597,8 @@ fn a_personal_assignment_can_be_overridden_in_the_project(cx: &mut TestAppContex
         );
     });
     s.choose_section("settings-section-Workflow roles");
+    s.ui.simulate_accessibility_activation();
+    assert!(s.hears("settings-set-assignments.writer-build").is_on);
     assert!(s
         .ui
         .debug_bounds("settings-reset-assignments.writer")

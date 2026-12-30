@@ -34,31 +34,33 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 
 ## Edit settings
 
-Choose the active project in the header, then open **More → Settings**. Choose a page by what you want to change. In **Project** and **Agents**, switch sections with the tabs above the fields. When space is tight, choose a section from the list beside **Search**. Your edits stay in the draft when you switch sections. You can bookmark a section or return to it with your browser’s Back button.
+Open **More → Settings**. Choose **Personal**, **Server** or an organization once. **Agents** and **Delivery** use that choice across pages. Check the scope above the fields before saving. A change for Acme applies to its projects, including any you add. The server default covers projects outside organizations.
 
-When you connect locally with `yunta open`, **Settings for** lets you choose **This project** or **Personal defaults** for all projects on this computer. The choice appears beside the settings it affects. **Save** applies to that layer. If you switch layers with pending edits, you can cancel and keep editing. Saving configuration files requires administrator access.
+Open **Projects** and choose a checkout to see its settings or make an exception. Changing settings here leaves the project in your work area alone. If several project names point to the same checkout, they share its configuration file. Review the names before saving. A link to a project that changes owners asks you to open its current settings.
 
-In **Settings → Project → Incoming requests**, choose the [repositories and issue trackers](bridges.md#install-a-connector-in-settings) that can send requests to the active project. **Connect an account** opens **Settings → Connectors** for the same owner. You can also open **Project settings** from the **Projects** tab in a workspace.
+In the project's **General** section, use **Incoming requests** to choose [repositories and issue trackers](bridges.md#install-a-connector-in-settings) that can send work here. **Connect an account** opens **Connectors** for the same owner. You can also reach the project from the **Projects** tab in a workspace.
 
-Open **Settings → Delivery** to [choose the pull request provider](../reference/cli-and-config.md#select-a-pull-request-connector) and edit Git and merge settings. Switch projects in the header to see the repository Yunta detects for each one. Choose **Project settings** to review and enable pull requests for that checkout.
+In **Delivery**, [choose the pull request provider](../reference/cli-and-config.md#select-a-pull-request-connector) and set Git and merge defaults. **Manage project access** takes you to **Projects**. Open a project, check its detected repository and confirm the account under **Pull requests**. A matching account alone never enables publication.
 
-Changes under **Settings → Appearance** take effect immediately in this browser.
+**This computer** opens private settings for a local administrator. **Appearance** changes immediately in this browser.
 
-Search for a setting, agent profile, role or model ID. A result on another page opens the matching section in the same layer. Press **Escape** to clear the search. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
+Search for a setting, agent profile, role or model ID. Tabs keep your draft as you move between sections. On a narrow screen, use the section menu. Press **Escape** to clear the search. If you leave with edits, you can cancel and keep working.
+
+A switch shows the value that applies. When **Use Acme’s setting** or **Use default** is checked, the switch follows that value and stays locked. Clear the box to keep the current value here, then change it if needed. Check the box again to follow changes to the default. For other fields, use the reset action beside the value. A disabled choice explains which restriction applies.
 
 - In **Settings → Agents**, [choose agent profiles and assign workflow roles](#choose-agent-profiles-and-assign-workflow-roles).
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
 - In **Limits**, the first lines say what a run, a session and the side chat may use, and what a plan leaves for what comes after it. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
-- In **Project → Environment**, open **Branches and worktrees** to edit naming templates. Sample values show how the names resolve. Only the templates go into the configuration.
-- **YAML** and **Fields** in **Project** share a draft. If the form cannot read your configuration, repair the source in **YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
+- In a project's **Environment** section, open **Branches and worktrees** to edit naming templates. Sample values show how the names resolve. Only the templates go into the configuration.
+- Each project's **YAML** and **Fields** views share a draft. If the form cannot read your configuration, repair the source in **YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
 Yunta checks your draft as you edit. **Save** checks it again before writing anything. If a value needs attention, correct it in the same draft. **Review changes** shows the settings you edit and the items you add or remove. Choose **Show YAML changes** for the exact lines. If you edit YAML directly, the comparison opens on those lines. If someone else edits the file, choose **Review conflict** before reloading or confirming an overwrite.
 
 ### Choose agent profiles and assign workflow roles
 
-Open **Settings → Agents**. On a local connection, choose **Personal defaults** to reuse profiles and assignments across projects or **This project** to change them for one repository. A shared server uses its own settings and the active project’s configuration.
+Open **Settings → Agents** to reuse profiles and role assignments across the selected owner's projects. For an exception, open **Settings → Projects**, choose the checkout and select **Agents**.
 
-Under **Providers**, set how Yunta starts a custom provider. **Side chat** controls questions about a run.
+**Side chat** controls questions about a run. To set how Yunta starts a custom provider, open **Providers** in the project's **Agents** section or on **This computer**.
 
 Under **Agent profiles**, each row shows a profile’s model rule, the current version and what takes over **If it can't run**.
 
@@ -68,7 +70,7 @@ Under **Agent profiles**, each row shows a profile’s model rule, the current v
 - **Add agent profile** asks for a name and a model. The bin of a row removes a profile from this layer and asks first when another profile falls back to it.
 - A row says when a newer version than its fixed one is out.
 
-Under **Workflow roles**, choose **Assign role**. Enter the name the workflow asks for, such as `reviewer`, select an **Agent profile** such as `auditor`, then choose **Add assignment**. To override an inherited assignment, select a different profile on its row. **Reset** removes the assignment at this layer. Review and save the draft.
+Under **Workflow roles**, choose **Assign role**. Enter the name the workflow asks for, such as `reviewer`, select an **Agent profile** such as `auditor`, then choose **Add assignment**. To make a project exception, select another profile on that role's row in the project. **Reset** removes the assignment here. Review the scope and save.
 
 The row shows where each assignment comes from. Without an assignment, a role uses its [workflow default or a profile with the same name](../reference/language.md#workflow-roles-and-agent-profiles). If a profile is unavailable, repair the assignment or reset it before starting work.
 
@@ -78,7 +80,7 @@ In **Settings → Server policy**, choose the highest adoption level projects ca
 
 ## Start a run
 
-Choose **New run** in the header or in **Runs**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** (**Ctrl+Enter** on Windows and Linux). The title names the project the run works in and the branch it starts from. Choose either one to change it.
+Choose **New run** in the header or in **Runs**. Select the project name in the title to search your checkouts. The current folder gives you a starting point. Switching projects loads the target's branches, workflows and draft. To register a project as an administrator, choose **Add project** and enter the absolute path of an existing Git checkout on the computer running Yunta. Choose the branch in the title, describe the work and select **Start run** or press **Cmd+Enter** (**Ctrl+Enter** on Windows and Linux).
 
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
@@ -209,7 +211,7 @@ The row of a step says the model that works in it. That model can change in the 
 The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line says where the other model came in and why, and a dashed line runs beside what that model does until yours is back. Everything it writes ends with its name. When the step is over and its row says what came of it, a sign with two arrows stays beside the time. Point at it to read who worked.
 
 - Press that line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
-- After a flagged request, **Choose who takes over** opens that profile’s fallback list in **Settings → Agents**. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run where you left it. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
+- After a flagged request, **Choose who takes over** opens that profile’s fallback list in the run project's **Agents** section. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run. The link stays hidden for independent reviewers, profiles with no replacement or a project you cannot edit.
 - **Record** says it for the whole run: who ran each step in **Steps**, each session in **Usage**, and every model that answered in **Receipt**.
 - An answer of the side chat says under it who wrote it, when that is not the model that answers there now.
 

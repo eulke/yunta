@@ -71,13 +71,22 @@
   padding: 0 5px 0 7px;
   border-radius: 7px;
 }
+.screen-title h1 button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.screen-title h1 button[data-empty="true"] {
+  margin-left: 12px;
+  border: 1px solid var(--s-border-default);
+  font-size: 15px;
+}
 .screen-title h1 button[data-changed="true"] {
   color: var(--s-tone-accent-fg);
 }
 .screen-title h1 button:hover {
   background: var(--hover);
 }
-.screen-title h1 button[data-state="open"] {
+.screen-title h1 button[aria-expanded="true"] {
   background: var(--press);
 }
 .screen-title svg {

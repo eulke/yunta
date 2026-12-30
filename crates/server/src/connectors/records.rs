@@ -13,7 +13,7 @@ use yunta_protocol::connectors::{
 use yunta_protocol::error::ProtocolError;
 use zeroize::Zeroizing;
 
-use super::selection::{DeliveryProposal, ProjectGrant};
+use super::selection::{DeliveryProposal, ProjectGrants};
 use super::storage::Binding;
 use super::vault::Reference;
 use super::{blocked, conflict, random_id, storage_error, Connectors};
@@ -59,8 +59,8 @@ pub(crate) struct Connection {
     pub policy: ConnectorPolicy,
     pub options: ConnectorOptions,
     pub access: ConnectorAccess,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub projects: BTreeMap<String, ProjectGrant>,
+    #[serde(flatten)]
+    pub projects: ProjectGrants,
     pub bindings: BTreeMap<String, Binding>,
     pub status: Status,
     pub review: Review,

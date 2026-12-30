@@ -262,6 +262,9 @@ impl NewRunView {
                     }
                     cx.notify();
                 }
+                TextInputEvent::Submitted(_) if view.is_open(Picker::Project) => {
+                    view.pick_found_project(window, cx);
+                }
                 TextInputEvent::Submitted(_) => view.pick_active_workflow(window, cx),
                 TextInputEvent::Cancelled | TextInputEvent::Left(_) => {}
             });
@@ -497,7 +500,16 @@ impl NewRunView {
             self.close_picker(window, cx);
             return;
         }
-        self.search.update(cx, TextInput::clear);
+        let label = if picker == Picker::Project {
+            pickers::FIND_A_PROJECT
+        } else {
+            pickers::FIND_A_WORKFLOW
+        };
+        self.search.update(cx, |search, cx| {
+            search.clear(cx);
+            search.set_placeholder(label);
+            search.set_form_label(label, cx);
+        });
         self.open_at(picker, StartsAt::Usual);
         match picker {
             Picker::Pill(PillKind::Model) => {

@@ -839,6 +839,8 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
     }
 }
 
+/// Invalid settings pause delivery before sync. Only a failed guard can spend a repair.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/merge_queue.rs`
 #[tokio::test]
 async fn real_junit_report_and_merge_queue_delivery_judge_with_repair_and_learning_signal() {
     let tmp = TempDir::new().unwrap();
@@ -1075,12 +1077,19 @@ commands:
     assert!(paused.rejudgment_receipt.is_some());
     assert_eq!(engine.list_runs().unwrap().len(), before);
     // A bad deadline or missing command must not silently remove the guard on resume.
-    for invalid in [
-        format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
-        config.replace("guards: [junit-guard]", "guards: [missing]"),
+    for (invalid, fails_to_parse) in [
+        (
+            format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
+            true,
+        ),
+        (
+            config.replace("guards: [junit-guard]", "guards: [missing]"),
+            false,
+        ),
     ] {
         commit_guards(invalid);
         engine.merge_queue_resume(&paused.item_id).unwrap();
+        let lookups = forge.get_pull_request_calls(pr2.number);
         let retry = engine
             .merge_queue_reconcile_next(Some("default"))
             .await
@@ -1088,6 +1097,9 @@ commands:
             .unwrap();
         assert_eq!(retry.state, MergeQueueItemState::Paused);
         assert_eq!(retry.repair_count, 0);
+        if fails_to_parse {
+            assert_eq!(forge.get_pull_request_calls(pr2.number), lookups);
+        }
         assert_eq!(engine.list_runs().unwrap().len(), before);
     }
     commit_guards(config);

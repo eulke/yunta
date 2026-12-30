@@ -1,12 +1,14 @@
 import { parseProjectEntry } from "../lib/project";
 import type { Workspace } from "../protocol/generated";
-import type { ProjectChoice } from "./projectChoices";
 
 export type ProjectTarget =
-  | { project: string | null; workspace: null }
-  | { project: string; workspace: string; overview?: boolean };
+  | { readonly project: string | null; readonly workspace: null }
+  | { readonly project: string; readonly workspace: string; readonly overview?: boolean };
 
-export interface RegisteredProject extends ProjectChoice {
+export interface RegisteredProject {
+  /** Only the daemon's own checkout uses a null name. */
+  readonly name: string | null;
+  readonly path: string | null;
   readonly label: string;
 }
 

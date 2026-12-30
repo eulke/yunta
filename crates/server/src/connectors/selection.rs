@@ -2,27 +2,29 @@
 //! pinned to the canonical checkout, Git origin and discovered source. A listener
 //! and its incoming routes have no part in either decision.
 //!
-//! Settings and each operation resolve the same live grant. Only the editor can
-//! suggest a provider, and only an explicit confirmation can persist it.
+//! Provider choices require an authorized repository account, independent of Git.
+//! Project settings and each operation resolve only the selected provider’s live grant.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::config::ForgeConfig;
 use yunta_domain::id::{BridgeName, Digest, ProjectId};
+use yunta_domain::settings::SettingsOwner;
 use yunta_engine::engine::{Engine, ProjectForge};
 use yunta_protocol::connectors::{
-    ConnectorSource, DeliveryAccount, DeliveryProject, DeliverySource,
+    ConnectorProgram, ConnectorSource, DeliveryAccount, DeliveryProject, DeliverySource,
 };
 use yunta_protocol::error::ProtocolError;
 
 use super::{Connection, Connectors, Dispatcher, Program, Registry, Review};
 
-/// Separate slots prevent an organization ID from aliasing standalone settings.
+/// Changing host mode never gives the server a personal choice or vice versa.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct DeliveryChoices {
-    standalone: Option<Choice>,
+    personal: Option<Choice>,
+    server: Option<Choice>,
     organizations: BTreeMap<String, Choice>,
 }
 
@@ -36,7 +38,6 @@ enum Choice {
 pub(crate) struct DeliverySelection {
     pub provider: Option<BridgeName>,
     pub source: DeliverySource,
-    pub choices: BTreeMap<BridgeName, DeliveryLink>,
     pub link: DeliveryLink,
     pub project: DeliveryProject,
 }
@@ -52,41 +53,38 @@ pub(crate) enum DeliveryLink {
 }
 
 impl Registry {
-    fn choice(&self, organization: Option<&str>) -> Option<&Choice> {
-        match organization {
-            None => self.delivery.standalone.as_ref(),
-            Some(id) => self.delivery.organizations.get(id),
-        }
-    }
-
-    pub(crate) fn set_delivery(
-        &mut self,
-        organization: Option<&str>,
-        provider: Option<BridgeName>,
-    ) {
+    pub(crate) fn set_delivery(&mut self, owner: &SettingsOwner, provider: Option<BridgeName>) {
         let choice = provider.map_or(Choice::Disabled, Choice::Selected);
-        match organization {
-            None => self.delivery.standalone = Some(choice),
-            Some(id) => {
-                self.delivery.organizations.insert(id.to_owned(), choice);
+        match owner {
+            SettingsOwner::Personal {} => self.delivery.personal = Some(choice),
+            SettingsOwner::Server {} => self.delivery.server = Some(choice),
+            SettingsOwner::Organization { id } => {
+                self.delivery.organizations.insert(id.clone(), choice);
             }
         }
     }
 
-    fn selection(
+    pub(crate) fn selection(
         &self,
-        organization: Option<&str>,
-        config: &ProjectForge,
+        owner: &SettingsOwner,
+        config: Option<&ProjectForge>,
     ) -> (Option<BridgeName>, DeliverySource) {
-        let (provider, source) = match self.choice(organization) {
+        let choice = match owner {
+            SettingsOwner::Personal {} => self.delivery.personal.as_ref(),
+            SettingsOwner::Server {} => self.delivery.server.as_ref(),
+            SettingsOwner::Organization { id } => self.delivery.organizations.get(id),
+        };
+        let (provider, source) = match choice {
             Some(Choice::Disabled) => (None, DeliverySource::Disabled),
             Some(Choice::Selected(name)) => (Some(name.clone()), DeliverySource::Selected),
             None => (None, DeliverySource::Unset),
         };
-        if config.project_disabled {
+        if config.is_some_and(|c| c.project_disabled) {
             return (provider, DeliverySource::ProjectDisabled);
         }
-        if organization.is_none() && config.trusted_explicit {
+        if let Some(config) =
+            config.filter(|c| owner.organization().is_none() && c.trusted_explicit)
+        {
             return match &config.config.connector {
                 Some(name) => (Some(name.clone()), DeliverySource::Trusted),
                 None => (None, DeliverySource::TrustedDisabled),
@@ -97,10 +95,10 @@ impl Registry {
 
     pub(super) fn delivery_provider(
         &self,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         config: &ProjectForge,
     ) -> Option<BridgeName> {
-        let (provider, source) = self.selection(organization, config);
+        let (provider, source) = self.selection(owner, Some(config));
         provider.filter(|_| source != DeliverySource::ProjectDisabled)
     }
 }
@@ -129,8 +127,54 @@ pub(crate) struct ProjectGrant {
     pub source: String,
 }
 
+/// One connection can use a configured credential store in both host modes.
+/// A grant without a host mode is only identifiable on an organization account.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProjectGrants {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<String, ProjectGrant>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    personal_projects: BTreeMap<String, ProjectGrant>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    server_projects: BTreeMap<String, ProjectGrant>,
+}
+
+impl ProjectGrants {
+    pub(super) fn for_owner(&self, owner: &SettingsOwner) -> &BTreeMap<String, ProjectGrant> {
+        match owner {
+            SettingsOwner::Personal {} => &self.personal_projects,
+            SettingsOwner::Server {} => &self.server_projects,
+            SettingsOwner::Organization { .. } => &self.projects,
+        }
+    }
+
+    pub(super) fn for_owner_mut(
+        &mut self,
+        owner: &SettingsOwner,
+    ) -> &mut BTreeMap<String, ProjectGrant> {
+        match owner {
+            SettingsOwner::Personal {} => &mut self.personal_projects,
+            SettingsOwner::Server {} => &mut self.server_projects,
+            SettingsOwner::Organization { .. } => &mut self.projects,
+        }
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &ProjectGrant> {
+        self.projects
+            .values()
+            .chain(self.personal_projects.values())
+            .chain(self.server_projects.values())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.values().next().is_none()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeliveryProposal {
+    pub owner: Option<SettingsOwner>,
     pub project: String,
     pub grant: ProjectGrant,
     /// Withdrawing just this proposal restores the account's approval.
@@ -147,17 +191,39 @@ impl Connection {
 }
 
 impl Registry {
+    pub(crate) fn delivery_projects<'a>(
+        &'a self,
+        owner: &'a SettingsOwner,
+    ) -> impl Iterator<Item = &'a str> {
+        self.entries
+            .values()
+            .filter(|entry| entry.organization.as_deref() == owner.organization())
+            .flat_map(|entry| {
+                let pending = entry
+                    .proposed_delivery()
+                    .filter(|p| p.owner.as_ref() == Some(owner))
+                    .map(|p| p.project.as_str());
+                entry
+                    .projects
+                    .for_owner(owner)
+                    .keys()
+                    .map(String::as_str)
+                    .chain(pending)
+            })
+    }
+
     fn project_grant(
         &self,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         provider: &BridgeName,
         project: &str,
     ) -> Option<(&Connection, &ProjectGrant)> {
         let mut grants = self.entries.values().filter_map(|entry| {
-            if entry.organization.as_deref() != organization || &entry.provider != provider {
+            if entry.organization.as_deref() != owner.organization() || &entry.provider != provider
+            {
                 return None;
             }
-            Some((entry, entry.projects.get(project)?))
+            Some((entry, entry.projects.for_owner(owner).get(project)?))
         });
         let grant = grants.next()?;
         grants.next().is_none().then_some(grant)
@@ -166,13 +232,13 @@ impl Registry {
     /// A port follows token renewals but never switches to another account or source.
     pub(super) fn grant_id(
         &self,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         provider: &BridgeName,
         project: &str,
     ) -> Option<Digest> {
-        let (entry, grant) = self.project_grant(organization, provider, project)?;
+        let (entry, grant) = self.project_grant(owner, provider, project)?;
         Some(Digest::of_bytes(
-            &serde_json::to_vec(&(&entry.id, grant)).ok()?,
+            &serde_json::to_vec(&(owner, &entry.id, grant)).ok()?,
         ))
     }
 }
@@ -301,12 +367,12 @@ impl Connectors {
     pub(super) fn granted_source<'a>(
         &self,
         book: &'a Registry,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         provider: &BridgeName,
         project: &str,
         target: &ProjectRepository,
     ) -> Option<MatchedSource<'a>> {
-        let (entry, grant) = book.project_grant(organization, provider, project)?;
+        let (entry, grant) = book.project_grant(owner, provider, project)?;
         if &grant.repository != target {
             return None;
         }
@@ -318,8 +384,14 @@ impl Connectors {
 
     /// Organization IDs can be reused. Clear the dormant choice before a
     /// new owner can receive that ID, under the same directory writer lock.
+    /// A host without an installer can still see a previous leader's choice.
     pub(crate) fn forget_delivery(&self, organization: &str) -> Result<(), ProtocolError> {
-        if !self.enabled() || self.registry()?.choice(Some(organization)).is_none() {
+        if !self
+            .registry()?
+            .delivery
+            .organizations
+            .contains_key(organization)
+        {
             return Ok(());
         }
         self.update(|book| {
@@ -358,102 +430,81 @@ impl Options {
     }
 }
 
+impl Connectors {
+    pub(crate) fn delivery_choices(
+        &self,
+        book: &Registry,
+        owner: &SettingsOwner,
+    ) -> Vec<ConnectorProgram> {
+        book.entries
+            .values()
+            .filter(|entry| entry.organization.as_deref() == owner.organization())
+            .filter(|entry| self.repository_match(entry, None).is_some())
+            .map(|entry| entry.provider.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|provider| self.connector_program(provider))
+            .collect()
+    }
+}
+
 impl Dispatcher {
     pub(crate) fn delivery_selection(
         &self,
         book: &Registry,
         project: &str,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         config: &ProjectForge,
         repository: Option<&ProjectRepository>,
     ) -> DeliverySelection {
-        let (provider, source) = book.selection(organization, config);
+        let (provider, source) = book.selection(owner, Some(config));
+        let selected = provider
+            .as_ref()
+            .filter(|_| source != DeliverySource::ProjectDisabled);
         let service = &self.connectors;
-        let mut available = BTreeMap::<BridgeName, Options>::new();
+        let mut options = Options::default();
         let mut granted = false;
         for entry in book
             .entries
             .values()
-            .filter(|e| e.organization.as_deref() == organization)
+            .filter(|e| e.organization.as_deref() == owner.organization())
         {
-            let proposal = entry.proposed_delivery().filter(|p| p.project == project);
-            granted |= proposal.is_some() || entry.projects.contains_key(project);
-            if proposal.is_some_and(|p| Some(&p.grant.repository) == repository) {
-                available.entry(entry.provider.clone()).or_default().pending = true;
-            }
-            let Some(found) = service.repository_match(entry, repository) else {
+            let proposal = entry
+                .proposed_delivery()
+                .filter(|p| p.project == project && p.owner.as_ref() == Some(owner));
+            granted |= proposal.is_some() || entry.projects.for_owner(owner).contains_key(project);
+            if selected != Some(&entry.provider) {
                 continue;
-            };
-            let options = available.entry(entry.provider.clone()).or_default();
-            match found {
-                RepositoryMatch::Unlinked => {}
-                RepositoryMatch::Ambiguous => options.duplicate = true,
-                RepositoryMatch::Unique(_) => options.accounts.push(DeliveryAccount {
+            }
+            options.pending |= proposal.is_some_and(|p| Some(&p.grant.repository) == repository);
+            match service.repository_match(entry, repository) {
+                None | Some(RepositoryMatch::Unlinked) => {}
+                Some(RepositoryMatch::Ambiguous) => options.duplicate = true,
+                Some(RepositoryMatch::Unique(_)) => options.accounts.push(DeliveryAccount {
                     connection: entry.id.clone(),
                     account: entry.display_account().to_owned(),
                 }),
             }
         }
-
-        let choices: BTreeMap<_, _> = available
-            .iter()
-            .map(|(name, options)| {
-                let link = match repository {
-                    None => DeliveryLink::NoRepository,
-                    Some(_) if options.pending => DeliveryLink::PendingApproval,
-                    Some(repo) => {
-                        match service.granted_source(book, organization, name, project, repo) {
-                            Some(grant) => DeliveryLink::Connected {
-                                account: grant.entry.display_account().to_owned(),
-                            },
-                            None => options.unconfirmed(),
-                        }
-                    }
-                };
-                (name.clone(), link)
-            })
-            .collect();
-        let missing = if repository.is_some() {
-            DeliveryLink::Unlinked
-        } else {
-            DeliveryLink::NoRepository
-        };
-        let (chosen, link) = match source {
-            DeliverySource::Unset => {
-                // Removing a trusted selection can leave an explicit grant dormant.
-                // A suggestion alone never makes that account active.
-                let mut candidates = available.iter().filter(|(_, v)| !v.accounts.is_empty());
-                match (candidates.next(), candidates.next()) {
-                    (Some((name, options)), None) => (Some(name.clone()), options.unconfirmed()),
-                    (None, _) if !available.values().any(|v| v.duplicate) => (None, missing),
-                    _ => (None, DeliveryLink::Ambiguous),
+        let link = match (repository, selected) {
+            (None, _) => DeliveryLink::NoRepository,
+            (_, None) => DeliveryLink::Unlinked,
+            _ if options.pending => DeliveryLink::PendingApproval,
+            (Some(repo), Some(name)) => {
+                match service.granted_source(book, owner, name, project, repo) {
+                    Some(grant) => DeliveryLink::Connected {
+                        account: grant.entry.display_account().to_owned(),
+                    },
+                    None => options.unconfirmed(),
                 }
             }
-            DeliverySource::Disabled
-            | DeliverySource::ProjectDisabled
-            | DeliverySource::TrustedDisabled => (None, missing),
-            DeliverySource::Selected | DeliverySource::Trusted => {
-                let link = provider
-                    .as_ref()
-                    .and_then(|name| choices.get(name))
-                    .cloned()
-                    .unwrap_or(missing);
-                (provider.clone(), link)
-            }
         };
-        let accounts = chosen
-            .as_ref()
-            .and_then(|name| available.remove(name))
-            .map(|options| options.accounts)
-            .unwrap_or_default();
         DeliverySelection {
             provider,
             source,
-            choices,
             link,
             project: DeliveryProject {
-                provider: chosen.map(|name| service.connector_program(name)),
-                accounts,
+                accounts: options.accounts,
                 requires_approval: service.limits().require_approval,
                 granted,
             },
@@ -474,12 +525,12 @@ impl Dispatcher {
         ) else {
             return port.connector().is_none();
         };
-        let provider = book.delivery_provider(owner.as_deref(), &config);
+        let provider = book.delivery_provider(&owner, &config);
         match port.connector() {
             Some((name, repository)) => {
-                port.organization() == owner.as_deref()
+                port.organization() == owner.organization()
                     && provider.as_ref() == Some(name)
-                    && port.grant_id() == book.grant_id(owner.as_deref(), name, project).as_ref()
+                    && port.grant_id() == book.grant_id(&owner, name, project).as_ref()
                     && engine
                         .cached_repository_origin(&config.config)
                         .is_some_and(|(id, path)| {

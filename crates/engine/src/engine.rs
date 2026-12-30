@@ -1,6 +1,7 @@
 //! Core event-sourced workflow engine managing runs, decisions, notes, tasks,
 //! confined execution, forge sync, workflows, and packs.
 
+mod config_layers;
 mod pr_tracking;
 
 use std::collections::btree_map::Entry;
@@ -23,8 +24,9 @@ use yunta_domain::config::{
 };
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
-    Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason, TaskCloser, TaskRef,
+    Actor, ActorKind, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
+    EventBody, LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason, Surface,
+    TaskCloser, TaskRef,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, OpenDecision, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -57,6 +59,7 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
+use yunta_domain::settings::SettingsOwner;
 use yunta_domain::spend::{ChosenLimit, Prices, Spend, SpendLimit, Usd, Used, WrittenLimit};
 use yunta_domain::visits::ordinal;
 use yunta_domain::workflow::{parse_workflow, GateNode, NodeKind, PromptSource, Workflow};
@@ -133,6 +136,24 @@ use crate::thread::words::option_name;
 use crate::thread::RunReader;
 use crate::tools::validate::PlanGoes;
 use crate::workflows::{sha256_hex, WorkflowStore};
+use config_layers::{CachedConfig, ConfigInputs, ProjectSettings};
+
+/// A bridge can relay a person to a local daemon without inheriting that daemon's private files.
+/// The project's owner still decides whether the person layer exists for this registration.
+pub fn caller_allows_person(actor: &Actor, local: bool) -> bool {
+    local
+        && actor.kind != ActorKind::Bridge
+        && actor.via != Surface::Bridge
+        && actor.relayed_by.is_none()
+}
+
+/// A live profile may replace a recorded choice only for the same owner.
+/// Runs without recorded ownership keep their original caller scope.
+pub(crate) fn same_settings_owner(recorded: &RunConfig, live: &RunConfig) -> bool {
+    recorded.settings_owner.is_none()
+        || (recorded.settings_owner == live.settings_owner
+            && recorded.settings_generation == live.settings_generation)
+}
 
 /// What an answer to a decision applied to its run, in the words of a screen.
 #[derive(Debug, Clone, Default)]
@@ -250,7 +271,7 @@ pub fn starter_pin_warning(agent_profiles: &str) -> String {
     format!("Fixed pins in .yunta/config.yaml match a starter template: {agent_profiles}. Keep intentional pins. A family such as opus follows its newest version. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
 }
 
-/// Load outcome for one configuration layer (`machine`, `person`, or `project`).
+/// Load outcome for one configuration layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigLayerLoadState {
     Absent,
@@ -274,6 +295,7 @@ pub enum ConfigLayerLoadState {
 pub struct LoadedConfigReport {
     pub machine: ConfigLayerLoadState,
     pub organization: ConfigLayerLoadState,
+    pub shared: ConfigLayerLoadState,
     pub person: ConfigLayerLoadState,
     pub project: ConfigLayerLoadState,
     pub effective: Arc<Config>,
@@ -281,6 +303,8 @@ pub struct LoadedConfigReport {
     /// Exact raw bytes read from `.yunta/config.yaml` (empty when absent or skipped on an unsafe
     /// implicit root), captured once without TOCTOU for `RunCreated.project_config_blob`.
     pub project_raw_bytes: Arc<[u8]>,
+    settings: Arc<ProjectSettings>,
+    profile_sources: Arc<BTreeMap<AgentName, ConfigScope>>,
 }
 
 /// The configuration a start freezes, with the organization policy that clamped it.
@@ -308,14 +332,8 @@ pub(crate) struct LiveDrift {
     pub(crate) defined_in: Option<ConfigScope>,
 }
 
-/// Pre-validated configuration bundle carried from RPC dispatch into work-item ingestion
-/// so the frozen project `.yunta/config.yaml` bytes are persisted without re-reading disk.
-#[derive(Clone)]
-pub struct PreloadedStartConfig {
-    pub config: Arc<Config>,
-    pub revision: Option<u64>,
-    pub project_raw_bytes: Arc<[u8]>,
-}
+/// An ingestion uses the report its launch checks read, including the original project bytes.
+pub type PreloadedStartConfig = LoadedConfigReport;
 
 fn raw_bytes_for_project_read(read: &ConfigLayerRawRead) -> Arc<[u8]> {
     match read {
@@ -387,6 +405,19 @@ pub struct ProjectForge {
 }
 
 impl ProjectForge {
+    fn from_layers(layers: &[ConfigLayer]) -> Self {
+        let mut selected = layers
+            .iter()
+            .filter(|layer| layer.explicit_forge_fields.contains("connector"));
+        Self {
+            config: resolve_layers(layers).run.forge,
+            project_disabled: selected
+                .clone()
+                .any(|layer| layer.scope == Some(ConfigScope::Project)),
+            trusted_explicit: selected.any(|layer| layer.scope != Some(ConfigScope::Project)),
+        }
+    }
+
     /// Resolves the repository and host before selecting a connector.
     pub fn repository_origin(&self, root: &Path, path_var: &str) -> Option<(ProjectId, String)> {
         if !ForgeConfig::valid_remote_alias(&self.config.remote) {
@@ -408,10 +439,6 @@ pub fn read_project_forge(
     remote: bool,
 ) -> Result<ProjectForge, Box<InvalidConfigLayer>> {
     let mut layers = read_trusted_layers_at(machine, data_dir, (!remote).then_some(person_root))?;
-    let trusted_explicit = layers
-        .iter()
-        .any(|layer| layer.explicit_forge_fields.contains("connector"));
-    let mut project_disabled = false;
     if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
         let raw = read_project_config_layer_raw(project_root);
         let (state, layer) = parse_config_layer_raw(
@@ -422,24 +449,16 @@ pub fn read_project_forge(
         if let Some(invalid) = invalid_layer(ConfigScope::Project, &state) {
             return Err(invalid);
         }
-        // Project parsing permits only null for the connector.
-        project_disabled = layer
-            .as_ref()
-            .is_some_and(|layer| layer.explicit_forge_fields.contains("connector"));
         layers.extend(layer);
     }
-    Ok(ProjectForge {
-        config: resolve_layers(&layers).run.forge,
-        project_disabled,
-        trusted_explicit,
-    })
+    Ok(ProjectForge::from_layers(&layers))
 }
 
 /// Where the project layer of a host config comes from.
 #[derive(Clone, Copy)]
 pub(crate) enum HostProjectLayer<'a> {
-    /// No project layer: the trusted layers alone, as for a run that started without a project
-    /// file or a probe that leaves the project out.
+    /// A run without a project file or a probe that leaves the project file out still
+    /// inherits the registration's settings.
     Absent,
     /// The project file a run started with (`RunCreated.project_config_blob`): a run never
     /// reads the live project file again.
@@ -485,13 +504,14 @@ impl From<HostConfigError> for ProtocolError {
 }
 
 impl LoadedConfigReport {
-    /// Returns every layer that failed to parse in precedence order (`machine`, `organization`, `person`, `project`).
+    /// Returns every layer that fails to load, in precedence order.
     #[must_use]
     pub fn invalid_layers(&self) -> Vec<(ConfigScope, &ConfigLayerLoadState)> {
         let mut out = Vec::new();
         for (scope, state) in [
             (ConfigScope::Machine, &self.machine),
             (ConfigScope::Organization, &self.organization),
+            (ConfigScope::Shared, &self.shared),
             (ConfigScope::Person, &self.person),
             (ConfigScope::Project, &self.project),
         ] {
@@ -510,14 +530,16 @@ impl LoadedConfigReport {
             || !self.effective.run.agent_profiles.is_empty()
     }
 
+    fn first_invalid_layer(&self) -> Option<Box<InvalidConfigLayer>> {
+        self.invalid_layers()
+            .into_iter()
+            .find_map(|(scope, state)| invalid_layer(scope, state))
+    }
+
     /// Refuses a start fail-closed on any invalid layer (`config_invalid`) or uninitialized
     /// repository (`project_not_initialized`).
     pub fn check_for_start(&self, is_remote: bool) -> Result<(), ProtocolError> {
-        if let Some(layer) = self
-            .invalid_layers()
-            .into_iter()
-            .find_map(|(scope, state)| invalid_layer(scope, state))
-        {
+        if let Some(layer) = self.first_invalid_layer() {
             return Err(crate::refusal::launch_refusal(layer, is_remote));
         }
         if !self.is_project_initialized() {
@@ -545,7 +567,7 @@ impl LoadedConfigReport {
     }
 }
 
-/// Redacts host filesystem paths and server-side (`machine`/`person`) details when `is_remote` is `true`.
+/// Redacts host filesystem paths and the details of inherited layers for remote readers.
 #[must_use]
 pub fn sanitize_config_layer_error(
     scope: ConfigScope,
@@ -567,6 +589,7 @@ pub fn sanitize_config_layer_error(
     let scope_name = match scope {
         ConfigScope::Machine => "machine",
         ConfigScope::Organization => "organization",
+        ConfigScope::Shared => "shared",
         ConfigScope::Person => "person",
         ConfigScope::Project => "project",
         ConfigScope::RunFlags => "run_flags",
@@ -611,6 +634,7 @@ pub fn sanitize_config_layer_error(
         }
         ConfigScope::Machine
         | ConfigScope::Organization
+        | ConfigScope::Shared
         | ConfigScope::Person
         | ConfigScope::RunFlags => Some(SanitizedConfigLayerError {
             scope: "server".to_string(),
@@ -679,7 +703,6 @@ fn parse_config_layer_raw(
         }
         ConfigLayerRawRead::Bytes(bytes) => bytes,
     };
-    let revision = sha256_hex(bytes);
     let raw = match std::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(err) => {
@@ -697,8 +720,17 @@ fn parse_config_layer_raw(
             );
         }
     };
+    parse_config_layer_text(raw, path, scope)
+}
+
+fn parse_config_layer_text(
+    raw: &str,
+    path: PathBuf,
+    scope: ConfigScope,
+) -> (ConfigLayerLoadState, Option<ConfigLayer>) {
     match parse_config(raw, scope) {
         Ok(layer) => {
+            let revision = sha256_hex(raw.as_bytes());
             let starter_pins = layer
                 .config
                 .run
@@ -753,78 +785,25 @@ pub fn load_effective_config(project_root: &Path, person_root: &Path, home: &Pat
     )
 }
 
-fn load_explicit_project_base_for(
-    project_root: &Path,
-    person_root: &Path,
-    home: &Path,
-) -> Option<String> {
-    let mut specs = vec![
-        (
-            PathBuf::from("/etc/yunta/config.yaml"),
-            ConfigScope::Machine,
-        ),
-        (person_root.join("config.yaml"), ConfigScope::Person),
-    ];
-    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
-        specs.push((
-            project_root.join(".yunta/config.yaml"),
-            ConfigScope::Project,
-        ));
-    }
-    let mut explicit = None;
-    for (path, scope) in specs {
-        let raw = if scope == ConfigScope::Project {
-            read_project_config_layer_raw(project_root)
-        } else {
-            read_config_layer_raw(&path)
-        };
-        let (_, parsed) = parse_config_layer_raw(&raw, path, scope);
-        if let Some(layer) = parsed {
-            if layer.explicit_project_base {
-                let trimmed = layer.config.run.project_base.trim();
-                if !trimmed.is_empty() {
-                    explicit = Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    explicit
+/// An explicit base, including an explicit `main`, takes precedence over forge discovery.
+pub(crate) fn configured_base(run: &RunConfig) -> Option<&str> {
+    let base = run.project_base.trim();
+    (!base.is_empty() && (run.explicit_project_base || base != "main")).then_some(base)
 }
 
-fn resolve_default_base_branch_blocking(
-    explicit_node_base: Option<&str>,
+fn discover_base_branch(
     project_root: &Path,
-    person_root: &Path,
-    home: &Path,
-    forge: &Arc<dyn ForgePort>,
+    remote: &str,
+    forge: &dyn ForgePort,
     workspace: &WorktreeManager,
 ) -> String {
-    if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
-        return node_base.to_string();
-    }
-    if let Some(cfg_base) = load_explicit_project_base_for(project_root, person_root, home) {
-        return cfg_base;
-    }
-    if let Some(forge_default) = forge
+    forge
         .default_branch()
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return forge_default;
-    }
-    let cfg = load_effective_config(project_root, person_root, home);
-    if let Some(remote_head) = workspace
-        .git()
-        .default_remote_branch(project_root, &cfg.run.forge.remote)
-    {
-        return remote_head;
-    }
-    if cfg.run.project_base.trim().is_empty() {
-        "main".to_string()
-    } else {
-        cfg.run.project_base
-    }
+        .map(|branch| branch.trim().to_owned())
+        .filter(|branch| !branch.is_empty())
+        .or_else(|| workspace.git().default_remote_branch(project_root, remote))
+        .unwrap_or_else(|| "main".to_string())
 }
 
 /// Returns `true` when `project_root/.yunta` resolves to the same directory as `person_root`
@@ -1753,23 +1732,6 @@ pub struct GcReport {
     pub removed_blobs: Vec<Digest>,
 }
 
-/// Byte-exact content-validated cache entry for the 4 configuration layers.
-struct CachedConfig {
-    revision: u64,
-    machine: ConfigLayerRawRead,
-    organization: ConfigLayerRawRead,
-    person: ConfigLayerRawRead,
-    project: ConfigLayerRawRead,
-    machine_state: ConfigLayerLoadState,
-    organization_state: ConfigLayerLoadState,
-    person_state: ConfigLayerLoadState,
-    project_state: ConfigLayerLoadState,
-    skills_dir_sig: Vec<(PathBuf, Option<(u64, u32)>)>,
-    rag_sig: BTreeSet<yunta_domain::id::SourceId>,
-    config: Arc<Config>,
-    project_raw_bytes: Arc<[u8]>,
-}
-
 type CheckedWfCacheKey = (PathBuf, String, u64, Option<u8>);
 
 #[derive(Default)]
@@ -1932,6 +1894,8 @@ struct PendingWorkerSignals {
 
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
+    /// Two registrations of the same checkout can have different owners.
+    registration: String,
     project_root: PathBuf,
     person_root: PathBuf,
     data_dir: PathBuf,
@@ -2169,6 +2133,7 @@ impl Engine {
         let quotas = crate::quotas::open(&data_dir);
 
         Ok(Self {
+            registration: "default".into(),
             project_root,
             person_root,
             data_dir,
@@ -2298,6 +2263,7 @@ impl Engine {
         let forge_factory = self.forge_factory.lock().map_err(|_| lock_err())?.clone();
         let forge = forge_factory.build_for_project(project, &project_root);
         Ok(Self {
+            registration: project.to_owned(),
             project_root,
             person_root: self.person_root.clone(),
             data_dir: self.data_dir.clone(),
@@ -2776,11 +2742,6 @@ impl Engine {
         }
     }
 
-    /// The branch the configuration names for the pull requests of the project.
-    pub(crate) fn project_base(&self) -> Option<String> {
-        load_explicit_project_base_for(&self.project_root, &self.person_root, &self.host_paths.home)
-    }
-
     /// Returns the bound worktree path for `run_id`, rehydrating lazily from the durable
     /// event log across daemon restarts so uncommitted worktrees are preserved. A folder that is
     /// gone and that another run made again since is not this run's.
@@ -2899,16 +2860,13 @@ impl Engine {
 
     /// A run that excludes personal definitions at admission still excludes them after restart.
     fn run_reads_personal_workflows(&self, events: &[Event]) -> bool {
-        !self.is_remote_mode()
-            && events.iter().any(|event| {
-                matches!(
-                    &event.body,
-                    EventBody::RunCreated {
-                        remote_caller: false,
-                        ..
-                    }
-                )
-            })
+        events.iter().any(|event| {
+            matches!(
+                &event.body,
+                EventBody::RunCreated { remote_caller: false, config, .. }
+                    if self.permits_person(config)
+            )
+        })
     }
 
     /// Returns the workflow source file path on disk for `run_id`, rehydrating from
@@ -3505,43 +3463,52 @@ impl Engine {
         let _ = self.store.checkpoint_wal();
     }
 
-    /// Resolves the target base branch for pull requests: explicit node override -> explicitly
-    /// configured `project.base` -> forge `default_branch()` -> git remote `HEAD` -> `"main"`.
+    /// A node names its own base. Otherwise the project, forge or Git supplies one, in that order.
     pub fn resolve_default_base_branch(&self, explicit_node_base: Option<&str>) -> String {
-        resolve_default_base_branch_blocking(
-            explicit_node_base,
-            &self.project_root,
-            &self.person_root,
-            &self.host_paths.home,
-            &self.forge,
-            &self.workspace,
-        )
+        let cfg = self.load_config_arc();
+        explicit_node_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| configured_base(&cfg.run))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                discover_base_branch(
+                    &self.project_root,
+                    &cfg.run.forge.remote,
+                    self.forge.as_ref(),
+                    &self.workspace,
+                )
+            })
     }
 
-    /// Async wrapper over [`Self::resolve_default_base_branch`] running config, forge, and git
-    /// lookups on Tokio's blocking pool so async RPC and execution handlers never stall worker
-    /// threads.
+    /// Resolves the base for a draft outside a run.
     pub async fn resolve_default_base_branch_async(
         &self,
         explicit_node_base: Option<&str>,
     ) -> String {
-        if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
-            return node_base.to_string();
+        self.base_for_run(explicit_node_base, &self.load_config_arc().run)
+            .await
+    }
+
+    /// A pull request uses the configuration its run froze, including its remote alias.
+    pub(crate) async fn base_for_run(
+        &self,
+        explicit_node_base: Option<&str>,
+        run: &RunConfig,
+    ) -> String {
+        if let Some(base) = explicit_node_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| configured_base(run))
+        {
+            return base.to_owned();
         }
         let project_root = self.project_root.clone();
-        let person_root = self.person_root.clone();
-        let home = self.host_paths.home.clone();
+        let remote = run.forge.remote.clone();
         let forge = Arc::clone(&self.forge);
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
-            resolve_default_base_branch_blocking(
-                None,
-                &project_root,
-                &person_root,
-                &home,
-                &forge,
-                &workspace,
-            )
+            discover_base_branch(&project_root, &remote, forge.as_ref(), &workspace)
         })
         .await
         .unwrap_or_else(|_| "main".to_string())
@@ -3649,7 +3616,7 @@ impl Engine {
         if dry_run {
             view.starter_pack = Some("starter".to_string());
             view.detail = Some(format!(
-                "dry run: would initialize {} (provider: {}, test: `{}`, packs: starter, {builder_slug})",
+                "Preview for {} (starter provider {}, test `{}`, packs starter, {builder_slug})",
                 view.project_root, view.primary_provider, view.test_command
             ));
         } else {
@@ -3661,7 +3628,7 @@ impl Engine {
             let packs = format!("{starter_ref}, {}@{}", builder.name, builder.version);
             view.detail = Some(if view.wrote_config {
                 format!(
-                    "{} (provider: {}, test: `{}`, packs: {packs})",
+                    "{} (starter provider {}, test `{}`, packs {packs})",
                     view.project_root, view.primary_provider, view.test_command
                 )
             } else {
@@ -5162,12 +5129,13 @@ impl Engine {
     fn enforce_packs_require_signature(
         &self,
         policy: Option<&OrgPolicy>,
+        include_person: bool,
     ) -> Result<(), ProtocolError> {
         let Some(org) = policy.filter(|p| p.packs_require_signature) else {
             return Ok(());
         };
         let mut findings = self.packs.audit_with_policy(false, Some(org))?;
-        if !self.is_remote_mode() {
+        if include_person {
             findings.extend(self.packs.audit_with_policy(true, Some(org))?);
         }
         if !findings.is_empty() {
@@ -5550,6 +5518,7 @@ impl Engine {
         allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &work.envelope;
+        let allow_person = caller_allows_person(actor, allow_person);
         // Snapshot the engine's authoritative `(active_policy, policy_generation)` atomically.
         // Only allow caching into `run_workflows` when using that authoritative live snapshot
         // (never when a caller supplied a different out-of-band policy object).
@@ -5559,13 +5528,21 @@ impl Engine {
             (None, None) => (None, true),
             (None, Some(caller_pol)) => (Some(caller_pol.clone()), false),
         };
-        let (raw_cfg_arc, cfg_rev, project_raw_bytes) = match preloaded_config {
-            Some(pre) => (pre.config, pre.revision, pre.project_raw_bytes),
-            None => {
-                let report = self.validate_config_for_start(allow_person, !allow_person)?;
-                (report.effective, report.revision, report.project_raw_bytes)
+        let report = match preloaded_config {
+            Some(report) => {
+                report
+                    .settings
+                    .check_unchanged(&ProjectSettings::read(self, allow_person))?;
+                report
             }
+            None => self.load_config_report_scoped(allow_person),
         };
+        let remote_caller = !allow_person;
+        report.check_for_start(remote_caller)?;
+        let allow_person = report.settings.include_person;
+        let raw_cfg_arc = report.effective;
+        let cfg_rev = report.revision;
+        let project_raw_bytes = report.project_raw_bytes;
         let Destination {
             workspace,
             project_id,
@@ -5581,8 +5558,7 @@ impl Engine {
             ));
         }
 
-        // Enforce pack signature policy across both project and global packs when enabled.
-        self.enforce_packs_require_signature(effective_policy.as_ref())?;
+        self.enforce_packs_require_signature(effective_policy.as_ref(), allow_person)?;
 
         // Compute frozen effective adoption level for this project/workflow.
         let pack_key = if wf_name_raw.contains('/') {
@@ -5898,7 +5874,7 @@ impl Engine {
                 workflow_pack,
                 workflow_pack_digest,
                 project_config_blob: Some(project_config_digest),
-                remote_caller: !allow_person,
+                remote_caller,
             },
         };
         let initial_state = fold(RunState::default(), &created);
@@ -6008,44 +5984,6 @@ impl Engine {
         })
     }
 
-    /// Previews one layer over the layers it inherits from. While one of those does not read, the
-    /// draft stays there to edit and says no effective value.
-    pub fn preview_config(
-        &self,
-        scope: ConfigScope,
-        source: &str,
-        edits: &[yunta_domain::settings::ConfigEdit],
-        allow_person: bool,
-    ) -> Result<yunta_domain::settings::ConfigForm, String> {
-        let include_person =
-            allow_person && !self.is_remote_mode() && scope == ConfigScope::Project;
-        let person_root = include_person.then_some(self.person_root.as_path());
-        let project =
-            (scope == ConfigScope::Person).then(|| self.load_config_report_scoped(false).effective);
-        let project = project.as_ref();
-        let project =
-            project.and_then(|config| config.run.permissions.outside_plan.project.as_ref());
-        let policy = self.active_policy();
-        let policy = |resolved: &mut Config| {
-            if let Some(policy) = &policy {
-                show_policy_in_config(resolved, policy);
-                let ceiling = policy.adoption_max_level;
-                resolved.run.adoption_level =
-                    Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
-            }
-        };
-        let Ok(parents) = read_trusted_host_layers(&self.data_dir, person_root) else {
-            let machine = Path::new("/etc/yunta/config.yaml");
-            let mut read = load_trusted_layers(machine, &self.data_dir, person_root);
-            policy(&mut read);
-            let standing = &read.run.permissions.outside_plan;
-            return yunta_domain::settings::form_over_a_broken_layer(
-                source, scope, edits, standing,
-            );
-        };
-        yunta_domain::settings::layered_form(source, scope, edits, parents, project, policy)
-    }
-
     /// Reads the same trusted layers for a repository as the host's connector factory.
     pub fn read_project_forge_at(
         &self,
@@ -6072,10 +6010,9 @@ impl Engine {
         (*self.config_with_policy(self.load_config_report_scoped(allow_person).effective)).clone()
     }
 
-    /// Loads ONLY trusted non-project layers (machine, organization, and optionally person when
-    /// `allow_person && !self.is_remote_mode()`), clamped by any active organization policy.
+    /// Loads the machine and operator files and the private file of an eligible local person.
     pub fn load_trusted_config_scoped(&self, allow_person: bool) -> Config {
-        let include_person = allow_person && !self.is_remote_mode();
+        let include_person = self.allows_person(allow_person);
         let resolved = Arc::new(load_trusted_layers(
             Path::new("/etc/yunta/config.yaml"),
             &self.data_dir,
@@ -6134,26 +6071,13 @@ impl Engine {
         }
     }
 
-    /// Loads configuration layers (`machine`, `organization`, optional `person`) merged with the
-    /// project `.yunta/config.yaml` read directly from verified commit `target_commit`.
+    /// Resolves the registration's settings with the project file of a verified commit.
     fn load_config_report_for_target_commit(
         &self,
         allow_person: bool,
         target_commit: &str,
     ) -> LoadedConfigReport {
-        let include_person = allow_person && !self.is_remote_mode();
-        let machine_path = PathBuf::from("/etc/yunta/config.yaml");
-        let org_path = resolve_org_config_path(&self.data_dir);
-        let person_path = self.person_root.join("config.yaml");
         let project_path = PathBuf::from(format!("{target_commit}:.yunta/config.yaml"));
-
-        let machine = read_config_layer_raw(&machine_path);
-        let organization = read_config_layer_raw(&org_path);
-        let person = if include_person {
-            read_config_layer_raw(&person_path)
-        } else {
-            ConfigLayerRawRead::Absent
-        };
         let git = self.workspace.git();
         let project = match git.run(&self.project_root, &["ls-tree", "--", target_commit, ".yunta"])
         {
@@ -6195,41 +6119,12 @@ impl Engine {
             },
         };
 
-        let (machine_state, machine_cfg) =
-            parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
-        let (organization_state, org_cfg) =
-            parse_config_layer_raw(&organization, org_path, ConfigScope::Organization);
-        let (person_state, person_cfg) =
-            parse_config_layer_raw(&person, person_path, ConfigScope::Person);
-        let (project_state, project_cfg) =
-            parse_config_layer_raw(&project, project_path, ConfigScope::Project);
-
-        let mut layers = Vec::new();
-        for parsed in [machine_cfg, org_cfg, person_cfg, project_cfg]
-            .into_iter()
-            .flatten()
-        {
-            layers.push(parsed);
-        }
-        let effective = if layers.is_empty() {
-            Config::default()
-        } else {
-            resolve_layers(&layers)
-        };
-        let project_raw_bytes = raw_bytes_for_project_read(&project);
-        LoadedConfigReport {
-            machine: machine_state,
-            organization: organization_state,
-            person: person_state,
-            project: project_state,
-            effective: Arc::new(effective),
-            revision: None,
-            project_raw_bytes,
-        }
+        ConfigInputs::read(self, allow_person, project)
+            .resolve(self, project_path)
+            .0
     }
 
-    /// Loads all configuration layers (`machine`, `organization`, `person`, `project`) with explicit
-    /// per-layer parse diagnostics alongside the merged effective [`Config`].
+    /// The effective configuration and diagnostics for this registration.
     pub fn load_config_report(&self) -> LoadedConfigReport {
         self.load_config_report_scoped(!self.is_remote_mode())
     }
@@ -6245,221 +6140,6 @@ impl Engine {
         reads
             .get(|| self.load_config_report_scoped(allow_person))
             .await
-    }
-
-    /// Loads all configuration layers, skipping host `person` config when `allow_person` is `false`.
-    pub fn load_config_report_scoped(&self, allow_person: bool) -> LoadedConfigReport {
-        let include_person = allow_person && !self.is_remote_mode();
-        let machine_path = PathBuf::from("/etc/yunta/config.yaml");
-        let org_path = resolve_org_config_path(&self.data_dir);
-        let person_path = self.person_root.join("config.yaml");
-        let project_path = self.project_root.join(".yunta/config.yaml");
-
-        let machine = read_config_layer_raw(&machine_path);
-        let organization = read_config_layer_raw(&org_path);
-        let person = if include_person {
-            read_config_layer_raw(&person_path)
-        } else {
-            ConfigLayerRawRead::Absent
-        };
-        let project = if crate::workflows::is_unsafe_implicit_init_root(
-            &self.project_root,
-            &self.person_root,
-            &self.host_paths.home,
-        ) {
-            ConfigLayerRawRead::Absent
-        } else {
-            read_project_config_layer_raw(&self.project_root)
-        };
-        let registered_rag_sources: BTreeSet<yunta_domain::id::SourceId> = self
-            .rag
-            .sources()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|s| yunta_domain::id::SourceId::parse(&s.source_id).ok())
-            .collect();
-
-        let candidate_cached = if let Ok(guard) = self.config_cache.lock() {
-            let slot_opt = if include_person {
-                guard.1.as_ref()
-            } else {
-                guard.0.as_ref()
-            };
-            slot_opt
-                .filter(|cached| {
-                    cached.machine == machine
-                        && cached.organization == organization
-                        && cached.person == person
-                        && cached.project == project
-                        && cached.rag_sig == registered_rag_sources
-                })
-                .map(|cached| {
-                    (
-                        cached.config.run.skills_paths.clone(),
-                        cached.skills_dir_sig.clone(),
-                        LoadedConfigReport {
-                            machine: cached.machine_state.clone(),
-                            organization: cached.organization_state.clone(),
-                            person: cached.person_state.clone(),
-                            project: cached.project_state.clone(),
-                            effective: Arc::clone(&cached.config),
-                            revision: Some(cached.revision),
-                            project_raw_bytes: Arc::clone(&cached.project_raw_bytes),
-                        },
-                    )
-                })
-        } else {
-            None
-        };
-        if let Some((skills_paths, cached_skills_dir_sig, report)) = candidate_cached {
-            let live_skills_dir_sig = crate::exec_loop::prompt::skills_roots_mtime_sig(
-                &self.project_root,
-                &self.person_root,
-                &self.host_paths,
-                self.is_remote_mode(),
-                include_person,
-                &skills_paths,
-            );
-            if live_skills_dir_sig == cached_skills_dir_sig {
-                return report;
-            }
-        }
-
-        // Parse and resolve outside `config_cache.lock()` so YAML parsing never holds or poisons the mutex.
-        let (machine_state, machine_cfg) =
-            parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
-        let (organization_state, org_cfg) =
-            parse_config_layer_raw(&organization, org_path, ConfigScope::Organization);
-        let (person_state, person_cfg) =
-            parse_config_layer_raw(&person, person_path, ConfigScope::Person);
-        let (project_state, project_cfg) =
-            parse_config_layer_raw(&project, project_path, ConfigScope::Project);
-
-        for state in [
-            &machine_state,
-            &organization_state,
-            &person_state,
-            &project_state,
-        ] {
-            if let ConfigLayerLoadState::Invalid {
-                path,
-                rule,
-                message,
-                ..
-            } = state
-            {
-                tracing::warn!(
-                    path = %path.display(),
-                    rule = %rule,
-                    "configuration layer parse error: {message}"
-                );
-            }
-        }
-
-        let mut layers = Vec::new();
-        for parsed in [machine_cfg, org_cfg, person_cfg, project_cfg]
-            .into_iter()
-            .flatten()
-        {
-            layers.push(parsed);
-        }
-        let mut effective = if layers.is_empty() {
-            Config::default()
-        } else {
-            resolve_layers(&layers)
-        };
-        let skills_dir_sig = crate::exec_loop::prompt::skills_roots_mtime_sig(
-            &self.project_root,
-            &self.person_root,
-            &self.host_paths,
-            self.is_remote_mode(),
-            include_person,
-            &effective.run.skills_paths,
-        );
-        let discovered_skills = crate::exec_loop::prompt::discover_available_skill_names(
-            &self.project_root,
-            &self.person_root,
-            &self.host_paths,
-            self.is_remote_mode(),
-            include_person,
-            &effective.run.skills_paths,
-        );
-        effective
-            .run
-            .available_skills
-            .extend(discovered_skills.iter().cloned());
-        effective
-            .run
-            .knowledge_rag_sources
-            .extend(registered_rag_sources.iter().cloned());
-        let resolved = Arc::new(effective);
-
-        let rev = if let Ok(mut guard) = self.config_cache.lock() {
-            let slot_opt = if include_person {
-                guard.1.as_ref()
-            } else {
-                guard.0.as_ref()
-            };
-            if let Some(cached) = slot_opt {
-                if cached.machine == machine
-                    && cached.organization == organization
-                    && cached.person == person
-                    && cached.project == project
-                    && cached.skills_dir_sig == skills_dir_sig
-                    && cached.rag_sig == registered_rag_sources
-                {
-                    return LoadedConfigReport {
-                        machine: cached.machine_state.clone(),
-                        organization: cached.organization_state.clone(),
-                        person: cached.person_state.clone(),
-                        project: cached.project_state.clone(),
-                        effective: Arc::clone(&cached.config),
-                        revision: Some(cached.revision),
-                        project_raw_bytes: Arc::clone(&cached.project_raw_bytes),
-                    };
-                }
-            }
-            let max_rev = guard
-                .0
-                .as_ref()
-                .map_or(0, |c| c.revision)
-                .max(guard.1.as_ref().map_or(0, |c| c.revision));
-            let next_rev = max_rev.saturating_add(1);
-            let project_raw_bytes_cached = raw_bytes_for_project_read(&project);
-            let entry = Some(CachedConfig {
-                revision: next_rev,
-                machine,
-                organization,
-                person,
-                project,
-                machine_state: machine_state.clone(),
-                organization_state: organization_state.clone(),
-                person_state: person_state.clone(),
-                project_state: project_state.clone(),
-                skills_dir_sig,
-                rag_sig: registered_rag_sources,
-                config: Arc::clone(&resolved),
-                project_raw_bytes: Arc::clone(&project_raw_bytes_cached),
-            });
-            if include_person {
-                guard.1 = entry;
-            } else {
-                guard.0 = entry;
-            }
-            (Some(next_rev), project_raw_bytes_cached)
-        } else {
-            (None, raw_bytes_for_project_read(&project))
-        };
-
-        LoadedConfigReport {
-            machine: machine_state,
-            organization: organization_state,
-            person: person_state,
-            project: project_state,
-            effective: resolved,
-            revision: rev.0,
-            project_raw_bytes: rev.1,
-        }
     }
 
     /// Loads the configuration of a start and refuses what [`LoadedConfigReport::check_for_start`]
@@ -6758,7 +6438,8 @@ impl Engine {
         let mut declared_inputs = Vec::new();
         let mut reported: Vec<LaunchIssue> = Vec::new();
 
-        let cfg_report = self.load_config_report_scoped(allow_person);
+        let cfg_report = self.load_config_report_scoped(allow_person && !is_remote);
+        let allow_person = cfg_report.settings.include_person;
         let project_initialized = cfg_report.is_project_initialized();
         let config_loads = project_initialized && cfg_report.invalid_layers().is_empty();
         if let ConfigLayerLoadState::Loaded { starter_pins, .. } = &cfg_report.project {
@@ -7016,7 +6697,7 @@ impl Engine {
                     .or(req.project.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                    .unwrap_or(&self.registration);
                 let level = self.adoption_level_in_force(
                     &req.workflow,
                     Some(spend_project),
@@ -7041,9 +6722,11 @@ impl Engine {
                         spend_project: Some(spend_project.to_string()),
                         ..RunState::default()
                     };
-                    let project_base = self.project_base();
-                    outline =
-                        yunta_domain::outline::outline(&request, plan, project_base.as_deref());
+                    outline = yunta_domain::outline::outline(
+                        &request,
+                        plan,
+                        configured_base(&request.config),
+                    );
                     if let Some((req, mut wf)) = asked_when_needed {
                         let mut gates = req.gates.clone();
                         let plan = apply_run_request_overrides(
@@ -7191,7 +6874,7 @@ impl Engine {
                 }
                 if let Some(pol) = policy {
                     let pol_res = self
-                        .enforce_packs_require_signature(Some(pol))
+                        .enforce_packs_require_signature(Some(pol), allow_person)
                         .and_then(|()| {
                             self.enforce_workflow_pack_policy(
                                 Some(&wf_path),
@@ -7535,7 +7218,7 @@ impl Engine {
         self.start_run_for_project(req, None, actor).await
     }
 
-    /// Starts a new run bound to an explicit spend-accounting `project_key` (defaulting to `"default"`),
+    /// Starts a new run bound to a spend-accounting `project_key` (the registration by default),
     /// persisting starter/project metadata before the first turn executes.
     pub async fn start_run_for_project(
         &self,
@@ -7654,7 +7337,7 @@ impl Engine {
             project_key
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("default"),
+                .unwrap_or(&self.registration),
             canon_project_root.display()
         )
     }
@@ -7679,7 +7362,7 @@ impl Engine {
         let project = project_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("default");
+            .unwrap_or(&self.registration);
         let pack = if workflow.contains('/') {
             workflow.to_string()
         } else {
@@ -7802,7 +7485,7 @@ impl Engine {
             .or(req.project.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("default");
+            .unwrap_or(&self.registration);
         let key = match &req.idempotency_key {
             Some(key) => Some((
                 self.idempotency_scope(Some(spend_project)).await,
@@ -7853,6 +7536,8 @@ impl Engine {
             Some(earlier) => Some(self.followed_run(earlier, req, spend_project).await?),
             None => None,
         };
+        let allow_person = caller_allows_person(&actor, allow_person);
+        let settings = ProjectSettings::read(self, allow_person);
         launch_report(followed.clone()).await?;
 
         let StartConfig {
@@ -7861,6 +7546,9 @@ impl Engine {
             policy: active_pol,
             policy_generation: policy_gen,
         } = self.config_a_start_freezes(allow_person, !allow_person)?;
+        cfg_report.settings.check_unchanged(&settings)?;
+        let remote_caller = !allow_person;
+        let allow_person = cfg_report.settings.include_person;
 
         let (src_view, mut wf, wf_path) =
             self.workflows
@@ -7901,7 +7589,7 @@ impl Engine {
         validate_start_gateways(&sessions, &run_cfg, &models, &req.agent_profiles)
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         if let Some(pol) = active_pol.as_ref() {
-            self.enforce_packs_require_signature(Some(pol))?;
+            self.enforce_packs_require_signature(Some(pol), allow_person)?;
             self.enforce_workflow_pack_policy(
                 Some(&wf_path),
                 &wf,
@@ -8035,7 +7723,7 @@ impl Engine {
                 workflow_pack,
                 workflow_pack_digest,
                 project_config_blob: Some(project_config_digest),
-                remote_caller: !allow_person,
+                remote_caller,
             },
         };
         if let Some(r) = &req.request {
@@ -10905,8 +10593,8 @@ impl Engine {
         state: &RunState,
         org: &OrgPolicy,
     ) -> Result<(), ProtocolError> {
-        self.enforce_packs_require_signature(Some(org))?;
-        let allow_person = !state.remote_caller && !self.is_remote_mode();
+        let allow_person = self.run_permits_person(state);
+        self.enforce_packs_require_signature(Some(org), allow_person)?;
         let launch_config = self.run_launch_config(state)?;
         let events = self.events_for_run(run_id)?;
         let (recorded_pack_origin, recorded_pack_digest) = events
@@ -11209,12 +10897,9 @@ impl Engine {
         }
     }
 
-    /// Resolves the host config a launch runs with: the live trusted layers over `project`,
-    /// clamped by the active organization policy the same way a run's start is. The person
-    /// layer applies only when `allow_person` holds and the daemon is not remote.
-    ///
-    /// Fails with the layer's diagnostic and its fix when a trusted layer or the project layer
-    /// does not resolve, so the launch stops instead of running with part of a host config.
+    /// Resolves live host settings with the supplied project layer and active policy.
+    /// The shared layer may name the side chat profile. Only eligible local personal
+    /// runs read the private file. A broken layer stops the launch with its diagnostic.
     /// Not `load_config_scoped`: that one serves status screens, reads the live project file and
     /// skips a broken layer.
     pub(crate) fn resolve_host_config(
@@ -11223,14 +10908,6 @@ impl Engine {
         allow_person: bool,
     ) -> Result<HostConfig, HostConfigError> {
         let is_remote = !allow_person || self.is_remote_mode();
-        let mut layers = read_trusted_host_layers(
-            &self.data_dir,
-            (!is_remote).then_some(self.person_root.as_path()),
-        )
-        .map_err(|layer| HostConfigError::Layer {
-            layer,
-            remote: is_remote,
-        })?;
         let project_raw = match project {
             HostProjectLayer::Absent => ConfigLayerRawRead::Absent,
             HostProjectLayer::RunStart(digest) => {
@@ -11249,31 +10926,17 @@ impl Engine {
                     ConfigLayerRawRead::Bytes(bytes)
                 }
             }
-            HostProjectLayer::Live => {
-                if crate::workflows::is_unsafe_implicit_init_root(
-                    &self.project_root,
-                    &self.person_root,
-                    &self.host_paths.home,
-                ) {
-                    ConfigLayerRawRead::Absent
-                } else {
-                    read_project_config_layer_raw(&self.project_root)
-                }
-            }
+            HostProjectLayer::Live => self.live_project_layer(),
         };
-        let (project_state, project_layer) = parse_config_layer_raw(
-            &project_raw,
-            self.project_root.join(".yunta/config.yaml"),
-            ConfigScope::Project,
-        );
-        if let Some(layer) = invalid_layer(ConfigScope::Project, &project_state) {
+        let inputs = ConfigInputs::read(self, allow_person, project_raw);
+        let (report, _) = inputs.resolve(self, self.project_root.join(".yunta/config.yaml"));
+        if let Some(layer) = report.first_invalid_layer() {
             return Err(HostConfigError::Layer {
                 layer,
                 remote: is_remote,
             });
         }
-        layers.extend(project_layer);
-        let mut resolved = resolve_layers(&layers);
+        let mut resolved = Arc::unwrap_or_clone(report.effective);
         if let Some(org) = self.active_policy() {
             apply_policy_to_config(&mut resolved, &org);
         }
@@ -11288,7 +10951,21 @@ impl Engine {
             .project_config_blob
             .as_ref()
             .map_or(HostProjectLayer::Absent, HostProjectLayer::RunStart);
-        self.resolve_host_config(project, !state.remote_caller)
+        self.resolve_host_config(project, self.run_permits_person(state))
+    }
+
+    /// A run never gains the private file, workflows or skills when a registration changes hands.
+    pub(crate) fn run_permits_person(&self, state: &RunState) -> bool {
+        !state.remote_caller && self.permits_person(&state.config)
+    }
+
+    /// Runs recorded before owner information use the caller scope in their event.
+    pub(crate) fn permits_person(&self, config: &RunConfig) -> bool {
+        !self.is_remote_mode()
+            && matches!(
+                config.settings_owner,
+                Some(SettingsOwner::Personal {}) | None
+            )
     }
 
     /// The whole config a run's next launch reads: its frozen run config and its live host
@@ -11353,8 +11030,17 @@ impl Engine {
         node: &NodePath,
         remote_reader: bool,
     ) -> LiveDrift {
-        let allow_person = !state.remote_caller;
-        let now = match self.config_a_start_freezes(allow_person, remote_reader) {
+        let allow_person = self.run_permits_person(state);
+        let now = self.config_a_start_freezes(allow_person, remote_reader).and_then(|now| {
+            if !same_settings_owner(&state.config, &now.config.run) {
+                return Err(ProtocolError::refused(
+                    "agent_profile_binding",
+                    "The project has a different settings owner. Start a new run to use its agent profiles.",
+                ));
+            }
+            Ok(now)
+        });
+        let now = match now {
             Ok(mut now) => {
                 // The run froze this limit from its workflow and its person too, so it can differ
                 // from a configuration nobody changed.
@@ -11406,9 +11092,10 @@ impl Engine {
                 )
             }
         };
-        let defined_in = change.keys().next().and_then(|agent_profile| {
-            self.layer_defining_agent_profile(agent_profile, &now.report, allow_person)
-        });
+        let defined_in = change
+            .keys()
+            .next()
+            .and_then(|name| now.report.profile_sources.get(name).copied());
         LiveDrift {
             change,
             rebound,
@@ -11534,38 +11221,6 @@ impl Engine {
             }
         };
         Ok(change.iter().zip(fixed).map(event).collect())
-    }
-
-    /// The layer whose file defines `agent_profile` now, when the project file or the person's file
-    /// does; the project file wins, as it wins the merge.
-    fn layer_defining_agent_profile(
-        &self,
-        agent_profile: &AgentName,
-        report: &LoadedConfigReport,
-        allow_person: bool,
-    ) -> Option<ConfigScope> {
-        let defines = |raw: &ConfigLayerRawRead, path: PathBuf, scope: ConfigScope| {
-            parse_config_layer_raw(raw, path, scope)
-                .1
-                .is_some_and(|layer| layer.config.run.agent_profiles.contains_key(agent_profile))
-        };
-        let project = ConfigLayerRawRead::Bytes(report.project_raw_bytes.to_vec());
-        if defines(
-            &project,
-            self.project_root.join(".yunta/config.yaml"),
-            ConfigScope::Project,
-        ) {
-            return Some(ConfigScope::Project);
-        }
-        let person_path = self.person_root.join("config.yaml");
-        (allow_person
-            && !self.is_remote_mode()
-            && defines(
-                &read_config_layer_raw(&person_path),
-                person_path,
-                ConfigScope::Person,
-            ))
-        .then_some(ConfigScope::Person)
     }
 
     /// What `params` gives the run of `events` and `state` to go on with, once policy, pack
@@ -13616,7 +13271,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Returns effective merge queue configuration (explicit override if set, otherwise parsed from project config).
+    /// Resolves the queue with this registration's defaults, project exceptions and policy.
     pub fn effective_merge_queue_config(
         &self,
     ) -> Result<yunta_domain::merge_queue::MergeQueueConfig, ProtocolError> {
@@ -13628,7 +13283,15 @@ impl Engine {
         {
             return Ok(cfg);
         }
-        Ok(self.load_config().run.merge_queue)
+        let report = self.load_config_report();
+        if let Some(layer) = report.first_invalid_layer() {
+            return Err(crate::refusal::launch_refusal(layer, self.is_remote_mode()));
+        }
+        Ok(self
+            .config_with_policy(report.effective)
+            .run
+            .merge_queue
+            .clone())
     }
 
     /// Enqueues a PR into the PR-only merge queue without mutating the finished parent run.
@@ -14919,7 +14582,6 @@ impl Engine {
         now: Timestamp,
         news: &mut QueueTickNews,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
-        let cfg = self.effective_merge_queue_config()?;
         let store = &*self.store;
         let check_lock = || -> Result<bool, ProtocolError> {
             if lease_lost.load(std::sync::atomic::Ordering::Acquire) {
@@ -14932,6 +14594,28 @@ impl Engine {
         if !check_lock()? {
             return Ok(None);
         }
+        let cfg = match self.effective_merge_queue_config() {
+            Ok(cfg) => cfg,
+            Err(error) if error.rule.as_deref() == Some("config_invalid") => {
+                let Some(item) =
+                    crate::merge_queue::next_queued_item_checked(store, project_id, now)?
+                else {
+                    return Err(error);
+                };
+                if !check_lock()? {
+                    return Ok(None);
+                }
+                // A queue event can reach people who cannot read the failing layer.
+                return crate::merge_queue::pause_with_reason(
+                    store,
+                    item,
+                    now,
+                    "Invalid configuration blocks delivery. Check settings before resuming.",
+                )
+                .map(Some);
+            }
+            Err(error) => return Err(error),
+        };
         self.reconcile_awaiting_reapproval_and_repairing(
             project_id,
             &cfg,
@@ -15214,6 +14898,7 @@ impl Engine {
             } else {
                 let scope_label = match scope {
                     yunta_domain::config::ConfigScope::Machine => "machine",
+                    yunta_domain::config::ConfigScope::Shared => "shared",
                     yunta_domain::config::ConfigScope::Organization => "organization",
                     yunta_domain::config::ConfigScope::Person => "person",
                     yunta_domain::config::ConfigScope::Project => "project",
@@ -15894,11 +15579,12 @@ impl Engine {
 
         // Start a real `yunta/merge-repair` (or `merge-repair`) child run when installed.
         let allow_person = !self.is_remote_mode();
+        let include_person = self.allows_person(allow_person);
         let repair_wf = ["yunta/merge-repair", "merge-repair"]
             .into_iter()
             .find(|name| {
                 self.workflows
-                    .get_with_path_scoped(name, None, allow_person)
+                    .get_with_path_scoped(name, None, include_person)
                     .is_ok()
             });
 
@@ -17735,6 +17421,9 @@ impl Engine {
                         }
                         continue;
                     }
+                    let allow_person = allow_person
+                        && ProjectSettings::read_for(self, &stage.project_id, allow_person)
+                            .include_person;
                     if stage.project_id == "default" {
                         if let Err(err) =
                             self.workflows
@@ -18275,13 +17964,19 @@ impl Engine {
             declared_outputs,
             allow_person,
         } = definition;
+        let report = self
+            .validate_config_for_start(allow_person, !allow_person)
+            .map_err(|_| {
+                format!("published operation `{operation_name}` is currently unavailable")
+            })?;
+        let allow_person = report.settings.include_person;
         let (_, wf, wf_path) = self
             .workflows
             .get_with_path_scoped(workflow, None, allow_person)
             .map_err(|_| {
                 format!("published operation `{operation_name}` is currently unavailable")
             })?;
-        let cfg = self.load_config_scoped(allow_person);
+        let cfg = self.config_with_policy(report.effective);
         let check_ctx = self.workflows.build_check_context_for_workflow(
             &wf,
             Some(workflow),
@@ -18454,10 +18149,15 @@ impl Engine {
             .ok_or_else(|| {
                 ProtocolError::invalid("operation_outputs", "missing workflow on finished run")
             })?;
+        let report = self.validate_config_for_start(
+            allow_person && self.run_permits_person(&state),
+            !allow_person,
+        )?;
+        let allow_person = report.settings.include_person;
         let (_, wf, wf_path) = self
             .workflows
             .get_with_path_scoped(wf_name, None, allow_person)?;
-        let cfg = self.load_config_scoped(allow_person);
+        let cfg = self.config_with_policy(report.effective);
         let check_ctx = self.workflows.build_check_context_for_workflow(
             &wf,
             Some(wf_name),
@@ -19042,7 +18742,7 @@ impl Engine {
             Some(frame.workflow.as_str()),
             wf_path.as_deref(),
             CheckProfile::Standard,
-            !root_state.remote_caller && !self.is_remote_mode(),
+            self.run_permits_person(root_state),
             frame.call_depth,
             root_state.config.limits.call_depth,
         );
@@ -19164,7 +18864,7 @@ impl Engine {
             ));
         }
 
-        let allow_person = !root_state.remote_caller && !self.is_remote_mode();
+        let allow_person = self.run_permits_person(root_state);
         let launch_config = self.run_launch_config(root_state)?;
         let (callee_view, mut callee_wf, callee_path) =
             self.workflows
@@ -19392,7 +19092,7 @@ impl Engine {
 
         let (active_pol, _) = self.active_policy_snapshot();
         if let Some(pol) = active_pol.as_ref() {
-            self.enforce_packs_require_signature(Some(pol))?;
+            self.enforce_packs_require_signature(Some(pol), allow_person)?;
             self.enforce_workflow_pack_policy(
                 Some(&callee_path),
                 &callee_wf,
@@ -21732,6 +21432,76 @@ mod tests {
 
         std::fs::write(&project_file, "version: 1\nforge: {organization: other}\n").unwrap();
         assert!(read(false).is_err());
+    }
+
+    /// Reached by: `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/config.rs`
+    #[test]
+    fn a_standalone_forge_read_respects_a_private_opt_out_and_ignores_the_project() {
+        let (_dir, engine, _) = open_test_engine();
+        let file = engine.person_root().join("config.yaml");
+        std::fs::create_dir_all(engine.person_root()).unwrap();
+        std::fs::write(&file, "forge: {connector: null}\n").unwrap();
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "invalid: project",
+        )
+        .unwrap();
+        let trusted = engine.read_trusted_forge().unwrap();
+        assert!(!trusted.project_disabled && trusted.trusted_explicit);
+        assert!(trusted.config.connector.is_none());
+        std::fs::write(&file, "invalid: person").unwrap();
+        assert!(engine.read_trusted_forge().is_err());
+        engine.set_remote_mode(true);
+        assert!(!engine.read_trusted_forge().unwrap().trusted_explicit);
+        std::fs::write(
+            engine.data_dir().join("org-config.yaml"),
+            "invalid: operator",
+        )
+        .unwrap();
+        assert!(engine.read_trusted_forge().is_err());
+    }
+
+    /// Reached by: `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/config.rs`, `crates/store/src/backend.rs`
+    #[tokio::test]
+    async fn target_commit_keeps_its_base_and_uses_the_registered_owners_defaults() {
+        let (_dir, engine, forge) = open_test_engine();
+        forge.set_default_branch("trunk");
+        let project = engine
+            .for_project_root("api", engine.project_root().to_owned())
+            .unwrap();
+        let root = project.project_root();
+        let file = root.join(".yunta/config.yaml");
+        let git = project.workspace.git();
+        std::fs::write(&file, "project: {base: main}\n").unwrap();
+        git.run(root, &["add", ".yunta/config.yaml"]).unwrap();
+        git.run(root, &["commit", "-m", "target"]).unwrap();
+        let target = git.rev_parse(root, "HEAD").unwrap();
+        std::fs::write(&file, "forge: {title: Local}\n").unwrap();
+        std::fs::create_dir_all(engine.person_root()).unwrap();
+        std::fs::write(
+            engine.person_root().join("config.yaml"),
+            "invalid: person\n",
+        )
+        .unwrap();
+        let catalog = serde_json::json!({
+            "revision": 1, "actor": "admin", "items": [],
+            "organizations": [{"id":"acme", "name":"Acme", "projects":["api"]}],
+            "defaults": {"organizations":{"acme":"forge: {title: Team}\n"}}
+        });
+        assert!(engine
+            .store
+            .append_workspace_event("catalog", 1, &catalog.to_string())
+            .unwrap());
+        let report = project.load_config_report_for_target_commit(true, &target);
+        report.check_for_start(false).unwrap();
+        let run = &report.effective.run;
+        assert_eq!(run.forge.title.as_deref(), Some("Team"));
+        assert_eq!(project.base_for_run(None, run).await, "main");
+        assert_eq!(project.resolve_default_base_branch(None), "trunk");
+        assert_eq!(
+            project.load_config().run.forge.title.as_deref(),
+            Some("Local")
+        );
     }
 
     fn fixed_clock() -> Clock {
@@ -24221,15 +23991,8 @@ nodes:
     /// Reached by: `crates/domain/src/launch.rs`, `crates/engine/src/refusal.rs`
     #[test]
     fn a_start_separates_configuration_problems_from_their_fixes() {
-        let mut report = LoadedConfigReport {
-            machine: ConfigLayerLoadState::Absent,
-            organization: ConfigLayerLoadState::Absent,
-            person: ConfigLayerLoadState::Absent,
-            project: ConfigLayerLoadState::Absent,
-            effective: Arc::default(),
-            revision: None,
-            project_raw_bytes: Arc::default(),
-        };
+        let (_dir, engine, _) = open_test_engine();
+        let mut report = engine.load_config_report();
         let missing = report.check_for_start(false).unwrap_err();
         assert_eq!(missing.rule.as_deref(), Some("project_not_initialized"));
         assert!(!missing.problem.contains("yunta init"));

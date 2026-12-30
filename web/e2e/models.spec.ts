@@ -308,7 +308,7 @@ test("writes the rule of an agent profile, from the latest version to a fixed on
   yunta,
 }) => {
   await yunta.start();
-  await page.goto(yunta.at("/settings/execution?layer=project#profiles"), {
+  await page.goto(yunta.at("/settings/project?project=default#profiles"), {
     waitUntil: "networkidle",
   });
   const builder = page.getByRole("button", { name: /^Model for builder: / });

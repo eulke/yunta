@@ -74,10 +74,14 @@ Write a cost, tokens, or both. `"none"` lifts a limit that is configured. The as
 
 ## Preview and save settings
 
+For shared defaults, call `settings_list` and select a matching `owner` with `can_manage`. No project is required. Pass that owner to `settings_get`. Keep its source private, check the affected projects and use the same owner and source with `settings_edit`. Pass the resulting source and original revision as `expected` with that owner to `settings_save`. Review the scope before confirming. If the owner’s projects or settings change, read them again and repeat the preview.
+
+For a project exception or a private file, use the file commands below.
+
 1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
 2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft’s providers, agent profiles, role assignments, commands, environments and permitted secret names. An absent catalog means references remain unverified.
 3. An agent profile’s `model` is a rule. Leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. A `fallback` is an ordered list of agent profile names, provider IDs or models as `<provider>/<model>[:<effort>]`, such as `codex/gpt-6.3-astra:high`. Exclude the profile itself and duplicates. Review unresolved references before launch.
-4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
+4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to follow the default again. Setting the same value explicitly keeps it even when the default changes. Inspect the preview privately. Share only the relevant settings and mask secrets.
 5. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 
 Clients that save in one call must handle a confirmation step. A valid save or paid probe first returns `-32002`. Yunta checks the draft and its revision before issuing the save token. The save preview names the changed fields and omits values that may contain secrets. Review the target and compare the original and proposed values privately, especially commands and permissions. The token binds the request to this preview. The client must obtain your approval before repeating the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.

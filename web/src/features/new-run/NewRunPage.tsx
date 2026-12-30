@@ -1,11 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import { useLayoutEffect, useState } from "react";
+import { useProjectChoices } from "../../components/projectChoices";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import type { RunView } from "../../protocol/generated";
 import { useMaintenanceState, useRun } from "../../protocol/queries";
 import { draftsOf } from "./drafts";
 import { NewRunScreen } from "./NewRunScreen";
-import { type StartAccess, useStartAccess } from "./startAccess";
+import { ProjectInTitle } from "./ScreenTitle";
+import { useStartAccess } from "./startAccess";
 
 export interface NewRunSearch {
   /** The workflow to pick on arrival. */
@@ -18,8 +21,8 @@ export interface NewRunSearch {
 export function NewRunPage({ workflow, follows }: NewRunSearch) {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const earlier = useRun(follows ?? "", workspaceReady);
-  const access = useStartAccess(earlier.data);
   const actor = initQuery.data?.actor_id;
+  const { project, workspace } = useProjectChoices().selected;
   const unread = [initQuery, earlier].find((query) => query.isLoadingError);
   if (unread) {
     return (
@@ -39,37 +42,73 @@ export function NewRunPage({ workflow, follows }: NewRunSearch) {
       </main>
     );
   }
-  const { project, workspace } = access.target;
   return (
     <DraftOnScreen
-      key={JSON.stringify([actor, workspace, project, follows])}
+      key={JSON.stringify(follows ? [actor, follows] : [actor, workspace, project])}
       actor={actor}
-      access={access}
       earlier={earlier.data}
       workflow={workflow}
+      workspaceReady={workspaceReady}
     />
   );
 }
 
 function DraftOnScreen({
   actor,
-  access,
   earlier,
   workflow,
+  workspaceReady,
 }: {
   actor: string;
-  access: StartAccess;
   earlier: RunView | undefined;
   workflow: string | undefined;
+  workspaceReady: boolean;
 }) {
   const queries = useQueryClient();
+  const projects = useProjectChoices();
+  const access = useStartAccess(earlier);
+  const navigate = useNavigate();
   // Held, since a draft that follows a run leaves the others as its own starts, while it is still
   // on screen.
   const [draft] = useState(() => {
     const drafts = draftsOf(queries, actor);
-    return earlier ? drafts.following(earlier, access.target) : drafts.of(access.target);
+    return earlier ? drafts.following(earlier) : drafts.of(projects.selected);
   });
-  return (
-    <NewRunScreen draft={draft} access={access} follows={earlier?.id ?? null} workflow={workflow} />
-  );
+  // A workflow link belongs to the draft it opens, even if the project list is still loading.
+  useLayoutEffect(() => {
+    if (!workflow || earlier || !workspaceReady) return;
+    draft.pickFromLink(workflow);
+    void navigate({ to: "/new", search: {}, replace: true });
+  }, [workflow, earlier, workspaceReady, draft, navigate]);
+
+  // Disabled queries may still have the last authorized response. Keep that draft off screen.
+  if (!access.mayRead && workspaceReady) {
+    const { lead } = draft.model.title();
+    return (
+      <main className="new-run">
+        <header className="screen-title">
+          <h1>
+            {earlier ? (
+              lead
+            ) : (
+              <span>
+                {lead}
+                <ProjectInTitle projects={projects} />
+              </span>
+            )}
+          </h1>
+        </header>
+        {access.refusal ? (
+          <p role="alert" className="text-body text-ink-muted">
+            {!earlier && projects.status === "unavailable" && !projects.selected.project
+              ? "Choose a project to see its workflows and branches."
+              : access.refusal.says[0]?.lead}
+          </p>
+        ) : (
+          <LoadingSkeleton rows={2} label="Checking access" />
+        )}
+      </main>
+    );
+  }
+  return <NewRunScreen draft={draft} access={access} follows={earlier?.id ?? null} />;
 }

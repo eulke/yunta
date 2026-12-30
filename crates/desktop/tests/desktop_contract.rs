@@ -3840,12 +3840,8 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     // 1. Open Settings, load Project config, make local dirty edits + conflict notice, then deliver
     //    live RunVoice push frames. The dirty draft and conflict banner must survive untouched,
     //    and zero extra ConfigGet RPCs may fire!
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Settings);
-        cx.notify();
-    });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Settings, cx);
+        c.open_settings(ConfigScope::Project, cx);
     });
     let deadline_cfg = Instant::now() + Duration::from_secs(5);
     loop {
@@ -4222,8 +4218,10 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
         assert_eq!(s.start_access(), StartAccess::Refused(notice));
         assert!(s.new_run().is_some_and(|run| run.report().is_none()));
     });
+    connection.update(&mut main_cx, |c, cx| {
+        c.open_settings(ConfigScope::Project, cx)
+    });
     store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Settings);
         s.open_factory_tab(FactorySection::Migrations);
         cx.notify();
     });
@@ -6196,6 +6194,9 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     let editor =
         |ui: &VisualTestContext| store.read_with(ui, |s, _| s.config_editors[&layer].clone());
     click(&mut ui, "nav-settings");
+    click(&mut ui, "settings-scope-project");
+    click(&mut ui, "settings-section");
+    click(&mut ui, "settings-section-General");
     for (width, height) in [
         (MIN_MAIN_WINDOW_WIDTH, MIN_MAIN_WINDOW_HEIGHT),
         (DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT),
@@ -7519,6 +7520,8 @@ mod new_run_script {
         runs: Mutex<Vec<RunView>>,
         /// What `workspace.list` answers.
         workspaces: Mutex<Vec<Workspace>>,
+        /// Registered names can share one checkout even without a workspace.
+        projects: Mutex<Vec<String>>,
         /// Held by a test to keep `workflow.list` from answering.
         listing: Arc<tokio::sync::Mutex<()>>,
         sent: Mutex<VecDeque<Request>>,
@@ -7538,6 +7541,8 @@ mod new_run_script {
         decision: Option<DecisionView>,
         /// How it keeps the configuration, when it has any.
         config: Option<Answers>,
+        /// A directory change can invalidate the next reviewed revision.
+        settings_rejection: Mutex<Option<ProtocolError>>,
         /// What the daemon tells its subscribers.
         pushes: tokio::sync::broadcast::Sender<EpochNotification>,
         /// The topics the app is subscribed to.
@@ -7621,6 +7626,8 @@ mod new_run_script {
                 statuses: Mutex::default(),
                 decision: None,
                 config: None,
+                settings_rejection: Mutex::default(),
+                projects: Mutex::new(vec![format!("{}=/checkout", script.project.name)]),
                 script,
                 role: Mutex::new(Role::Admin),
                 maintenance: Mutex::default(),
@@ -7874,9 +7881,23 @@ mod new_run_script {
                     Method::RunList => listed(json!(*self.runs.lock().unwrap())),
                     Method::RunGet => self.run_named(&params).map(|run| json!(run)),
                     Method::RunThread => self.run_named(&params).map(|run| thread_of(&run)),
-                    Method::ProjectList => listed(json!([self.script.project.name])),
+                    Method::ProjectList => listed(json!(*self.projects.lock().unwrap())),
+                    Method::ProjectAdd => {
+                        let requested: yunta_protocol::methods::ProjectAddParams =
+                            serde_json::from_value(params).unwrap();
+                        assert!(requested.create_only);
+                        let name = requested.name.unwrap();
+                        let path = requested.path.unwrap();
+                        self.projects.lock().unwrap().push(format!("{name}={path}"));
+                        Ok(json!({"ok": true}))
+                    }
                     Method::DecisionList => listed(json!([])),
                     method => {
+                        if method == Method::SettingsSave {
+                            if let Some(error) = self.settings_rejection.lock().unwrap().take() {
+                                return Err(error);
+                            }
+                        }
                         let config = self.config.as_ref();
                         let answer = config.and_then(|config| config(method, params));
                         Ok(answer.unwrap_or_else(|| json!({ "ok": true })))
@@ -9418,6 +9439,81 @@ mod new_run_script {
             step("report"),
             shows("branch", "main")
         ]));
+    }
+
+    /// A person can connect a local repository from the only project in New run.
+    /// Reached by: `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/new_run/pickers.rs`
+    #[gpui::test]
+    fn native_directory_adds_a_checkout_without_replacing_the_first(cx: &mut TestAppContext) {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("manuals");
+        std::fs::create_dir(&path).unwrap();
+        let mut desk = Desk::open(cx, &script());
+        desk.daemon.workspaces.lock().unwrap().clear();
+        desk.connection
+            .update(&mut desk.cx, |c, cx| c.select_workspace(None, None, cx));
+        desk.settle();
+        desk.press_new();
+        desk.write(REQUEST_FIELD, "Leave this here");
+        desk.sent_runs();
+        desk.open_picker("new-run-project");
+        desk.click("new-run-connect-project");
+        desk.click("project-picker-path");
+        desk.cx.simulate_input(path.to_str().unwrap());
+        desk.press("enter");
+        assert_eq!(
+            desk.at("new-run-title").label,
+            "New run in manuals from main"
+        );
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(
+            desk.sent_runs().last().unwrap().project.as_deref(),
+            Some("manuals")
+        );
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-current");
+        assert_eq!(desk.shown(REQUEST_FIELD), "Leave this here");
+    }
+
+    /// A registered alias gets its own request without needing a workspace.
+    /// Reached by: `crates/desktop/src/views/new_run/page.rs`, `crates/desktop/src/views/new_run/pickers.rs`, `crates/desktop/src/connection.rs`
+    #[gpui::test]
+    fn native_directory_offers_another_registered_name_in_the_title(cx: &mut TestAppContext) {
+        let mut desk = Desk::open(cx, &script());
+        desk.daemon.workspaces.lock().unwrap().clear();
+        desk.daemon
+            .projects
+            .lock()
+            .unwrap()
+            .extend(["default=/elsewhere".into(), "docs=/checkout".into()]);
+        desk.connection
+            .update(&mut desk.cx, |c, cx| c.select_workspace(None, None, cx));
+        desk.settle();
+        desk.press_new();
+        desk.write(REQUEST_FIELD, "Keep me here");
+        desk.sent_runs();
+        desk.open_picker("new-run-project");
+        assert_eq!(desk.focused().label, "Find a project");
+        desk.cx.simulate_input("DOC");
+        desk.settle();
+        assert!(desk.find("new-run-project-current").is_none());
+        desk.press("enter");
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(desk.at("new-run-title").label, "New run in docs from main");
+        let checked = desk.sent_runs();
+        let checked = checked.last().expect("the other project is checked");
+        assert_eq!(checked.project.as_deref(), Some("docs"));
+        assert!(checked.workspace.is_none());
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-current");
+        assert_eq!(desk.shown(REQUEST_FIELD), "Keep me here");
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-registered-default");
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(
+            desk.sent_runs().last().unwrap().project.as_deref(),
+            Some("default")
+        );
     }
 
     /// Each project of each workspace has a screen of its own: what is written for one is not on

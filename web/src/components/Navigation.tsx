@@ -51,7 +51,7 @@ export const systemLinks = [
 export const preferences = {
   label: "Settings",
   icon: Settings,
-  link: { to: "/settings/$scope", params: { scope: "project" } },
+  link: { to: "/settings/$scope", params: { scope: "projects" } },
 } as const;
 
 type Destination =

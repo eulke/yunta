@@ -1,24 +1,19 @@
-import { createContext } from "react";
+import { createContext, type MouseEventHandler, use } from "react";
+import type { ProjectTarget } from "./projectTargets";
 
-export interface ProjectChoice {
-  /** `null` is the default project, the directory the daemon was started in. */
-  readonly name: string | null;
-  /** Where it lives, for a person who may see it. */
-  readonly path: string | null;
-}
-
-/** The projects a person can switch to, and the switch. */
+/** A second trigger for the shell's project dialog shares its selection and switch guard. */
 export interface ProjectChoices {
-  readonly offered: readonly ProjectChoice[];
-  /** The name of the one in use. */
-  readonly selected: string | null;
-  /** Switches, after asking about edits the switch would lose. */
-  select(name: string | null): void;
+  readonly selected: ProjectTarget;
+  readonly label: string;
+  readonly status: "loading" | "unavailable" | "ready";
+  readonly pickerOpen: boolean;
+  readonly openPicker: MouseEventHandler<HTMLButtonElement>;
 }
 
-/** The choices of the shell's project selector, for a page that offers them too. */
-export const ProjectChoicesContext = createContext<ProjectChoices>({
-  offered: [],
-  selected: null,
-  select: () => {},
-});
+export const ProjectChoicesContext = createContext<ProjectChoices | null>(null);
+
+export function useProjectChoices(): ProjectChoices {
+  const choices = use(ProjectChoicesContext);
+  if (!choices) throw new Error("The project picker requires AppShell.");
+  return choices;
+}

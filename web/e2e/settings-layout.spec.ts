@@ -38,7 +38,7 @@ test("a single set of sections follows the form width, history, search and the e
   const tab = (name: string) => page.getByRole("tab", { name, exact: true });
   await expect(panel("General")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Pull requests", exact: true })).toBeVisible();
-  await expect(scope).toHaveValue("project");
+  await expect(scope).toHaveCount(0);
   await fits(page, "project");
   const navigation = page.getByRole("navigation", { name: "Settings", exact: true });
   const menu = page.getByRole("button", { name: "Settings", exact: true });
@@ -51,14 +51,16 @@ test("a single set of sections follows the form width, history, search and the e
       "Environment",
       "Permissions",
       "Limits",
+      "Agents",
+      "Delivery",
     ]);
     await tab("General").press("ArrowRight");
     await expect(tab("Commands")).toBeFocused();
     await expect(panel("Commands")).toBeVisible();
     await tab("Commands").press("End");
-    await expect(tab("Limits")).toBeFocused();
-    await expect(panel("Limits")).toBeVisible();
-    await tab("Limits").press("Home");
+    await expect(tab("Delivery")).toBeFocused();
+    await expect(panel("Delivery")).toBeVisible();
+    await tab("Delivery").press("Home");
     await expect(tab("General")).toBeFocused();
     await expect(panel("General")).toBeVisible();
   } else {
@@ -80,20 +82,24 @@ test("a single set of sections follows the form width, history, search and the e
   await search.press("Escape");
   await expect(search).toBeFocused();
   await expect(panel("Limits")).toBeVisible();
-  await scope.selectOption("person");
-  await expect(page).toHaveURL(/\/settings\/person#limits$/);
-  await expect(panel("Limits")).toBeVisible();
-  await scope.selectOption("project");
+  const visitPrivate = async () => {
+    if (await menu.isVisible()) await menu.click();
+    await navigation.getByRole("link", { name: "This computer" }).click();
+  };
+  await visitPrivate();
+  await expect(page).toHaveURL(/\/settings\/person$/);
+  await expect(page.getByRole("heading", { level: 1, name: "This computer" })).toBeVisible();
+  await page.goBack();
   await expect(page).toHaveURL(/\/settings\/project#limits$/);
   await settingsTopic(page, "General");
   await base.fill("stable");
   const save = page.getByRole("button", { name: "Save", exact: true });
   await expect(save).toBeEnabled();
   await settingsTopic(page, "Commands");
-  await scope.selectOption("person");
+  await visitPrivate();
   const leave = page.getByRole("dialog", { name: "Discard unsaved changes?" });
   await leave.getByRole("button", { name: "Cancel" }).click();
-  await expect(scope).toHaveValue("project");
+  await expect(scope).toHaveCount(0);
   await expect(panel("Commands")).toBeVisible();
   await settingsTopic(page, "General");
   await expect(base).toHaveValue("stable");
@@ -101,16 +107,16 @@ test("a single set of sections follows the form width, history, search and the e
   await expect(page.getByText("Configuration saved.")).toBeVisible();
   expect(yunta.config()).toContain("stable");
 
-  await page.goto(yunta.at("/settings/execution?layer=project#roles"), {
-    waitUntil: "networkidle",
-  });
-  await expect(panel("Workflow roles")).toBeVisible();
+  await settingsTopic(page, "Agents");
   await expect(page.getByLabel("Agent profile for reviewer")).toHaveValue("auditor");
+  await fits(page, "overrides");
+  await page.goto(yunta.at("/settings/execution#roles"), { waitUntil: "networkidle" });
+  await expect(panel("Workflow roles")).toBeVisible();
+  await expect(page.getByLabel("Agent profile for reviewer")).toHaveCount(0);
   await fits(page, "roles");
   await settingsTopic(page, "Agent profiles");
   await fits(page, "profiles");
-  await settingsTopic(page, "Providers");
-  await fits(page, "providers");
+  await expect(tab("Providers")).toHaveCount(0);
   await settingsTopic(page, "Side chat");
   await fits(page, "side-chat");
   if (info.project.name.endsWith("desktop")) {
@@ -129,29 +135,23 @@ test("a single set of sections follows the form width, history, search and the e
   }
 });
 
-test("a search leads to the matching tab in the same layer", async ({ page, yunta }) => {
+test("search shows matching exceptions in place and preserves the selected project", async ({
+  page,
+  yunta,
+}) => {
   await yunta.start();
-  await page.goto(yunta.at("/settings/project"), { waitUntil: "networkidle" });
+  await page.goto(yunta.at("/settings/project?project=default"), { waitUntil: "networkidle" });
   const search = page.getByRole("searchbox", { name: "Search settings" });
-  const scope = page.getByRole("combobox", { name: "Settings for" });
   await search.fill("reviewer");
-  await page.getByRole("link", { name: "Agents · Workflow roles" }).click();
   await expect(page.getByLabel("Agent profile for reviewer")).toHaveValue("auditor");
-  await expect(scope).toHaveValue("project");
   await search.fill("commands");
-  await page.getByRole("link", { name: "Project · Commands" }).click();
   await expect(page.getByRole("button", { name: /lint echo/ })).toBeVisible();
-  await expect(scope).toHaveValue("project");
-  await scope.selectOption("person");
-  await expect(scope).toHaveValue("person");
   await search.fill("side chat");
-  await page.getByRole("link", { name: "Agents · Side chat" }).click();
-  await expect(scope).toHaveValue("person");
-  await expect(page.getByRole("tabpanel", { name: "Side chat" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Side chat settings" })).toBeVisible();
   await search.fill("base branch");
-  await page.getByRole("link", { name: "Project · General" }).click();
   await expect(page.getByRole("textbox", { name: "Base branch", exact: true })).toBeVisible();
-  await expect(scope).toHaveValue("person");
+  await expect(page).toHaveURL(/project\?project=default$/);
+  await expect(page.getByRole("combobox", { name: "Settings for" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Pull requests", exact: true })).toHaveCount(0);
 });
 
@@ -172,8 +172,10 @@ test("the Settings menu leads to one page per task and can be used with the keyb
     if (await menu.isVisible()) await expect(navigation).toHaveCount(0);
     else await expect(link).toHaveAttribute("aria-current", "page");
   };
-  await expect(page.getByRole("heading", { name: "Project", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "repo", level: 1 })).toBeVisible();
   for (const [name, slug] of [
+    ["Projects", "projects"],
+    ["Agents", "execution"],
     ["Connectors", "connectors"],
     ["Delivery", "delivery"],
     ["Linked accounts", "accounts"],
@@ -182,7 +184,7 @@ test("the Settings menu leads to one page per task and can be used with the keyb
     ["Server policy", "policy"],
   ] as const) {
     await choose(name);
-    await expect(page).toHaveURL(new RegExp(`/settings/${slug}$`));
+    await expect(page).toHaveURL(new RegExp(`/settings/${slug}(?:[?]owner=personal)?$`));
     await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await accessible(page);
     expect(await overflowOf(page)).toBeLessThanOrEqual(1);
@@ -197,7 +199,7 @@ test("the command palette finds the same destinations without listing the whole 
   await yunta.start();
   await page.goto(yunta.at("/settings/access"), { waitUntil: "networkidle" });
   const active = page.getByRole("button", { name: /Switch project/ });
-  await expect(active).toHaveAccessibleName("Switch project, repo");
+  await expect(active).toHaveCount(0);
   await expect(page.locator("main dd").filter({ hasText: /^repo$/ })).toBeVisible();
   const open = page.getByRole("button", { name: "Open command palette" });
   await open.click();

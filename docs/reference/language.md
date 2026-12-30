@@ -297,7 +297,7 @@ nodes:
 
 A workflow default requires a built-in `cli` and a fixed `model` ID. A family name or `auto` fails validation here. The `effort` is optional. Keep credentials, commands, provider profiles and fallbacks in the destination’s configuration. A trusted gateway for that CLI still applies. An ambiguous gateway or a different provider hiding the built-in CLI blocks the default.
 
-In your configuration, define reusable profiles under `agent_profiles`. Assign a role to a profile by name under `assignments`.
+In your configuration, define reusable profiles under `agent_profiles`. Assign a role to a profile by name under `assignments`. Initialization writes `starter_agent_profiles` in the project file to fill in missing names. An explicit profile in any layer takes precedence over a starter profile.
 
 ```yaml
 version: 1
@@ -315,7 +315,7 @@ Yunta resolves each role in this order.
 2. Without an assignment, the workflow’s default for that role wins. Removing `reviewer: auditor` from this example selects `gpt-6.3-astra`, even if you also have a profile named `reviewer`.
 3. Without either, Yunta looks for an agent profile named after the role. Here, `plan` uses `builder`.
 
-Assignments apply separately to each role. The nearest [configuration layer](cli-and-config.md#configuration-layers-and-merge-order) that sets the role wins. Removing the project entry restores the inherited choice. Remote calls omit personal settings. Assignment targets and named fallbacks refer directly to profiles, so an assignment for `auditor` cannot redirect `reviewer: auditor`.
+Assignments apply separately to each role. The nearest [configuration layer](cli-and-config.md#configuration-layers-and-merge-order) that sets the role wins. Removing the project entry restores the inherited choice. Remote servers, organization projects and relayed requests omit the private file on the host. Assignment targets and named fallbacks refer directly to profiles, so an assignment for `auditor` cannot redirect `reviewer: auditor`.
 
 An assigned profile and its named fallbacks must exist at the assigning layer or above. A nearer layer that redefines one of them or redirects its provider must also set the assignment explicitly. An invalid assignment blocks a workflow that uses the role, even if the workflow has a working default.
 

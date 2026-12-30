@@ -477,8 +477,7 @@ function Choose({
         )}
         <Link
           to="/settings/$scope"
-          params={{ scope: "execution" }}
-          search={{ layer: "project" }}
+          params={{ scope: "project" }}
           hash="profiles"
           className="picker-link"
         >

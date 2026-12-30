@@ -15,7 +15,10 @@ type Change = {
 };
 
 function reviewValue(field: ConfigField, value: unknown) {
-  if (value === undefined) return "Inherited";
+  if (value === undefined) {
+    const fallback = field.rules?.inherited;
+    return fallback == null ? "Default" : `${displayValue(field, fallback) || "Empty"} (default)`;
+  }
   if (Array.isArray(value)) {
     if (value.some((item) => typeof item !== "string")) return null;
     return displayValue(field, value.join(", "));
@@ -62,8 +65,8 @@ function changes(before: ConfigForm, after: ConfigForm): Change[] {
           path,
           section: titleOf(group),
           label,
-          from: typeof previous === "string" ? previous : "Inherited",
-          to: typeof next === "string" ? next : "Inherited",
+          from: typeof previous === "string" ? previous : "Default",
+          to: typeof next === "string" ? next : "Default",
         });
         continue;
       }

@@ -294,10 +294,14 @@ fn the_keys_alone_limit_a_new_run() -> Outcome {
 }
 
 /// Both amounts of a line are written at once, and one that is left empty is no limit.
+/// Reached by: `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/factory_views/settings/sections.rs`
 #[test]
 fn the_keys_alone_change_a_limit_in_settings() -> Outcome {
     let mut desk = examples()?;
     desk.press(&primary(","))?;
+    desk.tabs_to("settings-scope-shared")?;
+    desk.press("right")?;
+    assert_eq!(desk.focused()?.id, "settings-scope-project");
     desk.tabs_to("settings-section")?;
     desk.press("enter l enter")?;
     let edit = "settings-edit-limits.cost_per_run";

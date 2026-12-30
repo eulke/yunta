@@ -1155,3 +1155,50 @@ fn every_place_of_a_long_screen_shows_with_its_keys_on_the_smallest_terminal() {
     }
     panic!("the focus never comes round: {places:?}");
 }
+
+/// A path shared with the daemon still offers every registration. The selected registration
+/// determines both which workflows are listed and where the request goes.
+/// Reached by: `crates/render/src/new_run.rs`, `crates/tui/src/state/new_run.rs`
+#[test]
+fn choosing_a_same_directory_alias_sends_its_registration() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
+    driver.tell(News::ProjectLoaded {
+        project: None,
+        view: ProjectView {
+            name: "default".into(),
+            path: Some("/code/api".into()),
+            ..script.project.clone()
+        },
+    });
+    driver.tell(News::ProjectsLoaded(
+        [
+            "default=/code/api",
+            "api=/code/api",
+            "partner=/code/api",
+            &script.project.name,
+        ]
+        .map(ListedProject::parse)
+        .into(),
+    ));
+    driver.opens_projects();
+    let list = driver.paint();
+    assert!(
+        list.rows.iter().any(|row| row.contains("default")),
+        "{:?}",
+        list.rows
+    );
+    driver
+        .reach_row("partner")
+        .expect("the registration is visible");
+    let effects = driver
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+        .effects;
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::GetProject { project: Some(name) } if name=="partner")));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::ListWorkflows { project: Some(name) } if name=="partner")));
+}

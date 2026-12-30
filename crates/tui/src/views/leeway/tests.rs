@@ -422,6 +422,13 @@ fn an_edit_opens_no_option_while_the_daemon_answers() {
     assert_eq!(desk.written(), Some(OutsidePlan::Never));
     desk.answer(effects.effects);
     assert_eq!(desk.picked(), Some(NEVER));
+    let reset = desk
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+    assert_eq!(desk.written(), None);
+    assert_eq!(desk.picked(), Some(ASK));
+    desk.answer(reset.effects);
+    assert_eq!(desk.picked(), Some(ASK));
 }
 
 /// Before the daemon says what the other layers have, no option reads as the one in force.
@@ -635,7 +642,7 @@ fn the_row_of_keys_names_the_ones_that_work() {
     };
     desk.goes_to("migrations/**");
     let says = keys(&mut desk);
-    let row = "↑↓ choose  Enter edit  x remove  Esc done  r reset";
+    let row = "↑↓ choose  Enter edit  x remove  Esc done  r Use default";
     assert_eq!(says, format!("SETTINGS   {row}"));
     desk.goes_to(ASK_SOME);
     let says = keys(&mut desk);

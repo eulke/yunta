@@ -5191,6 +5191,172 @@ Configuration check passed with zero diagnostics.
     }
 }
 
+/// The server URL selects a transport and never implies a settings owner.
+/// Reached by: `crates/cli/src/cli/mod.rs`, `crates/cli/src/cli/ops.rs`, `crates/cli/src/commands/config.rs`, `crates/render/src/method_views/ops.rs`
+#[tokio::test]
+async fn shared_defaults_require_one_explicit_owner_and_show_its_projects() {
+    let tx = RecordingTransport::new(json!({}));
+    for args in [
+        &["settings", "show"][..],
+        &["settings", "set", "forge.title", "title"][..],
+        &["settings", "show", "--personal", "--server-defaults"][..],
+        &["settings", "show", "--personal", "--organization", "north"][..],
+        &["settings", "show", "--organization", ""][..],
+        &["--server", "https://host.test", "settings", "show"][..],
+    ] {
+        let output = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 2, "{args:?} {output:?}");
+    }
+    assert!(tx.recorded().is_empty());
+    let owner = json!({"kind":"organization","id":"north"});
+    let groups = json!({"items":[{"owner":owner,"label":"North team","can_manage":true,"projects":["shop","docs"]}]});
+    let tx = RecordingTransport::new(groups);
+    for format in [
+        &["settings", "list"][..],
+        &["--tsv", "settings", "list"][..],
+    ] {
+        let output = run_cli_with_context(&argv(format), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0);
+        for part in ["North team", "Organization north", "shop", "docs"] {
+            assert!(output.stdout.contains(part), "{output:?}");
+        }
+    }
+    assert!(tx
+        .recorded()
+        .iter()
+        .all(|(method, params)| *method == Method::SettingsList && *params == json!({})));
+    for (args, owner) in [
+        (
+            &["settings", "show", "--personal"][..],
+            json!({"kind":"personal"}),
+        ),
+        (
+            &[
+                "--server",
+                "https://host.test",
+                "settings",
+                "show",
+                "--server-defaults",
+            ][..],
+            json!({"kind":"server"}),
+        ),
+        (&["settings", "show", "--organization", "north"][..], owner),
+    ] {
+        let tx = RecordingTransport::new(json!({
+            "owner":owner,"source":"forge:\n  title: Team changes\n","projects":["docs"],
+            "revision":yunta_domain::id::Digest::example()
+        }));
+        let output = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0);
+        assert!(
+            output.stdout.contains("Team changes") && output.stdout.contains("docs"),
+            "{output:?}"
+        );
+        assert_eq!(
+            tx.recorded(),
+            vec![(Method::SettingsGet, json!({"owner":owner}))]
+        );
+    }
+}
+
+/// Only the daemon's exact edited source and the original owner revision may reach a save.
+/// Reached by: `crates/cli/src/commands/config.rs`, `crates/protocol/src/settings.rs`, `crates/domain/src/settings.rs`
+#[tokio::test]
+async fn shared_defaults_preview_only_the_edit_and_save_against_the_reviewed_impact() {
+    use yunta_domain::config::ConfigScope;
+    use yunta_domain::id::Digest;
+    use yunta_domain::settings::{form, ConfigEdit};
+
+    let source = "# private\nversion: 1\nforge:\n  title: Old title\n";
+    let owner = json!({"kind":"organization","id":"north"});
+    let revision = Digest::example();
+    let layer = json!({"owner":owner,"projects":["shop"],"source":source,"revision":revision});
+    let path = vec!["forge".to_owned(), "title".to_owned()];
+    let set = ConfigEdit::Set {
+        path: path.clone(),
+        value: json!("true"),
+    };
+    let unset = ConfigEdit::Unset { path };
+    for (args, edit) in [
+        (
+            &[
+                "--json",
+                "settings",
+                "set",
+                "--organization",
+                "north",
+                "forge.title",
+                "true",
+                "--literal",
+            ][..],
+            set,
+        ),
+        (
+            &[
+                "--json",
+                "settings",
+                "unset",
+                "--organization",
+                "north",
+                "forge.title",
+            ][..],
+            unset,
+        ),
+    ] {
+        let draft = form(
+            source,
+            ConfigScope::Shared,
+            std::slice::from_ref(&edit),
+            None,
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let mut args = argv(args);
+            if dry_run {
+                args.push("--dry-run".into());
+            }
+            let tx = RecordingTransport::with_responses(vec![
+                Ok(layer.clone()),
+                Ok(json!(draft)),
+                Ok(json!({"ok":true})),
+            ]);
+            let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+            assert_eq!(output.exit_code, 0, "{output:?}");
+            assert!(!output.stdout.contains("# private"));
+            let mut expected = vec![
+                (Method::SettingsGet, json!({"owner":owner})),
+                (
+                    Method::SettingsEdit,
+                    json!({"owner":owner,"source":source,"edits":[edit]}),
+                ),
+            ];
+            if dry_run {
+                let result: Value = serde_json::from_str(&output.stdout).unwrap();
+                assert_eq!(result["status"], "preview");
+                assert_eq!(result["owner"], owner);
+                assert_eq!(result["projects"], json!(["shop"]));
+                assert_eq!(result["revision"], json!(revision));
+                assert_eq!(result["value"], draft.values["forge"]["title"]);
+            } else {
+                expected.push((
+                    Method::SettingsSave,
+                    json!({"owner":owner,"source":draft.source,"expected":revision}),
+                ));
+            }
+            assert_eq!(tx.recorded(), expected);
+        }
+    }
+    let tx = RecordingTransport::new(layer);
+    let output = run_cli_with_context(
+        &argv(&["settings", "set", "--personal", "forge.title", "hello"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_ne!(output.exit_code, 0);
+    assert_eq!(tx.recorded().len(), 1);
+}
+
 /// A field command reads one layer and never writes a merged document or
 /// retries a conflict with the other writer's revision.
 /// Reached by: `crates/domain/src/settings.rs`, `crates/protocol/src/methods.rs`
@@ -5504,6 +5670,42 @@ async fn config_options_reads_as_prose_on_a_terminal() {
         output.stdout.contains("the provider's default."),
         "{output:?}"
     );
+}
+
+/// The terminal marks one of the two values. Pipes keep their raw options and provenance.
+/// Reached by: `crates/cli/src/commands/config.rs`, `crates/tui/src/settings.rs`
+#[tokio::test]
+async fn config_options_marks_the_current_switch_without_an_extra_value() {
+    let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+    let preview = json!({
+        "source":read["source"], "values":{},
+        "fields":[{"path":["metrics","enabled"],"kind":"toggle","options":[],
+                   "section":"General","label":"Collect metrics","description":"Record usage.",
+                   "effective":"false","rules":{"inherited":"false","origin":"Personal"}}]
+    });
+    for flag in [None, Some("--json"), Some("--tsv")] {
+        let tx = RecordingTransport::with_responses(vec![Ok(read.clone()), Ok(preview.clone())]);
+        let mut args = Vec::from_iter(flag);
+        args.extend(["config", "options", "metrics.enabled"]);
+        let output = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        match flag {
+            Some("--json") => {
+                let out: Value = serde_json::from_str(&output.stdout).unwrap();
+                assert_eq!(out["options"], json!(["false", "true"]));
+                assert_eq!(out["rules"], preview["fields"][0]["rules"]);
+            }
+            Some(_) => assert_eq!(output.stdout, "false\ntrue\n"),
+            None => {
+                let shown = output.stdout;
+                assert!(shown.contains("false · Off (current)"), "{shown}");
+                assert!(shown.contains("true · On"), "{shown}");
+                assert!(shown.contains("Default from Personal"), "{shown}");
+                assert_eq!(shown.matches("Off").count(), 1);
+                assert!(!shown.contains("Inherit"), "{shown}");
+            }
+        }
+    }
 }
 
 /// An accepted YAML edit can still select a value blocked by the resolved policy.

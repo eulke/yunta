@@ -13,7 +13,7 @@ use yunta_protocol::views::{
     daemon_notices, DaemonStatusView, ProviderStatusView, WorkflowCheckView,
 };
 
-use super::config::{handle_field, save_file, FieldAction};
+use super::config::{handle_field, save_file, setting_value, FieldAction};
 use super::{unreadable_file_error, CliOutput, CommandCtx};
 use crate::cli::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ScheduleAction, TokenAction,
@@ -90,11 +90,7 @@ pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAct
             literal,
             dry_run,
         } => {
-            let value = if literal {
-                Value::String(value)
-            } else {
-                serde_json::from_str(&value).unwrap_or(Value::String(value))
-            };
+            let value = setting_value(value, literal);
             handle_field(ctx, field, FieldAction::Set { value, dry_run }).await
         }
         ConfigAction::Unset { field, dry_run } => {

@@ -36,6 +36,7 @@ pub const RETRY_AS_IT_WAS_LABEL: &str = "Retry as it was";
 pub fn heading(defined_in: Option<ConfigScope>) -> String {
     let what = match defined_in {
         Some(ConfigScope::Project) => ".yunta/config.yaml",
+        Some(ConfigScope::Shared) => "shared configuration",
         Some(ConfigScope::Person) => "~/.yunta/config.yaml",
         Some(ConfigScope::Machine | ConfigScope::Organization | ConfigScope::RunFlags) | None => {
             "configuration"

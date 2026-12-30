@@ -1955,3 +1955,324 @@ async fn project_knowledge_rpc_binds_selected_project_workspace_attachments_and_
         ErrorCode::Forbidden
     );
 }
+
+fn protected(id: &str, role: Role) -> AuthContext {
+    let mut auth = AuthContext::local_admin(id.into());
+    auth.role = role;
+    auth
+}
+
+async fn shared(d: &Dispatcher, auth: &AuthContext, owner: &Value) -> Value {
+    rpc(d, auth, "settings.get", json!({"owner": owner}))
+        .await
+        .unwrap()
+}
+
+async fn save_shared(
+    d: &Dispatcher,
+    auth: &AuthContext,
+    current: &Value,
+    source: &str,
+) -> Result<Value, ProtocolError> {
+    rpc(
+        d,
+        auth,
+        "settings.save",
+        json!({
+            "owner":current["owner"], "expected":current["revision"], "source":source
+        }),
+    )
+    .await
+}
+
+/// An owner preference advances the stream without activating workspace restrictions.
+/// Reached by: `crates/server/src/dispatch/defaults.rs`, `crates/server/src/dispatch/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn shared_defaults_survive_restart_without_changing_project_access() {
+    let (tmp, d) = fixture().await;
+    let manager = protected("operator", Role::Admin);
+    let viewer = user("alice", Role::Viewer);
+    let visible = rpc(&d, &viewer, "project.list", json!({})).await.unwrap();
+    let personal = json!({"kind":"personal"});
+    let server = json!({"kind":"server"});
+    let current = shared(&d, &manager, &personal).await;
+    let draft = rpc(
+        &d,
+        &manager,
+        "settings.edit",
+        json!({
+            "owner":personal,"source":"","edits":[
+                {"op":"set","path":["agent_profiles","auditor"],"value":{"provider":"codex"}},
+                {"op":"set","path":["assignments","reviewer"],"value":"auditor"},
+                {"op":"set","path":["merge_queue","max_repairs"],"value":5}
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        draft["catalog"]["assignments"]["reviewer"]["agent_profile"],
+        "auditor"
+    );
+    assert_eq!(shared(&d, &manager, &personal).await["source"], "");
+    let source = draft["source"].as_str().unwrap();
+    save_shared(&d, &manager, &current, source).await.unwrap();
+    assert_eq!(
+        save_shared(&d, &manager, &current, "")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, false);
+    assert_eq!(
+        rpc(&d, &viewer, "project.list", json!({})).await.unwrap(),
+        visible
+    );
+    drop(d);
+
+    let d = open(&tmp);
+    assert_eq!(shared(&d, &manager, &personal).await["source"], source);
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, false);
+    d.set_remote_mode(true);
+    assert_eq!(shared(&d, &manager, &server).await["source"], "");
+    assert_eq!(
+        rpc(&d, &manager, "settings.get", json!({"owner":personal}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    let blank = shared(&d, &manager, &server).await;
+    save_shared(&d, &manager, &blank, "forge: {poll: 30s}")
+        .await
+        .unwrap();
+    let org = admin(
+        &d,
+        "organization.save",
+        json!({"organization":{
+            "id":"acme","name":"Acme","projects":["shop"]
+        }}),
+    )
+    .await;
+    assert_eq!(org["revision"], 1);
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, true);
+    assert_eq!(
+        shared(&d, &manager, &server).await["source"],
+        "forge: {poll: 30s}"
+    );
+    d.set_remote_mode(false);
+    assert_eq!(shared(&d, &manager, &personal).await["source"], source);
+}
+
+/// The draft, final review and current membership must describe the same owner.
+/// Reached by: `crates/server/src/dispatch/defaults.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/protocol/src/settings.rs`, `crates/domain/src/settings/shared.rs`
+#[tokio::test]
+async fn shared_settings_are_scoped_to_one_owner_and_review() {
+    let (_tmp, d) = fixture().await;
+    let org = json!({"id":"north","name":"North","owners":["nora"],"projects":["shop","mobile"]});
+    let created = admin(&d, "organization.save", json!({"organization":org})).await;
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization":{
+            "id":"south","name":"South","owners":["sue"],"projects":["vault"]
+        }}),
+    )
+    .await;
+    let north = json!({"kind":"organization","id":"north"});
+    let nora = protected("nora", Role::Viewer);
+    let directory = rpc(&d, &nora, "settings.list", json!({})).await.unwrap();
+    assert_eq!(directory["items"].as_array().unwrap().len(), 1);
+    assert_eq!(directory["items"][0]["owner"], north);
+    assert_eq!(directory["items"][0]["can_manage"], true);
+    let view = shared(&d, &nora, &north).await;
+    assert_eq!(view["projects"], json!(["mobile", "shop"]));
+    let source = "agent_profiles: {audit: {provider: codex}}\nassignments: {reviewer: audit}\nside_chat: {enabled: true}\n";
+    save_shared(&d, &nora, &view, source).await.unwrap();
+    let view = shared(&d, &nora, &north).await;
+    let mut scoped = protected("nora", Role::Admin);
+    scoped.project = Some("shop".into());
+    for denied in [
+        scoped,
+        protected("sue", Role::Viewer),
+        user("nora", Role::Admin),
+    ] {
+        for (method, params) in [
+            ("settings.get", json!({"owner":north})),
+            (
+                "settings.edit",
+                json!({"owner":north,"source":"","edits":[]}),
+            ),
+            (
+                "settings.save",
+                json!({"owner":north,"source":"","expected":view["revision"]}),
+            ),
+        ] {
+            assert_eq!(
+                rpc(&d, &denied, method, params).await.unwrap_err().code,
+                ErrorCode::Forbidden
+            );
+        }
+    }
+    assert_eq!(
+        shared(
+            &d,
+            &protected("sue", Role::Viewer),
+            &json!({"kind":"organization","id":"south"})
+        )
+        .await["source"],
+        ""
+    );
+    for bad in [
+        "providers: {danger: {program: shell}}",
+        "forge: {connector: git}",
+        "assignments: {reviewer: gone}",
+        "side_chat: {tokens_per_day: 2M}",
+    ] {
+        assert_eq!(
+            save_shared(&d, &nora, &view, bad).await.unwrap_err().code,
+            ErrorCode::Invalid
+        );
+    }
+    let sue = protected("sue", Role::Viewer);
+    let south = json!({"kind":"organization","id":"south"});
+    let other = shared(&d, &sue, &south).await;
+    save_shared(&d, &sue, &other, "forge: {poll: 45s}")
+        .await
+        .unwrap();
+    assert_eq!(shared(&d, &nora, &north).await, view);
+    let mut revised = created;
+    revised["projects"] = json!(["shop"]);
+    let changed = admin(&d, "organization.save", json!({"organization":revised})).await;
+    assert_eq!(
+        save_shared(&d, &nora, &view, "").await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let current = shared(&d, &nora, &north).await;
+    assert_eq!(current["projects"], json!(["shop"]));
+    assert_eq!(current["source"], source);
+    admin(
+        &d,
+        "organization.remove",
+        json!({"id":"north","revision":changed["revision"]}),
+    )
+    .await;
+    admin(&d, "organization.save", json!({"organization":org})).await;
+    assert_eq!(shared(&d, &nora, &north).await["source"], "");
+    assert_eq!(
+        save_shared(&d, &nora, &current, source)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+}
+
+/// Adding from a stale project list cannot redirect an existing name to a different checkout.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`, `web/src/components/AddProjectForm.tsx`
+#[tokio::test]
+async fn interactive_project_registration_never_overwrites_another_checkout() {
+    let (tmp, d) = fixture().await;
+    let manager = protected("operator", Role::Admin);
+    let original = admin(&d, "project.list", json!({})).await;
+    let rejected =
+        |name: &str, path: &std::path::Path| json!({"name":name,"path":path,"create_only":true});
+    let err = rpc(
+        &d,
+        &manager,
+        "project.add",
+        rejected("shop", &tmp.path().join("mobile")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.rule.as_deref(), Some("project_exists"));
+    for (name, path) in [
+        ("other", std::path::PathBuf::from(".")),
+        ("other", tmp.path().join("absent")),
+        ("bad=name", tmp.path().to_path_buf()),
+    ] {
+        assert_eq!(
+            rpc(&d, &manager, "project.add", rejected(name, &path))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+    }
+    assert_eq!(admin(&d, "project.list", json!({})).await, original);
+    let personal = json!({"kind":"personal"});
+    let before = shared(&d, &manager, &personal).await;
+    admin(
+        &d,
+        "project.add",
+        rejected("billing-alias", &tmp.path().join("billing")),
+    )
+    .await;
+    assert_eq!(
+        save_shared(&d, &manager, &before, "")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+}
+
+/// A local transport alone does not make organization work personal. Names in
+/// the chooser must be the ones a start can actually resolve for the project.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/workflows.rs`
+#[tokio::test]
+async fn a_project_workflow_menu_only_offers_its_eligible_layers() {
+    let (tmp, d) = fixture().await;
+    let manager = protected("operator", Role::Admin);
+    let directory = tmp.path().join("person/workflows");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::copy(
+        tmp.path().join("shop/.yunta/workflows/review.yaml"),
+        directory.join("mine.yaml"),
+    )
+    .unwrap();
+    let offers_mine = |items: &Value| items.to_string().contains("mine");
+    let list = |project| rpc(&d, &manager, "workflow.list", json!({"project":project}));
+    assert!(offers_mine(&list("shop").await.unwrap()));
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization":{"id":"acme","name":"Acme","projects":["shop"]}}),
+    )
+    .await;
+    let shared = list("shop").await.unwrap();
+    assert!(shared.to_string().contains("review"));
+    assert!(!offers_mine(&shared));
+    assert!(offers_mine(&list("mobile").await.unwrap()));
+    let check = rpc(
+        &d,
+        &manager,
+        "workflow.check",
+        json!({"project":"shop","name":"mine"}),
+    )
+    .await;
+    assert!(check.is_err() || check.unwrap()["ok"] == false);
+    d.set_remote_mode(true);
+    assert!(!offers_mine(&list("mobile").await.unwrap()));
+    for (method, params) in [
+        ("config.get", json!({"scope":"person"})),
+        ("config.edit", json!({"scope":"person","source":""})),
+        (
+            "config.check",
+            json!({"scope":"person","source":"version: 1"}),
+        ),
+        (
+            "config.save",
+            json!({"scope":"person","source":"version: 1","expected":{"kind":"absent"}}),
+        ),
+    ] {
+        assert_eq!(
+            rpc(&d, &manager, method, params).await.unwrap_err().code,
+            ErrorCode::Forbidden,
+            "{method}"
+        );
+    }
+    assert!(!tmp.path().join("person/config.yaml").exists());
+}

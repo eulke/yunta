@@ -51,6 +51,7 @@ use crate::bridges::{
 };
 use crate::connectors::*;
 use crate::error::{ErrorCode, ProtocolError};
+use crate::settings::*;
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::usage::{ProviderPricesView, ProviderQuotasView, StatsView, WorkflowUsageView};
@@ -265,6 +266,10 @@ method_table! {
     ProviderProbe => "provider.probe",
     ProviderPrices => "provider.prices",
     ProviderQuotas => "provider.quotas",
+    SettingsList => "settings.list",
+    SettingsGet => "settings.get",
+    SettingsEdit => "settings.edit",
+    SettingsSave => "settings.save",
     ConfigGet => "config.get",
     ConfigEdit => "config.edit",
     ConfigCheck => "config.check",
@@ -328,6 +333,8 @@ method_table! {
     ConnectorList => "connector.list",
     ConnectorProjectSources => "connector.project_sources",
     ConnectorSetProjectSources => "connector.set_project_sources",
+    ConnectorDeliveryProvider => "connector.delivery_provider",
+    ConnectorSetDeliveryProvider => "connector.set_delivery_provider",
     ConnectorDelivery => "connector.delivery",
     ConnectorSetDelivery => "connector.set_delivery",
     ConnectorInstall => "connector.install",
@@ -428,8 +435,10 @@ impl Method {
                 | Self::BridgeRegister
                 | Self::ConnectorList
                 | Self::ConnectorProjectSources
+                | Self::ConnectorDeliveryProvider
                 | Self::ConnectorDelivery
                 | Self::ConnectorSetProjectSources
+                | Self::ConnectorSetDeliveryProvider
                 | Self::ConnectorSetDelivery
                 | Self::ConnectorInstall
                 | Self::ConnectorAuthorize
@@ -496,6 +505,9 @@ impl Method {
             | Self::ProviderStatus
             | Self::ProviderPrices
             | Self::ProviderQuotas
+            | Self::SettingsList
+            | Self::SettingsGet
+            | Self::SettingsEdit
             | Self::ConfigGet
             | Self::ConfigEdit
             | Self::ConfigCheck
@@ -518,8 +530,11 @@ impl Method {
             | Self::BridgeList
             | Self::ConnectorList
             | Self::ConnectorProjectSources
+            | Self::ConnectorDeliveryProvider
             | Self::ConnectorDelivery
             | Self::ConnectorSetProjectSources
+            | Self::SettingsSave
+            | Self::ConnectorSetDeliveryProvider
             | Self::ConnectorSetDelivery
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
@@ -663,6 +678,8 @@ impl Method {
             | Self::BridgeForget
             | Self::ConnectorInstall
             | Self::ConnectorSetProjectSources
+            | Self::SettingsSave
+            | Self::ConnectorSetDeliveryProvider
             | Self::ConnectorSetDelivery
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
@@ -734,6 +751,9 @@ impl Method {
             | Self::ProviderStatus
             | Self::ProviderPrices
             | Self::ProviderQuotas
+            | Self::SettingsList
+            | Self::SettingsGet
+            | Self::SettingsEdit
             | Self::ConfigGet
             | Self::ConfigEdit
             | Self::ConfigCheck
@@ -766,6 +786,7 @@ impl Method {
             | Self::BridgeList
             | Self::ConnectorList
             | Self::ConnectorProjectSources
+            | Self::ConnectorDeliveryProvider
             | Self::ConnectorDelivery
             | Self::ConnectorChoices
             | Self::ConnectorPullRequestChanged
@@ -1584,7 +1605,19 @@ pub struct ProjectInitParams {
     pub project: Option<String>,
 }
 
-/// Parameters for `project.add`, `project.remove`, and `project.get`, which without a name
+/// Parameters for `project.add`. Interactive registration can require an unused name
+/// so a choice made from an older list cannot replace an existing checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectAddParams {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub create_only: bool,
+}
+
+/// Parameters for `project.remove` and `project.get`, which without a name
 /// answers for the project of the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectParams {
@@ -2156,9 +2189,8 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<ProjectInitParams>(),
             schema_val::<ProjectInitView>(),
         ),
-        Method::ProjectAdd | Method::ProjectRemove => {
-            (schema_val::<ProjectParams>(), schema_val::<AckResult>())
-        }
+        Method::ProjectAdd => (schema_val::<ProjectAddParams>(), schema_val::<AckResult>()),
+        Method::ProjectRemove => (schema_val::<ProjectParams>(), schema_val::<AckResult>()),
         Method::ProjectGet => (schema_val::<ProjectParams>(), schema_val::<ProjectView>()),
         Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
         Method::OrganizationList => (
@@ -2307,6 +2339,22 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ProviderQuotas => (
             schema_val::<ProviderQuotasParams>(),
             schema_val::<ProviderQuotasView>(),
+        ),
+        Method::SettingsList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<SettingsDirectory>(),
+        ),
+        Method::SettingsGet => (
+            schema_val::<SettingsParams>(),
+            schema_val::<SharedSettingsSource>(),
+        ),
+        Method::SettingsEdit => (
+            schema_val::<EditSettingsParams>(),
+            schema_val::<yunta_domain::settings::ConfigForm>(),
+        ),
+        Method::SettingsSave => (
+            schema_val::<SaveSettingsParams>(),
+            schema_val::<AckResult>(),
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
@@ -2462,6 +2510,14 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::ConnectorSetProjectSources => (
             schema_val::<SetProjectSourcesParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorDeliveryProvider => (
+            schema_val::<DeliveryProviderParams>(),
+            schema_val::<DeliveryProviderSettings>(),
+        ),
+        Method::ConnectorSetDeliveryProvider => (
+            schema_val::<SetDeliveryProviderParams>(),
             schema_val::<AckResult>(),
         ),
         Method::ConnectorDelivery => (

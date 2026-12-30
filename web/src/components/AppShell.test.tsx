@@ -10,7 +10,6 @@ import {
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { use } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InboxPage } from "../features/inbox/InboxPage";
 import { KnowledgePage } from "../features/knowledge/KnowledgePage";
@@ -24,7 +23,7 @@ import type { DaemonStatusView, InitializeResult } from "../protocol/generated";
 import { PROTOCOL_VERSION } from "../protocol/generated";
 import { RealtimeProvider } from "../protocol/queries";
 import { AppShell } from "./AppShell";
-import { ProjectChoicesContext } from "./projectChoices";
+import { useProjectChoices } from "./projectChoices";
 
 class IdleMockWebSocket {
   static readonly CONNECTING = 0;
@@ -49,11 +48,14 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-/** A page that offers the projects of the shell's switcher too. */
-function OfferedProjects({ guarded }: { guarded: boolean }) {
+function ProjectTrigger({ guarded }: { guarded: boolean }) {
   useProjectSwitchGuard(guarded, "Switching discards your draft.");
-  const { offered } = use(ProjectChoicesContext);
-  return offered.map(({ name, path }) => <p key={name}>{`${name ?? "its own"} at ${path}`}</p>);
+  const { label, openPicker } = useProjectChoices();
+  return (
+    <button type="button" onClick={openPicker}>
+      Page project, {label}
+    </button>
+  );
 }
 
 function renderAppShell(queryClient: QueryClient, page: "inbox" | "guarded" | "plain" = "plain") {
@@ -75,7 +77,7 @@ function renderAppShell(queryClient: QueryClient, page: "inbox" | "guarded" | "p
       ) : (
         <div>
           <p>Inbox workspace body</p>
-          <OfferedProjects guarded={page === "guarded"} />
+          <ProjectTrigger guarded={page === "guarded"} />
         </div>
       ),
   });
@@ -404,14 +406,16 @@ describe("AppShell maintenance gating and auth retry", () => {
     const switcher = await screen.findByRole("button", { name: "Switch project, home" });
     expect(switcher.textContent).toContain("home");
     expect(switcher.outerHTML).not.toContain("/repos/");
-    expect(screen.getAllByText(/ at /).map((project) => project.textContent)).toEqual([
-      "its own at /repos/home",
-      "payments-api at /repos/payments",
-      "billing-ui at null",
-    ]);
-    fireEvent.click(switcher);
+    fireEvent.click(screen.getByRole("button", { name: "Page project, home" }));
     const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
+    expect(
+      picker.getByRole("button", { name: "Open home /repos/home without a workspace" }),
+    ).toBeTruthy();
+    expect(
+      picker.getByRole("button", { name: "Open billing-ui without a workspace" }),
+    ).toBeTruthy();
     expect(picker.queryByRole("button", { name: "Add project" })).toBeNull();
+    expect(picker.queryByRole("link", { name: "Manage projects" })).toBeNull();
     const search = picker.getByRole("searchbox", { name: "Find project" });
     fireEvent.change(search, { target: { value: "missing" } });
     expect(picker.getByText(/No matching projects/)).toBeTruthy();
@@ -453,7 +457,11 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(picker.getByRole("button", current).textContent).toContain("C:\\work\\store\\");
     await user.click(await picker.findByRole("button", { name: "Add project" }));
     expect(picker.getByText("yunta project add shop /srv/shop")).toBeTruthy();
-    expect(picker.queryByRole("textbox")).toBeNull();
+    expect(picker.getByRole("link", { name: "Manage projects" }).getAttribute("href")).toBe(
+      "/settings/projects",
+    );
+    expect(document.activeElement).toBe(picker.getByRole("textbox", { name: "Project name" }));
+    expect(picker.getByRole("textbox", { name: "Checkout path" })).toBeTruthy();
     items.push("shop=/srv/shop");
     await user.click(picker.getByRole("button", { name: "Refresh" }));
     expect(
@@ -464,6 +472,143 @@ describe("AppShell maintenance gating and auth retry", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
+
+  it("registers only a new name and an absolute host path, then guards the switch", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const items = ["default=/home/team/shop", "api=/srv/api"];
+    let refuse = true;
+    const rpc = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [...items] } as never;
+      if (method === "organization.list") return { items: [], can_create: true } as never;
+      if (method === "project.add") {
+        if (refuse)
+          throw new YuntaRpcError({
+            code: "conflict",
+            problem: "That project name is already in use.",
+            data: { path: "/private/unrelated-checkout" },
+          });
+        if ("name" in params && "path" in params) items.push(`${params.name}=${params.path}`);
+        return { ok: true } as never;
+      }
+      return { items: [] } as never;
+    });
+    renderAppShell(new QueryClient(), "guarded");
+    const user = userEvent.setup({ delay: null });
+    const trigger = await screen.findByRole("button", { name: "Switch project, shop" });
+    await user.click(trigger);
+    const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
+    await user.click(await picker.findByRole("button", { name: "Add project" }));
+    const name = picker.getByRole("textbox", { name: "Project name" });
+    const path = picker.getByRole("textbox", { name: "Checkout path" });
+    const submit = picker.getByRole("button", { name: "Add and open" });
+    await user.type(name, "new-shop");
+    await user.click(submit);
+    expect(path.matches(":invalid")).toBe(true);
+    expect(rpc).not.toHaveBeenCalledWith("project.add", expect.anything());
+    await user.clear(name);
+    await user.type(name, "api");
+    await user.type(path, "/repos/api");
+    await user.click(submit);
+    expect(picker.getByRole("alert").textContent).toMatch(/name is already in use/i);
+    await user.clear(name);
+    await user.type(name, "store");
+    await user.clear(path);
+    await user.type(path, "../store");
+    await user.click(submit);
+    expect(picker.getByRole("alert").textContent).toMatch(/absolute path/i);
+    expect(rpc).not.toHaveBeenCalledWith("project.add", expect.anything());
+    await user.clear(path);
+    await user.type(path, "C:\\work\\Shop Front");
+    await user.click(submit);
+    await waitFor(() =>
+      expect(picker.getByRole("alert").textContent).toMatch(/name is already in use/i),
+    );
+    expect(screen.queryByText(/unrelated-checkout/)).toBeNull();
+    expect(window.localStorage.getItem("yunta.web.activeProject")).toBeNull();
+    refuse = false;
+    await user.clear(name);
+    await user.type(name, "frontend");
+    await user.click(submit);
+    const confirm = within(await screen.findByRole("dialog", { name: "Discard unsaved changes?" }));
+    expect(rpc).toHaveBeenCalledWith("project.add", {
+      name: "frontend",
+      path: "C:\\work\\Shop Front",
+      create_only: true,
+    });
+    await user.click(confirm.getByRole("button", { name: "Cancel" }));
+    expect(window.localStorage.getItem("yunta.web.activeProject")).toBeNull();
+    await user.click(trigger);
+    expect(
+      await screen.findByRole("button", {
+        name: "Open frontend C:\\work\\Shop Front without a workspace",
+      }),
+    ).toBeTruthy();
+  });
+
+  it("refreshes the list after dismissal without moving the person to the new checkout", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const items = ["default=/home/team/app"];
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [...items] } as never;
+      if (method === "organization.list") return { items: [], can_create: true } as never;
+      if (method === "project.add") {
+        await pending;
+        items.push("shop=/srv/shop");
+        return { ok: true } as never;
+      }
+      return { items: [] } as never;
+    });
+    renderAppShell(new QueryClient());
+    const user = userEvent.setup({ delay: null });
+    const trigger = await screen.findByRole("button", { name: "Switch project, app" });
+    await user.click(trigger);
+    const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
+    await user.click(await picker.findByRole("button", { name: "Add project" }));
+    await user.type(picker.getByRole("textbox", { name: "Project name" }), "shop");
+    await user.type(picker.getByRole("textbox", { name: "Checkout path" }), "/srv/shop{Enter}");
+    await user.click(await picker.findByRole("button", { name: "Close dialog" }));
+    await user.click(trigger);
+    finish();
+    expect(
+      await screen.findByRole("button", { name: "Open shop /srv/shop without a workspace" }),
+    ).toBeTruthy();
+    expect(window.localStorage.getItem("yunta.web.activeProject")).toBeNull();
+  });
+
+  it.each([{ rows: [] }, { rows: ["shop=/srv/reassigned"] }])(
+    "opens only the registered name and checkout when the list returns $rows",
+    async ({ rows }) => {
+      vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+      let registered = false;
+      vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+        if (method === "daemon.status") return READY_STATUS as never;
+        if (method === "organization.list") return { items: [], can_create: true } as never;
+        if (method === "project.list" && registered) return { items: rows } as never;
+        if (method === "project.add") {
+          registered = true;
+          return { ok: true } as never;
+        }
+        return { items: [] } as never;
+      });
+      renderAppShell(new QueryClient());
+      const user = userEvent.setup({ delay: null });
+      await user.click(
+        await screen.findByRole("button", { name: "Switch project, Choose project" }),
+      );
+      const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
+      await user.click(await picker.findByRole("button", { name: "Add project" }));
+      await user.type(picker.getByRole("textbox", { name: "Project name" }), "shop");
+      await user.type(picker.getByRole("textbox", { name: "Checkout path" }), "/srv/shop{Enter}");
+      expect(await picker.findByText(/Project registered. Refresh/)).toBeTruthy();
+      expect(window.localStorage.getItem("yunta.web.activeProject")).toBeNull();
+    },
+  );
 
   it("separates a failed lookup from an empty catalog and never falls back from a missing selection", async () => {
     window.localStorage.setItem("yunta.web.activeProject", "removed");
@@ -568,10 +713,12 @@ describe("AppShell maintenance gating and auth retry", () => {
       name: "Switch project, api in Shop (one)",
     });
     expect(within(switcher).getByText("in Shop (one)")).toBeTruthy();
-    await user.click(switcher);
+    const opener = screen.getByRole("button", { name: "Page project, api" });
+    await user.click(opener);
     const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
     expect(picker.queryByText("secret")).toBeNull();
     expect(picker.queryByRole("button", { name: "Add project" })).toBeNull();
+    expect(picker.queryByRole("link", { name: "Manage projects" })).toBeNull();
     await user.tab();
     expect(document.activeElement).toBe(picker.getByRole("tab", { name: "Projects" }));
     await user.keyboard("{ArrowRight}");
@@ -595,7 +742,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(confirm.getByText("Switching discards your draft.")).toBeTruthy();
     await user.click(confirm.getByRole("button", { name: "Cancel" }));
     expect(window.localStorage.getItem("yunta.web.workspaceProject")).toBe(selection);
-    await waitFor(() => expect(document.activeElement).toBe(switcher));
+    await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 
   it("keeps shared projects scoped, counts only actionable work and reacts to a grant change", async () => {
@@ -760,7 +907,6 @@ describe("AppShell maintenance gating and auth retry", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Switch project, Choose project" }));
     const tabs = await screen.findByRole("tab", { name: "Workspaces" });
     expect(screen.queryByRole("button", { name: /Open default/i })).toBeNull();
-    expect(screen.queryByText(/its own at/)).toBeNull();
     await userEvent.click(tabs);
     const open = await screen.findByRole("button", { name: "Open api read access in Payments" });
     expect(screen.queryByRole("button", { name: "New workspace" })).toBeNull();
@@ -768,7 +914,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(screen.getByText("read")).toBeTruthy();
     fireEvent.click(open);
     const project = await screen.findByRole("button", { name: "Switch project, api in Payments" });
-    expect(screen.getAllByText(/ at /).map((entry) => entry.textContent)).toEqual(["api at null"]);
+    expect(screen.getByRole("button", { name: "Page project, api" })).toBeTruthy();
     fireEvent.click(project);
     const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
     expect(

@@ -78,7 +78,7 @@ pub enum Place {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SettingsPlace {
-    /// The project of the layer. None for the layer of every project.
+    /// The project of the layer. None when the screen edits defaults or a private file.
     pub project: Option<String>,
     /// What this layer writes under `agent_profiles:`.
     pub agent_profiles: Map<String, Value>,

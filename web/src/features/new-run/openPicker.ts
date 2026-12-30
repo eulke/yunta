@@ -1,6 +1,6 @@
 import type { PillKind } from "./newRun";
 
-export type PickerName = Exclude<PillKind, "model"> | "project" | "start_from";
+export type PickerName = Exclude<PillKind, "model"> | "start_from";
 
 /**
  * The picker the screen has open, and the id of the control it puts the person in over its first

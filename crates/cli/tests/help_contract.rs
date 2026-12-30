@@ -52,6 +52,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         "receipt",
         "verify",
         "daemon",
+        "settings",
         "schema",
         "mcp",
         "tui",
@@ -67,6 +68,8 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         &["run", "--help"][..],
         &["pack", "--help"][..],
         &["pack", "add", "--help"][..],
+        &["settings", "show", "--help"][..],
+        &["settings", "set", "--help"][..],
     ] {
         let sub = Command::new(bin).args(sub_args).output().unwrap();
         assert!(sub.status.success(), "subcommand help failed: {sub_args:?}");
@@ -195,6 +198,10 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (Method::ConfigCheck, "config.check", Role::Viewer),
         (Method::ConfigEdit, "config.edit", Role::Viewer),
         (Method::ConfigSave, "config.save", Role::Admin),
+        (Method::SettingsList, "settings.list", Role::Viewer),
+        (Method::SettingsGet, "settings.get", Role::Viewer),
+        (Method::SettingsEdit, "settings.edit", Role::Viewer),
+        (Method::SettingsSave, "settings.save", Role::Viewer),
     ];
     for (method, name, role) in expected_methods {
         assert!(Method::ALL.contains(&method), "Method::ALL missing {name}");

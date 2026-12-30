@@ -207,8 +207,14 @@ impl Engine {
         let refused = |(rule, message): (&str, String)| refusal(rule, message, NAME_ANOTHER);
         let providers = self.providers(config);
         if let Some(name) = &config.host.side_chat.agent_profile {
-            // Whoever named it writes the configuration of today, which a run froze a copy of.
-            let live = self.load_config_report_scoped(!state.remote_caller);
+            let live = self.load_config_report_scoped(self.run_permits_person(state));
+            if !crate::engine::same_settings_owner(&state.config, &live.effective.run) {
+                return Err(refusal(
+                    "side_chat_owner_changed",
+                    "The project has a different settings owner.",
+                    "Start a new run to use this owner's chat profile.",
+                ));
+            }
             let named = [&live.effective.run, &config.run]
                 .into_iter()
                 .find(|run| run.configured_agent_profile(name))

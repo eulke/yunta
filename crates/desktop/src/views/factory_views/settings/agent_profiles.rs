@@ -81,6 +81,7 @@ pub(in crate::views::factory_views) struct AgentProfilesView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
     layers: BTreeMap<Layer, Held>,
+    shown_layer: Option<Layer>,
     place: Place,
     models: ModelPanel,
     /// The control whose panel is open.
@@ -189,6 +190,7 @@ impl AgentProfilesView {
             store,
             connection,
             layers: BTreeMap::new(),
+            shown_layer: None,
             place: Place::default(),
             opened: None,
             to_open: None,
@@ -206,6 +208,7 @@ impl AgentProfilesView {
     /// Forgets every layer: they are of a daemon the app left.
     pub(in crate::views::factory_views) fn forget(&mut self, cx: &mut Context<Self>) {
         self.layers.clear();
+        self.shown_layer = None;
         self.opened = None;
         self.removing = None;
         self.name.update(cx, |name, cx| name.clear(cx));
@@ -236,7 +239,33 @@ impl AgentProfilesView {
     /// Settings paints at `place`. The lists are asked for when the agent profiles come on screen.
     pub(super) fn paints_at(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let on = layer(self.store.read(cx));
-        let came = place.shows && !(self.place.shows && self.layers.contains_key(&on));
+        let changed = self.shown_layer.as_ref() != Some(&on);
+        if changed {
+            if let Some(held) = self
+                .shown_layer
+                .as_ref()
+                .and_then(|key| self.layers.get_mut(key))
+            {
+                held.settings.act(AgentProfilesAction::Close);
+            }
+            self.opened = None;
+            self.removing = None;
+            // The field is shared by the table. Its text and undo history belong to one draft.
+            let name = self
+                .layers
+                .get(&on)
+                .and_then(|held| {
+                    held.settings
+                        .agent_profiles()
+                        .into_iter()
+                        .find(|row| row.agent_profile == AgentProfileRef::New)
+                })
+                .map(|row| row.name)
+                .unwrap_or_default();
+            self.name.update(cx, |field, cx| field.reset_text(name, cx));
+            self.shown_layer = Some(on.clone());
+        }
+        let came = place.shows && (changed || !self.place.shows || !self.layers.contains_key(&on));
         if came || place.query.is_empty() != self.place.query.is_empty() {
             self.page = ScrollHandle::new();
         }

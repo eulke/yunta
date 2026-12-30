@@ -153,7 +153,7 @@ describe("the role of a step in Studio", () => {
     expect(picker.getByRole("radio", { name: /^fixer/ }).querySelector("[data-face]")).toBeNull();
     expect(picker.getByText("Each project sets its models.")).toBeTruthy();
     const settings = picker.getByRole("link", { name: "Open Settings" });
-    expect(settings.getAttribute("href")).toBe("/settings/execution?layer=project#profiles");
+    expect(settings.getAttribute("href")).toBe("/settings/project#profiles");
     await user.click(screen.getByRole("radio", { name: /^fixer/ }));
     expect(edits).toEqual([{ op: "set_key", node: "implement", key: "role", value: "fixer" }]);
     expect(screen.queryByRole("dialog"), "a pick closes it").toBeNull();

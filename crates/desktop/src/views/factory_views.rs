@@ -2120,6 +2120,20 @@ impl FactoryWorkspaceView {
             s.active_settings_scope = sc;
             cx.notify();
         });
+        if sc == ConfigScope::Shared {
+            let has_owner = self.store.read(cx).owners.current().is_some();
+            self.connection.update(cx, |c, cx| {
+                if has_owner {
+                    c.read_defaults(false, cx);
+                } else {
+                    c.load_config_scope(sc, cx);
+                }
+            });
+            return;
+        }
+        if sc == ConfigScope::Project && !self.store.read(cx).config_project_available() {
+            return;
+        }
         if needs_load {
             self.connection
                 .update(cx, |c, cx| c.load_config_scope(sc, cx));
@@ -2132,6 +2146,7 @@ impl FactoryWorkspaceView {
             let should_preview = {
                 let s = self.store.read(cx);
                 s.is_admin()
+                    && s.config_is_launch_project()
                     && s.init_preview.is_none()
                     && s.maintenance_reason.is_none()
                     && s.config_editors
@@ -2160,7 +2175,10 @@ impl FactoryWorkspaceView {
             let sc = s.active_settings_scope;
             (
                 sc,
-                s.config_editors.get(&sc).cloned(),
+                s.config_editors
+                    .get(&sc)
+                    .filter(|_| sc != ConfigScope::Project || s.config_project_available())
+                    .cloned(),
                 s.is_admin(),
                 s.can_edit_config(sc),
                 s.active_daemon.is_remote,
@@ -2401,6 +2419,12 @@ impl FactoryWorkspaceView {
                 .into_any_element();
         }
 
+        let scope_bar = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(scope_bar)
+            .children(self.settings_owner_bar(theme, cx));
         let Some(ed) = ed_opt else {
             return div()
                 .flex_1()
@@ -2417,15 +2441,7 @@ impl FactoryWorkspaceView {
                         .text_color(theme.ink_muted())
                         .flex_col()
                         .gap(theme.space(Space::Sm))
-                        .child(
-                            if scope == ConfigScope::Project
-                                && !self.store.read(cx).config_project_available()
-                            {
-                                "Choose a project in New run to view its settings.".to_owned()
-                            } else {
-                                format!("Waiting for {} settings", scope.label())
-                            },
-                        )
+                        .child(self.waiting_for_settings(cx))
                         .child(small_btn(
                             "settings-reload",
                             "Reload",
@@ -2443,6 +2459,8 @@ impl FactoryWorkspaceView {
         let role_readonly_banner = (scope != ConfigScope::Organization && !can_edit).then(|| {
             let msg = if scope == ConfigScope::Person && is_remote {
                 "Remote servers do not maintain a personal host configuration layer."
+            } else if scope == ConfigScope::Shared {
+                "Reload shared settings to confirm access."
             } else {
                 "Read-only view: administrator role is required to edit or save configuration."
             };
@@ -2475,8 +2493,10 @@ impl FactoryWorkspaceView {
                             .text_color(theme.ink_primary())
                             .child("Project configuration (.yunta/config.yaml) is not initialized"),
                     );
-                if is_admin && !ed.is_dirty() && !editing {
+                if is_admin && !ed.is_dirty() && !editing && self.store.read(cx).config_is_launch_project() {
                     callout = callout.child(self.render_project_setup(theme, cx));
+                } else if is_admin && !self.store.read(cx).config_is_launch_project() {
+                    callout = callout.child("Choose this project in New run to initialize its starter configuration.");
                 } else if !is_admin {
                     callout = callout.child(
                         div()
@@ -2615,18 +2635,21 @@ impl FactoryWorkspaceView {
                                     .update(cx, |c, cx| c.load_config_scope(scope, cx));
                             }),
                         ))
-                        .when(overwrite_armed.is_none(), |row| {
-                            let action_arm = overwrite_action.clone();
-                            row.child(small_btn(
-                                "settings-conflict-overwrite",
-                                "Overwrite Latest",
-                                can_overwrite,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.arm_destructive(action_arm.clone(), cx);
-                                }),
-                            ))
-                        })
+                        .when(
+                            scope != ConfigScope::Shared && overwrite_armed.is_none(),
+                            |row| {
+                                let action_arm = overwrite_action.clone();
+                                row.child(small_btn(
+                                    "settings-conflict-overwrite",
+                                    "Overwrite Latest",
+                                    can_overwrite,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.arm_destructive(action_arm.clone(), cx);
+                                    }),
+                                ))
+                            },
+                        )
                         .when_some(overwrite_armed, |row, unlocked| {
                             let action_confirm = overwrite_action;
                             row.child(small_btn(

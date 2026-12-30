@@ -492,9 +492,9 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
+        "description": "Parameters for `project.add`. Interactive registration can require an unused name\nso a choice made from an older list cannot replace an existing checkout.",
         "properties": {
-          "force": {
+          "create_only": {
             "default": false,
             "type": "boolean"
           },
@@ -513,7 +513,7 @@
             ]
           }
         },
-        "title": "ProjectParams",
+        "title": "ProjectAddParams",
         "type": "object"
       },
       "result_schema": {
@@ -555,7 +555,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
+        "description": "Parameters for `project.remove` and `project.get`, which without a name\nanswers for the project of the caller.",
         "properties": {
           "force": {
             "default": false,
@@ -618,7 +618,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
+        "description": "Parameters for `project.remove` and `project.get`, which without a name\nanswers for the project of the caller.",
         "properties": {
           "force": {
             "default": false,
@@ -3263,14 +3263,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionKind": {
             "description": "Closed set of decision kinds.",
@@ -5431,14 +5440,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -8158,14 +8176,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -10899,14 +10926,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -13640,14 +13676,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -16490,14 +16535,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -19240,14 +19294,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -22213,14 +22276,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -25483,14 +25555,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -28524,14 +28605,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "Cost": {
             "description": "Who puts a price on the tokens of a model.",
@@ -35331,6 +35421,10 @@
               "default_loads": {
                 "$ref": "#/$defs/LoadsPolicy"
               },
+              "explicit_project_base": {
+                "description": "Explicitly choosing main keeps the forge from substituting its detected default branch.",
+                "type": "boolean"
+              },
               "forge": {
                 "$ref": "#/$defs/ForgeConfig"
               },
@@ -35413,6 +35507,26 @@
               "role_plan": {
                 "$ref": "#/$defs/FrozenRoles",
                 "description": "What the run fixes in addition to configured agent profiles when it uses a role binding."
+              },
+              "settings_generation": {
+                "description": "Distinguishes two organizations that use the same ID at different times.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "settings_owner": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SettingsOwner"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The registered project's owner when the run begins. Replay never consults today's directory."
               },
               "silencers": {
                 "default": [],
@@ -36086,6 +36200,54 @@
               "sandbox"
             ],
             "type": "object"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "SkillName": {
             "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
@@ -65865,14 +66027,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -73633,6 +73804,1169 @@
       }
     },
     {
+      "method": "settings.list",
+      "mcp_tool": "settings_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "SettingsGroup": {
+            "properties": {
+              "can_manage": {
+                "type": "boolean"
+              },
+              "label": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/$defs/SettingsOwner"
+              },
+              "projects": {
+                "description": "Only registrations the caller can read. No checkout paths.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "owner",
+              "label",
+              "can_manage",
+              "projects"
+            ],
+            "type": "object"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/SettingsGroup"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "SettingsDirectory",
+        "type": "object"
+      }
+    },
+    {
+      "method": "settings.get",
+      "mcp_tool": "settings_get",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          }
+        },
+        "required": [
+          "owner"
+        ],
+        "title": "SettingsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "$ref": "#/$defs/Digest",
+            "description": "Covers both the document and where the proposed change applies."
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "source",
+          "revision",
+          "projects"
+        ],
+        "title": "SharedSettingsSource",
+        "type": "object"
+      }
+    },
+    {
+      "method": "settings.edit",
+      "mcp_tool": "settings_edit",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ConfigEdit": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "set",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "unset",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "edits": {
+            "items": {
+              "$ref": "#/$defs/ConfigEdit"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "source",
+          "edits"
+        ],
+        "title": "EditSettingsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AgentName": {
+            "description": "Name of a workflow role, a reviewer seat or a configured agent profile.",
+            "type": "string"
+          },
+          "AgentProfileIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
+          "AgentProfilePersonality": {
+            "description": "Literal guidance for one agent profile. The workflow and its permissions still govern the visit.",
+            "type": "string"
+          },
+          "ConfigAgentProfileChoice": {
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentProfileIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "personality": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentProfilePersonality"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "provider",
+              "fallback"
+            ],
+            "type": "object"
+          },
+          "ConfigCatalog": {
+            "description": "References resolved against this draft. An absent catalog means resolution is unavailable.",
+            "properties": {
+              "agent_profiles": {
+                "items": {
+                  "$ref": "#/$defs/ConfigAgentProfileChoice"
+                },
+                "type": "array"
+              },
+              "assignments": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RoleAssignment"
+                },
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "environments": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers": {
+                "items": {
+                  "$ref": "#/$defs/ConfigProviderChoice"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "providers",
+              "agent_profiles",
+              "commands",
+              "environments",
+              "secrets"
+            ],
+            "type": "object"
+          },
+          "ConfigField": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "effective": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "leeway": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LeewaySetting"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The control of a field of [`OUTSIDE_PLAN_KIND`]. Absent on every other."
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "path": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "row": {
+                "description": "Fields that share a row are one line on screen, under this name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rules": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FieldRules"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "section": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "label",
+              "section",
+              "description",
+              "kind",
+              "options"
+            ],
+            "type": "object"
+          },
+          "ConfigProviderChoice": {
+            "properties": {
+              "cli": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "efforts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "efforts"
+            ],
+            "type": "object"
+          },
+          "ConfigQuantity": {
+            "oneOf": [
+              {
+                "enum": [
+                  "duration",
+                  "bytes"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "money",
+                "description": "Dollars, written `$25` or `0.50`. A millionth of a dollar is its unit in `min` and `max`.",
+                "type": "string"
+              },
+              {
+                "const": "tokens",
+                "description": "Tokens, written `40M` or `600,000`.",
+                "type": "string"
+              }
+            ]
+          },
+          "ConfigScope": {
+            "description": "Configuration layer precedence from most general to nearest.",
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
+          },
+          "FieldRules": {
+            "properties": {
+              "blocked": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "impact": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "inherited": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "origin": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "quantity": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ConfigQuantity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "zero": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "LeewayChoice": {
+            "description": "One option of the control. Not [`LeewayOption`](crate::plan::approval::LeewayOption), which is\nfor one plan and takes no new places.",
+            "properties": {
+              "blocked": {
+                "description": "Why this layer cannot pick it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "files": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LeewayFiles"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "key": {
+                "description": "As [`FieldRules::blocked`](super::FieldRules::blocked) names it.",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "needs": {
+                "description": "Said at its lists while it has no case, when it needs one. It is not saved then.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "picked": {
+                "type": "boolean"
+              },
+              "places": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LeewayPlaces"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The places it carries, for one that can."
+              },
+              "says": {
+                "description": "With the cases of whoever picked it above. The ones of this layer are in its lists.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "`Default`, beside the name of what a step does when nobody says anything.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutsidePlan"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What picking it writes. Absent for one that means nothing until it has a case."
+              }
+            },
+            "required": [
+              "key",
+              "name",
+              "says"
+            ],
+            "type": "object"
+          },
+          "LeewayFiles": {
+            "description": "A count of files, with the words around it.",
+            "properties": {
+              "after": {
+                "description": "`files in one step`.",
+                "type": "string"
+              },
+              "before": {
+                "description": "`Or past`.",
+                "type": "string"
+              },
+              "key": {
+                "description": "Its key in the value: `ask_after_files`.",
+                "type": "string"
+              },
+              "most": {
+                "description": "The one set here.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "before",
+              "after"
+            ],
+            "type": "object"
+          },
+          "LeewayPlaces": {
+            "description": "A list of places, one a line.",
+            "properties": {
+              "add": {
+                "description": "`Add a place`.",
+                "type": "string"
+              },
+              "example": {
+                "description": "What a line with nothing written shows.",
+                "type": "string"
+              },
+              "key": {
+                "description": "Its key in the value: `ask_in`, `go_on_in`.",
+                "type": "string"
+              },
+              "opens": {
+                "description": "What opens the list while it is empty: `Except in some places`. Absent for a list that is\nalways there.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "places": {
+                "description": "The ones set here.",
+                "items": {
+                  "$ref": "#/$defs/PathPattern"
+                },
+                "type": "array"
+              },
+              "remove": {
+                "description": "The name of what takes a line out.",
+                "type": "string"
+              },
+              "title": {
+                "description": "`In these places`, `Except in these places`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "title",
+              "example",
+              "add",
+              "remove"
+            ],
+            "type": "object"
+          },
+          "LeewaySetting": {
+            "description": "What a person reads and picks in one layer. The label of its field is its title.",
+            "properties": {
+              "locked": {
+                "description": "What no option opens.",
+                "type": "string"
+              },
+              "note": {
+                "description": "Who is stricter: `Your organization picked “Always ask first”. Here you can only be\nstricter.`, `This project is stricter, and the strictest wins.`",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "options": {
+                "description": "From loose to strict. One of them is picked.",
+                "items": {
+                  "$ref": "#/$defs/LeewayChoice"
+                },
+                "type": "array"
+              },
+              "reset": {
+                "description": "The name of what takes out the one set here. Absent when none is.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "description": "`Set here`, `Not set here`, `From your organization`.",
+                "type": "string"
+              },
+              "whom": {
+                "description": "`For the runs you start.`",
+                "type": "string"
+              }
+            },
+            "required": [
+              "whom",
+              "locked",
+              "status",
+              "options"
+            ],
+            "type": "object"
+          },
+          "OutsidePlan": {
+            "anyOf": [
+              {
+                "enum": [
+                  "go_on",
+                  "ask",
+                  "never"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "ask_after_files": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "ask_in": {
+                    "items": {
+                      "$ref": "#/$defs/PathPattern"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "go_on_in": {
+                    "items": {
+                      "$ref": "#/$defs/PathPattern"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "go_on_in"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "What a step does with a file its plan does not name: goes on, asks, does without it, asks in the cases it names, or asks except in the places it names."
+          },
+          "PathPattern": {
+            "description": "A place of the tree, as a person wrote it.\n\nNot a path: `migrations/**` is many files, and `migrations` is that directory whole.",
+            "type": "string"
+          },
+          "RoleAssignment": {
+            "description": "An explicit choice of a configured agent profile. A broken choice stays visible and stops a step\nthat asks for it, even when that step has a working default.",
+            "properties": {
+              "agent_profile": {
+                "$ref": "#/$defs/AgentName"
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "$ref": "#/$defs/ConfigScope"
+              }
+            },
+            "required": [
+              "agent_profile",
+              "source"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Only keys present in the edited layer occur in `values`. The client can remove\nany override without copying values inherited from another layer.",
+        "properties": {
+          "catalog": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConfigCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/$defs/ConfigField"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "values": true
+        },
+        "required": [
+          "source",
+          "values",
+          "fields"
+        ],
+        "title": "ConfigForm",
+        "type": "object"
+      }
+    },
+    {
+      "method": "settings.save",
+      "mcp_tool": "settings_save",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expected": {
+            "$ref": "#/$defs/Digest"
+          },
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          },
+          "source": {
+            "description": "An empty document restores inherited values for this owner.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "expected",
+          "source"
+        ],
+        "title": "SaveSettingsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "config.get",
       "mcp_tool": "config_get",
       "internal": false,
@@ -73964,6 +75298,10 @@
                 },
                 "type": "array"
               },
+              "explicit_project_base": {
+                "description": "Explicitly choosing main keeps the forge from substituting its detected default branch.",
+                "type": "boolean"
+              },
               "forge": {
                 "$ref": "#/$defs/ForgeConfig"
               },
@@ -74092,6 +75430,26 @@
                 "default": {},
                 "type": "object"
               },
+              "settings_generation": {
+                "description": "Distinguishes two organizations that use the same ID at different times.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "settings_owner": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SettingsOwner"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The registered project's owner when the run begins. Replay never consults today's directory."
+              },
               "side_chat": {
                 "$ref": "#/$defs/SideChatConfig",
                 "default": {
@@ -74168,14 +75526,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "ConfigSourceView": {
             "description": "Raw configuration layer file source and SHA-256 revision for scoped `config.get`.",
@@ -75330,6 +76697,54 @@
               }
             ]
           },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "SideChatConfig": {
             "description": "The side chat, where a person asks about a run: whether it answers, what answers and what a\nperson may use on it. Not one of a run's `limits`, which a run freezes and a question never\ncounts in.",
             "properties": {
@@ -75828,14 +77243,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "FieldRules": {
             "properties": {
@@ -85944,6 +87368,414 @@
       }
     },
     {
+      "method": "connector.delivery_provider",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          }
+        },
+        "required": [
+          "owner"
+        ],
+        "title": "DeliveryProviderParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorProgram": {
+            "properties": {
+              "icon_png": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "publisher": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title"
+            ],
+            "type": "object"
+          },
+          "DeliveryRun": {
+            "properties": {
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project": {
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "number"
+            ],
+            "type": "object"
+          },
+          "DeliverySource": {
+            "description": "The owner's provider choice is independent of the project's account consent.",
+            "enum": [
+              "unset",
+              "selected",
+              "disabled",
+              "trusted",
+              "trusted_disabled",
+              "project_disabled"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Only a manager receives the owner's choices and the impact of switching.",
+        "properties": {
+          "choices": {
+            "items": {
+              "$ref": "#/$defs/ConnectorProgram"
+            },
+            "type": "array"
+          },
+          "open_runs": {
+            "items": {
+              "$ref": "#/$defs/DeliveryRun"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConnectorProgram"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "$ref": "#/$defs/Digest"
+          },
+          "source": {
+            "$ref": "#/$defs/DeliverySource"
+          }
+        },
+        "required": [
+          "owner",
+          "source",
+          "revision",
+          "choices",
+          "projects",
+          "open_runs"
+        ],
+        "title": "DeliveryProviderSettings",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.set_delivery_provider",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "DeliveryProviderChoice": {
+            "description": "Pausing publication leaves the owner's project grants intact.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "use",
+                    "type": "string"
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/BridgeName"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "provider"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "disable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/$defs/DeliveryProviderChoice"
+          },
+          "expected": {
+            "$ref": "#/$defs/Digest"
+          },
+          "owner": {
+            "$ref": "#/$defs/SettingsOwner"
+          }
+        },
+        "required": [
+          "owner",
+          "expected",
+          "choice"
+        ],
+        "title": "SetDeliveryProviderParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "connector.delivery",
       "mcp_tool": null,
       "internal": true,
@@ -86019,21 +87851,6 @@
             "required": [
               "connection",
               "account"
-            ],
-            "type": "object"
-          },
-          "DeliveryCandidate": {
-            "properties": {
-              "connection": {
-                "$ref": "#/$defs/DeliveryConnection"
-              },
-              "provider": {
-                "$ref": "#/$defs/ConnectorProgram"
-              }
-            },
-            "required": [
-              "provider",
-              "connection"
             ],
             "type": "object"
           },
@@ -86120,19 +87937,10 @@
             ]
           },
           "DeliveryEditor": {
-            "description": "Only a manager receives the scope's other choices and the cost of switching.",
             "properties": {
-              "choices": {
-                "items": {
-                  "$ref": "#/$defs/DeliveryCandidate"
-                },
-                "type": "array"
-              },
-              "open_runs": {
-                "items": {
-                  "$ref": "#/$defs/DeliveryRun"
-                },
-                "type": "array"
+              "needs_connection": {
+                "description": "True when the next step is connecting an account before choosing a provider.",
+                "type": "boolean"
               },
               "organization": {
                 "type": [
@@ -86141,30 +87949,16 @@
                 ]
               },
               "project": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/DeliveryProject"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "projects": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/DeliveryProject"
               },
               "revision": {
                 "$ref": "#/$defs/Digest"
               }
             },
             "required": [
+              "needs_connection",
               "revision",
-              "choices",
-              "projects",
-              "open_runs"
+              "project"
             ],
             "type": "object"
           },
@@ -86224,17 +88018,6 @@
                 "description": "A pending or unusable grant can still be withdrawn.",
                 "type": "boolean"
               },
-              "provider": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConnectorProgram"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A single eligible provider is a suggestion until the owner confirms it."
-              },
               "requires_approval": {
                 "type": "boolean"
               }
@@ -86243,27 +88026,6 @@
               "accounts",
               "requires_approval",
               "granted"
-            ],
-            "type": "object"
-          },
-          "DeliveryRun": {
-            "properties": {
-              "number": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "project": {
-                "type": "string"
-              },
-              "run_id": {
-                "$ref": "#/$defs/RunId"
-              }
-            },
-            "required": [
-              "run_id",
-              "project",
-              "number"
             ],
             "type": "object"
           },
@@ -86281,10 +88043,6 @@
           },
           "Digest": {
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
-            "type": "string"
-          },
-          "RunId": {
-            "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
@@ -86361,39 +88119,9 @@
             "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
             "type": "string"
           },
-          "DeliveryChoice": {
-            "description": "Disabling an owner's provider pauses its projects. Withdrawing project consent\nremoves that project's grants and leaves incoming requests alone.",
+          "DeliveryProjectChoice": {
+            "description": "Withdrawing consent removes this project's grants and leaves incoming requests alone.",
             "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "kind": {
-                    "const": "use",
-                    "type": "string"
-                  },
-                  "provider": {
-                    "$ref": "#/$defs/BridgeName"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "provider"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "kind": {
-                    "const": "disable",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
               {
                 "additionalProperties": false,
                 "properties": {
@@ -86435,7 +88163,7 @@
         "additionalProperties": false,
         "properties": {
           "choice": {
-            "$ref": "#/$defs/DeliveryChoice"
+            "$ref": "#/$defs/DeliveryProjectChoice"
           },
           "expected": {
             "$ref": "#/$defs/Digest"
@@ -93160,14 +94888,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",
@@ -96610,14 +98347,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "Cost": {
             "description": "Who puts a price on the tokens of a model.",
@@ -103389,6 +105135,10 @@
               "default_loads": {
                 "$ref": "#/$defs/LoadsPolicy"
               },
+              "explicit_project_base": {
+                "description": "Explicitly choosing main keeps the forge from substituting its detected default branch.",
+                "type": "boolean"
+              },
               "forge": {
                 "$ref": "#/$defs/ForgeConfig"
               },
@@ -103471,6 +105221,26 @@
               "role_plan": {
                 "$ref": "#/$defs/FrozenRoles",
                 "description": "What the run fixes in addition to configured agent profiles when it uses a role binding."
+              },
+              "settings_generation": {
+                "description": "Distinguishes two organizations that use the same ID at different times.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "settings_owner": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SettingsOwner"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The registered project's owner when the run begins. Replay never consults today's directory."
               },
               "silencers": {
                 "default": [],
@@ -104144,6 +105914,54 @@
               "sandbox"
             ],
             "type": "object"
+          },
+          "SettingsOwner": {
+            "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "SkillName": {
             "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
@@ -105597,14 +107415,23 @@
           },
           "ConfigScope": {
             "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "machine",
+                  "organization",
+                  "person",
+                  "project",
+                  "run_flags"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "shared",
+                "description": "Defaults a person or organization shares with all callers, including bridges.",
+                "type": "string"
+              }
+            ]
           },
           "CostByKind": {
             "description": "What each kind of token took of an amount.",

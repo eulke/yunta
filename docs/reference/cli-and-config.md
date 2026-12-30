@@ -72,6 +72,8 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta pack <list\|add\|update\|remove\|audit\|new>` | Install, update, and verify SHA-256 locked workflow packs |
 | `yunta provider <list\|status\|models\|prices\|plans\|probe>` | Inspect installed provider CLIs, allowed hosts, and each agent profile’s model, list the models of each provider (`models [--refresh]`), show what each model costs and who sets its price (`prices [--refresh]`), show how much of each plan is used (`plans [--refresh]`), or show how a provider would launch and prove each step (`probe <id> [--loads run\|person] [--turn]`) |
 | `yunta run <workflow> --preflight` | Check the exact target, inputs, issues and the model of each step without starting |
+| `yunta settings list` / `yunta settings show <owner>` | Find shared defaults and inspect one owner’s settings and affected projects |
+| `yunta settings set <owner> <key> <value>` / `yunta settings unset <owner> <key>` | Review with `--dry-run`. Set a JSON value or plain text, or remove the shared setting. `set` accepts `--literal`. |
 | `yunta config get <key>` | Inspect a dotted key in one layer and its effective value when available |
 | `yunta config set <key> <value> [--literal] [--dry-run]` | Set a JSON value or plain text. Use `--literal` to keep JSON-looking text as a string |
 | `yunta config unset <key> [--dry-run]` | Remove the local override. Field commands use project scope by default and accept `--project NAME` or local `--scope person` |
@@ -97,27 +99,30 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 
 ## Configuration layers and merge order
 
-Yunta merges up to four YAML layers from highest trust to lowest. Lower layers can tighten ceilings (shorter timeouts, narrower host allowlists) and never widen upper ceilings:
+Yunta reads settings in this order. Later layers can replace defaults and tighten limits. They cannot widen a ceiling such as a timeout or host allowlist.
 
-1. **Machine layer** — host-wide defaults set by the operator (such as `sandbox: external` inside a dedicated VM or corporate `network.upstream_proxy`).
-2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — what the projects of an organization share, such as `limits`, `prices` and gateways. The [signed policy](../guides/organizations.md#policy-ceilings-and-monotonic-clamping) is another document and holds over every layer. An entry of its `models_allow` is `[<provider>/]<family, ID or *>`, where what stands before the first slash is always the provider ([allow models](../guides/organizations.md#allow-models)).
-3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — personal agent profiles, workflow role assignments and personal credentials.
-4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `agent_profiles`, `assignments`, `commands`, `workspace` paths/templates, and project-narrowed limits.
+1. **Machine** supplies host defaults such as `sandbox: external` inside a dedicated VM or a corporate `network.upstream_proxy`.
+2. **Operator configuration** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) applies across the installation, including its organizations. It supplies limits, prices and gateways. A separate [signed policy](../guides/organizations.md#policy-ceilings-and-monotonic-clamping) constrains every layer. See [allowed models](../guides/organizations.md#allow-models).
+3. **Shared defaults** come from exactly one owner. A registered project uses its organization. Other projects use Personal on a local installation or Server on a shared server. An owner can share agent profiles, role assignments, side chat choices, pull request titles and polling, and merge queue settings.
+4. **Private settings** (`~/.yunta/config.yaml`, mode `0600`) belong to local use on this computer. A remote server, an organization project or a relayed request skips this file.
+5. **Project** (`.yunta/config.yaml`, committed in Git) supplies repository commands, workspace templates, narrower limits and exceptions. Names that point at the same checkout share the file. `starter_agent_profiles` supply a profile only when no layer defines it under `agent_profiles`.
 
 > [!WARNING]
 > Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `prices:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), a named `forge.connector`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.agent_profile`, `permissions.system`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
 
 ### Select a pull request connector
 
-Open **Settings → Project → Pull requests** with the project active. Yunta reads the repository from Git. You can work locally without publishing.
+Yunta reads each repository from Git. Connecting an account, choosing a provider and enabling publication are separate actions. Local work needs none of them.
 
-1. If you need an account, choose **Connect an account** to [install and authorize a connector](../guides/bridges.md#install-a-connector-in-settings). Refresh the account’s repositories if the checkout is missing.
-2. Choose **Enable pull requests**. Review the detected repository and the suggested account. If several accounts match, choose one. Confirm access or request approval. When only one provider qualifies and the owner has no selection, confirmation also selects that provider for the owner. Each other project still needs its own confirmation.
-3. If several providers qualify, choose one in **Settings → Delivery**. To switch or turn off publishing and follow-up, review the visible projects and active runs with pull requests, then confirm. **Off** stays in effect when you connect another account. New runs use the choice immediately. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
+1. In **Settings → Connectors**, [install and authorize a connector](../guides/bridges.md#install-a-connector-in-settings) for the intended owner. Refresh the account’s repositories if the checkout is missing.
+2. Open **Delivery** for that owner and choose the provider. Review the affected projects and open runs before confirming. **Off** pauses publication and follow-up for this owner, even if you add another account.
+3. Choose **Manage project access** and open a project. Under **Pull requests**, choose **Enable pull requests**, check the detected repository and select a matching account. Confirm access or request approval. Even a single match needs confirmation. A provider change never transfers permission to a different account.
+
+New runs use the choice immediately. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
 
 **Disable pull requests** withdraws access for this project. Links under **Incoming requests** independently control which sources can start work.
 
-An organization owner or server administrator with project access chooses the provider for the organization. On a shared server, projects outside organizations share the server administrator’s choice. On a personal computer they share your choice. Other project members can see the provider and status without the account details.
+An organization owner or server administrator chooses the organization's provider. The server administrator chooses for projects outside organizations. On a personal computer they share your choice. Other project members can see the provider and status without account details.
 
 Every checkout supplies its own Git remote. For example, `git@host.example:acme/app.git` and `https://host.example/acme/app.git` identify the same repository. A different host or path requires confirmation for that repository. Remove any `forge.repo` entry. Yunta rejects repository overrides. For a remote named `upstream` instead of `origin`, set `forge.remote: upstream` in YAML. It takes a Git alias, never a URL or path. Use one push destination for the same repository or a local bare mirror. [Git push and fetch](../guides/configure.md#take-a-fix-to-a-pull-request) use separate credentials.
 
@@ -148,7 +153,9 @@ limits:
   downstream_cost: $4
 ```
 
-Use `yunta config set assignments.reviewer auditor` to assign the `reviewer` role to the `auditor` agent profile. Use `yunta config unset assignments.reviewer` to restore [role inheritance](language.md#workflow-roles-and-agent-profiles). Add `--scope person` to change personal defaults on a local connection.
+Use `yunta settings list` to find the owner. Specify one of `--personal`, `--server-defaults` or `--organization ID` as `<owner>`. For example, if Acme has an `auditor` profile, `yunta settings set --organization acme assignments.reviewer auditor --dry-run` previews the assignment and the projects it affects. Omit `--dry-run` to apply it. `yunta settings unset --organization acme assignments.reviewer` removes that shared assignment.
+
+Use `yunta config set assignments.reviewer auditor` for a project exception. `yunta config unset assignments.reviewer` restores [role resolution](language.md#workflow-roles-and-agent-profiles). Add `--scope person` to edit the private file on a local connection.
 
 ### Limit keys
 

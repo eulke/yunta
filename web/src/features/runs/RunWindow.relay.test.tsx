@@ -359,8 +359,8 @@ it("leads to who takes over the next time, and back to where the person was", as
   await settle();
   const { pathname, search, hash } = router.state.location;
   expect([pathname, search, hash]).toEqual([
-    "/settings/execution",
-    { layer: "project", takes_over_from: "builder" },
+    "/settings/project",
+    { project: "payments-api", takes_over_from: "builder" },
     "profiles",
   ]);
 

@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::BridgeName;
 use yunta_domain::ingestion::Facts;
+use yunta_domain::settings::SettingsOwner;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectorDescription {
@@ -568,16 +569,45 @@ pub struct ConnectorProgram {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct DeliveryCandidate {
-    pub provider: ConnectorProgram,
-    pub connection: DeliveryConnection,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DeliveryRun {
     pub run_id: yunta_domain::id::RunId,
     pub project: String,
     pub number: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryProviderParams {
+    pub owner: SettingsOwner,
+}
+
+/// Only a manager receives the owner's choices and the impact of switching.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryProviderSettings {
+    pub owner: SettingsOwner,
+    pub source: DeliverySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ConnectorProgram>,
+    pub revision: yunta_domain::id::Digest,
+    pub choices: Vec<ConnectorProgram>,
+    pub projects: Vec<String>,
+    pub open_runs: Vec<DeliveryRun>,
+}
+
+/// Pausing publication leaves the owner's project grants intact.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeliveryProviderChoice {
+    Use { provider: BridgeName },
+    Disable {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetDeliveryProviderParams {
+    pub owner: SettingsOwner,
+    pub expected: yunta_domain::id::Digest,
+    pub choice: DeliveryProviderChoice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -588,26 +618,20 @@ pub struct DeliveryAccount {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DeliveryProject {
-    /// A single eligible provider is a suggestion until the owner confirms it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ConnectorProgram>,
     pub accounts: Vec<DeliveryAccount>,
     pub requires_approval: bool,
     /// A pending or unusable grant can still be withdrawn.
     pub granted: bool,
 }
 
-/// Only a manager receives the scope's other choices and the cost of switching.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DeliveryEditor {
+    /// True when the next step is connecting an account before choosing a provider.
+    pub needs_connection: bool,
     pub revision: yunta_domain::id::Digest,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub organization: Option<String>,
-    pub choices: Vec<DeliveryCandidate>,
-    pub projects: Vec<String>,
-    pub open_runs: Vec<DeliveryRun>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<DeliveryProject>,
+    pub project: DeliveryProject,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -624,15 +648,12 @@ pub struct PullRequestDelivery {
     pub editor: Option<DeliveryEditor>,
 }
 
-/// Disabling an owner's provider pauses its projects. Withdrawing project consent
-/// removes that project's grants and leaves incoming requests alone.
+/// Withdrawing consent removes this project's grants and leaves incoming requests alone.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DeliveryChoice {
-    Use { provider: BridgeName },
-    Disable,
+pub enum DeliveryProjectChoice {
     EnableProject { connection: BridgeName },
-    DisableProject,
+    DisableProject {},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -640,5 +661,5 @@ pub enum DeliveryChoice {
 pub struct SetDeliveryParams {
     pub project: String,
     pub expected: yunta_domain::id::Digest,
-    pub choice: DeliveryChoice,
+    pub choice: DeliveryProjectChoice,
 }

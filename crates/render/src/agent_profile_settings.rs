@@ -321,7 +321,7 @@ enum Open {
 /// The agent profiles of one layer of the configuration.
 #[derive(Debug, Clone, Default)]
 pub struct AgentProfileSettings {
-    /// The project of the layer. `None` for one of every project.
+    /// The project of the layer. `None` when the screen edits defaults or a private file.
     project: Option<String>,
     /// The entries this layer writes.
     written: BTreeMap<String, Entry>,
@@ -349,11 +349,12 @@ impl AgentProfileSettings {
     /// What the screen says before the table.
     #[must_use]
     pub fn lead(&self) -> String {
-        let place = match &self.project {
-            Some(project) => format!("in {project}"),
-            None => "in every project".to_owned(),
-        };
-        format!("Choose the model, identity and fallback for each profile {place}.")
+        match &self.project {
+            Some(project) => {
+                format!("Choose the model, identity and fallback for each profile in {project}.")
+            }
+            None => "Choose a model, identity and fallback for each profile.".into(),
+        }
     }
 
     /// The form of the draft, with the catalog the daemon resolved for it. One without a catalog

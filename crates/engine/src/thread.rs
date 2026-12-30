@@ -135,8 +135,6 @@ pub(crate) struct Sources<'a> {
     pub(crate) redact: &'a dyn Fn(&str) -> String,
     /// How the plans of this workflow go here. Asked only for a run with a plan.
     pub(crate) forecast: &'a dyn Fn() -> Option<Forecast>,
-    /// The branch the configuration names for the pull requests of the project.
-    pub(crate) project_base: &'a dyn Fn() -> Option<String>,
     /// What the run found when it started. Asked only for a run with a plan.
     pub(crate) found: &'a dyn Fn(&RunState) -> Option<Arc<Found>>,
     /// What one of those files said then. Asked only for a test that somebody writes again before
@@ -2491,8 +2489,8 @@ impl<'a> Teller<'a> {
         plan: &Written,
         building: Option<&Building>,
     ) -> (Ahead, Option<NodePath>) {
-        let project_base = (self.from.project_base)();
-        let OnceBuilt { then, asks } = progress.once_built(builder, project_base.as_deref());
+        let project_base = crate::engine::configured_base(&self.state.config);
+        let OnceBuilt { then, asks } = progress.once_built(builder, project_base);
         let (gate, asks) = asks.unzip();
         let steps = plan.document.steps.iter().rev();
         let at_work = building.and_then(|building| {
@@ -2525,8 +2523,8 @@ impl<'a> Teller<'a> {
         if started.is_some_and(|started| started > plan.seq) {
             return None;
         }
-        let project_base = (self.from.project_base)();
-        let asks = progress.once_built(&step, project_base.as_deref()).asks;
+        let project_base = crate::engine::configured_base(&self.state.config);
+        let asks = progress.once_built(&step, project_base).asks;
         let workflow = &self.workflow_of(&step)?.workflow;
         let leeway = Leeway::of(&self.state, workflow, &step.leaf(), None, &[]);
         let yes = gate.menu.iter().filter(|option| option.says_yes());

@@ -13,7 +13,8 @@ import { at, type Change, record } from "./useSettingsForm";
 
 const sources: Record<ConfigScope, string> = {
   machine: "Machine",
-  person: "Personal defaults",
+  shared: "Shared defaults",
+  person: "This computer",
   organization: "Organization",
   project: "This project",
   run_flags: "This run",
@@ -115,6 +116,7 @@ export function RoleAssignments({
   catalog,
   values,
   personal,
+  shared = false,
   canEdit,
   change,
   openProfiles,
@@ -123,6 +125,7 @@ export function RoleAssignments({
   catalog: ConfigCatalog | null | undefined;
   values: unknown;
   personal: boolean;
+  shared?: boolean;
   canEdit: boolean;
   change: Change;
   openProfiles: () => void;
@@ -142,7 +145,7 @@ export function RoleAssignments({
         id="roles"
         title="Workflow roles"
         intro={
-          personal
+          shared || personal
             ? "Choose which profile handles each role across your projects."
             : "Choose a profile to override a role’s default for this project."
         }
@@ -175,7 +178,13 @@ export function RoleAssignments({
           const target = typeof own === "string" ? own : current?.agent_profile;
           if (!target) return null;
           const origin =
-            typeof own === "string" ? (personal ? "person" : "project") : current?.source;
+            typeof own === "string"
+              ? shared
+                ? "shared"
+                : personal
+                  ? "person"
+                  : "project"
+              : current?.source;
           const problem = current?.agent_profile === target ? current?.problem : null;
           const missing = !profiles.some((profile) => profile.name === target);
           return (

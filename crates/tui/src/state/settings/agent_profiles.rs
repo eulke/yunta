@@ -194,6 +194,7 @@ impl TuiApp {
     fn agent_profiles_on_display(&self) -> Option<&AgentProfiles> {
         let fields = &self.config_state(self.settings_scope).fields;
         let shows = self.screen == ScreenId::Settings
+            && self.owners.menu.is_none()
             && self.settings_scope != SettingsScope::Organization
             && fields.form.is_some()
             && !fields.advanced;
@@ -264,16 +265,13 @@ impl TuiApp {
         self.keep_draft(draft, None)
     }
 
-    /// Opens Settings on who takes over from `agent_profile`, in the layer of the project of the run on
-    /// display. The one of a project that is not open here is out of reach, so its agent profiles are
-    /// chosen for the person.
+    /// Opens the run's project exceptions. For a different registration the directory supplies
+    /// the owner, including when both registrations point to one checkout.
     pub(crate) fn choose_who_takes_over(&mut self, agent_profile: String) -> UpdateOutcome {
-        let run = self.shown_run();
-        let project = run.as_ref().and_then(|run| run.project.as_deref());
-        let opened = self.new_runs.opened_name();
-        let is_another = project.zip(opened).is_some_and(|(of, opened)| of != opened);
-        let scope = if is_another {
-            SettingsScope::Person
+        let project = self.shown_run().and_then(|run| run.project);
+        let another = project.filter(|name| Some(name.as_str()) != self.new_runs.opened_name());
+        let scope = if another.is_some() {
+            SettingsScope::Registration
         } else {
             SettingsScope::Project
         };
@@ -281,6 +279,9 @@ impl TuiApp {
             scope,
             waits_for: Some(agent_profile),
         });
+        if let Some(name) = another {
+            return self.open_run_project(name);
+        }
         self.open_settings_scope(scope)
     }
 

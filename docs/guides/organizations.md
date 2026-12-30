@@ -17,7 +17,7 @@ Organizations, teams, and workspaces are optional for solo or local use. Until t
 ### Ownership and isolation
 
 - An **organization** owns a disjoint set of registered projects and lists owners (`<user>` or `group:<name>`).
-- In **Settings → Delivery**, the organization’s owners and server administrators with project access [choose one pull request provider](../reference/cli-and-config.md#select-a-pull-request-connector) for its projects. Each project needs its own matching repository link.
+- In **Settings**, choose the organization. Its owners and server administrators can set **Agents** and **Delivery** defaults even before adding a project. A project uses its current owner’s defaults when it starts a run. To set exceptions, open **Projects** and choose the checkout. To publish pull requests, [select a provider and confirm access for that project](../reference/cli-and-config.md#select-a-pull-request-connector).
 - A **team** belongs to one organization, lists `<user>` or `group:<name>` members, and owns projects exclusively within that organization. **Team ownership or membership alone grants no project access**—grant access through a [workspace](workspace-and-knowledge.md) (for example, to `team:<id>`).
 - A **workspace** binds to at most one organization, shares projects owned by that organization across sibling workspaces, grants project access to users, `group:<name>` groups, same-organization `team:<id>` subjects, or a [bridge](writing-bridges.md#act-by-itself) as `bridge:<name>`, and names delegated workspace administrators.
 - The server refuses cross-organization project sharing, `team:<id>` grants, and published operation consumers, as well as organization reassignment, stale revisions, and deletions of referenced records.

@@ -76,17 +76,8 @@ impl Field {
         } else {
             value.as_u64()
         };
-        if let (Some(n), Some(rules)) = (amount, &field.rules) {
-            if rules.min.is_some_and(|min| n < min) || rules.max.is_some_and(|max| n > max) {
-                return Err("Enter an amount within the allowed range.".into());
-            }
-        }
-        if let Some(reason) = field
-            .rules
-            .as_ref()
-            .and_then(|rules| rules.blocked.get(&field.option_of(&value)))
-        {
-            return Err(reason.clone());
+        if let Some(reason) = restriction(field, &value, amount) {
+            return Err(reason.into());
         }
         Ok(value)
     }

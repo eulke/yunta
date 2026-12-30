@@ -3,6 +3,7 @@ import { Check, Plus, RefreshCw, Search, Settings } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { Access } from "../protocol/generated";
 import type { useProjects, useWorkspaceAccess } from "../protocol/queries";
+import { AddProjectForm } from "./AddProjectForm";
 import type { ProjectTarget, RegisteredProject } from "./projectTargets";
 import { ErrorBanner, LoadingSkeleton } from "./StateNotice";
 import { Button } from "./ui";
@@ -122,6 +123,7 @@ export function ProjectPicker({
   const [adding, setAdding] = useState(false);
   const instructions = useId();
   const guide = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (adding) guide.current?.scrollIntoView?.({ block: "nearest" });
   }, [adding]);
@@ -141,7 +143,17 @@ export function ProjectPicker({
   return (
     <div className="@container/projects space-y-3">
       <p className="text-body text-ink-muted">
-        A project is a checkout on the computer running Yunta.
+        A project is a checkout on the computer running Yunta.{" "}
+        {canAdd ? (
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "projects" }}
+            onClick={onClose}
+            className="text-ink-primary underline underline-offset-2"
+          >
+            Manage projects
+          </Link>
+        ) : null}
       </p>
       {count > 1 || filter ? (
         <Find
@@ -170,7 +182,8 @@ export function ProjectPicker({
       ) : null}
       {resolved && count === 0 ? (
         <p role="status" className="text-label text-ink-muted">
-          No projects are available to your account. Ask an administrator for access.
+          No projects are available to your account.
+          {canAdd ? null : " Ask an administrator for access."}
         </p>
       ) : null}
       {resolved && count > 0 && !inWorkspace.length && !outside.length ? (
@@ -230,6 +243,7 @@ export function ProjectPicker({
         {canAdd ? (
           <Button
             size="sm"
+            ref={opener}
             aria-expanded={adding}
             aria-controls={adding ? instructions : undefined}
             onClick={() => setAdding(!adding)}
@@ -241,16 +255,20 @@ export function ProjectPicker({
       </div>
       {canAdd && adding ? (
         <div id={instructions} ref={guide} className="space-y-2 text-body text-ink-body">
-          <p>
-            In a terminal on the computer running Yunta, run this command with an unused project
-            name and the absolute path to your Git checkout.
+          <AddProjectForm
+            submitLabel="Add and open"
+            onAdded={onSelect}
+            onCancel={() => {
+              setAdding(false);
+              opener.current?.focus();
+            }}
+          />
+          <p className="text-caption text-ink-muted">
+            Or use an unused name in a terminal on that computer, then choose Refresh.
           </p>
           <code className="block rounded-sm bg-surface-subtle px-3 py-2 font-mono text-code text-ink-primary">
             yunta project add shop /srv/shop
           </code>
-          <p>
-            Choose <strong>Refresh</strong>, then select the project.
-          </p>
         </div>
       ) : null}
     </div>

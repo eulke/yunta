@@ -17,7 +17,8 @@ export interface AgentProfileLabel {
 export const ROLE_ORIGIN: Record<RoleSource, string> = {
   workflow: "workflow default",
   machine: "server assignment",
-  organization: "organization assignment",
+  organization: "host assignment",
+  shared: "shared assignment",
   person: "personal assignment",
   project: "project assignment",
   run_flags: "run assignment",

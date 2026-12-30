@@ -6,7 +6,7 @@ import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import type {
   DeliveryAccount,
-  DeliveryChoice,
+  DeliveryProjectChoice,
   PullRequestDelivery,
 } from "../../protocol/generated";
 import { usePullRequestDelivery, useSetPullRequestDelivery } from "../../protocol/queries";
@@ -20,8 +20,14 @@ function guidance(view: PullRequestDelivery) {
   if (view.source === "project_disabled")
     return "This project turns off pull requests in .yunta/config.yaml.";
   if (view.source === "trusted_disabled") return "The server turns off pull requests.";
-  if (view.source === "disabled") return "Pull requests are off in Delivery.";
   if (!view.repository) return "Add a Git remote to this checkout to publish pull requests.";
+  if (view.source === "disabled") return "Pull requests are off in Delivery.";
+  if (view.source === "unset") {
+    if (!view.editor) return "Ask an administrator to set up pull requests.";
+    return view.editor.needs_connection
+      ? "Connect an account with access to this repository."
+      : "Choose a provider in Delivery before confirming this repository.";
+  }
   switch (view.connection.kind) {
     case "connected":
       return view.connection.account;
@@ -35,8 +41,6 @@ function guidance(view: PullRequestDelivery) {
       if (!view.editor) return "Ask an administrator to choose a connection.";
       if (view.editor.project?.accounts.length)
         return "More than one account has access to this repository.";
-      if (!view.provider && view.editor.choices.length > 1)
-        return "Choose a provider in Delivery first.";
       return "Check for duplicate repositories in Connectors.";
     case "unlinked":
       return view.editor
@@ -56,16 +60,15 @@ function Consent({ project, label }: { project: string; label: string }) {
   const view = query.data;
   const { editor, repository, connection, source, owner } = view;
   const grant = editor?.project;
-  const provider = grant?.provider ?? view.provider;
+  const provider = view.provider;
   const accounts = grant?.accounts ?? [];
   const connected = connection.kind === "connected";
   const pending = connection.kind === "pending_approval";
-  const choosing =
-    source === "unset" &&
-    !provider &&
-    connection.kind === "ambiguous" &&
-    (editor?.choices.length ?? 0) > 1;
-  const configure = source === "disabled" || choosing;
+  const configure =
+    Boolean(repository) &&
+    (source === "disabled" || (source === "unset" && !editor?.needs_connection));
+  const destination =
+    owner.kind === "organization" ? `organization:${editor?.organization}` : owner.kind;
   const canEnable = repository && !pending && provider && accounts.length > (connected ? 1 : 0);
   const withdraw = pending ? "Withdraw request" : "Disable pull requests";
   const manage = () => {
@@ -86,14 +89,8 @@ function Consent({ project, label }: { project: string; label: string }) {
   };
   const disabling = review?.kind === "disable";
   const action = connected ? "Change account" : "Enable pull requests";
-  const shared =
-    owner.kind === "organization"
-      ? owner.name
-      : owner.kind === "server"
-        ? "this server"
-        : "your projects on this computer";
   const stale = review?.revision !== editor?.revision;
-  const choice: DeliveryChoice | undefined = disabling
+  const choice: DeliveryProjectChoice | undefined = disabling
     ? { kind: "disable_project" }
     : review?.account &&
         accounts.some(({ connection }) => connection === review.account?.connection)
@@ -156,6 +153,7 @@ function Consent({ project, label }: { project: string; label: string }) {
               <Link
                 to="/settings/$scope"
                 params={{ scope: "delivery" }}
+                search={{ owner: destination }}
                 className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
               >
                 Choose provider <ArrowRight aria-hidden className="size-4" />
@@ -169,11 +167,10 @@ function Consent({ project, label }: { project: string; label: string }) {
                 <Link
                   to="/settings/$scope"
                   params={{ scope: "connectors" }}
-                  search={editor.organization ? { organization: editor.organization } : {}}
+                  search={{ owner: destination }}
                   className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
                 >
-                  {editor.choices.length ? "Manage accounts" : "Connect an account"}{" "}
-                  <ArrowRight aria-hidden className="size-4" />
+                  Connect an account <ArrowRight aria-hidden className="size-4" />
                 </Link>
               )
             )}
@@ -265,12 +262,6 @@ function Consent({ project, label }: { project: string; label: string }) {
                     </label>
                   ))}
                 </fieldset>
-              )}
-              {source === "unset" && (
-                <p>
-                  {provider?.title} becomes the pull request provider for {shared}. Each project
-                  needs its own confirmation.
-                </p>
               )}
               {grant?.requires_approval && (
                 <p>The account pauses until another administrator approves this change.</p>

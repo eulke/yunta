@@ -26,7 +26,7 @@ pub use self::bridges::{BridgeAction, IdentityAction};
 pub use self::ops::DaemonStartArgs;
 pub use self::ops::{
     AuditAction, ConfigAction, ConfigKey, DaemonAction, PackAction, PolicyAction, ProjectAction,
-    ProviderAction, ScheduleAction, TokenAction, WebhookAction,
+    ProviderAction, ScheduleAction, SettingsAction, SettingsTarget, TokenAction, WebhookAction,
 };
 pub use self::organizations::{OrganizationAction, TeamAction};
 pub use self::platform::{
@@ -395,6 +395,11 @@ pub enum Command {
         action: ProviderAction,
     },
 
+    /// Manage defaults shared by an owner's projects.
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
     /// Show or save Yunta configuration.
     Config {
         #[command(subcommand)]

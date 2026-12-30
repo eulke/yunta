@@ -1,4 +1,4 @@
-//! One selector for the current layer. Its list takes the arrow keys while focus stays on
+//! One list opens at a time. It takes the arrow keys while focus stays on
 //! the selector. A search spans all sections and choosing one clears the search.
 
 use super::*;
@@ -7,9 +7,57 @@ use crate::views::picker::{beside, neighbor, select_list, select_option, Select}
 use gpui::{MouseDownEvent, ScrollHandle};
 use yunta_render::settings_navigation::sections;
 
-const LABEL: &str = "Settings section";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Menu {
+    Section,
+    Owner,
+    Project,
+}
+
+impl Menu {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Section => "settings-section",
+            Self::Owner => "settings-owner",
+            Self::Project => "settings-project",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Section => "Settings section",
+            Self::Owner => "Settings owner",
+            Self::Project => "Project exceptions",
+        }
+    }
+
+    fn focus(self, panel: &Panel) -> &FocusHandle {
+        match self {
+            Self::Section => &panel.section_focus,
+            Self::Owner => &panel.owner_focus,
+            Self::Project => &panel.project_focus,
+        }
+    }
+}
+
+pub(super) struct Choices {
+    pub menu: Menu,
+    pub names: Vec<String>,
+    pub selected: Option<usize>,
+    pub shown: String,
+    pub pending: Vec<String>,
+}
+
+impl Panel {
+    pub(super) fn menu_focused(&self, window: &Window) -> bool {
+        self.sections
+            .as_ref()
+            .is_some_and(|open| open.menu.focus(self).is_focused(window))
+    }
+}
 
 pub(super) struct Open {
+    menu: Menu,
     active: usize,
     scroll: ScrollHandle,
 }
@@ -25,12 +73,21 @@ impl FactoryWorkspaceView {
         let search = div()
             .debug_selector(|| "settings-search".into())
             .child(self.settings.search.clone());
-        if self.store.read(cx).active_settings_scope == ConfigScope::Organization {
+        let scope = self.store.read(cx).active_settings_scope;
+        if scope == ConfigScope::Organization {
             return search;
         }
         let headings = form.fields.iter().map(|field| field.section.as_str());
-        let records = RECORDS.map(|record| record.id().0);
-        let choices = sections(headings.chain(records).chain([AGENT_PROFILES, "Other"]));
+        let records = RECORDS
+            .into_iter()
+            .filter(|record| scope != ConfigScope::Shared || matches!(record, Record::Assignment))
+            .map(|record| record.id().0);
+        let choices = sections(
+            headings
+                .chain(records)
+                .chain([AGENT_PROFILES])
+                .chain((scope != ConfigScope::Shared).then_some("Other")),
+        );
         let names: Vec<_> = choices
             .into_iter()
             .map(|(name, _)| name.to_owned())
@@ -55,11 +112,46 @@ impl FactoryWorkspaceView {
         } else {
             &self.settings.section
         };
-        let open = self.settings.sections.as_ref();
+        let selector = self.settings_selector(
+            Choices {
+                menu: Menu::Section,
+                names,
+                selected: selected.filter(|_| !searching),
+                shown: shown.to_owned(),
+                pending,
+            },
+            t,
+            cx,
+        );
+        let bar = row(t)
+            .gap(t.space(Space::Sm))
+            .child(selector)
+            .child(search.flex_1().min_w(t.scaled(216.)).max_w_full());
+        col(t).child(bar).when_some(note, |column, note| {
+            column.child(hint(note, t).text_color(t.tone_warning_fg()))
+        })
+    }
+
+    pub(super) fn settings_selector(
+        &self,
+        choices: Choices,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let Choices {
+            menu,
+            names,
+            selected,
+            shown,
+            pending,
+        } = choices;
+        let open = self.settings.sections.as_ref().filter(|v| v.menu == menu);
+        let id = menu.id();
+        let label = menu.label();
         let control = Select {
-            id: "settings-section".into(),
-            label: LABEL.into(),
-            shown: shown.to_owned().into(),
+            id: id.into(),
+            label: label.into(),
+            shown: shown.into(),
             values: names.iter().cloned().map(SharedString::from).collect(),
             changed: false,
             wrong: false,
@@ -67,11 +159,13 @@ impl FactoryWorkspaceView {
             open: open.is_some(),
         }
         .draw(t)
-        .track_focus(&self.settings.section_focus)
-        .when_some(note.clone(), |control, note| control.aria_description(note))
+        .track_focus(menu.focus(&self.settings))
+        .when(!pending.is_empty(), |control| {
+            control.aria_description(format!("Unfinished edits in {}", pending.join(" and ")))
+        })
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.settings.section_focus.focus(window, cx);
-            view.toggle_sections(selected, cx);
+            menu.focus(&view.settings).focus(window, cx);
+            view.toggle_sections(menu, selected, cx);
         }))
         .when(open.is_some(), |control| {
             control.on_action(cx.listener(|view, _: &DismissOverlay, _, cx| {
@@ -84,7 +178,7 @@ impl FactoryWorkspaceView {
                 .iter()
                 .enumerate()
                 .map(|(at, name)| {
-                    let label = if unfinished(name) {
+                    let label = if pending.contains(name) {
                         format!("{name} · unfinished")
                     } else {
                         name.clone()
@@ -92,24 +186,24 @@ impl FactoryWorkspaceView {
                     let active = open.active == at;
                     let name = name.clone();
                     select_option(
-                        format!("settings-section-{name}").into(),
+                        format!("{id}-{name}").into(),
                         label.into(),
                         None,
-                        !searching && selected == Some(at),
+                        selected == Some(at),
                         active,
                         t,
                     )
                     .when(active, |row| row.aria_active_descendant())
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.settings.section_focus.focus(window, cx);
-                        view.choose_section(&name, cx);
+                        menu.focus(&view.settings).focus(window, cx);
+                        view.choose_setting(menu, &name, cx);
                     }))
                 })
                 .collect::<Vec<_>>()
         });
         let control = beside(
             control.capture_key_down(cx.listener(move |view, event, _, cx| {
-                view.walk_sections(event, selected, &names, cx);
+                view.walk_sections(menu, event, selected, &names, cx);
             })),
         );
         let selector = if let Some((open, rows)) = open.zip(rows) {
@@ -120,46 +214,60 @@ impl FactoryWorkspaceView {
                 cx.notify();
             });
             control.panel(1, move |room, _, _| {
-                select_list("settings-sections", LABEL, &scroll, &room, &t)
-                    .debug_selector(|| "settings-sections".into())
-                    .children(rows)
-                    .on_mouse_down_out(move |event, window, cx| {
-                        if !room.control.contains(&event.position) {
-                            close(event, window, cx);
-                        }
-                    })
-                    .into_any_element()
+                select_list(
+                    SharedString::from(format!("{id}s")),
+                    label,
+                    &scroll,
+                    &room,
+                    &t,
+                )
+                .debug_selector(move || format!("{id}s"))
+                .children(rows)
+                .on_mouse_down_out(move |event, window, cx| {
+                    if !room.control.contains(&event.position) {
+                        close(event, window, cx);
+                    }
+                })
+                .into_any_element()
             })
         } else {
             control
         };
-        let bar = row(t)
-            .gap(t.space(Space::Sm))
-            .child(selector)
-            .child(search.flex_1().min_w(t.scaled(216.)).max_w_full());
-        col(t).child(bar).when_some(note, |column, note| {
-            column.child(hint(note, t).text_color(t.tone_warning_fg()))
-        })
+        selector.into_any_element()
     }
 
-    fn choose_section(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.settings.section = name.to_owned();
+    fn choose_setting(&mut self, menu: Menu, name: &str, cx: &mut Context<Self>) {
         self.settings.switch_scope(cx);
+        match menu {
+            Menu::Section => self.settings.section = name.to_owned(),
+            Menu::Owner => self.choose_settings_owner(name, cx),
+            Menu::Project => self.choose_settings_project(name, cx),
+        }
         cx.notify();
     }
 
-    fn toggle_sections(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
-        self.settings.sections = self.settings.sections.is_none().then(|| {
-            let active = selected.unwrap_or_default();
-            let scroll = ScrollHandle::new();
-            scroll.scroll_to_item(active);
-            Open { active, scroll }
-        });
+    fn toggle_sections(&mut self, menu: Menu, selected: Option<usize>, cx: &mut Context<Self>) {
+        self.settings.sections = self
+            .settings
+            .sections
+            .as_ref()
+            .is_none_or(|open| open.menu != menu)
+            .then(|| {
+                let active = selected.unwrap_or_default();
+                let scroll = ScrollHandle::new();
+                scroll.scroll_to_item(active);
+                Open {
+                    menu,
+                    active,
+                    scroll,
+                }
+            });
         cx.notify();
     }
 
     fn walk_sections(
         &mut self,
+        menu: Menu,
         event: &KeyDownEvent,
         selected: Option<usize>,
         names: &[String],
@@ -170,9 +278,9 @@ impl FactoryWorkspaceView {
             return;
         }
         let key = stroke.key.as_str();
-        let Some(open) = &mut self.settings.sections else {
+        let Some(open) = self.settings.sections.as_mut().filter(|v| v.menu == menu) else {
             if matches!(key, "down" | "up") {
-                self.toggle_sections(selected, cx);
+                self.toggle_sections(menu, selected, cx);
                 cx.stop_propagation();
             }
             return;
@@ -183,7 +291,7 @@ impl FactoryWorkspaceView {
             "end" => names.len().checked_sub(1),
             "enter" | "space" => {
                 if let Some(name) = names.get(open.active).filter(|_| !event.is_held) {
-                    self.choose_section(name, cx);
+                    self.choose_setting(menu, name, cx);
                 }
                 cx.stop_propagation();
                 return;

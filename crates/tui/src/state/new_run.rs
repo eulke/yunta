@@ -157,14 +157,15 @@ impl NewRuns {
         let unlisted = unlisted.filter(|_| !self.projects.iter().any(|p| p.name == opened));
         let listed = unlisted.chain(&self.projects).cloned().collect();
         let in_use = self.chosen.as_deref().unwrap_or(opened);
-        projects_to_pick(listed, in_use)
-            .into_iter()
+        let projects = projects_to_pick(listed, in_use);
+        projects
+            .iter()
             .map(|listed| {
                 let project = (listed.name != opened).then(|| listed.name.clone());
                 Row {
                     sign: RowSign::Choice(self.chosen == project),
                     takes: Some(Take::Project(project)),
-                    ..Row::of(listed.label())
+                    ..Row::of(listed.picker_label(&projects))
                 }
             })
             .collect()

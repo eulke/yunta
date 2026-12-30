@@ -32,7 +32,32 @@ export function sectionSurface(section: string) {
   return owner(section).surface;
 }
 
-export function topicsFor(sections: string[]) {
+/** A project keeps its exceptions together in one draft. Direct links into
+ * profiles, roles and providers open the corresponding section of Agents. */
+export function topicsFor(sections: string[], combined = false) {
   const available = new Set(sections.map(topicOf));
-  return topics.filter((t) => available.has(t.key));
+  const visible = topics.filter((t) => available.has(t.key));
+  const agents = visible.filter((t) => t.surface === "execution");
+  return visible.flatMap(
+    (
+      topic,
+    ): Array<{
+      key: SettingsTopic["key"];
+      label: string;
+      sections: readonly string[];
+      related: string[];
+    }> => {
+      if (!combined || topic.surface !== "execution") return [{ ...topic, related: [] }];
+      return topic === agents[0]
+        ? [
+            {
+              key: topic.key,
+              label: "Agents",
+              related: agents.map((t) => t.key),
+              sections: agents.flatMap((t) => [...t.sections]),
+            },
+          ]
+        : [];
+    },
+  );
 }

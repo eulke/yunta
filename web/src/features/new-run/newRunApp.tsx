@@ -13,10 +13,10 @@ import {
 } from "@tanstack/react-router";
 import { render } from "@testing-library/react";
 import { vi } from "vitest";
-import { type ProjectChoice, ProjectChoicesContext } from "../../components/projectChoices";
+import { AppShell } from "../../components/AppShell";
 import { holdCodeReader } from "../../lib/codeReader";
 import { codeReaderFromDisk } from "../../lib/codeReaderFromDisk";
-import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
+import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { yuntaClient } from "../../protocol/client";
 import {
@@ -26,9 +26,8 @@ import {
   type RunThread,
   type RunView,
 } from "../../protocol/generated";
-import { RealtimeProvider, useInitialize } from "../../protocol/queries";
+import { RealtimeProvider } from "../../protocol/queries";
 import { RunWindowPage } from "../runs/RunWindowPage";
-import { SetupReturn } from "../work/SetupReturn";
 import { NewRunPage, type NewRunSearch } from "./NewRunPage";
 import { SCRIPT, scriptLists, scriptSummaries, scriptUsage } from "./newRunScript";
 
@@ -69,7 +68,11 @@ export class DaemonStub {
       socket_path: "/tmp/yunta.sock",
     }),
     "workflow.list": () => ({ items: scriptSummaries() }),
-    "project.get": () => SCRIPT.project,
+    "project.list": () => ({ items: [`${SCRIPT.project.name}=/code/payments-api`] }),
+    "project.get": ({ name = "default" }) => ({ ...SCRIPT.project, name }),
+    "workspace.list": () => ({ items: [] }),
+    "organization.list": () => ({ items: [] }),
+    "work.list": () => ({ items: [] }),
     "run.list": () => ({ items: SCRIPT.recent_runs }),
     "provider.models": () => scriptLists(),
     "workflow.usage": ({ workflow }) => {
@@ -139,30 +142,20 @@ class UnseenSizes {
   disconnect() {}
 }
 
-/** The shell: links to the screen and away from it, the switch of projects, and the way back. */
-function Shell({ projects }: { projects: readonly ProjectChoice[] }) {
-  const { activeProject, activeWorkspace, setActiveProject } = useActiveProject();
-  const actor = useInitialize().data?.actor_id;
-  const choices = { offered: projects, selected: activeProject, select: setActiveProject };
-  return (
-    <ProjectChoicesContext value={choices}>
-      <Link to="/new">Open New run</Link>
-      <Link to="/work">Go elsewhere</Link>
-      {actor ? (
-        <SetupReturn actor={actor} project={activeProject} workspace={activeWorkspace} />
-      ) : null}
-      <Outlet />
-    </ProjectChoicesContext>
-  );
-}
-
-/** Opens the app at `at` on the script's project, with the other `projects` a person can go to. */
-export function renderApp(at = "/work", projects: readonly ProjectChoice[] = []) {
+/** Opens the app at `at` on the script's project. */
+export function renderApp(at = "/work") {
   // The window of a run holds what a person reads, and jsdom gives nothing a size.
   vi.stubGlobal("ResizeObserver", UnseenSizes);
   window.localStorage.setItem("yunta.web.activeProject", SCRIPT.project.name);
-  const own = { name: SCRIPT.project.name, path: "/code/payments-api" };
-  const rootRoute = createRootRoute({ component: () => <Shell projects={[own, ...projects]} /> });
+  const rootRoute = createRootRoute({
+    component: () => (
+      <AppShell>
+        <Link to="/new">Open New run</Link>
+        <Link to="/work">Go elsewhere</Link>
+        <Outlet />
+      </AppShell>
+    ),
+  });
   const page = (path: string) =>
     createRoute({ getParentRoute: () => rootRoute, path, component: () => <p>{path}</p> });
   const newRun = createRoute({

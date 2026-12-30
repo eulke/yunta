@@ -16,6 +16,7 @@
 //!   answer takes back nothing.
 //! - [`run_calls`]: what the window of a run asks the daemon for.
 //! - [`settings`]: CLI and TUI choices and readable field values.
+//! - `settings_calls` keeps shared defaults and project exceptions on their respective methods.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
@@ -35,6 +36,7 @@ pub mod run_calls;
 pub mod runtime;
 pub mod secondary_state;
 pub mod settings;
+pub mod settings_calls;
 pub mod state;
 pub mod theme;
 // The pictures use the rest of it, and they are of Unix alone.
@@ -210,8 +212,6 @@ mod tests {
             press_code(&mut app, KeyCode::Down);
         }
         assert_eq!(app.project_config.fields.selected().unwrap().path, path);
-        press_code(&mut app, KeyCode::Enter);
-        press_code(&mut app, KeyCode::Right);
         press_code(&mut app, KeyCode::Enter);
         let values = &app.project_config.fields.form.as_ref().unwrap().values;
         assert_eq!(values["commands"]["lint"]["cmd"], "cargo clippy");

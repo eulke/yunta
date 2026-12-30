@@ -33,18 +33,18 @@ yunta init
 yunta list
 ```
 
-Initialization creates `.yunta/config.yaml` and installs `starter` and [`workflow-builder`](writing-workflows.md#build-a-workflow-from-an-example). **New run** offers the same in the browser, Desktop and the terminal to an administrator of a repository with nothing set up, and shows the file before it writes it. If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
+Initialization creates `.yunta/config.yaml` and installs `starter` and [`workflow-builder`](writing-workflows.md#build-a-workflow-from-an-example). The generated `starter_agent_profiles` fill gaps in your profiles. A shared profile with the same name takes precedence. **New run** offers initialization to an administrator in an unconfigured repository and shows the file before writing it. To try a local decision without a provider, follow the [5-minute quickstart](../tutorial.md).
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings → Agents**. When you connect locally, choose **Personal defaults** to share your setup across projects or **This project** to configure just this repository.
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. Open **Settings** and select **Personal**, **Server** or your organization. Configure **Agents** once for these projects.
 
 1. In **Agent profiles**, configure `builder` and add `auditor`. For each profile, choose a provider and a model. You can follow the CLI’s default, follow a family such as Opus or select a fixed version.
 2. In **Workflow roles**, choose **Assign role**. Enter `reviewer`, select `auditor` and choose **Add assignment**. Review your changes and save.
-3. Under **Settings → Project → Commands**, set `test` to the command that tests your repository.
+3. Open **Settings → Projects**, select the checkout and open **Commands**. Set `test` to the command that tests your repository.
 4. Check the effective values, review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
 
-In **Settings → Project**, **YAML** opens the same draft as the fields for the selected layer. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
+In the project, **YAML** opens the same draft as the fields. Use it to repair a file that fails validation. To keep both the profiles and the test command in the repository, use a project configuration like this one.
 
 ```yaml config=project
 version: 1
@@ -59,9 +59,9 @@ commands:
 
 A **role** describes a job in a workflow. An **agent profile** says which provider and model do that job. Here, `yunta/fix` uses the profile named `builder` for its `builder` role. The `reviewer` role in `yunta/review` uses `auditor`. The assignment also covers other workflows that ask for `reviewer`, even when they supply a [default model](../reference/language.md#workflow-roles-and-agent-profiles).
 
-To share an agent profile with your team, save it in **This project** and commit the project configuration. Editing an inherited profile copies its entire definition into this layer. Review its [icon and personality](../reference/language.md#agent-profile-identity) before sharing it. **Reset** on a role removes this layer’s assignment and restores inheritance.
+Set a profile or assignment under the project's **Agents** section when it should differ from the shared choice. Editing a shared profile here copies its entire definition into the repository. Review its [icon and personality](../reference/language.md#agent-profile-identity) before committing. **Reset** removes a project assignment and uses the shared choice again.
 
-In **Settings → Project → General**, choose **Inherit** to follow the current default for approval requests. For **Session settings**, a project can isolate the CLI or inherit the host’s choice. Only trusted settings can enable personal CLI configuration.
+Under **General**, a checked **Use default** box keeps the switch at the effective value. Clear it to set a project value, even if it matches today's default. Check it again to remove the exception. Under **Session settings**, a project can isolate the CLI. Only trusted settings can enable personal CLI configuration.
 
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 
@@ -196,7 +196,7 @@ yunta check yunta/fix
 
 ## Take a fix to a pull request
 
-[Check the provider and detected repository in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Confirm access to the detected repository in **Settings → Project → Pull requests**. The connector reads the base branch and handles pull requests. The daemon keeps Git fetch and push separate from the connector's grant.
+[Select the provider in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Open **Projects**, select the checkout and confirm the detected repository and account under **Pull requests**. The connector reads the base branch and handles pull requests. The daemon keeps Git fetch and push separate from the connector's grant.
 
 For a private repository, configure an SSH remote and make the SSH agent available to the daemon through `SSH_AUTH_SOCK` or set its `GIT_SSH_COMMAND`. The daemon does not use a connector grant or an environment token to authenticate an HTTPS push. Git runs without hooks or HTTP redirects. When updating a branch, Yunta uses `--force-with-lease` with the last commit it pushed to protect other people's commits.
 

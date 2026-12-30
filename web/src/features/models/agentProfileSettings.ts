@@ -365,14 +365,15 @@ export class AgentProfileSettings {
   private adding: { name: string; entry: Entry } | null = null;
 
   constructor(
-    /** The project of the layer. `null` for one of every project. */
+    /** The project of the layer. `null` when the screen edits defaults or a private file. */
     private readonly project: string | null,
   ) {}
 
   /** What the screen says before the table. */
   lead(): string {
-    const place = this.project === null ? "in every project" : `in ${this.project}`;
-    return `Choose the model, identity and fallback for each profile ${place}.`;
+    return this.project === null
+      ? "Choose a model, identity and fallback for each profile."
+      : `Choose the model, identity and fallback for each profile in ${this.project}.`;
   }
 
   /**

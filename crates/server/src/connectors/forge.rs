@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 
 use yunta_domain::id::{BridgeName, Digest, ProjectId};
+use yunta_domain::settings::SettingsOwner;
 use yunta_engine::engine::ProjectForge;
 use yunta_forge::port::{ForgeError, ForgePort, UnconfiguredForge};
 use yunta_forge::program::{Operation, ProgramForge, Reply, Request};
@@ -57,7 +58,7 @@ impl ForgeRegistry {
         let Ok(daemon) = self.0.read().map(|dispatcher| dispatcher.upgrade()) else {
             return unconfigured();
         };
-        let (organization, book) = match daemon {
+        let (owner, book) = match daemon {
             Some(daemon) => {
                 let (Ok(owner), Ok(book)) =
                     (daemon.delivery_owner(project), daemon.connectors.registry())
@@ -68,12 +69,13 @@ impl ForgeRegistry {
             }
             // The default engine starts before the dispatcher. It cannot use
             // any grant until attachment and a fresh check of catalog ownership.
-            None => (None, Registry::default()),
+            None => (SettingsOwner::Personal {}, Registry::default()),
         };
-        let Some(provider) = book.delivery_provider(organization.as_deref(), config) else {
+        let Some(provider) = book.delivery_provider(&owner, config) else {
             return unconfigured();
         };
-        let grant_id = book.grant_id(organization.as_deref(), &provider, project);
+        let organization = owner.organization().map(str::to_owned);
+        let grant_id = book.grant_id(&owner, &provider, project);
         let (repository_id, repository) = origin;
         let registry = self.clone();
         // A link can outlive a symlink to the checkout. Bind this port to the
@@ -249,7 +251,7 @@ impl Link {
         let owner = daemon
             .delivery_owner(&self.project)
             .map_err(|_| refused())?;
-        if self.organization != owner {
+        if self.organization.as_deref() != owner.organization() {
             return Err(refused());
         }
         let config = daemon
@@ -263,15 +265,11 @@ impl Link {
             return Err(refused());
         }
         let registry = daemon.connectors.registry().map_err(|_| unavailable())?;
-        if registry
-            .delivery_provider(owner.as_deref(), &config)
-            .as_ref()
-            != Some(&self.provider)
-        {
+        if registry.delivery_provider(&owner, &config).as_ref() != Some(&self.provider) {
             return Err(refused());
         }
         let grant_id = registry
-            .grant_id(owner.as_deref(), &self.provider, &self.project)
+            .grant_id(&owner, &self.provider, &self.project)
             .ok_or_else(refused)?;
         if self.grant_id.as_ref() != Some(&grant_id) {
             return Err(refused());
@@ -279,13 +277,7 @@ impl Link {
         let target = ProjectRepository::new(&self.root, (id, name));
         let grant = daemon
             .connectors
-            .granted_source(
-                &registry,
-                owner.as_deref(),
-                &self.provider,
-                &self.project,
-                &target,
-            )
+            .granted_source(&registry, &owner, &self.provider, &self.project, &target)
             .ok_or_else(refused)?;
         Ok(ResolvedLink {
             entry: grant.entry.clone(),

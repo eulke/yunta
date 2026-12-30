@@ -1,7 +1,7 @@
 //! One projection supplies Settings and authorizes each change. Recheck the
 //! directory after calls to outside services, under the same lock as owner edits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::id::BridgeName;
 use yunta_domain::organizations::{is_valid_workspace_subject, Organization};
@@ -16,9 +16,27 @@ use crate::connectors::{Connection, Registry};
 
 impl Catalog {
     pub(super) fn owning_organization(&self, project: &str) -> Option<&Organization> {
+        yunta_domain::settings::owning_organization(&self.organizations, project)
+    }
+
+    pub(super) fn settings_owner(
+        &self,
+        project: &str,
+        remote: bool,
+    ) -> yunta_domain::settings::SettingsOwner {
+        yunta_domain::settings::SettingsOwner::for_project(&self.organizations, project, remote)
+    }
+
+    /// Resolve a whole directory without looking through every organization for every row.
+    pub(super) fn project_owners(&self) -> BTreeMap<&str, &str> {
         self.organizations
             .iter()
-            .find(|org| org.projects.iter().any(|p| p == project))
+            .flat_map(|org| {
+                org.projects
+                    .iter()
+                    .map(move |name| (name.as_str(), org.id.as_str()))
+            })
+            .collect()
     }
 
     pub(super) fn check_connector_project(
@@ -34,16 +52,25 @@ impl Catalog {
     }
 
     pub(super) fn connector_owner(&self, auth: &AuthContext, organization: Option<&str>) -> bool {
-        if auth.transport != Transport::Protected || auth.project.is_some() {
-            return false;
-        }
         match organization {
-            None => manager(auth),
-            Some(id) => {
-                self.organizations.iter().any(|org| org.id == id)
-                    && (manager(auth) || self.is_org_owner(id, auth))
-            }
+            None => Self::manages_settings(auth, None),
+            Some(id) => self
+                .organizations
+                .iter()
+                .find(|o| o.id == id)
+                .is_some_and(|org| Self::manages_settings(auth, Some(org))),
         }
+    }
+
+    pub(super) fn manages_settings(
+        auth: &AuthContext,
+        organization: Option<&Organization>,
+    ) -> bool {
+        auth.transport == Transport::Protected
+            && auth.project.is_none()
+            && (manager(auth)
+                || (role_access_cap(auth.role).is_some()
+                    && organization.is_some_and(|org| org.has_owner(auth.principal()))))
     }
 
     pub(super) fn connector_permissions(

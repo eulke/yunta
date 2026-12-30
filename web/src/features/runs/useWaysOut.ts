@@ -2,12 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { isMotionReduced } from "../../lib/ui-helpers";
-import {
-  runDestination,
-  useInitialize,
-  useMaintenanceState,
-  useWorkflows,
-} from "../../protocol/queries";
+import { useInitialize, useMaintenanceState, useWorkflows } from "../../protocol/queries";
 import { draftsOf } from "../new-run/drafts";
 import { TEXT } from "../new-run/newRun";
 import type { LiveRun } from "./liveRun";
@@ -44,9 +39,8 @@ export function useWaysOut({ live, open }: RunScreen, runs: LiveRuns) {
       case "new_run": {
         const { run } = live.model;
         if (actor && run) {
-          const { activeProject: project, activeWorkspace: workspace } = runDestination(run);
           draftsOf(queries, actor)
-            .following(run, { project, workspace })
+            .following(run)
             .act({ kind: "type", field: TEXT, text: opens.request });
         }
         void navigate({ to: "/new", search: { follows: opens.follows } });

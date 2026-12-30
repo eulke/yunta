@@ -966,6 +966,70 @@ printf '%s' "$TEXT" >> "$1"
         daemon.stop().await;
     }
 
+    /// A layered switch follows the parent until pinned. Restoring the default removes the key
+    /// from the file on a checked save.
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/domain/src/settings.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_settings_switch_pins_and_restores_the_default() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let path = proj.join(".yunta/config.yaml");
+            let source = format!("{CFG_YAML}metrics: {{enabled: false}}\n");
+            std::fs::write(&path, &source).unwrap();
+            let mut pty = LivePtyHarness::spawn(&sock, &proj, 60, 24, &[], &[]);
+            pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
+            pty.send(b"S");
+            pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
+            pty.send(b"/metrics.enabled\r");
+            let shows = |text: &str, value: &str, check: &str| {
+                text.lines().any(|line| {
+                    line.contains("▸ Collect metrics")
+                        && line.contains(value)
+                        && line.contains(check)
+                })
+            };
+            pty.wait_for("local metrics", |s| {
+                shows(&s.contents(), "Off", "[ ] Use default")
+            });
+            for (key, value, check) in [
+                (b'd', "On", "[x] Use default"),
+                (b'd', "On", "[ ] Use default"),
+                (b' ', "Off", "[ ] Use default"),
+                (b'd', "On", "[x] Use default"),
+            ] {
+                pty.send(&[key]);
+                pty.wait_for(value, |s| shows(&s.contents(), value, check));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            pty.send(b"w");
+            pty.wait_for("checked save", |s| {
+                let text = s.contents();
+                shows(&text, "On", "[x] Use default")
+                    && !text.contains("[modified]")
+                    && !text.contains("[saving]")
+            });
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let layer = yunta_domain::settings::form(
+                &saved,
+                yunta_domain::config::ConfigScope::Project,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                layer.values.pointer("/metrics/enabled").is_none(),
+                "{saved}"
+            );
+            pty.send(b"qq");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+        daemon.stop().await;
+    }
+
     /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
     /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/state/settings/agent_profiles.rs`, `crates/tui/src/views/settings.rs`, `crates/tui/src/views/agent_profiles.rs`, `crates/server/src/dispatch.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

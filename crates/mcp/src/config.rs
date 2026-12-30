@@ -1,6 +1,7 @@
 //! Guard writes and paid checks separately from decision confirmations. The
 //! session keeps a digest of the exact request so it retains no settings source.
-//! Only config.save owns the final compare-and-swap, including after a preview.
+//! The daemon checks the reviewed revision at save time, including any change
+//! to the projects that inherit an owner's defaults.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +14,11 @@ use yunta_domain::settings::{form, ConfigAgentProfileChoice, ConfigForm, ConfigP
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigSaveParams, Method, ProviderModelsParams, ProviderProbeParams, Refresh,
 };
+use yunta_protocol::settings::{
+    EditSettingsParams, SaveSettingsParams, SettingsParams, SharedSettingsSource,
+};
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
+use yunta_render::method_views::{settings_owner, settings_projects};
 
 use super::{
     map_protocol_error, reject_unknown_keys, JsonRpcErrorCode, McpError, McpTransport,
@@ -46,7 +51,7 @@ impl ActionConfirmations {
                 }
                 Some(probe)
             }
-            Method::ConfigSave => None,
+            Method::ConfigSave | Method::SettingsSave => None,
             _ => return Err(McpError::internal_error("Unknown guarded action.", None)),
         };
         request.sort_all_objects();
@@ -65,6 +70,8 @@ impl ActionConfirmations {
         }
         let summary = if let Some(probe) = paid {
             format!("Send one turn to {} in {}. This spends tokens and does not establish the remaining balance. No turn sent.", probe.provider, probe.project.as_deref().unwrap_or("the current project"))
+        } else if method == Method::SettingsSave {
+            preview_shared(transport, &request).await?
         } else {
             preview_settings(transport, &request).await?
         };
@@ -79,6 +86,60 @@ impl ActionConfirmations {
         pending.insert(token.clone(), binding);
         Err(McpError::new(code, format!("{summary}\nWait for explicit approval. Repeat the same request with confirmation_token: {token}"), Some(json!({"code":"confirmation_required", "confirmation_token":token, "preview":summary}))))
     }
+}
+
+async fn preview_shared<T: McpTransport>(
+    transport: &T,
+    request: &Value,
+) -> Result<String, McpError> {
+    let save: SaveSettingsParams = serde_json::from_value(request.clone()).map_err(|_| {
+        McpError::invalid_params(
+            "Provide an owner, draft and revision from settings_get.",
+            None,
+        )
+    })?;
+    let read = SettingsParams {
+        owner: save.owner.clone(),
+    };
+    let current = transport
+        .invoke(Method::SettingsGet, json!(read))
+        .await
+        .map_err(|error| map_protocol_error(Method::SettingsGet, &error))?;
+    let layer: SharedSettingsSource = serde_json::from_value(current)
+        .map_err(|_| McpError::internal_error("Cannot verify the settings owner.", None))?;
+    if layer.owner != save.owner || layer.revision != save.expected {
+        return Err(McpError::new(
+            JsonRpcErrorCode(super::JSONRPC_UNAVAILABLE_ACTION),
+            "The owner, settings or affected projects changed. Reread settings_get before saving.",
+            None,
+        ));
+    }
+    let request = EditSettingsParams {
+        owner: save.owner,
+        source: save.source.clone(),
+        edits: Vec::new(),
+    };
+    let preview = transport
+        .invoke(Method::SettingsEdit, json!(request))
+        .await
+        .map_err(|_| {
+            McpError::invalid_params("Review the draft with settings_edit before saving.", None)
+        })?;
+    let summary = format!(
+        "Save {} defaults for all projects, including new ones. {}. Revision {}",
+        settings_owner(&layer.owner),
+        settings_projects(&layer.projects),
+        save.expected
+    );
+    review_preview(
+        transport,
+        ConfigScope::Shared,
+        &layer.source,
+        &save.source,
+        preview,
+        summary,
+    )
+    .await
 }
 
 async fn preview_settings<T: McpTransport>(
@@ -144,13 +205,38 @@ async fn preview_settings<T: McpTransport>(
         .map_err(|_| {
             McpError::invalid_params("Review the draft with config_edit before saving.", None)
         })?;
+    let target = if matches!(scope, ConfigScope::Person) {
+        "personal settings"
+    } else {
+        save.project.as_deref().unwrap_or("the current project")
+    };
+    let summary = format!("Save {} settings for {target}", save.scope);
+    review_preview(
+        transport,
+        scope,
+        &layer.source,
+        &save.source,
+        preview,
+        summary,
+    )
+    .await
+}
+
+async fn review_preview<T: McpTransport>(
+    transport: &T,
+    scope: ConfigScope,
+    source: &str,
+    expected_draft: &str,
+    preview: Value,
+    target: String,
+) -> Result<String, McpError> {
     let draft = serde_json::from_value::<ConfigForm>(preview)
         .ok()
-        .filter(|form| form.source == save.source)
+        .filter(|form| form.source == expected_draft)
         .ok_or_else(|| {
             McpError::internal_error("Cannot verify this exact draft. Nothing saved.", None)
         })?;
-    let original = form(&layer.source, scope, &[], None).ok();
+    let original = form(source, scope, &[], None).ok();
     let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
     let lists = if touches_agent_profiles(&draft, before) {
         let known = json!(ProviderModelsParams {
@@ -165,13 +251,18 @@ async fn preview_settings<T: McpTransport>(
     } else {
         Vec::new()
     };
-    let warnings = review_settings(&draft, before, &lists)
-        .map_err(|reason| McpError::invalid_params(reason, None))?;
-    let target = if matches!(scope, ConfigScope::Person) {
-        "personal settings"
-    } else {
-        save.project.as_deref().unwrap_or("the current project")
-    };
+    // A model warning can quote a private field value. The owner can inspect
+    // the complete rules and choices in the structured settings_edit response.
+    let warnings = review_settings(&draft, before, &lists).map_err(|reason| {
+        if scope == ConfigScope::Shared {
+            McpError::invalid_params(
+                "Review field rules and model choices privately with settings_edit.",
+                None,
+            )
+        } else {
+            McpError::invalid_params(reason, None)
+        }
+    })?;
     let summary = match original {
         None => "replace unreadable settings".to_owned(),
         Some(original) => {
@@ -184,13 +275,15 @@ async fn preview_settings<T: McpTransport>(
             }
         }
     };
-    let mut message = format!(
-        "Save {} settings for {target} · {summary}. Nothing saved.",
-        save.scope
-    );
-    for warning in warnings {
-        message.push(' ');
-        message.push_str(&warning);
+    let mut message = format!("{target} · {summary}. Nothing saved.");
+    if scope == ConfigScope::Shared && !warnings.is_empty() {
+        message
+            .push_str(" Review field constraints and agent profiles privately before confirming.");
+    } else {
+        for warning in warnings {
+            message.push(' ');
+            message.push_str(&warning);
+        }
     }
     Ok(message)
 }
@@ -210,6 +303,11 @@ fn changed_keys(prefix: &str, before: &Value, after: &Value, changes: &mut Vec<S
                 };
                 match (old.get(key), new.get(key)) {
                     (Some(a), Some(b)) => changed_keys(&path, a, b, changes),
+                    (Some(value), None) | (None, Some(value))
+                        if value.as_object().is_some_and(|fields| !fields.is_empty()) =>
+                    {
+                        changed_keys(&path, &Value::Object(Map::new()), value, changes);
+                    }
                     _ => changes.push(path),
                 }
             }

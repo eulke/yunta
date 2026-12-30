@@ -277,6 +277,11 @@ fn what_a_stricter_layer_rules_out_says_why_and_is_not_picked(cx: &mut TestAppCo
     assert_eq!(s.written(), "never");
     rules_out(&mut s, NEVER);
     assert_eq!(s.written(), "never");
+    s.click(RESET);
+    assert!(s.written().is_null());
+    assert_eq!(s.picked(), [ASK]);
+    assert_eq!(s.says(RESET), None);
+    assert!(s.cases().is_empty());
 }
 
 /// A person who looks at a project that is stricter than they are reads it in their own settings.

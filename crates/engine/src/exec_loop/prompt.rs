@@ -1478,20 +1478,13 @@ pub(crate) fn load_node_skills(
     ) {
         search_dirs.push((proj_skills, true));
     }
-    let remote_mode = engine.is_remote_mode();
-    if !remote_mode {
+    let allow_person = engine.run_permits_person(state);
+    if allow_person {
         search_dirs.push((engine.person_root().join("skills"), false));
     }
     for p in &state.config.skills_paths {
         let raw = Path::new(p);
-        if remote_mode {
-            // In remote mode, allow only symlink-free project-relative skill directories.
-            if let Ok(safe_dir) =
-                crate::workflows::ensure_no_symlink_escape_relpath(engine.project_root(), p)
-            {
-                search_dirs.push((safe_dir, true));
-            }
-        } else if !p.starts_with('~') && raw.is_relative() {
+        if !allow_person || (!p.starts_with('~') && raw.is_relative()) {
             if let Ok(safe_dir) =
                 crate::workflows::ensure_no_symlink_escape_relpath(engine.project_root(), p)
             {
@@ -1514,7 +1507,7 @@ pub(crate) fn load_node_skills(
     {
         pack_roots.push((repo_packs, true));
     }
-    if !remote_mode {
+    if allow_person {
         pack_roots.push((engine.person_root().join("packs"), false));
     }
 

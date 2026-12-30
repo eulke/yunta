@@ -1,8 +1,7 @@
-import { Link, useBlocker, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   ChevronRight,
   CodeXml,
   Eye,
@@ -14,10 +13,8 @@ import {
   Shield,
   Wrench,
 } from "lucide-react";
-import { Switch } from "radix-ui";
 import {
   type ReactNode,
-  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -50,7 +47,9 @@ import type {
   PendingMigrationView,
   PolicyStatusView,
   ResolvedWorkspaceNames,
+  SettingsGroup,
 } from "../../protocol/generated";
+import { ownerKey, useSharedSource } from "../../protocol/ownerSettings";
 import {
   useAdoptionStatus,
   useConfig,
@@ -62,7 +61,6 @@ import {
   useProjectInitMutation,
   useProjectInitPreview,
   useProjects,
-  usePullRequestDelivery,
   useSettingsMutations,
 } from "../../protocol/queries";
 import { Connectors } from "../connectors/Connectors";
@@ -83,10 +81,16 @@ import { OrganizationModels } from "./OrganizationModels";
 import { ProjectDelivery } from "./ProjectDelivery";
 import { ProjectSources } from "./ProjectSources";
 import { PullRequestSettings } from "./PullRequestSettings";
+import {
+  NoSelection,
+  SettingsProjects,
+  scopeLabel,
+  useSettingsSelection,
+} from "./SettingsDirectory";
 import { SettingsFields, type SettingsSurface } from "./SettingsFields";
 import { SettingsNavigation } from "./SettingsNavigation";
 import { SettingsReview } from "./SettingsReview";
-import { ChoiceGroup, inputStyle } from "./SettingsValues";
+import { ChoiceGroup, inputStyle, SettingSwitch } from "./SettingsValues";
 import type { SettingsScope } from "./sections";
 import { adoptionLevels, adoptionLevelToNumber, formatAdoptionLevel } from "./settingsChoices";
 import { useAgentProfileSettings } from "./useAgentProfileSettings";
@@ -97,7 +101,8 @@ export interface SettingsSearchParams {
   /** The profile whose list of who takes over opens with the page. */
   takes_over_from?: string;
   organization?: string;
-  layer?: "person" | "project";
+  project?: string;
+  owner?: string;
 }
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
@@ -228,55 +233,18 @@ function MigrationPreviewBlock({ preview }: { preview: string }) {
 }
 
 /** The page identifies the task. This choice identifies the file an edit changes. */
-function SettingsFor({
-  scope,
-  target,
-  surface,
-}: {
-  scope: "person" | "project";
-  target: string;
-  surface: SettingsSurface;
-}) {
-  const navigate = useNavigate();
-  const hash = useLocation({ select: (location) => location.hash });
-  return (
-    <label className="settings-select relative min-w-0 max-w-full">
-      <span className="sr-only">Settings for</span>
-      <select
-        className={`${inputStyle} max-w-full sm:max-w-72`}
-        value={scope}
-        onChange={(event) => {
-          const layer = event.target.value === "person" ? "person" : "project";
-          void navigate({
-            to: "/settings/$scope",
-            params: { scope: surface === "general" ? layer : surface },
-            search: surface === "general" ? {} : { layer },
-            hash,
-            resetScroll: false,
-          });
-        }}
-      >
-        <option value="person">Personal defaults</option>
-        <option value="project">This project · {target}</option>
-      </select>
-      <ChevronDown
-        aria-hidden
-        className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-ink-muted"
-      />
-    </label>
-  );
-}
-
 function ConfigurationEditor({
   surface = "general",
   overview,
   effectiveConfig,
-  scope,
+  scope: layer,
   project,
+  parent,
   canEdit,
   onDirtyChange,
 }: {
-  scope: "person" | "project";
+  scope: "person" | "project" | SettingsGroup;
+  parent?: SettingsGroup;
   surface?: SettingsSurface;
   overview?: ReactNode;
   effectiveConfig: Config | null;
@@ -287,18 +255,31 @@ function ConfigurationEditor({
 }) {
   const focused = surface !== "general";
   const local = !useInitialize().data?.capabilities.includes("remote");
-  const target = useProjectLabel(project);
+  const shared = typeof layer === "object" ? layer : undefined;
+  const scope = typeof layer === "object" ? "shared" : layer;
+  const { label: target, aliases, known } = useCheckout(project, scope === "project");
   const effectiveProject = scope === "project" ? project : null;
-  const { activeWorkspace } = useActiveProject();
+  const { activeProject, activeWorkspace } = useActiveProject();
   const personal = scope === "person";
-  const configQuery = useConfig(scope, true, effectiveProject);
-  const migrationsApplyToTarget = !focused && effectiveProject === null;
+  const file = useConfig(scope === "shared" ? undefined : scope, !shared, effectiveProject);
+  const defaults = useSharedSource(shared?.owner);
+  const configQuery = shared ? defaults : file;
+  const impact = shared
+    ? scopeLabel(shared)
+    : personal
+      ? "Only on this computer"
+      : aliases.length
+        ? `Shared checkout · ${[target, ...aliases].join(", ")}`
+        : known && local
+          ? `Only ${target}`
+          : `Repository settings · ${target}`;
+  const migrationsApplyToTarget = !focused && (!effectiveProject || effectiveProject === "default");
   const migrationPlanQuery = useMigrationPlan("config_yaml", migrationsApplyToTarget);
-  const mutations = useSettingsMutations();
+  const mutations = useSettingsMutations(shared?.owner);
   const initProjectMutation = useProjectInitMutation();
   const applyMigrationMutation = useMigrationApplyMutation();
 
-  const sourceView = isConfigSourceView(configQuery.data) ? configQuery.data : null;
+  const sourceView = shared ? defaults.data : isConfigSourceView(file.data) ? file.data : null;
   const savedSource = sourceView?.source ?? "";
   const savedRevision = sourceView?.revision ?? null;
   const showEmptyProjectInit =
@@ -330,7 +311,13 @@ function ConfigurationEditor({
   const [discardOpen, setDiscardOpen] = useState(false);
   const [focusPath, setFocusPath] = useState<string[]>();
   const { form, values, pending, issue, incomplete, reject, resolve, change, reset } =
-    useSettingsForm(scope, project, draft, setDraft, Boolean(initializedFor && !advanced));
+    useSettingsForm(
+      typeof layer === "object" ? layer.owner : layer,
+      project,
+      draft,
+      setDraft,
+      Boolean(initializedFor && !advanced),
+    );
   const problem = incomplete[0] ?? issue;
   const issueField = form?.fields.find((field) => samePath(issue?.path, field.path));
   const problemLabel = incomplete[0]?.label ?? issueField?.label ?? issue?.path?.at(-1);
@@ -350,11 +337,7 @@ function ConfigurationEditor({
     changed();
     change(...edits);
   };
-  const profiles = useAgentProfileSettings(
-    scope === "project" ? (project ?? "this project") : null,
-    form,
-    edit,
-  );
+  const profiles = useAgentProfileSettings(scope === "project" ? target : null, form, edit);
   const unfinished = !profiles.settings.model.canSave();
   const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
@@ -406,7 +389,8 @@ function ConfigurationEditor({
   }, [isDirty, onDirtyChange]);
 
   const { mutate: checkYaml } = mutations.checkConfig;
-  const previewYaml = advanced && canEdit && isDirty && !busy && !mutations.saveConfig.isError;
+  const previewYaml =
+    !shared && advanced && canEdit && isDirty && !busy && !mutations.saveConfig.isError;
   useEffect(() => {
     if (!previewYaml) return;
     const timer = window.setTimeout(() => {
@@ -501,7 +485,13 @@ function ConfigurationEditor({
         onClick={() => takeWhole("save")}
       >
         <Save className="hidden h-3.5 w-3.5 sm:block" />
-        <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
+        <span>
+          {mutations.saveConfig.isPending
+            ? "Saving…"
+            : shared
+              ? `Save for ${shared.label}`
+              : "Save"}
+        </span>
       </Button>
     ) : null;
 
@@ -570,27 +560,32 @@ function ConfigurationEditor({
     configQuery.error.rule === "remote_person_config_forbidden"
   )
     return focused ? (
-      <p className="text-body text-ink-muted">Open Yunta locally to edit personal defaults.</p>
+      <p className="text-body text-ink-muted">
+        Open Yunta locally to edit settings on this computer.
+      </p>
     ) : (
       <section className="space-y-2 text-body text-ink-body">
-        <h1>Personal defaults</h1>
+        <h1>This computer</h1>
         <p>
-          Open Yunta locally to edit personal settings. For this repository, open{" "}
+          Open Yunta locally to edit settings on this computer. To edit a repository, open{" "}
           <Link
             className="text-tone-accent-fg underline"
             to="/settings/$scope"
-            params={{ scope: "project" }}
+            params={{ scope: "projects" }}
           >
-            Project settings
+            Projects
           </Link>
           .
         </p>
       </section>
     );
-  const projectAccess = !personal && !focused && (
+  const projectAccess = scope === "project" && (
     <div className="space-y-3">
       <ProjectDelivery project={project ?? "default"} label={target} />
-      <ProjectSources project={project ?? "default"} workspace={activeWorkspace} />
+      <ProjectSources
+        project={project ?? "default"}
+        workspace={activeProject === project ? activeWorkspace : null}
+      />
     </div>
   );
   const actions =
@@ -600,7 +595,20 @@ function ConfigurationEditor({
       {!focused && (
         <div>
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <h1>Project</h1>
+            <div className="min-w-0 flex-1 basis-40">
+              {parent && (
+                <Link
+                  to="/settings/$scope"
+                  params={{ scope: "projects" }}
+                  search={{ owner: ownerKey(parent.owner) }}
+                  aria-label="Back to projects"
+                  className="mb-1 inline-flex min-h-7 items-center gap-1 text-label text-ink-muted hover:text-ink-primary hover:underline"
+                >
+                  Projects <ChevronRight aria-hidden className="size-3.5" />
+                </Link>
+              )}
+              <h1>{personal ? "This computer" : target}</h1>
+            </div>
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               <Button
                 size="sm"
@@ -617,21 +625,28 @@ function ConfigurationEditor({
                 )}
                 {advanced ? "Fields" : "YAML"}
               </Button>
-              {local ? (
-                <SettingsFor surface={surface} target={target} scope={scope} />
-              ) : (
-                <span className="text-label text-ink-muted">{target}</span>
-              )}
             </div>
           </div>
-          {personal && (
-            <p className="mt-1.5 text-body text-ink-muted">
-              These defaults apply to all your projects on this computer.
-            </p>
-          )}
+          <p className="mt-1.5 text-body text-ink-muted">
+            {personal ? (
+              "Private settings for local work. Shared projects and connected apps use their own defaults."
+            ) : parent ? (
+              <>
+                Inherits from <strong className="font-medium text-ink-body">{parent.label}</strong>.{" "}
+                {aliases.length
+                  ? `This checkout also serves ${aliases.join(", ")}. Repository settings affect all of them.`
+                  : known && local
+                    ? `Changes apply only to ${target}.`
+                    : `Changes update the repository settings for ${target}.`}
+              </>
+            ) : (
+              impact
+            )}
+          </p>
         </div>
       )}
-      {!advanced && !form && projectAccess}
+      {/* Wait for the form so a late preview cannot remount an open consent dialog. */}
+      {!advanced && !form && (issue || configQuery.isError) && projectAccess}
       <div
         data-idle={!actions}
         className="settings-actions sticky top-[52px] lg:top-[58px] z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2"
@@ -639,7 +654,7 @@ function ConfigurationEditor({
         <div className="flex flex-wrap items-center gap-1 empty:hidden sm:gap-2 max-sm:[&>button]:px-1.5">
           {isDirty ? (
             <span className="mr-auto text-label text-ink-muted">
-              <TonePill tone="warning">unsaved</TonePill>
+              <TonePill tone="warning">unsaved</TonePill> <span className="ml-1.5">{impact}</span>
             </span>
           ) : null}
           {isDirty ? (
@@ -679,7 +694,9 @@ function ConfigurationEditor({
             className="flex flex-wrap items-center gap-2 text-label text-tone-warning-fg"
             role="status"
           >
-            File changed on disk. Your draft is safe.
+            {shared
+              ? "Shared settings or projects changed. Your draft is safe."
+              : "File changed on disk. Your draft is safe."}
             <Button
               size="sm"
               onClick={() => {
@@ -803,7 +820,7 @@ function ConfigurationEditor({
           <Lock className="h-3.5 w-3.5 shrink-0" />
           <span>
             {focused && personal
-              ? "Personal defaults are unavailable. Review or discard your changes."
+              ? "Settings on this computer are unavailable. Review or discard your changes."
               : "Read-only access. An administrator can change these settings."}
           </span>
         </div>
@@ -981,11 +998,12 @@ function ConfigurationEditor({
               <div className="flex items-start gap-2 text-tone-warning-fg font-medium">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
-                  Configuration changed on disk while you were editing. Your draft text is preserved
-                  below.
+                  {shared
+                    ? "The scope or settings changed. Reload before editing this group again."
+                    : "Configuration changed on disk while you were editing. Your draft text is preserved below."}
                 </span>
               </div>
-              {conflictSha ? (
+              {conflictSha && !shared ? (
                 <p className="font-mono text-caption text-ink-muted">
                   Current disk revision: {conflictSha}
                 </p>
@@ -999,9 +1017,9 @@ function ConfigurationEditor({
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Reload disk version</span>
+                  <span>{shared ? "Reload shared settings" : "Reload disk version"}</span>
                 </Button>
-                {canEdit ? (
+                {canEdit && !shared ? (
                   <Button
                     variant="primary"
                     size="sm"
@@ -1055,7 +1073,9 @@ function ConfigurationEditor({
                 projectAccess={projectAccess}
                 overview={overview}
                 surface={surface}
-                showPersonal={local}
+                shared={Boolean(shared)}
+                ownerName={parent?.label}
+                showPersonal={local && parent?.owner.kind === "personal"}
                 form={form}
                 focusPath={focusPath}
                 values={values}
@@ -1085,13 +1105,7 @@ function ConfigurationEditor({
                   {issue.message}
                 </details>
               ) : null}
-              {focused ? (
-                <Link to="/settings/$scope" params={{ scope }} className="block underline">
-                  Review the source in {personal ? "Personal defaults" : "Project settings"}
-                </Link>
-              ) : (
-                <p>Choose YAML in Project to review the source. Your draft stays intact.</p>
-              )}
+              {!focused && <p>Choose YAML to review the source. Your draft stays intact.</p>}
               <Button size="sm" onClick={reset}>
                 Retry fields
               </Button>
@@ -1103,11 +1117,7 @@ function ConfigurationEditor({
             open={showDiff}
             onOpenChange={setShowDiff}
             title="Review changes"
-            description={
-              personal
-                ? "Changes to your personal settings."
-                : "Changes to this project’s settings."
-            }
+            description={impact}
             maxWidthClass="max-w-4xl"
             footer={
               <>
@@ -1149,7 +1159,7 @@ function ConfigurationEditor({
             {mutations.saveConfig.isError ? (
               <ErrorBanner error={mutations.saveConfig.error} />
             ) : null}
-            {conflictSha ? (
+            {conflictSha && !shared ? (
               <p className="font-mono text-caption text-ink-muted">Disk revision: {conflictSha}</p>
             ) : null}
           </ConfirmModal>
@@ -1324,16 +1334,13 @@ function ToggleRow({
         </p>
         {ceilingNote ? <p className="text-caption text-tone-warning-fg">{ceilingNote}</p> : null}
       </div>
-      <Switch.Root
+      <SettingSwitch
         id={id}
         aria-describedby={`${id}-description`}
         checked={checked}
         disabled={disabled}
         onCheckedChange={onCheckedChange}
-        className="relative h-6 w-11 shrink-0 rounded-full border border-border-strong bg-surface-raised transition-colors data-[state=checked]:border-ctrl-primary-bg data-[state=checked]:bg-ctrl-primary-bg disabled:opacity-50 cursor-pointer after:absolute after:-inset-y-2.5 after:inset-x-0"
-      >
-        <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-ink-primary shadow-sm transition-transform data-[state=checked]:translate-x-[22px] data-[state=checked]:bg-ctrl-primary-ink" />
-      </Switch.Root>
+      />
     </div>
   );
 }
@@ -1676,8 +1683,12 @@ type ConfigurationProps = {
   onDirtyChange: (dirty: boolean) => void;
 };
 
-function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
-  const { activeProject } = useActiveProject();
+function ProjectSettings({
+  isAdmin,
+  onDirtyChange,
+  project: activeProject,
+  group,
+}: ConfigurationProps & { project: string; group: SettingsGroup }) {
   const effectiveConfigQuery = useConfig(undefined, true, activeProject);
   const policyQuery = usePolicyStatus();
   const adoptionQuery = useAdoptionStatus(undefined, true, activeProject);
@@ -1824,6 +1835,7 @@ function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
       <ConfigurationEditor
         key={`project:${activeProject ?? "default"}`}
         scope="project"
+        parent={group}
         overview={overview}
         effectiveConfig={effectiveConfig}
         project={activeProject}
@@ -1936,10 +1948,9 @@ function useSettingsGuard(guardProject: boolean) {
       current.pathname !== next.pathname ||
       (current.routeId === "/settings/$scope" &&
         next.routeId === "/settings/$scope" &&
-        ((current.params.scope === "connectors" &&
-          current.search.organization !== next.search.organization) ||
-          ((current.params.scope === "delivery" || current.params.scope === "execution") &&
-            current.search.layer !== next.search.layer))),
+        (current.search.organization !== next.search.organization ||
+          current.search.owner !== next.search.owner ||
+          current.search.project !== next.search.project)),
   });
   useEffect(() => {
     if (!hasUnsavedDraft && leave.status === "blocked") leave.proceed();
@@ -1963,131 +1974,100 @@ function useSettingsGuard(guardProject: boolean) {
   return { setHasUnsavedDraft, blocked: leave.status === "blocked", leaveDialog };
 }
 
-function useProjectLabel(project: string | null, enabled = true) {
-  const projects = useProjects(enabled && project === null);
+function useCheckout(project: string | null, enabled: boolean) {
+  const projects = useProjects(enabled);
   const items = projects.data?.items;
-  return (
-    project ??
-    ((Array.isArray(items) && registeredProjects(items).find((row) => row.name === null)?.label) ||
-      "Default project")
-  );
+  const entries = Array.isArray(items) ? registeredProjects(items) : [];
+  const name = project === "default" ? null : project;
+  const entry = entries.find((row) => row.name === name);
+  return {
+    label: entry?.label ?? name ?? "Default project",
+    known: Boolean(entry?.path),
+    aliases: entry?.path
+      ? entries
+          .filter((row) => row.name !== name && row.path === entry.path)
+          .map((row) => row.label)
+      : [],
+  };
 }
 
-function DeliverySettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
-  const { activeProject } = useActiveProject();
-  const delivery = usePullRequestDelivery(activeProject ?? "default");
-  return (
-    <div className="min-w-0 space-y-7">
-      <h1>Delivery</h1>
-      <PullRequestSettings />
-      <LayerSettings
-        surface="delivery"
-        isAdmin={isAdmin}
-        personal={isAdmin && !delivery.isError && delivery.data?.owner.kind === "personal"}
-        loading={delivery.isPending}
-        onDirtyChange={onDirtyChange}
-      />
-    </div>
-  );
-}
-
-function LayerSettings({
+function SharedSettings({
+  group,
   surface,
-  isAdmin,
   onDirtyChange,
-  personal,
-  loading = false,
-}: ConfigurationProps & {
-  surface: "delivery" | "execution";
-  personal: boolean;
-  loading?: boolean;
+}: {
+  group: SettingsGroup;
+  surface: "execution" | "delivery";
+  onDirtyChange: (dirty: boolean) => void;
 }) {
-  const { activeProject } = useActiveProject();
-  const label = useProjectLabel(activeProject);
-  const { layer, takes_over_from } = useSearch({ strict: false });
-  const execution = surface === "execution";
-  const shared = layer === "person" || (execution && layer === undefined && !takes_over_from);
-  // Ownership can change while editing. Keep the draft on its original layer until
-  // the user discards it or confirms a change of project or layer.
-  const target = JSON.stringify([surface, activeProject, layer]);
-  const [draft, setDraft] = useState<{ target: string; scope: "person" | "project" }>();
-  const scope = draft?.target === target ? draft.scope : personal && shared ? "person" : "project";
-  const trackDraft = useCallback(
-    (dirty: boolean) => {
-      setDraft(dirty ? { target, scope } : undefined);
-      onDirtyChange(dirty);
-    },
-    [target, scope, onDirtyChange],
-  );
-  const title = execution ? "Agents" : "Git and merge settings";
+  const agents = surface === "execution";
+  const search = { owner: ownerKey(group.owner) };
   return (
-    <section
-      aria-labelledby="layer-settings-title"
-      className={execution ? "min-w-0 space-y-4" : "min-w-0 border-t border-border-subtle pt-6"}
-    >
-      <div>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          {execution ? (
-            <h1 id="layer-settings-title">{title}</h1>
-          ) : (
-            <h2 id="layer-settings-title" className="text-title2 text-ink-primary">
-              {title}
-            </h2>
-          )}
-          {personal ? (
-            <SettingsFor scope={scope} target={label} surface={surface} />
-          ) : (
-            <span className="text-label text-ink-muted">
-              {scope === "person" ? "Personal defaults" : label}
-            </span>
-          )}
-        </div>
-        {execution && !personal && (
-          <p className="text-body text-ink-muted">
-            {scope === "person"
-              ? "Personal defaults apply to all your projects on this computer."
-              : "This project inherits the agent profiles configured on the server."}
-          </p>
-        )}
-      </div>
-      {shared && loading ? (
-        <LoadingSkeleton label={`Loading ${title}`} rows={3} />
+    <div className="min-w-0 space-y-6">
+      <header>
+        <h1>{agents ? "Agents" : "Delivery"}</h1>
+        <p className="mt-1.5 text-body text-ink-muted">
+          {scopeLabel(group)}.{" "}
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "projects" }}
+            search={search}
+            className="font-medium text-tone-accent-fg hover:underline"
+          >
+            View projects
+          </Link>
+        </p>
+      </header>
+      {group.can_manage ? (
+        <>
+          {!agents && <PullRequestSettings group={group} />}
+          {!agents && <h2 className="text-title2 text-ink-primary">Git and merge settings</h2>}
+          <ConfigurationEditor
+            scope={group}
+            surface={surface}
+            project={null}
+            effectiveConfig={null}
+            canEdit
+            onDirtyChange={onDirtyChange}
+          />
+        </>
       ) : (
-        <ConfigurationEditor
-          key={JSON.stringify([surface, scope, activeProject])}
-          scope={scope}
-          surface={surface}
-          effectiveConfig={null}
-          project={activeProject}
-          canEdit={isAdmin && (scope === "project" || personal)}
-          onDirtyChange={trackDraft}
-        />
+        <p className="max-w-prose text-body text-ink-muted">
+          An administrator manages shared settings. Open a project to see the values it uses.
+        </p>
       )}
-    </section>
+    </div>
   );
 }
 
 export function SettingsPage({ scope }: { scope: SettingsScope }) {
   const navigate = useNavigate();
-  const { organization } = useSearch({ strict: false });
+  const {
+    organization,
+    owner: requestedOwner,
+    project: namedProject,
+  } = useSearch({ strict: false });
   const { activeProject, activeWorkspace } = useActiveProject();
   const { initQuery, daemonStatusQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const hostReady = workspaceReady && daemonStatusQuery.data !== undefined;
-  const accessProject = useProjectLabel(activeProject, scope === "access" && hostReady);
+  const accessProject = useCheckout(activeProject, scope === "access" && hostReady).label;
   const canLink = hostReady && initQuery.data?.can_link_accounts === true;
   const { query: orgs, permissions, canManage } = useOrganizationAccess(hostReady);
   const serverAdmin = isAdmin && permissions.canCreate;
   const local = initQuery.data !== undefined && !initQuery.data.capabilities.includes("remote");
+  const selection = useSettingsSelection(scope, activeProject, initQuery.data?.actor_id, hostReady);
+  const { selected: group, registration } = selection;
   const { setHasUnsavedDraft, blocked, leaveDialog } = useSettingsGuard(
-    scope === "project" || scope === "person" || scope === "delivery" || scope === "execution",
+    scope === "project" && !namedProject,
   );
   const page = useRef<HTMLDivElement>(null);
-  const previousScope = useRef(scope);
+  const destination = JSON.stringify([scope, selection.id, registration]);
+  const previousScope = useRef(destination);
   useEffect(() => {
-    if (previousScope.current !== scope) page.current?.focus({ preventScroll: true });
-    previousScope.current = scope;
-  }, [scope]);
+    if (previousScope.current !== destination) page.current?.focus({ preventScroll: true });
+    previousScope.current = destination;
+  }, [destination]);
 
   function section() {
     if (scope === "appearance") return <Appearance />;
@@ -2136,30 +2116,53 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
     }
     switch (scope) {
       case "execution":
-        return (
-          <LayerSettings
-            surface="execution"
-            isAdmin={isAdmin}
-            personal={isAdmin && local}
+      case "delivery":
+        return group ? (
+          <SharedSettings
+            key={destination}
+            surface={scope}
+            group={group}
             onDirtyChange={setHasUnsavedDraft}
           />
+        ) : (
+          <NoSelection selection={selection} />
         );
       case "person":
-        if (!local) return <ProjectSettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
-        return (
+        return local ? (
           <ConfigurationEditor
-            key={activeProject}
+            key="person"
             effectiveConfig={null}
             scope="person"
-            project={activeProject}
-            canEdit={isAdmin}
+            project={null}
+            canEdit={serverAdmin}
             onDirtyChange={setHasUnsavedDraft}
           />
+        ) : (
+          <p>Open Yunta locally to manage private settings.</p>
         );
-      case "delivery":
-        return <DeliverySettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
+      case "projects":
+        return group ? (
+          <SettingsProjects
+            key={destination}
+            group={group}
+            canAdd={serverAdmin}
+            refresh={selection.query.refetch}
+          />
+        ) : (
+          <NoSelection selection={selection} />
+        );
       case "project":
-        return <ProjectSettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
+        return group && registration ? (
+          <ProjectSettings
+            key={destination}
+            group={group}
+            project={registration}
+            isAdmin={isAdmin}
+            onDirtyChange={setHasUnsavedDraft}
+          />
+        ) : (
+          <NoSelection selection={selection} />
+        );
       case "policy":
         return <ServerPolicy isAdmin={serverAdmin} onDirtyChange={setHasUnsavedDraft} />;
       case "organization":
@@ -2180,46 +2183,49 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           );
         }
         return <OrganizationSettings canLink={canLink && canManage} />;
-      case "connectors":
+      case "connectors": {
+        const standalone = local ? "personal" : "server";
+        const owner = requestedOwner ?? selection.id;
+        const id =
+          organization ??
+          (owner?.startsWith("organization:") ? owner.slice("organization:".length) : undefined);
+        const target = (org: string | undefined) => (org ? `organization:${org}` : standalone);
+        const settingsLink = (next: "projects" | "delivery", org: string | undefined) => {
+          const key = target(org);
+          if (!selection.groups.some((entry) => ownerKey(entry.owner) === key)) return null;
+          return (
+            <Link
+              to="/settings/$scope"
+              params={{ scope: next }}
+              search={{ owner: key }}
+              className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+            >
+              {next === "projects" ? "View projects" : "Pull request settings"}
+              <ChevronRight className="size-4" aria-hidden />
+            </Link>
+          );
+        };
         return (
           <Connectors
-            key={organization ?? ""}
-            projectSettings={{
-              project: activeProject ?? "default",
-              link: (
-                <Link
-                  to="/settings/$scope"
-                  params={{ scope: "project" }}
-                  className="inline-flex min-h-10 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
-                >
-                  Project settings <ChevronRight className="size-4" aria-hidden />
-                </Link>
-              ),
-            }}
-            initialOrganization={organization}
-            onOrganizationChange={(id) =>
+            key={id ?? ""}
+            projectsLink={(org) => settingsLink("projects", org)}
+            initialOrganization={id}
+            onOrganizationChange={(org) =>
               void navigate({
                 to: "/settings/$scope",
                 params: { scope: "connectors" },
-                search: id ? { organization: id } : {},
+                search: { owner: target(org) },
                 resetScroll: false,
               })
             }
-            pullRequestsLink={
-              <Link
-                to="/settings/$scope"
-                params={{ scope: "delivery" }}
-                className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
-              >
-                Pull request settings <ChevronRight className="size-4" aria-hidden />
-              </Link>
-            }
+            pullRequestsLink={(org) => settingsLink("delivery", org)}
             onDirtyChange={setHasUnsavedDraft}
             onAccounts={() =>
               void navigate({ to: "/settings/$scope", params: { scope: "accounts" } })
             }
           />
         );
+      }
       case "accounts":
         return canLink ? (
           <LinkedAccounts />
@@ -2237,7 +2243,9 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   return (
     <main className="mx-auto grid w-full min-w-0 max-w-6xl grid-cols-1 gap-3 px-4 py-4 md:px-7 md:py-7 min-[841px]:grid-cols-[13.5rem_minmax(0,1fr)] min-[841px]:gap-10 min-[841px]:py-10 lg:gap-16 lg:px-9 lg:py-12 [overflow-wrap:anywhere] [&_:is(input,select,textarea,button,summary)]:scroll-mt-60 pointer-coarse:[&_button:not([role=switch])]:min-h-[44px]">
       <SettingsNavigation
-        scope={!local && scope === "person" ? "project" : scope}
+        scope={scope}
+        selection={selection}
+        local={local}
         serverAdmin={serverAdmin}
         canLink={canLink}
         canManageOrganization={canManage}

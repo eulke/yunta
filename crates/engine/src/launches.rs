@@ -54,6 +54,7 @@ impl Engine {
         config: &Config,
         allow_person: bool,
     ) -> Option<Vec<Candidate>> {
+        let allow_person = allow_person && self.permits_person(&config.run);
         let (_, mut root, path) = self
             .workflows()
             .get_with_path_scoped(&req.workflow, None, allow_person)

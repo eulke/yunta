@@ -146,6 +146,7 @@ export function otherSettings(values: unknown, fields: ConfigField[], hidden: st
 
 export function SettingsFields({
   surface,
+  ownerName,
   showPersonal,
   form,
   focusPath,
@@ -157,10 +158,12 @@ export function SettingsFields({
   change,
   workspacePreview,
   projectAccess,
+  shared = false,
   overview,
 }: {
   surface: SettingsSurface;
   showPersonal: boolean;
+  ownerName?: string | undefined;
   form: ConfigForm;
   focusPath: string[] | undefined;
   values: unknown;
@@ -170,13 +173,21 @@ export function SettingsFields({
   canEdit: boolean;
   change: Change;
   projectAccess?: ReactNode;
+  shared?: boolean;
   overview?: ReactNode;
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
   const delivery = form.fields.filter((field) => field.section === "Delivery");
   const execution = surface === "execution";
-  const fields = form.fields.filter((field) => sectionSurface(field.section) === surface);
-  const categories = named.filter((group) => sectionSurface(titleOf(group)) === surface);
+  const fields =
+    surface === "general"
+      ? form.fields
+      : form.fields.filter((field) => sectionSurface(field.section) === surface);
+  const categories = named.filter(
+    (group) =>
+      surface === "general" ||
+      (sectionSurface(titleOf(group)) === surface && (!shared || group !== "providers")),
+  );
   const extra = otherSettings(values, form.fields, [
     ["forge", "connector"],
     ["forge", "remote"],
@@ -190,15 +201,18 @@ export function SettingsFields({
     ]),
   );
   const hash = useLocation({ select: (location) => location.hash });
-  const { takes_over_from: profile, layer } = useSearch({ strict: false });
-  const leadsToAgentProfiles = execution && (hash === "profiles" || profile !== undefined);
+  const { takes_over_from: profile, owner, project } = useSearch({ strict: false });
+  const leadsToAgentProfiles = hash === "profiles" || profile !== undefined;
   const sectionRef = useRef<HTMLDivElement>(null);
-  const topics = topicsFor(sections);
+  const topics = topicsFor(sections, surface === "general");
   const [otherOpen, showOther] = useState(false);
   const [expanded, expand] = useState<Partial<Record<ExecutionGroup, string>>>({});
-  const requested = execution && profile !== undefined ? "profiles" : hash;
+  const requested = profile !== undefined ? "profiles" : hash;
   const selected =
-    topics.find((t) => t.key === requested)?.key ?? topicOf(sections[0] ?? "General");
+    topics.find((topic) => topic.key === requested || topic.related.includes(requested))?.key ??
+    topics.find((t) => t.sections.includes(sections[0] ?? ""))?.key ??
+    topics[0]?.key ??
+    "general";
   const localTab = useRef(false);
   const [filter, setFilter] = useState("");
   const navigate = useNavigate();
@@ -210,13 +224,16 @@ export function SettingsFields({
   // The list opens beside its control, which can be under the edge of the window. The address stops
   // naming it, or it would open again each time these fields come back on screen.
   const showList = useEffectEvent((name: string) => {
+    // Consuming the link keeps focus inside the fallback dialog and on its opener after Escape.
+    localTab.current = true;
     const path = JSON.stringify(["agent_profiles", name, "fallback"]);
     [...(sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [])]
       .find((control) => control.dataset.settingPath === path)
       ?.scrollIntoView?.({ block: "center" });
     void navigate({
       to: ".",
-      search: { ...(layer && { layer }) },
+      search: { ...(owner && { owner }), ...(project && { project }) },
+      hash: "profiles",
       replace: true,
       resetScroll: false,
     });
@@ -239,13 +256,20 @@ export function SettingsFields({
   const searching = query !== "";
   // A search finds an agent profile by what it runs today, which the lists say.
   useEffect(() => {
-    if (execution && searching) profiles.settings.ask((model) => model.shown());
-  }, [execution, searching, profiles.settings]);
+    if (searching) profiles.settings.ask((model) => model.shown());
+  }, [searching, profiles.settings]);
   const selectTopic = (key: SettingsTopic["key"]) => {
     localTab.current = true;
     setFilter("");
     if (hash !== key) {
       void navigate({ to: ".", hash: key, search: true, resetScroll: false });
+    }
+    if (key === "profiles" || key === "roles" || key === "providers") {
+      requestAnimationFrame(() =>
+        sectionRef.current
+          ?.querySelector<HTMLElement>(`[data-group-title="${key}"]`)
+          ?.scrollIntoView?.({ block: "nearest" }),
+      );
     }
     const panel = sectionRef.current;
     if (panel && panel.getBoundingClientRect().top < 0) panel.scrollIntoView({ block: "start" });
@@ -306,6 +330,7 @@ export function SettingsFields({
       ...(field.leeway?.options.map(({ name }) => name) ?? []),
     );
   const showDeliveryLink =
+    execution &&
     searching &&
     (delivery.some(isFound) ||
       matches("Delivery", "Pull request settings", "PRs", "forge.connector", "repository"));
@@ -324,11 +349,18 @@ export function SettingsFields({
         )
       : group === "agent_profiles"
         ? matches("Identity", IF_IT_CANNOT_RUN, ...Object.values(nestedLabels.agent_profiles)) ||
-          (execution
-            ? profiles.settings.model.profiles().some(isFoundBy(query))
-            : form.catalog?.agent_profiles.some(({ name, provider, model }) =>
-                matches(name, provider, model ?? ""),
-              ))
+          profiles.settings.model.profiles().some(isFoundBy(query)) ||
+          form.catalog?.agent_profiles.some(({ name, provider, model }) =>
+            matches(name, provider, model ?? ""),
+          ) ||
+          Object.entries(record(at(values, ["agent_profiles"]))).some(([name, profile]) => {
+            const { provider, model } = record(profile);
+            return matches(
+              name,
+              typeof provider === "string" ? provider : "",
+              typeof model === "string" ? model : "",
+            );
+          })
         : matches(...executionTerms(group, values)));
   const matchesSection = (section: string) => {
     const group = named.find((key) => titleOf(key) === section);
@@ -342,16 +374,10 @@ export function SettingsFields({
       : visible.some((f) => f.section === section);
   };
   const results = sections.filter((section) =>
-    searching ? matchesSection(section) : topicOf(section) === selected,
+    searching
+      ? matchesSection(section)
+      : topics.find((topic) => topic.key === selected)?.sections.some((name) => name === section),
   );
-  const links = searching
-    ? topicsFor(
-        [...named.map(titleOf), ...form.fields.map((field) => field.section)].filter((section) => {
-          const owner = sectionSurface(section);
-          return owner !== surface && owner !== "delivery" && matchesSection(section);
-        }),
-      )
-    : [];
   function renderField(field: ConfigField) {
     const key = field.path.join(".");
     if (field.leeway) {
@@ -380,6 +406,7 @@ export function SettingsFields({
         values={values}
         change={change}
         inherit
+        ownerName={ownerName}
       />
     );
   }
@@ -434,37 +461,15 @@ export function SettingsFields({
         choose={selectTopic}
         filter={filter}
         setFilter={setFilter}
-        matches={
-          results.length + Number(showDeliveryLink) + links.length + Number(Boolean(showAccess))
-        }
+        matches={results.length + Number(showDeliveryLink) + Number(Boolean(showAccess))}
       >
         <div className="min-w-0 space-y-6">
           {showAccess ? projectAccess : null}
-          {links.length > 0 && (
-            <div className="divide-y divide-border-subtle">
-              {links.map(({ key, label, surface: destination }) => {
-                const layer = personal ? "person" : "project";
-                const agents = destination === "execution";
-                return (
-                  <Link
-                    key={key}
-                    to="/settings/$scope"
-                    params={{ scope: agents ? "execution" : layer }}
-                    search={agents ? { layer } : {}}
-                    hash={key}
-                    className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
-                  >
-                    {agents ? "Agents" : "Project"} · {label}
-                  </Link>
-                );
-              })}
-            </div>
-          )}
           {showDeliveryLink ? (
             <Link
               to="/settings/$scope"
               params={{ scope: "delivery" }}
-              search={personal ? { layer: "person" } : {}}
+              search={owner ? { owner } : {}}
               className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
             >
               Open delivery settings
@@ -480,6 +485,7 @@ export function SettingsFields({
                     <>
                       {group === "assignments" ? (
                         <RoleAssignments
+                          shared={shared}
                           catalog={form.catalog}
                           values={values}
                           personal={personal}
@@ -527,6 +533,7 @@ export function SettingsFields({
                             query ||
                             section === "Workspace" ||
                             section === "Prices" ||
+                            (section === "Side chat" && surface === "general") ||
                             (section === "Environment" && sections.includes("Workspace"))
                               ? "text-body font-semibold text-ink-primary"
                               : "sr-only"
@@ -619,7 +626,7 @@ export function SettingsFields({
                       params={{ scope: "person" }}
                       hash="environment"
                     >
-                      Personal defaults
+                      This computer
                     </Link>
                     .
                   </p>

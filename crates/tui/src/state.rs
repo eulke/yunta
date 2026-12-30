@@ -149,6 +149,7 @@ pub enum InitPreview {
 /// Scoped CAS configuration buffer inside `ScreenId::Settings`.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeConfigState {
+    pub(crate) target: Option<crate::settings_calls::Target>,
     pub(crate) fields: settings::Fields,
     pub loaded: bool,
     pub dirty: bool,
@@ -377,6 +378,7 @@ pub struct TuiApp {
     pub previous_screen_before_editor: ScreenId,
 
     pub settings_scope: SettingsScope,
+    pub(crate) owners: settings::owners::Owners,
     pub person_config: ScopeConfigState,
     pub project_config: ScopeConfigState,
     pub org_config: ScopeConfigState,
@@ -491,6 +493,7 @@ impl TuiApp {
             awaiting_conflict_reload: None,
             previous_screen_before_editor: ScreenId::Runs,
             settings_scope: SettingsScope::Project,
+            owners: settings::owners::Owners::default(),
             person_config: ScopeConfigState::default(),
             project_config: ScopeConfigState::default(),
             org_config: ScopeConfigState::default(),
@@ -610,7 +613,9 @@ impl TuiApp {
                     && match scope {
                         SettingsScope::Person => item.id.starts_with("config.person."),
                         SettingsScope::Project => !item.id.starts_with("config.person."),
-                        SettingsScope::Organization => false,
+                        SettingsScope::Organization
+                        | SettingsScope::Shared
+                        | SettingsScope::Registration => false,
                     }
             })
             .collect()
@@ -658,6 +663,7 @@ impl TuiApp {
             SettingsScope::Person => &self.person_config,
             SettingsScope::Project => &self.project_config,
             SettingsScope::Organization => &self.org_config,
+            SettingsScope::Shared | SettingsScope::Registration => &self.owners.draft,
         }
     }
 
@@ -666,6 +672,7 @@ impl TuiApp {
             SettingsScope::Person => &mut self.person_config,
             SettingsScope::Project => &mut self.project_config,
             SettingsScope::Organization => &mut self.org_config,
+            SettingsScope::Shared | SettingsScope::Registration => &mut self.owners.draft,
         }
     }
 
@@ -894,6 +901,9 @@ impl TuiApp {
                         return UpdateOutcome::handled(Vec::new());
                     }
                     self.lifecycle_confirm = None;
+                    if let Effect::Settings(call) = pending.effect {
+                        return self.confirm_settings(call);
+                    }
                     if matches!(pending.effect, Effect::InitProject { .. }) {
                         self.init_applying = true;
                     }
@@ -1514,6 +1524,9 @@ impl TuiApp {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        if let Some(outcome) = self.owner_settings_key(key) {
+            return outcome;
+        }
         if let Some(outcome) = self.settings_field_key(key) {
             return outcome;
         }
@@ -1570,13 +1583,19 @@ impl TuiApp {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
                 if self.settles_new_run {
-                    if self.project_config.saving || self.person_config.saving {
+                    if self.project_config.saving
+                        || self.person_config.saving
+                        || self.owners.draft.saving
+                    {
                         self.notice = Some(
                             "Wait for the save to finish before rechecking this launch.".into(),
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    if self.project_config.dirty || self.person_config.dirty {
+                    if self.project_config.dirty
+                        || self.person_config.dirty
+                        || self.owners.has_drafts()
+                    {
                         self.notice =
                             Some("Draft preserved. The check uses saved settings.".into());
                     }
@@ -1592,6 +1611,9 @@ impl TuiApp {
             KeyCode::Char('S') => UpdateOutcome::handled(Vec::new()),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Inbox;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Right | KeyCode::Left if self.settings_scope.named() => {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
@@ -1657,7 +1679,7 @@ impl TuiApp {
                     self.notice = Some("Organization policy is read-only in Settings.".to_string());
                     return UpdateOutcome::handled(Vec::new());
                 }
-                if self.connected_role.is_some() && !self.is_admin() {
+                if self.connected_role.is_some() && !self.can_edit_settings() {
                     self.notice = Some(
                         "Admin role is required to edit configuration in Settings.".to_string(),
                     );
@@ -1668,7 +1690,7 @@ impl TuiApp {
                         self.fetch_effect_for_settings_scope(scope)
                     ]);
                 }
-                if !self.is_admin() {
+                if !self.can_edit_settings() {
                     self.notice = Some(
                         "Admin role is required to edit configuration in Settings.".to_string(),
                     );
@@ -1825,12 +1847,14 @@ impl TuiApp {
     fn take_news(&mut self, news: News) -> Vec<Effect> {
         let mut effects = Vec::new();
         match news {
+            News::Settings { call, answer } => return self.settings_answer(call, answer),
             News::ConnectedRole(role) => {
                 let was_admin = self.is_admin();
                 let changed = self.connected_role != role;
                 self.connected_role = role;
                 if changed {
                     effects.extend(self.read_runs_as_the_role());
+                    effects.extend(self.settings_access_changed());
                 }
                 if !self.is_admin() {
                     self.migrations.disarm_confirm();
@@ -1886,7 +1910,7 @@ impl TuiApp {
                     matches!(source, Some(ErrorSource::ProjectInit))
                 });
                 self.notice = Some(format!(
-                    "Initialized project config ({}; test: {}).",
+                    "Initialized project config (starter provider {}, test {}).",
                     view.primary_provider, view.test_command
                 ));
                 if project.is_none() {
@@ -2341,7 +2365,10 @@ impl TuiApp {
             }
             News::ProvidersLoaded(providers) => {
                 self.providers = providers;
-                for cfg in [&mut self.person_config, &mut self.project_config] {
+                for cfg in [&mut self.person_config, &mut self.project_config]
+                    .into_iter()
+                    .chain(self.owners.drafts_mut())
+                {
                     let agent_profiles = &mut cfg.fields.agent_profiles.settings;
                     agent_profiles.providers_read(&self.providers);
                 }
@@ -3131,6 +3158,9 @@ impl TuiApp {
             ScreenId::Daemon | ScreenId::Migrations => {
                 vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan]
             }
+            ScreenId::Settings if self.owners.menu.is_some() || self.settings_scope.named() => {
+                self.refresh_owner_settings()
+            }
             ScreenId::Settings => vec![
                 self.fetch_effect_for_settings_scope(self.settings_scope),
                 Effect::LoadMigrationPlan,
@@ -3208,7 +3238,7 @@ impl TuiApp {
                 preview.detected_providers.join(", ")
             };
             format!(
-                "Writes starter .yunta/config.yaml (providers: {providers}; test: {}). Enter confirms, Esc cancels.",
+                "Writes .yunta/config.yaml with starter providers [{providers}] and test {}. Enter confirms, Esc cancels.",
                 preview.test_command
             )
         } else {
@@ -3225,9 +3255,15 @@ impl TuiApp {
     }
 
     fn open_settings_scope(&mut self, scope: SettingsScope) -> UpdateOutcome {
+        if scope.named() {
+            return UpdateOutcome::handled(self.refresh_owner_settings());
+        }
+        if !self.navigate_to_settings() {
+            return UpdateOutcome::handled(Vec::new());
+        }
+        self.owners.menu = None;
         self.settings_scope = scope;
         self.settings_scroll = 0;
-        self.navigate_to_settings();
         let mut effects = vec![
             self.fetch_effect_for_settings_scope(scope),
             Effect::LoadMigrationPlan,
@@ -3284,6 +3320,7 @@ impl TuiApp {
 
     fn fetch_effect_for_settings_scope(&mut self, scope: SettingsScope) -> Effect {
         match scope {
+            SettingsScope::Shared | SettingsScope::Registration => self.read_settings_draft(),
             SettingsScope::Organization => Effect::GetPolicyStatus,
             SettingsScope::Person | SettingsScope::Project => {
                 let req_id = self.alloc_config_req_id(scope);
@@ -3295,8 +3332,13 @@ impl TuiApp {
         }
     }
 
-    fn navigate_to_settings(&mut self) {
+    fn navigate_to_settings(&mut self) -> bool {
+        if self.owners.draft.saving {
+            self.notice = Some("Wait for the settings save to finish.".into());
+            return false;
+        }
         self.screen = ScreenId::Settings;
+        true
     }
 
     /// Takes any pending external `$EDITOR` request queued by an operator action.
@@ -3308,6 +3350,9 @@ impl TuiApp {
     /// returning cleanly if untouched, presenting span diagnostics on invalid YAML
     /// or non-zero exit, or dispatching `workflow.check` / `config.check` before CAS save.
     pub fn apply_editor_outcome(&mut self, outcome: EditorOutcome) -> Vec<Effect> {
+        if let Some(effects) = self.accept_settings_source(&outcome) {
+            return effects;
+        }
         match outcome {
             EditorOutcome::Unchanged { label } => {
                 self.notice = Some(format!("No changes made to {label}."));
@@ -3503,6 +3548,24 @@ impl TuiApp {
                 action: PaletteAction::OpenSettings,
             },
             PaletteItem {
+                category: "settings",
+                label: "Agents · shared defaults".to_string(),
+                hint: "S A".to_string(),
+                action: PaletteAction::OpenAgents,
+            },
+            PaletteItem {
+                category: "settings",
+                label: "Delivery · provider".to_string(),
+                hint: "S D".to_string(),
+                action: PaletteAction::OpenDelivery,
+            },
+            PaletteItem {
+                category: "settings",
+                label: "Projects · exceptions and accounts".to_string(),
+                hint: "S P".to_string(),
+                action: PaletteAction::OpenProjects,
+            },
+            PaletteItem {
                 category: "view",
                 label: "Inbox".to_string(),
                 hint: "t".to_string(),
@@ -3695,7 +3758,7 @@ impl TuiApp {
             self.notice = Some("Organization policy is read-only in Settings.".to_string());
             return UpdateOutcome::handled(Vec::new());
         }
-        if self.connected_role.is_some() && !self.is_admin() {
+        if self.connected_role.is_some() && !self.can_edit_settings() {
             self.notice =
                 Some("Admin role is required to edit configuration in Settings.".to_string());
             return UpdateOutcome::handled(Vec::new());
@@ -3708,10 +3771,14 @@ impl TuiApp {
         }
         let cfg = self.config_state(scope).clone();
         if !cfg.loaded {
+            if scope.named() {
+                self.notice = Some("Press e after the settings finish loading.".into());
+                return UpdateOutcome::handled(vec![self.read_settings_draft()]);
+            }
             self.pending_config_edit = Some(scope);
             return UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)]);
         }
-        if !self.is_admin() {
+        if !self.can_edit_settings() {
             self.notice =
                 Some("Admin role is required to edit configuration in Settings.".to_string());
             return UpdateOutcome::handled(Vec::new());
@@ -3814,6 +3881,13 @@ impl TuiApp {
             PaletteAction::OpenDaemon => self.jump_cockpit_screen('8'),
             PaletteAction::OpenMigrations => self.jump_cockpit_screen('M'),
             PaletteAction::OpenSettings => self.jump_cockpit_screen('S'),
+            PaletteAction::OpenAgents => self.open_owner_section(settings::owners::Section::Agents),
+            PaletteAction::OpenDelivery => {
+                self.open_owner_section(settings::owners::Section::Delivery)
+            }
+            PaletteAction::OpenProjects => {
+                self.open_owner_section(settings::owners::Section::Projects)
+            }
             PaletteAction::OpenInbox => {
                 self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())

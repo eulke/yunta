@@ -30,6 +30,8 @@ interface Project {
 }
 
 export interface Yunta {
+  /** The checkout this test starts in, inside its temporary directory. */
+  readonly checkout: string;
   /** Starts the daemon and opens the app on it. */
   start(clis?: Clis): Promise<void>;
   /** The address of a page of the app. */
@@ -76,6 +78,7 @@ ${nodes}`,
         };
         if (config !== undefined) commit();
         await use({
+          checkout: repoDir,
           async start(clis) {
             const started = await startLocalDaemon({
               repoDir,

@@ -63,7 +63,10 @@ impl TuiApp {
         let last = self.provider_ids().len().saturating_sub(1);
         self.selected_provider = self.selected_provider.min(last);
         let mut asked: Vec<Effect> = Vec::new();
-        for cfg in [&mut self.person_config, &mut self.project_config] {
+        for cfg in [&mut self.person_config, &mut self.project_config]
+            .into_iter()
+            .chain(self.owners.drafts_mut())
+        {
             let agent_profiles = &mut cfg.fields.agent_profiles.settings;
             asked.extend(
                 agent_profiles
@@ -83,7 +86,10 @@ impl TuiApp {
     /// The question `refresh` got no answer: every place keeps what it has.
     pub(super) fn model_lists_failed(&mut self, refresh: Refresh) {
         self.model_lists.unanswered(refresh);
-        for cfg in [&mut self.person_config, &mut self.project_config] {
+        for cfg in [&mut self.person_config, &mut self.project_config]
+            .into_iter()
+            .chain(self.owners.drafts_mut())
+        {
             cfg.fields.agent_profiles.settings.models_unlisted(refresh);
         }
         self.models_in_new_runs(refresh, None);

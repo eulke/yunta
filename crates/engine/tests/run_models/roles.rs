@@ -6,6 +6,7 @@ use yunta_domain::ingestion::{
     ContentTrust, Destination, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemTarget,
 };
 use yunta_domain::roles::RoleSource;
+use yunta_domain::settings::{ConfigEdit, SettingsOwner};
 use yunta_engine::engine::WorkToAdmit;
 
 fn portable(src: &str) -> String {
@@ -20,6 +21,601 @@ fn use_agent_profile(workflow: &str, at: &str, name: &str) -> RunRequest {
     req.agent_profiles
         .insert(at.into(), AgentName::parse(name).unwrap());
     req
+}
+
+fn shared_choice(name: &str, provider: &str, model: &str) -> String {
+    format!("agent_profiles: {{{name}: {{provider: {provider}, model: {model}}}}}\nassignments: {{builder: {name}}}\n")
+}
+
+fn publish_defaults(engine: &Engine, projects: &[&str], shared: &str) {
+    publish_generation(engine, projects, shared, 1);
+}
+
+fn publish_generation(engine: &Engine, projects: &[&str], shared: &str, generation: u64) {
+    let store = engine.store_arc();
+    let next = store
+        .workspace_head("catalog")
+        .unwrap()
+        .map_or(1, |(seq, _)| seq + 1);
+    let body = serde_json::json!({
+        "actor": "admin", "revision": next, "items": [],
+        "organizations": [{"id": "acme", "name": "Acme", "owners": ["admin"], "projects": projects}],
+        "defaults": {
+            "personal": shared_choice("personal", "claude", "haiku"),
+            "server": shared_choice("server", "claude", "opus"),
+            "organizations": {"acme": shared},
+            "generations": {"acme": generation}
+        }
+    });
+    assert!(store
+        .append_workspace_event("catalog", next, &body.to_string())
+        .unwrap());
+}
+
+/// The first checkout runs with detected providers without writing personal settings.
+/// Reached by: `crates/engine/src/workflows.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn project_init_leaves_the_owner_untouched_and_runs_the_starter_pack() {
+    let project = Project::new(&[]);
+    let path = project.dir("repo/.yunta/config.yaml");
+    std::fs::remove_file(&path).unwrap();
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let catalog = || engine.store_arc().workspace_head("catalog").unwrap();
+    let original = catalog();
+    let preview = engine.init_project(false, true).unwrap();
+    assert!(!path.exists());
+    assert!(!project.dir("repo/.yunta/packs").exists());
+    assert!(!preview.wrote_config);
+    assert_eq!(catalog(), original);
+    let applied = engine.init_project(false, false).unwrap();
+    assert!(applied.wrote_config);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), preview.config_yaml);
+    assert!(!project.dir("person/config.yaml").exists());
+    assert_eq!(catalog(), original);
+    for workflow in ["review", "fix", "workflow-builder"] {
+        let mut req = request(workflow, &[]);
+        req.request = Some("Review the change".to_owned());
+        let report = preflight(&engine, &req);
+        assert!(report.ok(), "{workflow}: {:#?}", report.issues);
+        if workflow == "review" {
+            let run = engine.start_run(&req, alice()).await.unwrap();
+            assert_eq!(run.status, RunStatus::Waiting);
+        }
+    }
+}
+
+/// A generated profile cannot mask a shared assignment to the same name.
+/// Reached by: `crates/engine/src/workflows.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/config.rs`, `crates/domain/src/roles.rs`
+#[tokio::test]
+async fn project_init_inherits_a_builder_assigned_before_or_after_registration() {
+    for before in [true, false] {
+        let project = Project::new(&[("bare", BUILD)]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        let assign = || {
+            publish_defaults(
+                &engine,
+                &["default"],
+                &shared_choice("builder", "codex", "gpt-astra"),
+            )
+        };
+        if before {
+            assign();
+        }
+        let init = engine.init_project(true, false).unwrap();
+        if !before {
+            assign();
+        }
+        let req = request("bare", &[]);
+        let report = preflight(&engine, &req);
+        assert!(report.ok(), "before = {before}: {:#?}", report.issues);
+        let binding = report.execution.steps[0].seats[0].binding.as_ref().unwrap();
+        assert_eq!(binding.source, RoleSource::Assignment(ConfigScope::Shared));
+        let run = engine.start_run(&req, alice()).await.unwrap();
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            [format!("build: {ASTRA}")]
+        );
+
+        let preview = |edits: &[ConfigEdit]| {
+            engine
+                .preview_config(ConfigScope::Project, &init.config_yaml, edits, true)
+                .unwrap()
+        };
+        let form = preview(&[]);
+        assert!(form.values.get("agent_profiles").is_none());
+        let catalog = form.catalog.unwrap();
+        let profiles = &catalog.agent_profiles;
+        let builder = profiles.iter().find(|a| a.name == "builder").unwrap();
+        assert_eq!(builder.model.as_deref(), Some("gpt-astra"));
+        assert!(profiles.iter().any(|a| a.name == "reviewer"));
+        let assigned = &catalog.assignments[&AgentName::parse("builder").unwrap()];
+        assert_eq!(assigned.source, ConfigScope::Shared);
+        assert!(assigned.problem.is_none());
+
+        let local = preview(&[
+            ConfigEdit::Set {
+                path: vec!["agent_profiles".into(), "local".into()],
+                value: serde_json::json!({"provider": "claude", "model": "opus"}),
+            },
+            ConfigEdit::Set {
+                path: vec!["assignments".into(), "builder".into()],
+                value: serde_json::json!("local"),
+            },
+        ]);
+        assert_eq!(
+            form.values["starter_agent_profiles"],
+            local.values["starter_agent_profiles"]
+        );
+        project.configure(&local.source);
+        assert!(!engine.init_project(false, false).unwrap().wrote_config);
+        let report = preflight(&engine, &req);
+        assert!(report.ok(), "{:#?}", report.issues);
+        let seat = &report.execution.steps[0].seats[0];
+        assert_eq!(seat.agent_profile.as_str(), "local");
+        assert_eq!(
+            seat.binding.as_ref().unwrap().source,
+            RoleSource::Assignment(ConfigScope::Project)
+        );
+    }
+}
+
+/// A rebind names whichever layer supplies the profile after the edit.
+/// Reached by: `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`
+#[tokio::test]
+async fn project_init_tracks_the_winning_profile_for_rebind() {
+    let project = Project::new(&[("bare", BUILD)]);
+    let engine = project.engine(quota_spent(1));
+    engine.init_project(true, false).unwrap();
+    let publish = |source: &str| publish_defaults(&engine, &["default"], source);
+    publish("agent_profiles: {builder: {provider: claude, model: opus}}");
+    let run = start(&engine, "bare", &[]).await;
+    let heading = || failure(&engine, &run).config_drift.unwrap().heading;
+    publish("");
+    assert_eq!(
+        heading(),
+        yunta_domain::drift::heading(Some(ConfigScope::Project))
+    );
+    publish("agent_profiles: {builder: {provider: claude, model: haiku}}");
+    assert_eq!(
+        heading(),
+        yunta_domain::drift::heading(Some(ConfigScope::Shared))
+    );
+    let rebound = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(
+        ran(&rebound),
+        [
+            "build builder: Opus 5.6 medium",
+            "build builder: Haiku 5.5 medium"
+        ]
+    );
+}
+
+/// Bare roles consult the owner's profiles. A portable default yields only to an assignment.
+/// Reached by: `crates/engine/src/workflows.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/config.rs`, `crates/domain/src/roles.rs`
+#[tokio::test]
+async fn project_init_preserves_portable_defaults_and_refuses_missing_profiles() {
+    let project = Project::new(&[("bare", BUILD), ("portable", &portable(BUILD))]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    engine.init_project(true, false).unwrap();
+    let publish = |source: &str| publish_defaults(&engine, &["default"], source);
+    publish("agent_profiles: {builder: {provider: claude, model: opus}}");
+    for (workflow, model) in [("bare", OPUS), ("portable", SOL)] {
+        let run = start(&engine, workflow, &[]).await;
+        assert_eq!(
+            asked_of_the_clis(&engine, &run),
+            [format!("build: {model}")]
+        );
+    }
+    publish(&shared_choice("builder", "codex", "gpt-astra"));
+    let run = start(&engine, "portable", &[]).await;
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [format!("build: {ASTRA}")]
+    );
+    let explicit = use_agent_profile("bare", "build", "missing");
+    assert!(!preflight(&engine, &explicit).ok());
+    assert!(engine.start_run(&explicit, alice()).await.is_err());
+
+    publish("assignments: {builder: builder}");
+    for workflow in ["bare", "portable"] {
+        let req = request(workflow, &[]);
+        assert!(!preflight(&engine, &req).ok());
+        let refusal = engine.start_run(&req, alice()).await.unwrap_err();
+        assert!(refusal.problem.contains("builder"), "{refusal:?}");
+    }
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/store/src/backend.rs`, `crates/domain/src/roles.rs`
+#[tokio::test]
+async fn shared_defaults_follow_the_registration_and_a_running_agent_keeps_its_model() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let other = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(quota_spent(1));
+    let alias = engine.for_project_root("api", project.dir("repo")).unwrap();
+    let peer = engine.for_project_root("web", other.dir("repo")).unwrap();
+    let chosen = |engine: &Engine| {
+        let report = preflight(engine, &request("portable", &[]));
+        assert!(report.ok(), "{report:#?}");
+        report.execution.steps[0].seats[0].agent_profile.to_string()
+    };
+    let projects = ["api", "web"];
+    publish_defaults(
+        &engine,
+        &projects,
+        &shared_choice("team", "codex", "gpt-astra"),
+    );
+    assert_eq!(chosen(&engine), "personal");
+    assert_eq!(chosen(&alias), "team");
+    assert_eq!(chosen(&peer), "team");
+    let run = alias
+        .start_run_for_project(&request("portable", &[]), Some("api"), alice())
+        .await
+        .unwrap();
+    let stopped = answer(&alias, &run, "stop", None).await.unwrap();
+    publish_defaults(&engine, &projects, &shared_choice("team", "claude", "opus"));
+    project.configure(&format!(
+        "{AGENT_PROFILES}assignments: {{builder: spare}}\n"
+    ));
+    assert_eq!(chosen(&alias), "spare");
+    assert_eq!(chosen(&peer), "team");
+    project.configure("version: 1\n");
+    assert_eq!(chosen(&alias), "team");
+    for project in [&alias, &peer] {
+        assert_eq!(
+            ran(&start(project, "portable", &[]).await),
+            ["build team: Opus 5.6 medium"]
+        );
+    }
+    drop((alias, peer, engine));
+    let reopened = project.engine(ProtocolTestMode::AutoFulfill);
+    let alias = reopened
+        .for_project_root("api", project.dir("repo"))
+        .unwrap();
+    let resumed = resume(&alias, &stopped, None, None).await.unwrap();
+    assert_eq!(ran(&resumed), ["build team: GPT 6.3 Astra medium"; 2]);
+    let replayed = alias.get_run(&run.id).unwrap();
+    assert_eq!(ran(&replayed), ran(&resumed));
+}
+
+/// Reached by: `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/settings.rs`, `crates/domain/src/config.rs`
+#[test]
+fn shared_defaults_preview_inherits_only_the_layers_above_the_one_being_edited() {
+    let project = Project::new(&[]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let rule = shared_choice("team", "codex", "gpt-astra");
+    let source = format!("{rule}forge: {{title: Shared}}\nmerge_queue: {{max_repairs: 5}}\nside_chat: {{agent_profile: team}}\n");
+    publish_defaults(&engine, &["default"], &source);
+    std::fs::write(
+        project.dir("data/org-config.yaml"),
+        "forge: {title: Operator}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.dir("person")).unwrap();
+    std::fs::write(project.dir("person/config.yaml"), "invalid: person\n").unwrap();
+    project.configure("invalid: project\n");
+    let shared = engine.preview_shared_defaults(&source, &[]).unwrap();
+    let catalog = shared.catalog.unwrap();
+    assert_eq!(catalog.agent_profiles.len(), 1);
+    assert_eq!(catalog.agent_profiles[0].name, "team");
+    let title = shared
+        .fields
+        .iter()
+        .find(|field| field.path == ["forge", "title"])
+        .unwrap();
+    assert_eq!(
+        title.rules.as_ref().unwrap().inherited.as_deref(),
+        Some("Operator")
+    );
+
+    let reset = ConfigEdit::Unset {
+        path: vec!["forge".into(), "title".into()],
+    };
+    let draft = engine
+        .preview_config(
+            ConfigScope::Project,
+            "forge: {title: Local}\n",
+            &[reset],
+            true,
+        )
+        .unwrap();
+    let title = draft
+        .fields
+        .iter()
+        .find(|field| field.path == ["forge", "title"])
+        .unwrap();
+    assert_eq!(title.effective.as_deref(), Some("Shared"));
+    assert_eq!(
+        title.rules.as_ref().unwrap().origin.as_deref(),
+        Some("Shared defaults")
+    );
+    assert!(!draft.source.contains("team"));
+    let assignment = &draft.catalog.unwrap().assignments[&AgentName::parse("builder").unwrap()];
+    assert_eq!(assignment.source, ConfigScope::Shared);
+    project.configure("version: 1\n");
+    let effective = engine
+        .validate_config_for_start(true, false)
+        .unwrap()
+        .effective;
+    assert_eq!(
+        effective
+            .host
+            .side_chat
+            .agent_profile
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "team"
+    );
+    assert_eq!(
+        engine.effective_merge_queue_config().unwrap().max_repairs,
+        5
+    );
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn shared_defaults_use_installation_mode_and_keep_private_settings_out_of_other_owners() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = Arc::new(project.engine(ProtocolTestMode::AutoFulfill));
+    let team = shared_choice("team", "codex", "gpt-astra");
+    publish_defaults(&engine, &[], &team);
+    std::fs::create_dir_all(project.dir("person")).unwrap();
+    std::fs::write(
+        project.dir("person/config.yaml"),
+        shared_choice("private", "claude", "opus"),
+    )
+    .unwrap();
+    let role = |allow_person| {
+        let report = engine
+            .preflight_scoped(&request("portable", &[]), allow_person)
+            .unwrap();
+        assert!(report.ok(), "{report:#?}");
+        report.execution.steps[0].seats[0].agent_profile.to_string()
+    };
+    assert_eq!(role(true), "private");
+    assert_eq!(role(false), "personal");
+    let preloaded = engine.validate_config_for_start(false, true).unwrap();
+    publish_defaults(&engine, &["default"], &team);
+    let stale = engine
+        .admit_work_item(
+            &incoming("stale"),
+            None,
+            &alice(),
+            Some(preloaded),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.rule.as_deref(), Some("project_defaults_changed"));
+    assert!(engine.list_runs().unwrap().is_empty());
+    assert_eq!(role(true), "team");
+    assert_eq!(role(false), "team");
+    let admitted = engine
+        .admit_work_item(&incoming("org"), None, &alice(), None, None, false)
+        .await
+        .unwrap();
+    let run = engine.get_run(&admitted.run.run_id).unwrap();
+    assert_eq!(seats(&run, "build"), ["builder: GPT 6.3 Astra · Medium"]);
+    let logged = events(&engine, &run);
+    let EventBody::RunCreated { config, .. } = &logged[0].body else {
+        panic!("run creation")
+    };
+    assert_eq!(
+        config.settings_owner,
+        Some(SettingsOwner::Organization { id: "acme".into() })
+    );
+    assert!(!config
+        .agent_profiles
+        .contains_key(&AgentName::parse("private").unwrap()));
+    engine.set_remote_mode(true);
+    assert_eq!(role(true), "team");
+    publish_defaults(&engine, &[], &team);
+    assert_eq!(role(true), "server");
+    assert_eq!(role(false), "server");
+}
+
+/// A locally hosted bridge keeps the personal owner's defaults and skips private files.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn shared_defaults_apply_to_bridge_work_without_private_overrides() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = Arc::new(project.engine(ProtocolTestMode::AutoFulfill));
+    publish_defaults(&engine, &[], "");
+    std::fs::create_dir_all(project.dir("person")).unwrap();
+    std::fs::write(
+        project.dir("person/config.yaml"),
+        shared_choice("private", "claude", "opus"),
+    )
+    .unwrap();
+    let run = engine
+        .start_run(
+            &request("portable", &[]),
+            Actor::person("alice", Surface::Bridge),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ran(&run), ["build personal: Haiku 5.5 medium"]);
+    let mut relayed = alice();
+    relayed.relayed_by = Some("chat".into());
+    let item = engine
+        .ingest_work_item(&incoming("relayed"), None, relayed)
+        .await
+        .unwrap();
+    let run = engine.get_run(&item.run_id).unwrap();
+    assert_eq!(ran(&run), ["build personal: Haiku 5.5 medium"]);
+    let logged = events(&engine, &run);
+    let EventBody::RunCreated { config, .. } = &logged[0].body else {
+        panic!("run creation")
+    };
+    assert_eq!(config.settings_owner, Some(SettingsOwner::Personal {}));
+    assert!(!config
+        .agent_profiles
+        .contains_key(&AgentName::parse("private").unwrap()));
+}
+
+/// Private workflows and pack checks stay with the personal registration on the same checkout.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/workflows.rs`, `crates/engine/src/packs.rs`
+#[tokio::test]
+async fn shared_defaults_keep_private_workflows_and_packs_in_the_personal_project() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let team = engine.for_project_root("api", project.dir("repo")).unwrap();
+    publish_defaults(
+        &engine,
+        &["api"],
+        &shared_choice("team", "codex", "gpt-astra"),
+    );
+    std::fs::create_dir_all(project.dir("person/workflows")).unwrap();
+    std::fs::write(
+        project.dir("person/workflows/private.yaml"),
+        portable(BUILD),
+    )
+    .unwrap();
+    let operation = yunta_engine::engine::OperationContractDefinition {
+        operation_name: "build",
+        workflow: "private",
+        allowed_inputs: &[],
+        declared_outputs: &[],
+        allow_person: true,
+    };
+    assert!(engine.allows_person(true));
+    assert!(!engine.allows_person(false));
+    assert!(!team.allows_person(true));
+    assert!(engine
+        .validate_operation_contract_definition(operation)
+        .is_ok());
+    assert!(team
+        .validate_operation_contract_definition(operation)
+        .is_err());
+    assert_eq!(
+        ran(&start(&engine, "private", &[]).await),
+        ["build personal: Haiku 5.5 medium"]
+    );
+    assert!(team
+        .start_run(&request("private", &[]), alice())
+        .await
+        .is_err());
+    std::fs::create_dir_all(project.dir("person/packs/incomplete")).unwrap();
+    engine.set_active_policy(Some(OrgPolicy {
+        packs_require_signature: true,
+        ..Default::default()
+    }));
+    assert!(!preflight(&engine, &request("portable", &[])).ok());
+    assert!(preflight(&team, &request("portable", &[])).ok());
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/config.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn shared_defaults_never_fall_back_to_a_workflow_when_authority_or_policy_refuses_them() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let req = request("portable", &[]);
+    let accepted = shared_choice("team", "codex", "gpt-astra");
+    publish_defaults(&engine, &["default"], &accepted);
+    assert!(preflight(&engine, &req).ok());
+    only(&engine, &[OPUS, SOL]);
+    let refused = engine.start_run(&req, alice()).await.unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
+    engine.set_active_policy(None);
+    publish_defaults(&engine, &["default"], "providers: {codex: {cli: claude}}\n");
+    assert!(!preflight(&engine, &req).ok());
+    let refused = engine.start_run(&req, alice()).await.unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("config_invalid"));
+    let store = engine.store_arc();
+    assert!(store.append_workspace_event("catalog", 3, "{").unwrap());
+    let broken = engine.load_config_report();
+    assert!(matches!(
+        broken.invalid_layers().as_slice(),
+        [(ConfigScope::Shared, _)]
+    ));
+    assert_eq!(
+        broken.check_for_start(true).unwrap_err().rule.as_deref(),
+        Some("config_invalid")
+    );
+    assert!(engine.list_runs().unwrap().is_empty());
+    publish_defaults(&engine, &["default"], &accepted);
+    assert!(preflight(&engine, &req).ok());
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/drift.rs`
+#[tokio::test]
+async fn shared_defaults_rebind_only_within_the_owner_the_run_started_with() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(quota_spent(1));
+    publish_defaults(
+        &engine,
+        &["default"],
+        &shared_choice("personal", "claude", "opus"),
+    );
+    let run = start(&engine, "portable", &[]).await;
+    publish_defaults(&engine, &[], "");
+    let changed = answer(&engine, &run, "rebind", None).await.unwrap_err();
+    assert_eq!(changed.rule.as_deref(), Some("agent_profile_binding"));
+    publish_defaults(
+        &engine,
+        &["default"],
+        &shared_choice("personal", "claude", "haiku"),
+    );
+    let drift = failure(&engine, &run).config_drift.unwrap();
+    assert!(drift.heading.contains("shared"), "{drift:?}");
+    let finished = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(
+        ran(&finished),
+        [
+            "build personal: Opus 5.6 medium",
+            "build personal: Haiku 5.5 medium"
+        ]
+    );
+}
+
+/// The same organization name with a different creation revision owns a different document.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/domain/src/settings/shared.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn shared_defaults_do_not_rebind_after_an_organization_id_is_reused() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(quota_spent(1));
+    let choice = shared_choice("team", "claude", "opus");
+    publish_generation(&engine, &["default"], &choice, 1);
+    let run = start(&engine, "portable", &[]).await;
+    let first = engine.load_config_report();
+    publish_generation(&engine, &["default"], &choice, 2);
+    let replaced = engine.load_config_report();
+    assert_eq!(first.effective.run.settings_generation, Some(1));
+    assert_eq!(replaced.effective.run.settings_generation, Some(2));
+    assert_ne!(first.revision, replaced.revision);
+    let denied = answer(&engine, &run, "rebind", None).await.unwrap_err();
+    assert_eq!(denied.rule.as_deref(), Some("agent_profile_binding"));
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`
+#[tokio::test]
+async fn shared_defaults_changed_during_preflight_require_a_new_check() {
+    let project = Project::new(&[("portable", &portable(BUILD))]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    publish_defaults(
+        &engine,
+        &["default"],
+        &shared_choice("team", "codex", "gpt-astra"),
+    );
+    let start = yunta_protocol::methods::RunStartParams {
+        run: request("portable", &[]),
+        ..Default::default()
+    };
+    let refused = engine
+        .admit_run_for_project_scoped(&start, None, alice(), true, None, |_| {
+            assert!(preflight(&engine, &start.run).ok());
+            publish_defaults(
+                &engine,
+                &["default"],
+                &shared_choice("team", "claude", "opus"),
+            );
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("project_defaults_changed"));
+    assert!(engine.list_runs().unwrap().is_empty());
 }
 
 /// A starter's same-name agent profile stays available for explicit choices. Only assignments

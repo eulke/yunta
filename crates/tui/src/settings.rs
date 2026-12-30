@@ -407,7 +407,11 @@ pub fn rule_hints(field: &ConfigField) -> Vec<String> {
             .as_ref()
             .map(|s| format!(" from {s}"))
             .unwrap_or_default();
-        hints.push(format!("Inherit{origin} · {}", readable(field, inherited)));
+        if field.effective.as_ref() != Some(inherited) {
+            hints.push(format!("Default{origin} · {}", readable(field, inherited)));
+        } else if !origin.is_empty() {
+            hints.push(format!("Default{origin}"));
+        }
     } else if let Some(origin) = &rules.origin {
         hints.push(format!("Source · {origin}"));
     }

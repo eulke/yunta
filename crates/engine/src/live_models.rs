@@ -431,11 +431,7 @@ impl Engine {
     ) -> Result<ReachedWorkflows, ProtocolError> {
         let recorded = self.recorded_calls(events)?;
         let root = self.recorded_root(run_id, events)?;
-        let mut reach = self.reach_of_a_run(
-            state,
-            &recorded,
-            !state.remote_caller && !self.is_remote_mode(),
-        );
+        let mut reach = self.reach_of_a_run(state, &recorded, self.run_permits_person(state));
         reach.picked_steps.extend(picked);
         let name = state.workflow.as_ref().map(WorkflowName::as_str);
         let reached = reach.from(root, name, None);

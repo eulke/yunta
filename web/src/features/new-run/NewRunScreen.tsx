@@ -1,17 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import {
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
-import { ProjectChoicesContext } from "../../components/projectChoices";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useProjectChoices } from "../../components/projectChoices";
 import { ErrorBanner } from "../../components/StateNotice";
 import { useKeyboardInset } from "../../lib/keyboardInset";
-import { useActiveProject } from "../../lib/project";
 import { settleAfterPress } from "../../lib/settleAfterPress";
 import { isMotionReduced } from "../../lib/ui-helpers";
 import type { RemediationAction } from "../../protocol/generated";
@@ -34,20 +26,18 @@ import "./new-run.css";
 /** One draft on screen. A person writes in it from the moment it opens. */
 export function NewRunScreen({
   draft,
-  access: { target, refusal, mayRead, mayStart, isAdmin },
+  access: { refusal, mayRead, mayStart, isAdmin },
   follows,
-  workflow,
 }: {
   draft: Draft;
   access: StartAccess;
   /** The earlier run this one follows. */
   follows: string | null;
-  /** The workflow the address asks for. */
-  workflow: string | undefined;
 }) {
   const painted = useSyncExternalStore(draft.subscribe, draft.version);
   useKeyboardInset();
   const { model } = draft;
+  const { target } = model;
   const navigate = useNavigate();
   const main = useRef<HTMLElement>(null);
   const noticeBox = useRef<HTMLDivElement>(null);
@@ -72,8 +62,8 @@ export function NewRunScreen({
     if (project.data) draft.projectRead(project.data);
   }, [draft, project.data]);
   useLayoutEffect(() => {
-    if (runs.data) draft.runsListed(runs.data.items);
-  }, [draft, runs.data]);
+    if (project.isSuccess && runs.data) draft.runsListed(runs.data.items);
+  }, [draft, project.isSuccess, runs.data]);
   useLayoutEffect(() => {
     if (!mayStart) return;
     draft.act({ kind: "open" });
@@ -81,14 +71,6 @@ export function NewRunScreen({
   }, [draft, mayStart]);
   // A press ends with the screen it is on.
   useEffect(() => () => draft.letAnswersLand(), [draft]);
-
-  // The address picks the workflow once: from then on the person does.
-  const listed = workflows.data !== undefined && !model.awaitsWorkflows();
-  useLayoutEffect(() => {
-    if (!workflow || !listed) return;
-    draft.act({ kind: "pick_workflow", workflow });
-    void navigate({ to: "/new", search: {}, replace: true });
-  }, [draft, workflow, listed, navigate]);
 
   // The run's page loads while the person writes, so it paints whole when the run exists.
   useEffect(() => void RunPage.preload?.(), []);
@@ -109,9 +91,8 @@ export function NewRunScreen({
   );
 
   const paused: PausedSetup = { workflow: model.workflow(), follows };
-  const { activeProject, activeWorkspace } = useActiveProject();
-  const selected = { project: activeProject, workspace: activeWorkspace };
-  const goElsewhere = useWayElsewhere(selected, paused);
+  const choices = useProjectChoices();
+  const goElsewhere = useWayElsewhere(choices.selected, paused);
   useEndPause(follows);
 
   // Where a step of the person takes them. It waits for the picker they picked in to close, since
@@ -137,7 +118,8 @@ export function NewRunScreen({
   };
 
   const start = () => {
-    if (refusal) {
+    if (choices.pickerOpen) return;
+    if (!mayStart) {
       noticeBox.current?.focus();
       return;
     }
@@ -161,7 +143,6 @@ export function NewRunScreen({
     return () => window.removeEventListener("keydown", press);
   }, []);
 
-  const choices = useContext(ProjectChoicesContext);
   const offered = workflows.data?.items ?? [];
   const none = workflows.isSuccess && offered.length === 0 && follows === null;
   const unread = [workflows, project].find((query) => query.isError);
@@ -173,13 +154,13 @@ export function NewRunScreen({
     <main ref={main} className="new-run">
       <ScreenTitle
         draft={draft}
-        projects={follows === null ? choices : null}
+        projects={mayRead && follows === null ? choices : null}
         picker={picker}
         onPicker={openPicker}
       />
       <RunBox
         draft={draft}
-        withheld={refusal !== null}
+        withheld={!mayStart}
         listing={workflows.isLoading}
         picker={picker}
         onPicker={openPicker}
@@ -236,12 +217,12 @@ function enter(id: string): boolean {
 /** Coming to the screen a setup was paused on ends the pause. */
 function useEndPause(follows: string | null): void {
   const queries = useQueryClient();
-  const { activeProject, activeWorkspace } = useActiveProject();
+  const { project, workspace } = useProjectChoices().selected;
   const actor = useInitialize().data?.actor_id;
   useEffect(() => {
-    const key = setupKey(actor, activeProject, activeWorkspace);
+    const key = setupKey(actor, project, workspace);
     if (queries.getQueryData<PausedSetup | null>(key)?.follows === follows) {
       queries.setQueryData(key, null);
     }
-  }, [queries, actor, activeProject, activeWorkspace, follows]);
+  }, [queries, actor, project, workspace, follows]);
 }

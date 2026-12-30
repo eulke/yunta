@@ -49,6 +49,7 @@ use yunta_render::new_run::{ListedProject, Question};
 
 use crate::geometry::grapheme_cells;
 use crate::run_calls::RunCall;
+use crate::settings_calls::SettingsCall;
 
 /// Configuration layer edited in the TUI Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,15 +57,22 @@ pub enum SettingsScope {
     Person,
     Project,
     Organization,
+    Shared,
+    Registration,
 }
 
 impl SettingsScope {
+    pub(crate) const fn named(self) -> bool {
+        matches!(self, Self::Shared | Self::Registration)
+    }
+
     /// Wire scope name passed to `config.get` and `config.save`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Person => "person",
-            Self::Project => "project",
+            Self::Project | Self::Registration => "project",
+            Self::Shared => "shared",
             Self::Organization => "organization",
         }
     }
@@ -74,7 +82,7 @@ impl SettingsScope {
     pub const fn next(self) -> Self {
         match self {
             Self::Person => Self::Project,
-            Self::Project => Self::Organization,
+            Self::Project | Self::Registration | Self::Shared => Self::Organization,
             Self::Organization => Self::Person,
         }
     }
@@ -95,6 +103,7 @@ pub enum NewRunId {
 /// [`crate::runtime::DaemonPerformer`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    Settings(SettingsCall),
     ListRuns {
         all: bool,
     },
@@ -307,6 +316,7 @@ impl Effect {
             Self::ListInitiatives => Method::InitiativeList,
             Self::InitiativePause { .. } => Method::InitiativePause,
             Self::InitiativeResume { .. } => Method::InitiativeResume,
+            Self::Settings(call) => call.method(),
             Self::GetConfig { .. } => Method::ConfigGet,
             Self::PreviewSettings { .. } => Method::ConfigEdit,
             Self::GetPolicyStatus => Method::PolicyStatus,
@@ -494,6 +504,7 @@ impl Effect {
             Self::InitiativePause { id } | Self::InitiativeResume { id } => {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
+            Self::Settings(call) => call.params(),
             Self::GetConfig { scope, .. } => json!({ "scope": scope }),
             Self::PreviewSettings {
                 scope,
@@ -747,6 +758,10 @@ impl Effect {
             Self::InitiativePause { .. } | Self::InitiativeResume { .. } => {
                 decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
             }
+            Self::Settings(call) => News::Settings {
+                call: call.clone(),
+                answer: Ok(val),
+            },
             Self::GetConfig { scope, req_id } => {
                 match serde_json::from_value::<ConfigSourceView>(val) {
                     Ok(src)
@@ -916,6 +931,10 @@ fn decode_or_map<T: serde::de::DeserializeOwned>(
 /// Typed daemon responses and live push notifications delivered into [`crate::state::TuiApp`].
 #[derive(Debug, Clone)]
 pub enum News {
+    Settings {
+        call: SettingsCall,
+        answer: Result<Value, ProtocolError>,
+    },
     PracticeCompleted {
         root: std::path::PathBuf,
         result: Result<RunView, ProtocolError>,

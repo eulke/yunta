@@ -7,9 +7,11 @@
 
 pub(crate) mod agent_profiles;
 mod controls;
+pub(crate) mod delivery;
 pub(crate) mod fallbacks;
 pub(crate) mod identity;
 pub(crate) mod leeway;
+pub(crate) mod owners;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -26,7 +28,7 @@ use yunta_render::role_assignments;
 use std::ops::Range;
 
 use serde_json::{json, Value};
-use yunta_domain::config::ConfigScope;
+use yunta_domain::config::{CommandReportFormat, ConfigScope, GatewayAccess};
 use yunta_domain::settings::{form, ConfigEdit, ConfigField, ConfigForm};
 use yunta_render::agent_profile_settings::AgentProfilesAction;
 
@@ -59,7 +61,8 @@ pub(crate) enum Edit {
     Search(usize),
     Pick {
         field: Box<ConfigField>,
-        at: usize,
+        /// Until a key moves it, the cursor follows the preview.
+        at: Option<usize>,
     },
     Order {
         field: Box<ConfigField>,
@@ -122,7 +125,8 @@ fn price_of(model: &str) -> Vec<String> {
 
 fn layer(scope: SettingsScope) -> Option<ConfigScope> {
     match scope {
-        SettingsScope::Project => Some(ConfigScope::Project),
+        SettingsScope::Project | SettingsScope::Registration => Some(ConfigScope::Project),
+        SettingsScope::Shared => Some(ConfigScope::Shared),
         SettingsScope::Person => Some(ConfigScope::Person),
         SettingsScope::Organization => None,
     }
@@ -156,7 +160,8 @@ impl ScopeConfigState {
     ) -> Effect {
         let selected = self.fields.selected().map(|f| f.path.clone());
         add_named_fields(&mut draft);
-        if let Some(before) = &self.fields.form {
+        // A clean reload may be the first notice that a parent changed.
+        if let Some(before) = self.fields.form.as_ref().filter(|_| self.dirty) {
             draft.keep_the_other_layers(before);
         }
         self.fields.agent_profiles.settings.form_read(&draft);
@@ -170,6 +175,13 @@ impl ScopeConfigState {
 
     /// Asks what the draft comes to with the other layers.
     fn preview(&self, scope: SettingsScope, opened: Option<&str>) -> Effect {
+        if let Some(target) = &self.target {
+            return Effect::Settings(crate::settings_calls::SettingsCall::Preview {
+                target: target.clone(),
+                source: self.source.clone(),
+                generation: self.fields.generation,
+            });
+        }
         Effect::PreviewSettings {
             scope,
             // The daemon reads the layer of a project where the terminal was opened. A person's own
@@ -247,6 +259,59 @@ pub(crate) fn value_text(value: &Value) -> String {
     }
 }
 
+pub(crate) fn resolved(field: &ConfigField) -> Option<&str> {
+    field
+        .effective
+        .as_deref()
+        .or_else(|| field.rules.as_ref()?.inherited.as_deref())
+}
+
+/// A switch has a separate checkbox only when a parent supplies a boolean.
+pub(crate) struct Switch {
+    pub value: bool,
+    pub use_default: Option<bool>,
+}
+
+impl Switch {
+    pub fn of(form: &ConfigForm, field: &ConfigField) -> Option<Self> {
+        if field.kind != "toggle" {
+            return None;
+        }
+        let local = local_value(form, &field.path);
+        let value = match local {
+            Some(value) => value.as_bool()?,
+            None => resolved(field)?.parse().ok()?,
+        };
+        let inherited = field
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.inherited.as_deref());
+        let use_default = inherited
+            .and_then(|s| s.parse::<bool>().ok())
+            .map(|_| local.is_none());
+        Some(Self { value, use_default })
+    }
+
+    /// Following permits a pin of the value on screen. A free switch flips it.
+    pub fn blocked<'a>(&self, field: &'a ConfigField) -> Option<&'a str> {
+        let next = if self.use_default == Some(true) {
+            self.value
+        } else {
+            !self.value
+        };
+        Choices::blocked(field, if next { "true" } else { "false" })
+    }
+}
+
+pub(crate) fn can_reset(form: &ConfigForm, field: &ConfigField) -> Result<(), &'static str> {
+    if matches!(field.path.as_slice(), [g, _, k] if g == "providers" && k == "cli") {
+        return Err("This provider requires a CLI.");
+    }
+    local_value(form, &field.path)
+        .map(|_| ())
+        .ok_or("There is no local override.")
+}
+
 fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigField {
     ConfigField {
         path,
@@ -280,13 +345,21 @@ fn add_named_fields(form: &mut ConfigForm) {
             if key != "cmd" || !value.is_string() {
                 path.push(key.into());
             }
-            extra.push(field(path, &title, label, kind));
+            let mut entry = field(path, &title, label, kind);
+            if value.get(key).is_none() {
+                entry.effective = match key {
+                    "repeatable" | "flake_sensitive" => Some(false.to_string()),
+                    "report" => Some(value_text(&json!(CommandReportFormat::default()))),
+                    _ => None,
+                };
+            }
+            extra.push(entry);
         }
     }
     if let Some(providers) = form.values.get("providers").and_then(Value::as_object) {
         for (name, provider) in providers {
             if provider.get("gateway").is_some_and(Value::is_object) {
-                extra.push(field(
+                let mut access = field(
                     vec![
                         "providers".into(),
                         name.clone(),
@@ -296,7 +369,11 @@ fn add_named_fields(form: &mut ConfigForm) {
                     &format!("Provider · {name}"),
                     "Gateway access",
                     "select",
-                ));
+                );
+                if provider.pointer("/gateway/access").is_none() {
+                    access.effective = Some(value_text(&json!(GatewayAccess::default())));
+                }
+                extra.push(access);
             }
         }
     }
@@ -572,18 +649,11 @@ impl TuiApp {
         let reference = matches!(field.path.as_slice(), [g, _, k]
             if g == "commands" && k == "environment");
         let choices = field_choices(form, &field.path, &[]);
-        if let Some(choices) = choices.filter(|c| c.closed || !c.values.is_empty() || reference) {
-            let current = value.map(|_| text.as_str()).or(field.effective.as_deref());
-            let custom = !choices.closed && !text.is_empty();
-            let at = choices
-                .values
-                .iter()
-                .position(|v| Some(v.as_str()) == current)
-                .unwrap_or(if custom { choices.values.len() } else { 0 });
+        if choices.is_some_and(|c| c.closed || !c.values.is_empty() || reference) {
             return Ok((
                 Edit::Pick {
                     field: Box::new(field),
-                    at,
+                    at: None,
                 },
                 String::new(),
             ));
@@ -603,7 +673,6 @@ impl TuiApp {
             if let Edit::Identity(identity) = edit {
                 return self.identity_key(key, identity);
             }
-            let menu = edit.menu_cursor();
             match key.code {
                 KeyCode::Esc => {
                     if let Edit::Order { adding, .. } = &mut edit {
@@ -623,11 +692,14 @@ impl TuiApp {
                 | KeyCode::Right
                 | KeyCode::Tab
                 | KeyCode::BackTab
-                    if menu.is_some() =>
+                    if matches!(
+                        edit,
+                        Edit::Pick { .. } | Edit::Search(_) | Edit::Order { .. }
+                    ) =>
                 {
-                    let count = self.settings_menu(&edit).map_or(0, |m| m.rows.len());
-                    if count != 0 {
-                        let at = menu.unwrap_or_default();
+                    if let Some(menu) = self.settings_menu(&edit).filter(|m| !m.rows.is_empty()) {
+                        let count = menu.rows.len();
+                        let at = menu.cursor(&edit);
                         let backwards =
                             matches!(key.code, KeyCode::Up | KeyCode::Left | KeyCode::BackTab);
                         edit.select((at + if backwards { count - 1 } else { 1 }) % count);
@@ -693,7 +765,6 @@ impl TuiApp {
             self.open_setting(Edit::Name(role_assignments::KEY), String::new());
             return Ok(Vec::new());
         }
-        let value = local_value(form, &selected.path);
         let leeway = selected.leeway.as_ref().and_then(|_| fields.leeway());
         let own_leeway = leeway.filter(leeway::LeewayView::is_set_here);
         if let Some(view) = own_leeway.filter(|_| key.code == KeyCode::Char('x')) {
@@ -701,6 +772,9 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Char('+') => return self.add_agent_profile(),
+            KeyCode::Char('c' | 'p') if self.settings_scope == SettingsScope::Shared => {
+                return Err("Use Projects for commands or H for private prices.".into());
+            }
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
             KeyCode::Char('p') if self.settings_scope == SettingsScope::Person => {
                 self.open_setting(Edit::Name(PRICES), String::new());
@@ -709,10 +783,23 @@ impl TuiApp {
                 return Err("A project sets no price. Tab goes to your own settings.".into())
             }
             KeyCode::Char('a') => self.open_setting(Edit::Name(""), String::new()),
+            KeyCode::Char('d') if selected.kind == "toggle" => {
+                let Some(switch) = Switch::of(form, &selected) else {
+                    return Err("No valid default is available.".into());
+                };
+                return match switch.use_default {
+                    Some(true) => self.apply_setting(ConfigEdit::Set {
+                        path: selected.path,
+                        value: Value::Bool(switch.value),
+                    }),
+                    Some(false) => self.apply_setting(ConfigEdit::Unset {
+                        path: selected.path,
+                    }),
+                    None => Ok(Vec::new()),
+                };
+            }
             KeyCode::Char('x') => {
-                if value.is_none() {
-                    return Err("There is no local override.".into());
-                }
+                can_reset(form, &selected)?;
                 let path = selected.path;
                 let group = match path.as_slice() {
                     [g, n] if g == "commands" => Some(vec![g.clone(), n.clone()]),
@@ -730,19 +817,18 @@ impl TuiApp {
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if selected.leeway.is_some() => self.open_leeway(),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if selected.kind == "toggle"
-                    && value.is_some_and(Value::is_boolean)
-                    && selected.rules.as_ref().is_none_or(|r| {
-                        r.blocked.is_empty()
-                            && (r.inherited.is_none() || key.code == KeyCode::Char(' '))
-                    })
-                {
-                    return self.apply_setting(ConfigEdit::Set {
-                        path: selected.path,
-                        value: json!(value.and_then(Value::as_bool) != Some(true)),
-                    });
+            KeyCode::Enter | KeyCode::Char(' ') if selected.kind == "toggle" => {
+                let switch =
+                    Switch::of(form, &selected).ok_or("No valid switch value is available.")?;
+                if switch.use_default == Some(true) {
+                    return Err("Press d to clear Use default before switching.".into());
                 }
+                return self.apply_setting(ConfigEdit::Set {
+                    path: selected.path,
+                    value: Value::Bool(!switch.value),
+                });
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
                 let (edit, text) = self.start_field(form, selected)?;
                 self.open_setting(edit, text);
             }
@@ -796,6 +882,7 @@ impl TuiApp {
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Some(cursor + half)
                 }
+                KeyCode::Char('d') if fields.selected().is_some_and(|f| f.kind == "toggle") => None,
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Some(cursor.saturating_sub(half))
                 }
@@ -815,13 +902,13 @@ impl TuiApp {
             }
         }
         if !matches!(self.editing_field, Some(Edit::Search(_)))
-            && (!self.is_admin()
+            && (!self.can_edit_settings()
                 || self.config_state(scope).saving
                 || !self.config_state(scope).loaded)
         {
             self.close_setting();
             self.notice = Some(
-                if self.is_admin() {
+                if self.can_edit_settings() {
                     "Wait for the save to finish."
                 } else {
                     "Admin access is required to edit settings."

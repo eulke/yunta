@@ -64,6 +64,7 @@ import type {
   RunRequest,
   RunResumeParams,
   RunView,
+  SettingsOwner,
   SubscriptionEvent,
   WorkflowCheckParams,
   WorkflowPlace,
@@ -1083,6 +1084,7 @@ export function useOrganizationMutations() {
     await Promise.all(
       [
         queryKeys.organizations,
+        ["settings"],
         queryKeys.pullRequestDelivery,
         queryKeys.teams,
         queryKeys.workspaces,
@@ -1538,15 +1540,26 @@ export function useSetPriceMutation() {
   });
 }
 
-export function useSettingsMutations() {
+export function useSettingsMutations(owner?: SettingsOwner) {
   const qc = useQueryClient();
   return {
     checkConfig: useMutation({
       mutationFn: (params: ConfigCheckParams) => yuntaClient.call("config.check", params),
     }),
     saveConfig: useMutation({
-      mutationFn: (params: ConfigSaveParams) => yuntaClient.call("config.save", params),
+      mutationFn: (params: ConfigSaveParams) => {
+        if (!owner) return yuntaClient.call("config.save", params);
+        if (params.expected.kind !== "revision") {
+          throw new Error("Review the current shared settings before saving.");
+        }
+        return yuntaClient.call("settings.save", {
+          owner,
+          source: params.source,
+          expected: params.expected.sha256,
+        });
+      },
       onSuccess: () => {
+        if (owner) void qc.invalidateQueries({ queryKey: ["settings"] });
         void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });

@@ -15,7 +15,7 @@ export function SettingsTabs({
   matches,
   children,
 }: {
-  topics: SettingsTopic[];
+  topics: { key: Topic; label: string }[];
   active: Topic;
   choose: (key: Topic) => void;
   filter: string;
@@ -31,7 +31,7 @@ export function SettingsTabs({
     search.current?.focus();
   };
   return (
-    <div className="settings-topics">
+    <div className="settings-topics" data-many={topics.length > 5 || undefined}>
       <div className="settings-tools">
         {searching ? (
           <div role="status" className="min-w-0 text-label text-ink-muted">
@@ -133,7 +133,7 @@ export function SettingsTabs({
       </div>
       <div
         className="group/settings"
-        data-single={searching ? undefined : ""}
+        data-single={searching || matches > 1 ? undefined : ""}
         {...(searching
           ? { role: "region", "aria-label": "Search results" }
           : {

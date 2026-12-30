@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod access;
+mod delivery_provider;
 mod delivery_settings;
 mod fixture;
 mod forge;
@@ -18,6 +19,7 @@ use serde_json::json;
 use tempfile::{tempdir, TempDir};
 use yunta_domain::event::Surface;
 use yunta_domain::id::Timestamp;
+use yunta_domain::settings::SettingsOwner;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::connectors::exchange::Grant;
@@ -87,7 +89,7 @@ fn default_delivery(d: &Dispatcher) -> DeliverySelection {
     d.delivery_selection(
         &d.connectors.registry().unwrap(),
         "default",
-        None,
+        &d.delivery_owner("default").unwrap(),
         &config,
         origin.as_ref(),
     )
@@ -108,7 +110,7 @@ fn open(root: &Path) -> Arc<Dispatcher> {
     open_with(root, |_| {})
 }
 
-fn open_with(root: &Path, setup: impl FnOnce(&mut Connectors)) -> Arc<Dispatcher> {
+fn without_installer(root: &Path) -> Dispatcher {
     let data = root.join("data");
     let engine = Engine::open(
         root.join("app"),
@@ -120,7 +122,12 @@ fn open_with(root: &Path, setup: impl FnOnce(&mut Connectors)) -> Arc<Dispatcher
         yunta_testkit::host::host_paths(root.join("home")),
     )
     .unwrap();
-    let mut d = Dispatcher::new(Arc::new(engine), data.join("d.sock"), "owner".into()).unwrap();
+    Dispatcher::new(Arc::new(engine), data.join("d.sock"), "owner".into()).unwrap()
+}
+
+fn open_with(root: &Path, setup: impl FnOnce(&mut Connectors)) -> Arc<Dispatcher> {
+    let data = root.join("data");
+    let mut d = without_installer(root);
     setup(&mut d.connectors);
     d.connectors.vault = vault::Vault::configured(&data, Some(&stores(root)));
     let d = Arc::new(d);
@@ -232,7 +239,7 @@ async fn create_entry(d: &Dispatcher, id: &str, org: Option<&str>) -> Connection
             .into(),
         },
         access: ConnectorAccess::default(),
-        projects: BTreeMap::new(),
+        projects: Default::default(),
         bindings: BTreeMap::new(),
         status: Status::Active,
         review: Review::default(),

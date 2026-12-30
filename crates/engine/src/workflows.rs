@@ -329,7 +329,8 @@ impl WorkflowStore {
     }
 
     /// Initializes `.yunta/workflows/` and `.yunta/config.yaml` in `project_root`,
-    /// probing installed local providers and project test toolchains.
+    /// probing installed local providers and project test toolchains. Detected
+    /// providers supply starter profiles so later owner assignments still apply.
     ///
     /// When `dry_run` is `true`, performs zero disk writes (skips directory creation and
     /// writing `.yunta/config.yaml`) and returns the full preview [`ProjectInitView`].
@@ -1569,7 +1570,7 @@ fn render_starter_config(
     #[derive(serde::Serialize)]
     struct StarterConfig<'a> {
         version: u32,
-        agent_profiles: StarterAgentProfiles<'a>,
+        starter_agent_profiles: StarterAgentProfiles<'a>,
         commands: StarterCommands<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace: Option<StarterWorkspace>,
@@ -1584,7 +1585,7 @@ fn render_starter_config(
     };
     let doc = StarterConfig {
         version: 1,
-        agent_profiles: StarterAgentProfiles {
+        starter_agent_profiles: StarterAgentProfiles {
             builder: StarterAgentProfile {
                 provider: primary_provider,
                 effort: None,
@@ -1864,8 +1865,21 @@ mod tests {
             yunta_domain::config::ConfigScope::Project,
         )
         .expect("generated config.yaml must parse cleanly");
-        assert!(parsed
-            .config
+        assert!(parsed.config.run.agent_profiles.is_empty());
+        let effective = yunta_domain::config::resolve_layers(&[parsed]);
+        let provider = |name: &str| {
+            let name = yunta_domain::id::AgentName::parse(name).unwrap();
+            effective.run.agent_profiles[&name].provider.as_str()
+        };
+        assert_eq!(provider("builder"), preview.primary_provider);
+        assert_eq!(
+            provider("reviewer-alt"),
+            preview
+                .secondary_provider
+                .as_deref()
+                .unwrap_or(&preview.primary_provider)
+        );
+        assert!(effective
             .run
             .agent_profiles
             .values()

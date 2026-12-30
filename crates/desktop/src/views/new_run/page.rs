@@ -104,7 +104,7 @@ impl NewRunView {
         let title = run.title();
         let read = title.to_string();
         // A correction starts where its stopped run did.
-        let offered = store.corrected_run().is_none() && store.workspace_picker.offers_a_choice();
+        let offered = store.corrected_run().is_none();
         let half = || div().flex().flex_none().items_center();
         let first = half()
             .child(div().mr(t.scaled(6.)).child(title.lead))

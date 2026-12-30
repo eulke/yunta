@@ -8,7 +8,6 @@
 
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import type { ProjectChoice } from "../../components/projectChoices";
 import { YuntaWebClient, yuntaClient } from "../../protocol/client";
 import type {
   ExecutionFallback,
@@ -40,8 +39,6 @@ import {
   type ModelsAction,
   NewRun,
   PILL_NAMES,
-  projectLabel,
-  projectsToPick,
   type Question,
   type Reaction,
   type RowModels,
@@ -516,6 +513,7 @@ const STOPPED = {
   ...SCRIPT.recent_runs[0],
   id: "01J00000000000000000000009",
   workflow: "tidy",
+  project: SCRIPT.project.name,
   status: "stopped",
   request: " Round refunds ",
   base_sha: "abc1234",
@@ -539,7 +537,7 @@ function opened(model: NewRun): NewRun {
 
 /** A correction the person is on, with the first check still unanswered. */
 function correction(): NewRun {
-  return opened(NewRun.following(TARGET, STOPPED, "key"));
+  return opened(NewRun.following(STOPPED, "key"));
 }
 
 /** The question or the start `reaction` asks for, if any. */
@@ -594,37 +592,13 @@ describe("the project", () => {
   // The daemon calls the directory it was started in `default`: a name for a program.
   it.each([
     ["default", "/code/payments-api/", "payments-api"],
+    ["default", "C:\\work\\payments-api\\", "payments-api"],
     ["payments", "/code/payments-api", "payments"],
     ["default", null, "default project"],
   ])("%s at %s is titled %s", (name, path, titled) => {
     const model = opened(NewRun.of(TARGET));
     model.projectRead({ ...SCRIPT.project, name, path });
     expect(model.title().project).toBe(titled);
-  });
-
-  it("is offered once for each directory", () => {
-    const own = { name: null, path: "/code/api" };
-    const api = { name: "api", path: "/code/api" };
-    const web = { name: "web", path: "/code/web" };
-    const offered = (listed: ProjectChoice[], inUse: string | null) =>
-      projectsToPick(listed, inUse).map(({ name, path }) => [name, projectLabel(name, path)]);
-    expect(offered([own, api, web], null)).toEqual([
-      [null, "api"],
-      ["web", "web"],
-    ]);
-    for (const inUse of ["api", "web"]) {
-      expect(offered([own, api, web], inUse)).toEqual([
-        ["api", "api"],
-        ["web", "web"],
-      ]);
-    }
-    expect(offered([own, web], "web")).toEqual([
-      [null, "api"],
-      ["web", "web"],
-    ]);
-    // Somebody who learns no path is offered them all.
-    const unread = [own, api, web].map((project) => ({ ...project, path: null }));
-    expect(offered(unread, "web")).toHaveLength(3);
   });
 });
 
@@ -709,7 +683,7 @@ describe("a correction", () => {
   // title goes on naming the branch.
   it("asks which commit it starts from before it goes out", () => {
     for (const answeredBefore of [false, true]) {
-      const model = NewRun.following(TARGET, STOPPED, "key");
+      const model = NewRun.following(STOPPED, "key");
       model.projectRead(SCRIPT.project);
       model.workflowsListed(scriptSummaries());
       const opening = model.act({ kind: "open" });
@@ -774,7 +748,7 @@ describe("a correction", () => {
   // before anybody starts one.
   it("does not start in another repository than the one the stopped run worked in", () => {
     const stopped = { ...STOPPED, target: targetIn("shop-payments") };
-    const model = NewRun.following(TARGET, stopped, "key");
+    const model = NewRun.following(stopped, "key");
     model.workflowsListed(scriptSummaries());
     answerTo(model, model.act({ kind: "open" }), "def5678", targetIn("shop-storefront"));
     const checkAgain: WayOut = { at: "here", remedy: { kind: "check_again" } };
@@ -806,7 +780,7 @@ describe("a run that follows another one", () => {
 
   /** The screen that follows `earlier`, with the question it opens with. */
   function following(earlier: RunView): [NewRun, Reaction] {
-    const model = NewRun.following(TARGET, earlier, "key");
+    const model = NewRun.following(earlier, "key");
     model.projectRead(SCRIPT.project);
     model.workflowsListed(scriptSummaries());
     return [model, model.act({ kind: "open" })];
@@ -1514,7 +1488,7 @@ describe("what the daemon answers", () => {
     model.workflowsListed(scriptSummaries());
     expect(model.awaitsWorkflows()).toBe(false);
     expect(sentBy(model.act({ kind: "start" }))?.kind).toBe("start");
-    expect(NewRun.following(TARGET, STOPPED, "key").awaitsWorkflows()).toBe(false);
+    expect(NewRun.following(STOPPED, "key").awaitsWorkflows()).toBe(false);
   });
 
   it("keeps the workflow and the text on screen when a list arrives again in another order", () => {

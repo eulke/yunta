@@ -14,7 +14,6 @@ import { meterOf } from "../../components/usageCases";
 import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
-import { queryKeys } from "../../protocol/queries";
 
 vi.mock("../../lib/domainWasm", () => ({
   loadDomainWasm: vi.fn().mockRejectedValue(new Error("wasm unavailable in jsdom test")),
@@ -49,6 +48,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   window.localStorage.clear();
+  window.sessionStorage.clear();
 });
 
 function renderSettings(scope: SettingsScope, queryClient: QueryClient, search = "") {
@@ -82,6 +82,13 @@ const NO_DELIVERY: PullRequestDelivery = {
   connection: { kind: "no_repository" },
   source: "unset",
 };
+
+const PERSONAL = {
+  owner: { kind: "personal" },
+  label: "Personal",
+  can_manage: true,
+  projects: ["default", "shop"],
+} as const;
 
 const EMPTY_SOURCES = { can_connect: false, requires_approval: false, targets: [], accounts: [] };
 
@@ -161,19 +168,59 @@ function mountFields(
     providers_allow: ["claude"],
   },
   search = "",
+  connection: "local" | "remote" = "local",
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let disk: ConfigSourceView = { scope: "project", source: SOURCE, revision: "rev-a" };
   vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
     protocol_version: PROTOCOL_VERSION,
     server_version: "0.1.0",
-    capabilities: ["web"],
+    capabilities: connection === "local" ? ["web"] : ["web", "remote"],
     role: role === "project admin" ? "admin" : role,
     can_link_accounts: role === "admin",
     actor_id: "alice",
   });
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
-    if (method === "project.list") return { items: ["default=/repos/home"] } as never;
+    if (method === "settings.list")
+      return {
+        items: [
+          {
+            ...PERSONAL,
+            ...(connection === "remote" && { owner: { kind: "server" }, label: "Server" }),
+            can_manage: role === "admin",
+          },
+        ],
+      } as never;
+    if (method === "settings.get")
+      return {
+        ...params,
+        projects: PERSONAL.projects,
+        source: disk.source,
+        revision: disk.revision,
+      } as never;
+    if (method === "settings.edit") {
+      const { source, edits } = params as { source: string; edits: ConfigEdit[] };
+      return (await preview({
+        scope: "shared",
+        source,
+        ...(edits.length ? { edits } : {}),
+      })) as never;
+    }
+    if (method === "settings.save") {
+      disk = { scope: "project", source: (params as { source: string }).source, revision: "rev-b" };
+      return { ok: true } as never;
+    }
+    if (method === "connector.delivery_provider")
+      return {
+        ...params,
+        source: "unset",
+        projects: PERSONAL.projects,
+        open_runs: [],
+        choices: [],
+        revision: "rev-a",
+      } as never;
+    if (method === "project.list")
+      return { items: ["default=/repos/home", "shop=/repos/shop"] } as never;
     if (method === "daemon.status") return READY_STATUS as never;
     if (method === "organization.list")
       return { can_manage: true, can_create: role === "admin", items: [] } as never;
@@ -587,7 +634,7 @@ describe("SettingsPage", () => {
     }
     fireEvent.change(input, { target: { value: "-" } });
     await userEvent.click(screen.getByRole("tab", { name: "General" }));
-    await userEvent.selectOptions(screen.getByLabelText("Settings for"), "person");
+    await userEvent.click(screen.getByRole("link", { name: "This computer" }));
     await screen.findByRole("dialog", { name: /Discard unsaved/ });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(await screen.findByRole("button", { name: "Fix Step visits" }));
@@ -598,10 +645,11 @@ describe("SettingsPage", () => {
       "config.edit",
       expect.objectContaining({ edits: expect.anything() }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Reset to inherited · Step visits" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use default · Step visits" }));
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("config.edit", {
         scope: "project",
+        project: "default",
         source: SOURCE,
         edits: [{ op: "unset", path: VISITS.path }],
       }),
@@ -675,12 +723,15 @@ describe("SettingsPage", () => {
       "Preferences",
       "Administration",
     ]);
-    expect(navigation.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
-      "/settings/project",
+    expect(
+      navigation.getAllByRole("link").map((link) => link.getAttribute("href")?.split("?")[0]),
+    ).toEqual([
+      "/settings/projects",
       "/settings/execution",
       "/settings/delivery",
       "/settings/connectors",
       "/settings/accounts",
+      "/settings/person",
       "/settings/access",
       "/settings/appearance",
       "/settings/policy",
@@ -698,18 +749,31 @@ describe("SettingsPage", () => {
     expect(call).not.toHaveBeenCalledWith("config.get", expect.anything());
     expect(call).toHaveBeenCalledWith("organization.list", {});
     expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
-    expect(navigation.queryByRole("link", { name: "Personal defaults" })).toBeNull();
-    await user.click(navigation.getByRole("link", { name: "Project" }));
-    await user.selectOptions(await screen.findByLabelText("Settings for"), "person");
-    await waitFor(() =>
-      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe("person"),
+    expect(navigation.getByRole("link", { name: "This computer" }).getAttribute("href")).toBe(
+      "/settings/person",
     );
-    expect(navigation.getByRole("link", { name: "Project" }).getAttribute("aria-current")).toBe(
+    await user.click(navigation.getByRole("link", { name: "Projects" }));
+    await user.click(await screen.findByRole("link", { name: /home/ }));
+    expect(navigation.getByRole("link", { name: "Projects" }).getAttribute("aria-current")).toBe(
       "page",
     );
     await screen.findByLabelText("Base branch");
     expect(screen.queryByLabelText("Theme")).toBeNull();
     expect(current.getAttribute("aria-current")).toBeNull();
+  });
+  it("keeps the host's private settings out of a remote administrator's menu and direct links", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "person",
+      undefined,
+      "",
+      "remote",
+    );
+    await screen.findByText("Open Yunta locally to manage private settings.");
+    const navigation = within(screen.getByRole("navigation", { name: "Settings" }));
+    expect(navigation.queryByRole("link", { name: "This computer" })).toBeNull();
+    expect(call.mock.calls.some(([method]) => method === "config.get")).toBe(false);
   });
   it.each(["admin", "runner"] as const)(
     "opens the requested organization's connectors and keeps standalone projects reachable for a %s",
@@ -766,7 +830,7 @@ describe("SettingsPage", () => {
     await userEvent.click(back);
     await screen.findByRole("button", { name: "Refresh connectors" });
   });
-  it("links the connector list to the active project's pull request settings", async () => {
+  it("links the connector list to the owner's pull request settings", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "runner",
@@ -779,9 +843,9 @@ describe("SettingsPage", () => {
         : ((await respond?.(method, params)) as never),
     );
     const link = await screen.findByRole("link", { name: "Pull request settings" });
-    expect(link.getAttribute("href")).toBe("/settings/delivery");
+    expect(link.getAttribute("href")).toBe("/settings/delivery?owner=personal");
     await userEvent.click(link);
-    await screen.findByText("Read-only access. An administrator can change these settings.");
+    await screen.findByText(/An administrator manages shared settings/);
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
   it("keeps server policy reachable without an organization", async () => {
@@ -916,51 +980,31 @@ describe("SettingsPage", () => {
     expect(await screen.findByLabelText("Density")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
-  it.each([
-    ["admin", { kind: "organization", name: "Studio" }, true],
-    ["project admin", { kind: "server" }, true],
-    ["runner", { kind: "personal" }, false],
-  ] as const)(
-    "keeps Git settings on the active project for a %s without personal defaults",
-    async (role, owner, editable) => {
+  it.each(["execution", "delivery"] as const)(
+    "opens shared %s independently of the active checkout",
+    async (scope) => {
       window.localStorage.setItem("yunta.web.activeProject", "shop");
       const { call } = mountFields(
         ({ source }) => ({ source, fields: [PR_TITLE], values: {} }),
-        role,
-        "delivery",
-        undefined,
-        "?layer=person",
+        "admin",
+        scope,
       );
-      const respond = call.getMockImplementation();
-      call.mockImplementation(async (method, params) => {
-        const answer = await respond?.(method, params);
-        return (
-          method === "connector.delivery" ? { ...(answer as object), owner } : answer
-        ) as never;
-      });
-      await screen.findByRole("heading", { name: "Delivery" });
-      const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
-      expect(screen.getByRole("link", { name: "Delivery" }).getAttribute("aria-current")).toBe(
-        "page",
-      );
+      await screen.findByLabelText(scope === "delivery" ? "Pull request title" : "Search settings");
       expect(screen.queryByLabelText("Settings for")).toBeNull();
-      expect(screen.queryByRole("textbox", { name: "Repository" })).toBeNull();
-      expect(input.matches(":disabled")).toBe(!editable);
-      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(screen.getByText(/All personal projects/)).toBeTruthy();
       expect(call).toHaveBeenCalledWith(
-        "connector.delivery",
-        { project: "shop" },
+        "settings.get",
+        { owner: PERSONAL.owner },
         expect.anything(),
       );
-      expect(call).toHaveBeenCalledWith("config.get", { scope: "project", project: "shop" });
-      expect(call).not.toHaveBeenCalledWith(
-        "config.get",
-        expect.objectContaining({ scope: "person" }),
-      );
+      const methods = call.mock.calls.map(([method]) => method);
+      expect(methods).not.toContain("connector.delivery");
+      expect(methods).not.toContain("config.get");
+      expect(methods).not.toContain("project.list");
     },
   );
-  it("preserves an unsaved personal draft when the project joins an organization", async () => {
-    const { client } = mountFields(
+  it("keeps an unsaved owner draft when a change affects the projects under review", async () => {
+    const { client, call } = mountFields(
       ({ source, edits }) => ({
         source: edits ? "forge:\n  title: Release\n" : source,
         fields: [PR_TITLE],
@@ -968,30 +1012,26 @@ describe("SettingsPage", () => {
       }),
       "admin",
       "delivery",
-      undefined,
-      "?layer=person",
     );
     const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
     fireEvent.change(input, { target: { value: "Release" } });
-    await waitFor(() =>
-      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false),
-    );
-    client.setQueryData([...queryKeys.pullRequestDelivery, "default"], {
-      project: "default",
-      owner: { kind: "organization", name: "Studio" },
-      repository: "team/shop",
-      source: "unset",
-      connection: { kind: "unlinked" },
+    const save = await screen.findByRole<HTMLButtonElement>("button", {
+      name: "Save for Personal",
     });
-    await waitFor(() => expect(screen.queryByLabelText("Settings for")).toBeNull());
-    const draft = screen.getByLabelText<HTMLInputElement>("Pull request title");
-    expect(draft.value).toBe("Release");
-    expect(draft.matches(":disabled")).toBe(true);
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+    await waitFor(() => expect(save.disabled).toBe(false));
+    client.setQueryData(["settings", "get", PERSONAL.owner], {
+      owner: PERSONAL.owner,
+      source: SOURCE,
+      revision: "rev-b",
+      projects: ["default"],
+    });
+    await waitFor(() => expect(save.disabled).toBe(true));
+    expect(screen.getByLabelText<HTMLInputElement>("Pull request title").value).toBe("Release");
+    expect(screen.queryByRole("button", { name: /Overwrite/ })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("settings.save", expect.anything());
   });
   it.each(["project", "person"] as const)(
-    "routes %s search to Delivery and reviews only the chosen Git and merge layer",
+    "edits %s delivery exceptions in place, reviews their scope and guards navigation",
     async (scope) => {
       const updated = `${SOURCE}forge:\n  title: Release\n`;
       const { call } = mountFields(
@@ -1015,19 +1055,15 @@ describe("SettingsPage", () => {
       fireEvent.change(screen.getByLabelText("Search settings"), {
         target: { value: "pull request title" },
       });
-      expect(screen.queryByLabelText("Pull request title")).toBeNull();
-      await userEvent.click(screen.getByRole("link", { name: "Open delivery settings" }));
       const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
-      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe(scope);
-      expect(screen.getByRole("option", { name: /^This project · / })).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(screen.queryByLabelText("Settings for")).toBeNull();
       expect(screen.queryByRole("textbox", { name: "Repository" })).toBeNull();
       expect(screen.queryByLabelText("Base branch")).toBeNull();
-      expect(screen.queryByRole("button", { name: "Advanced YAML" })).toBeNull();
       fireEvent.change(input, { target: { value: "Release" } });
       await waitFor(() =>
         expect(call).toHaveBeenCalledWith("config.edit", {
           scope,
+          ...(scope === "project" ? { project: "default" } : {}),
           source: SOURCE,
           edits: [{ op: "set", path: PR_TITLE.path, value: "Release" }],
         }),
@@ -1038,13 +1074,9 @@ describe("SettingsPage", () => {
       const dialog = within(await screen.findByRole("dialog", { name: "Review changes" }));
       expect(dialog.getByText("Pull request title")).toBeTruthy();
       await userEvent.click(dialog.getByRole("button", { name: "Back to settings" }));
-      await userEvent.selectOptions(
-        screen.getByLabelText("Settings for"),
-        scope === "person" ? "project" : "person",
-      );
+      await userEvent.click(screen.getByRole("link", { name: "Delivery" }));
       await screen.findByText("Discard unsaved changes?");
       await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe(scope);
       expect(input.value).toBe("Release");
       await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
       await screen.findByText("Discard unsaved changes?");
@@ -1053,6 +1085,7 @@ describe("SettingsPage", () => {
       await screen.findByText("Configuration saved.");
       expect(call).toHaveBeenCalledWith("config.save", {
         scope,
+        ...(scope === "project" ? { project: "default" } : {}),
         source: updated,
         expected: { kind: "revision", sha256: "rev-a" },
       });
@@ -1075,6 +1108,7 @@ describe("SettingsPage", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("config.edit", {
         scope: "project",
+        project: "default",
         source: SOURCE,
         edits: [{ op: "set", path: BRANCH.path, value: "fix" }],
       }),
@@ -1087,7 +1121,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
     const review = within(await screen.findByRole("dialog", { name: "Review changes" }));
     expect(review.getByText("Branch template")).toBeTruthy();
-    expect(review.getByText("Inherited")).toBeTruthy();
+    expect(review.getByText("Default")).toBeTruthy();
     expect(review.getByText("fix")).toBeTruthy();
     expect(review.queryByText(/branch: fix/)).toBeNull();
     fireEvent.click(review.getByRole("button", { name: "Show YAML changes" }));
@@ -1102,6 +1136,7 @@ describe("SettingsPage", () => {
     await screen.findByText("Configuration saved.");
     expect(call).toHaveBeenCalledWith("config.save", {
       scope: "project",
+      project: "default",
       source: updated,
       expected: { kind: "revision", sha256: "rev-a" },
     });
@@ -1163,7 +1198,7 @@ describe("SettingsPage", () => {
     const mountAgentProfiles = (
       profiles: Record<string, unknown>,
       refuses: (edits: ConfigEdit[]) => string[] | undefined = () => undefined,
-      { search = "?layer=project", role }: { search?: string; role?: "admin" | "runner" } = {},
+      { search = "?project=default", role }: { search?: string; role?: "admin" | "runner" } = {},
     ) => {
       let written = profiles;
       let drafts = 0;
@@ -1187,12 +1222,12 @@ describe("SettingsPage", () => {
           fields: [BASE],
         };
       };
-      return mountFields(preview, role, "execution", undefined, search);
+      return mountFields(preview, role, "project", undefined, search);
     };
     const button = (name: string | RegExp) =>
       screen.getByRole<HTMLButtonElement>("button", { name });
     const openAgentProfiles = async () =>
-      userEvent.click(await screen.findByRole("tab", { name: "Agent profiles" }));
+      userEvent.click(await screen.findByRole("tab", { name: "Agents" }));
     const takingTheDraft = ["Save", "Review changes"];
 
     it("change with one edit for each key, whatever their name has in it", async () => {
@@ -1225,8 +1260,8 @@ describe("SettingsPage", () => {
       expect(screen.getByText(/needs a name and a model/)).toBeTruthy();
 
       // Another category does not drop it.
-      await userEvent.click(screen.getByRole("tab", { name: "Workflow roles" }));
-      await userEvent.click(screen.getByRole("tab", { name: "Agent profiles" }));
+      await userEvent.click(screen.getByRole("tab", { name: "General" }));
+      await userEvent.click(screen.getByRole("tab", { name: "Agents" }));
       const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Profile name" });
       expect(name.value).toBe("docs");
       await userEvent.type(name, "{Enter}");
@@ -1252,6 +1287,7 @@ describe("SettingsPage", () => {
       );
       expect(call).toHaveBeenCalledWith("config.save", {
         scope: "project",
+        project: "default",
         source: `${SOURCE}# draft 1\n`,
         expected: { kind: "revision", sha256: "rev-a" },
       });
@@ -1267,7 +1303,7 @@ describe("SettingsPage", () => {
       await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
       await userEvent.keyboard("{Escape}");
       expect(await screen.findByText("This model is not allowed")).toBeTruthy();
-      await userEvent.click(screen.getByRole("tab", { name: "Workflow roles" }));
+      await userEvent.click(screen.getByRole("tab", { name: "General" }));
       await userEvent.click(button("Fix model"));
       expect(document.activeElement).toBe(button(/^Model for builder: Latest Sonnet/));
       await userEvent.click(button("Undo pending edits"));
@@ -1292,7 +1328,7 @@ describe("SettingsPage", () => {
 
     it("focus the project table when a link points at agent profiles", async () => {
       const profiles = { builder: { provider: "claude", model: "opus" } };
-      mountAgentProfiles(profiles, undefined, { search: "?layer=project#profiles" });
+      mountAgentProfiles(profiles, undefined, { search: "?project=default#profiles" });
       const title = await screen.findByRole("heading", { name: "Agent profiles" });
       await waitFor(() => expect(document.activeElement).toBe(title));
       expect(button(/^Model for builder: /)).toBeTruthy();
@@ -1302,7 +1338,7 @@ describe("SettingsPage", () => {
     it("open on who takes over from the one the address names, with the person in it", async () => {
       const profiles = { builder: { provider: "claude", model: "opus" } };
       mountAgentProfiles(profiles, undefined, {
-        search: "?layer=project&takes_over_from=builder#profiles",
+        search: "?project=default&takes_over_from=builder#profiles",
       });
       const list = await screen.findByRole("dialog", { name: "If builder can't run" });
       expect(list.contains(document.activeElement)).toBe(true);
@@ -1347,7 +1383,7 @@ describe("SettingsPage", () => {
     ])("open on their table when %s", async (_when, profile, role) => {
       const profiles = { builder: { provider: "claude", model: "opus" } };
       mountAgentProfiles(profiles, undefined, {
-        search: `?layer=project&takes_over_from=${profile}#profiles`,
+        search: `?project=default&takes_over_from=${profile}#profiles`,
         role,
       });
       const title = await screen.findByRole("heading", { name: "Agent profiles" });
@@ -1379,11 +1415,13 @@ describe("SettingsPage", () => {
           values: edits ? { [section.toLowerCase()]: { checks: expected } } : {},
         }),
         "admin",
-        section === "Providers" ? "execution" : "project",
+        "project",
         undefined,
-        "?layer=project",
+        "?project=default",
       );
-      await userEvent.click(await screen.findByRole("tab", { name: section }));
+      await userEvent.click(
+        await screen.findByRole("tab", { name: section === "Providers" ? "Agents" : section }),
+      );
       fireEvent.click(screen.getByRole("button", { name: `Add ${entry}` }));
       fireEvent.change(screen.getByLabelText("Name"), { target: { value: "checks" } });
       fireEvent.change(screen.getByLabelText(field), { target: { value } });
@@ -1415,6 +1453,7 @@ describe("SettingsPage", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("config.save", {
         scope: "project",
+        project: "default",
         source: "version: 1\n",
         expected: { kind: "revision", sha256: "rev-a" },
       }),
@@ -1483,6 +1522,7 @@ describe("SettingsPage", () => {
     await screen.findByText("Configuration saved.");
     expect(call).toHaveBeenCalledWith("config.save", {
       scope: "project",
+      project: "default",
       source: "project: {}",
       expected: { kind: "revision", sha256: "rev-a" },
     });
@@ -1505,6 +1545,7 @@ describe("SettingsPage", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "connector.delivery") return NO_DELIVERY as never;
+      if (method === "settings.list") return { items: [PERSONAL] } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1552,7 +1593,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Initialize starter config" }));
 
     await waitFor(() => {
-      expect(callSpy).toHaveBeenCalledWith("project.init", { dry_run: false });
+      expect(callSpy).toHaveBeenCalledWith("project.init", { dry_run: false, project: "default" });
     });
     await waitFor(() => {
       expect(screen.getByText("Initialized .yunta/config.yaml.")).toBeTruthy();
@@ -1578,6 +1619,7 @@ describe("SettingsPage", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "connector.delivery") return NO_DELIVERY as never;
+      if (method === "settings.list") return { items: [PERSONAL] } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1649,6 +1691,7 @@ describe("SettingsPage", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "connector.delivery") return NO_DELIVERY as never;
+      if (method === "settings.list") return { items: [PERSONAL] } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1774,6 +1817,7 @@ describe("SettingsPage", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "connector.delivery") return NO_DELIVERY as never;
+      if (method === "settings.list") return { items: [PERSONAL] } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1860,6 +1904,7 @@ describe("SettingsPage", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
       if (method === "connector.delivery") return NO_DELIVERY as never;
+      if (method === "settings.list") return { items: [PERSONAL] } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return {
@@ -1966,8 +2011,12 @@ describe("Resolved settings controls", () => {
     const { call } = mountFields(({ source }) => ({ source, fields: [approvals], values: {} }));
     const mode = await screen.findByRole("combobox", { name: "Approval requests" });
     expect(
-      screen.getByRole("option", { selected: true, name: "Inherit · When needed" }),
-    ).toBeTruthy();
+      within(mode)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["When needed", "Always ask"]);
+    expect(screen.getByRole("option", { selected: true, name: "When needed" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Use default/ })).toBeNull();
     expect(screen.getAllByText(/Inherited from Personal/)).toHaveLength(1);
     expect(screen.getByText("Ask when a decision requires review.")).toBeTruthy();
     expect(screen.queryByText("Configuration keys")).toBeNull();
@@ -2022,12 +2071,19 @@ describe("Resolved settings controls", () => {
     const restricted = await screen.findByRole<HTMLInputElement>("radio", {
       name: "Personal settings",
     });
-    expect(restricted.checked).toBe(true);
+    expect(restricted.checked).toBe(false);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "Isolated" }).checked).toBe(true);
     expect(restricted.disabled).toBe(true);
     expect(screen.getByText("Change this in Person.")).toBeTruthy();
     expect(screen.getByText(/Requested Personal settings · Effective Isolated/)).toBeTruthy();
-    expect(screen.getByRole<HTMLInputElement>("radio", { name: "Off" }).checked).toBe(true);
-    expect(screen.getByRole("radio", { name: "Inherit · On" })).toBeTruthy();
+    const toggle = screen.getByRole<HTMLButtonElement>("switch", { name: "Collect metrics" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.disabled).toBe(false);
+    expect(screen.queryByRole("radio", { name: /Inherit/ })).toBeNull();
+    expect(
+      screen.getByRole<HTMLInputElement>("checkbox", { name: "Use default · Collect metrics" })
+        .checked,
+    ).toBe(false);
     expect(screen.getByRole<HTMLInputElement>("radio", { name: /^Level 3/ }).disabled).toBe(true);
     fireEvent.click(screen.getByRole("radio", { name: /^Level 2/ }));
     await waitFor(() =>
@@ -2038,7 +2094,7 @@ describe("Resolved settings controls", () => {
         }),
       ),
     );
-    fireEvent.click(screen.getByRole("radio", { name: "Inherit · On" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Use default · Collect metrics" }));
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith(
         "config.edit",
@@ -2047,6 +2103,132 @@ describe("Resolved settings controls", () => {
         }),
       ),
     );
+  });
+
+  it.each([true, false])(
+    "displays %s while following, pins that value, flips and restores it with the keyboard",
+    async (initial) => {
+      const user = userEvent.setup();
+      const path = ["metrics", "enabled"];
+      const { call } = mountFields(({ source, edits }) => {
+        const edit = edits?.[0];
+        const local =
+          edit?.op === "set"
+            ? Boolean(edit.value)
+            : edit || source === SOURCE
+              ? undefined
+              : source.includes("true");
+        return {
+          source: local === undefined ? SOURCE : `metrics: {enabled: ${String(local)}}`,
+          fields: [
+            {
+              ...BASE,
+              path,
+              label: "Collect metrics",
+              kind: "toggle",
+              effective: String(local ?? initial),
+              rules: { inherited: String(initial) },
+            },
+          ],
+          values: local === undefined ? {} : { metrics: { enabled: local } },
+        };
+      });
+      const toggle = await screen.findByRole<HTMLButtonElement>("switch", {
+        name: "Collect metrics",
+      });
+      const follow = screen.getByRole<HTMLInputElement>("checkbox", {
+        name: "Use default · Collect metrics",
+      });
+      expect(toggle.disabled).toBe(true);
+      expect(toggle.getAttribute("aria-checked")).toBe(String(initial));
+      expect(follow.checked).toBe(true);
+      expect(
+        call.mock.calls.filter(([name, p]) => name === "config.edit" && "edits" in p),
+      ).toHaveLength(0);
+      follow.focus();
+      await user.keyboard(" ");
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-checked")).toBe(String(initial));
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith(
+          "config.edit",
+          expect.objectContaining({ edits: [{ op: "set", path, value: initial }] }),
+        ),
+      );
+      toggle.focus();
+      await user.keyboard(" ");
+      await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe(String(!initial)));
+      expect(screen.queryByText(/Requested (On|Off)/)).toBeNull();
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith(
+          "config.edit",
+          expect.objectContaining({ edits: [{ op: "set", path, value: !initial }] }),
+        ),
+      );
+      await user.click(follow);
+      await waitFor(() => expect(toggle.disabled).toBe(true));
+      expect(toggle.getAttribute("aria-checked")).toBe(String(initial));
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith(
+          "config.edit",
+          expect.objectContaining({ edits: [{ op: "unset", path }] }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText("unsaved")).toBeNull());
+      expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+    },
+  );
+  it("keeps an organization restriction visible while permitting reset of an ineffective override", async () => {
+    const { call } = mountFields(({ source }) => ({
+      source,
+      values: { side_chat: { enabled: true } },
+      fields: [
+        {
+          ...BASE,
+          kind: "toggle",
+          label: "Answer questions",
+          path: ["side_chat", "enabled"],
+          effective: "false",
+          rules: {
+            inherited: "false",
+            origin: "Organization",
+            blocked: { true: "The organization disables side chat." },
+            impact: "Disabled by the organization.",
+          },
+        },
+      ],
+    }));
+    const toggle = await screen.findByRole<HTMLButtonElement>("switch", {
+      name: "Answer questions",
+    });
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("Disabled by the organization.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("checkbox", { name: /Answer questions/ }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: [{ op: "unset", path: ["side_chat", "enabled"] }] }),
+      ),
+    );
+  });
+  it("does not invent a switch position when the parent cannot be read", async () => {
+    mountFields(({ source }) => ({
+      source,
+      values: {},
+      fields: [
+        {
+          ...BASE,
+          kind: "toggle",
+          label: "Collect metrics",
+          path: ["metrics", "enabled"],
+          effective: null,
+        },
+      ],
+    }));
+    await screen.findByText("Default unavailable");
+    expect(screen.queryByRole("switch", { name: "Collect metrics" })).toBeNull();
+    expect(screen.getByText(/Default unavailable/)).toBeTruthy();
   });
 
   it("offers command references, focuses new rows, and never submits blanks", async () => {
@@ -2128,7 +2310,7 @@ describe("Resolved settings controls", () => {
     const variable = await screen.findByLabelText<HTMLInputElement>("Environment variables 1");
     expect(
       within(screen.getByRole("region", { name: "Environment settings" }))
-        .getByRole("link", { name: "Personal defaults" })
+        .getByRole("link", { name: "This computer" })
         .getAttribute("href"),
     ).toBe("/settings/person#environment");
     expect(variable.value).toBe("RESTRICTED");
@@ -2340,9 +2522,11 @@ describe("Resolved settings controls", () => {
         values: { prices: { models: { "internal-coder-2": rate } } },
       }),
       "admin",
-      "execution",
+      "person",
+      undefined,
+      "#providers",
     );
-    await userEvent.click(await screen.findByRole("tab", { name: "Providers" }));
+    await screen.findByLabelText("internal-coder-2: Cache read");
     const read = screen.getByLabelText<HTMLInputElement>("internal-coder-2: Cache read");
     expect(read.value).toBe("0.10");
     fireEvent.change(read, { target: { value: "0" } });
@@ -2358,7 +2542,7 @@ describe("Resolved settings controls", () => {
     );
   });
 
-  it.each(["project", "execution"] as const)(
+  it.each(["project", "person"] as const)(
     "finds visible values in %s without indexing command bodies or credentials",
     async (scope) => {
       mountFields(
@@ -2378,7 +2562,7 @@ describe("Resolved settings controls", () => {
       );
       const search = await screen.findByLabelText("Search settings");
       const terms =
-        scope === "execution"
+        scope === "person"
           ? [
               ["Reasoning effort", "Agent profiles"],
               ["sonnet", "Agent profiles"],
@@ -2505,11 +2689,9 @@ describe("Settings access and recovery", () => {
     fireEvent.change(await screen.findByLabelText("Search settings"), {
       target: { value: "merge method" },
     });
-    await userEvent.click(screen.getByRole("link", { name: "Open delivery settings" }));
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "" } });
     const method = await screen.findByRole("combobox", { name: "Merge method" });
-    expect(
-      screen.getByRole("option", { name: "Inherit · Yunta merges", selected: true }),
-    ).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Yunta merges", selected: true })).toBeTruthy();
     expect(screen.getByText(/Yunta syncs and verifies the branch/)).toBeTruthy();
     expect(screen.getByText(/Update the branch against the base/)).toBeTruthy();
     expect(screen.queryByText("pr_api_strict")).toBeNull();
@@ -2752,25 +2934,21 @@ describe("What a step does outside its plan", () => {
     await waitFor(() => expect(written()).toEqual(["never"]));
   });
 
-  it("says when the project a person looks at is stricter than what they picked", async () => {
-    const stricter = "This project is stricter, and the strictest wins.";
+  it("shows policy restrictions on this computer without targeting the active checkout", async () => {
+    const stricter = "The policy sets a stricter limit.";
     window.localStorage.setItem("yunta.web.activeProject", "payments-api");
-    mountFields(
-      ({ source, project }) => {
-        const own = fieldSaying("go_on");
-        const note = project === "payments-api" ? stricter : undefined;
-        return {
-          source,
-          fields: [{ ...own, leeway: { ...layerSaying("go_on"), note } }],
-          values: { permissions: { outside_plan: "go_on" } },
-        };
-      },
+    const { call } = mountFields(
+      ({ source }) => ({
+        source,
+        fields: [{ ...fieldSaying("go_on"), leeway: { ...layerSaying("go_on"), note: stricter } }],
+        values: { permissions: { outside_plan: "go_on" } },
+      }),
       "admin",
       "person",
     );
-    expect(await screen.findByText(stricter, {}, { timeout: 10_000 })).toBeTruthy();
+    expect(await screen.findByText(stricter)).toBeTruthy();
+    expect(call).toHaveBeenCalledWith("config.edit", { scope: "person", source: SOURCE });
   });
-
   it("does not save a list with nothing in it, and says at the field what it lacks", async () => {
     const { user, written, save } = await mountLayer("ask");
     await user.click(way("Ask first in some cases"));

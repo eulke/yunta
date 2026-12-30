@@ -212,6 +212,31 @@ impl DesktopStore {
         self.is_admin() && self.workspace_picker.can_manage
     }
 
+    /// A managed workspace grants access in that workspace. Only an administrator
+    /// can launch independently of it while workspace checks apply.
+    pub(crate) fn standalone_projects(
+        &self,
+    ) -> impl Iterator<Item = &crate::workspace::ProjectEntry> {
+        let standalone = self.workspace_picker.access_checks_enabled != Some(true)
+            || self.administers_projects();
+        self.projects.iter().filter(move |_| standalone)
+    }
+
+    /// A request without a project follows the folder the desktop connects from.
+    /// The daemon can serve a different folder under the registered name `default`.
+    pub(crate) fn launch_folder(&self) -> Option<&str> {
+        self.new_runs
+            .screens
+            .get(&NewRunPlace {
+                daemon: self.active_daemon.id.clone(),
+                workspace: None,
+                project: None,
+                follows: None,
+            })?
+            .project
+            .as_deref()
+    }
+
     /// Typed connection or operational problem blocking a run start, if any.
     #[must_use]
     pub fn start_access_problem(&self) -> Option<&DaemonProblem> {
@@ -305,6 +330,10 @@ impl DesktopStore {
                 _ => Some("You do not have run access to this project."),
             };
         }
+        if let Some(name) = &picker.project {
+            return (!self.standalone_projects().any(|item| &item.name == name))
+                .then_some("This project is unavailable. Choose another project.");
+        }
         if picker.access_checks_enabled != Some(true) || self.administers_projects() {
             return None;
         }
@@ -359,7 +388,7 @@ impl DesktopStore {
             None
         } else if self.active_daemon.is_preview {
             Some(&self.workflows)
-        } else if picker.selected.is_some() {
+        } else if picker.selected.is_some() || picker.project.is_some() {
             picker.project.as_ref().and(picker.workflows.as_deref())
         } else {
             self.inbox.last_sync.map(|_| self.workflows.as_slice())

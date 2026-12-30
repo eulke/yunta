@@ -450,6 +450,8 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::DeliveryClaim
         | Method::BridgeRegister
         | Method::ConnectorList
+        | Method::ConnectorDeliveryProvider
+        | Method::ConnectorSetDeliveryProvider
         | Method::ConnectorDelivery
         | Method::ConnectorProjectSources
         | Method::ConnectorSetProjectSources
@@ -532,6 +534,10 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderQuotas => Some("provider plans"),
         Method::ProviderStatus => Some("provider status"),
         Method::ProviderProbe => Some("provider probe"),
+        Method::SettingsList => Some("settings list"),
+        Method::SettingsGet => Some("settings show"),
+        Method::SettingsEdit => Some("settings set --dry-run"),
+        Method::SettingsSave => Some("settings set"),
         Method::ConfigGet => Some("config show"),
         Method::ConfigEdit => Some("config set --dry-run"),
         Method::ConfigCheck => Some("check --config"),
@@ -974,6 +980,7 @@ pub async fn execute_parsed(
                 .await
             }
         },
+        Command::Settings { action } => config::handle_settings(&ctx, action).await,
         Command::Config { action } => ops::handle_config(&ctx, action).await,
         Command::Schedule { action } => ops::handle_schedule(&ctx, action).await,
         Command::Webhook { action } => ops::handle_webhook(&ctx, action).await,
@@ -1288,6 +1295,33 @@ fn used_columns(meter: Option<&Meter>) -> [String; 2] {
 /// Formats protocol payloads into deterministic headerless TSV for `--tsv` pipelines.
 fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
     match method {
+        Method::SettingsList => {
+            let directory =
+                serde_json::from_value::<yunta_protocol::settings::SettingsDirectory>(val.clone())
+                    .ok()?;
+            let mut out = String::new();
+            for group in directory.items {
+                out.push_str(&tsv_line(&[
+                    yunta_render::method_views::settings_owner(&group.owner),
+                    group.label,
+                    group.can_manage.to_string(),
+                    group.projects.join(", "),
+                ]));
+            }
+            Some(out)
+        }
+        Method::SettingsGet => {
+            let layer = serde_json::from_value::<yunta_protocol::settings::SharedSettingsSource>(
+                val.clone(),
+            )
+            .ok()?;
+            Some(tsv_line(&[
+                yunta_render::method_views::settings_owner(&layer.owner),
+                layer.revision.to_string(),
+                layer.projects.join(", "),
+                layer.source,
+            ]))
+        }
         Method::RunGet
         | Method::RunStart
         | Method::RunStop

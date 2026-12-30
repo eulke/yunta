@@ -971,6 +971,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
         Err(err) => match (&effect, err.code) {
+            (Effect::Settings(call), _) => News::Settings {
+                call: call.clone(),
+                answer: Err(err),
+            },
             (
                 Effect::PreviewSettings {
                     scope, generation, ..

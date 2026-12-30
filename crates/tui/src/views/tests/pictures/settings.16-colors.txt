@@ -3,12 +3,12 @@
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
 ^[[0;96m┌ Settings · Limits · 10/57 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m ^[[0;94m  / find or jump^[[0m                                                ^[[0;96m│^[[0m
-^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m A Agents  D Delivery  P Projects  H Host  O Policy^[[0m                                               ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;90m  + Add agent profile^[[0m                                                                             ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mWorkflow roles^[[0m                                                                                    ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;90m  + Assign role^[[0m                                                                                   ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost $25^[[0m        Tokens 40M                                           ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   Tokens 2M                                            ^[[0;96m│^[[0m
@@ -22,19 +22,19 @@
 ^[[0;96m│^[[0;90mEmpty is no limit.^[[0m                                                                                ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;94m+ profile   c command   a field   y YAML^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
-^[[0;1;44m SETTINGS ^[[0m   Enter edit  x reset  w save  Tab scope  ? keys
+^[[0;1;44m SETTINGS ^[[0m   Enter edit  x Use default  w save  ? keys
 
 == 100 columns, nobody set a limit
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
 ^[[0;96m┌ Settings · Limits · 10/57 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m ^[[0;94m  / find or jump^[[0m                                                ^[[0;96m│^[[0m
-^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m A Agents  D Delivery  P Projects  H Host  O Policy^[[0m                                               ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;90m  + Add agent profile^[[0m                                                                             ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mWorkflow roles^[[0m                                                                                    ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;90m  + Assign role^[[0m                                                                                   ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
@@ -48,14 +48,14 @@
 ^[[0;96m│^[[0;90mEmpty is no limit.^[[0m                                                                                ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;94m+ profile   c command   a field   y YAML^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
-^[[0;1;44m SETTINGS ^[[0m   Enter edit  x reset  w save  Tab scope  ? keys
+^[[0;1;44m SETTINGS ^[[0m   Enter edit  w save  Tab scope  ? keys
 
 == 100 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · Providers · 62/67 ────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · Private host · Local personal projects ───────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;1;44m person ^[[0m ^[[0;90m project ^[[0m ^[[0;90m organization ^[[0m ^[[0;94m  / find or jump^[[0m                                                ^[[0;96m│^[[0m
-^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;94m A Agents  D Delivery  P Projects  H Host  O Policy^[[0m                                               ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Upstream proxy               ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  CA bundle                    ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mDelivery^[[0m                                                                                          ^[[0;96m│^[[0m
@@ -74,4 +74,4 @@
 ^[[0;96m│^[[0;90mAn https address with a list of your own, or off to download none. Empty is the public list.^[[0m      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;94m+ profile   c command   p price   a field   y YAML^[[0m                                                ^[[0;96m│^[[0m
 ^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
-^[[0;1;44m SETTINGS ^[[0m   Enter edit  x reset  w save  Tab scope  ? keys
+^[[0;1;44m SETTINGS ^[[0m   Enter edit  w save  Tab scope  ? keys

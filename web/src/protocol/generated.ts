@@ -785,6 +785,7 @@ export type Config = {
   default_ask: AskPolicy;
   default_loads: LoadsPolicy;
   env_pass?: Array<string> | undefined;
+  explicit_project_base?: boolean | undefined;
   forge: ForgeConfig;
   gateway_violations?: Array<ConfigGatewayViolation> | undefined;
   guards?: Array<CommandName> | undefined;
@@ -807,6 +808,8 @@ export type Config = {
   role_plan?: FrozenRoles | undefined;
   sandbox_external?: boolean | undefined;
   secrets?: Record<string, SecretSource> | undefined;
+  settings_generation?: number | null | undefined;
+  settings_owner?: SettingsOwner | null | undefined;
   side_chat?: SideChatConfig | undefined;
   silencers?: Array<string> | undefined;
   skills_paths?: Array<string> | undefined;
@@ -912,7 +915,7 @@ export type ConfigSaveParams = {
   source: string;
 };
 
-export type ConfigScope = "machine" | "organization" | "person" | "project" | "run_flags";
+export type ConfigScope = "machine" | "organization" | "person" | "project" | "run_flags" | "shared";
 
 export type ConfigSourceView = {
   revision?: string | null | undefined;
@@ -1464,23 +1467,6 @@ export type DeliveryAccount = {
   connection: BridgeName;
 };
 
-export type DeliveryCandidate = {
-  connection: DeliveryConnection;
-  provider: ConnectorProgram;
-};
-
-export type DeliveryChoice = {
-  kind: "use";
-  provider: BridgeName;
-} | {
-  kind: "disable";
-} | {
-  connection: BridgeName;
-  kind: "enable_project";
-} | {
-  kind: "disable_project";
-};
-
 export type DeliveryConnection = {
   kind: "no_repository";
 } | {
@@ -1497,11 +1483,9 @@ export type DeliveryConnection = {
 };
 
 export type DeliveryEditor = {
-  choices: Array<DeliveryCandidate>;
-  open_runs: Array<DeliveryRun>;
+  needs_connection: boolean;
   organization?: string | null | undefined;
-  project?: DeliveryProject | null | undefined;
-  projects: Array<string>;
+  project: DeliveryProject;
   revision: Digest;
 };
 
@@ -1517,8 +1501,35 @@ export type DeliveryOwner = {
 export type DeliveryProject = {
   accounts: Array<DeliveryAccount>;
   granted: boolean;
-  provider?: ConnectorProgram | null | undefined;
   requires_approval: boolean;
+};
+
+export type DeliveryProjectChoice = {
+  connection: BridgeName;
+  kind: "enable_project";
+} | {
+  kind: "disable_project";
+};
+
+export type DeliveryProviderChoice = {
+  kind: "use";
+  provider: BridgeName;
+} | {
+  kind: "disable";
+};
+
+export type DeliveryProviderParams = {
+  owner: SettingsOwner;
+};
+
+export type DeliveryProviderSettings = {
+  choices: Array<ConnectorProgram>;
+  open_runs: Array<DeliveryRun>;
+  owner: SettingsOwner;
+  projects: Array<string>;
+  provider?: ConnectorProgram | null | undefined;
+  revision: Digest;
+  source: DeliverySource;
 };
 
 export type DeliveryRun = {
@@ -1673,6 +1684,12 @@ export type EconomicsMetrics = {
   input_tokens: number;
   tokens: number;
   unpriced_tokens: number;
+};
+
+export type EditSettingsParams = {
+  edits: Array<ConfigEdit>;
+  owner: SettingsOwner;
+  source: string;
 };
 
 export type EmptyParams = Record<string, unknown>;
@@ -4423,6 +4440,12 @@ export type ProbeStepKind = {
 
 export type ProbeStepState = "passed" | "failed" | "not_run";
 
+export type ProjectAddParams = {
+  create_only?: boolean | undefined;
+  name?: string | null | undefined;
+  path?: string | null | undefined;
+};
+
 export type ProjectId = string;
 
 export type ProjectInitParams = {
@@ -5124,6 +5147,7 @@ export type RunConfig = {
   commands?: Record<string, CommandSpec> | undefined;
   default_ask: AskPolicy;
   default_loads: LoadsPolicy;
+  explicit_project_base?: boolean | undefined;
   forge: ForgeConfig;
   guards?: Array<CommandName> | undefined;
   hooks: HooksConfig;
@@ -5139,6 +5163,8 @@ export type RunConfig = {
   permissions: PermissionsConfig;
   project_base: string;
   role_plan?: FrozenRoles | undefined;
+  settings_generation?: number | null | undefined;
+  settings_owner?: SettingsOwner | null | undefined;
   silencers?: Array<string> | undefined;
   skills_paths?: Array<string> | undefined;
   workspace: WorkspaceConfig;
@@ -5447,6 +5473,12 @@ export type SanitizedConfigLayerError = {
   scope: string;
 };
 
+export type SaveSettingsParams = {
+  expected: Digest;
+  owner: SettingsOwner;
+  source: string;
+};
+
 export type ScheduleCatchup = "skip" | "once";
 
 export type ScheduleEntry = {
@@ -5674,9 +5706,15 @@ export type SessionView = {
 };
 
 export type SetDeliveryParams = {
-  choice: DeliveryChoice;
+  choice: DeliveryProjectChoice;
   expected: Digest;
   project: string;
+};
+
+export type SetDeliveryProviderParams = {
+  choice: DeliveryProviderChoice;
+  expected: Digest;
+  owner: SettingsOwner;
 };
 
 export type SetProjectSourcesParams = {
@@ -5686,7 +5724,38 @@ export type SetProjectSourcesParams = {
   target: ConnectorTarget;
 };
 
+export type SettingsDirectory = {
+  items: Array<SettingsGroup>;
+};
+
+export type SettingsGroup = {
+  can_manage: boolean;
+  label: string;
+  owner: SettingsOwner;
+  projects: Array<string>;
+};
+
+export type SettingsOwner = {
+  kind: "personal";
+} | {
+  kind: "server";
+} | {
+  id: string;
+  kind: "organization";
+};
+
+export type SettingsParams = {
+  owner: SettingsOwner;
+};
+
 export type Share = number;
+
+export type SharedSettingsSource = {
+  owner: SettingsOwner;
+  projects: Array<string>;
+  revision: Digest;
+  source: string;
+};
 
 export type SideChat = {
   answered_by?: string | null | undefined;
@@ -7073,6 +7142,10 @@ export const PROTOCOL_METHODS = [
   "provider.probe",
   "provider.prices",
   "provider.quotas",
+  "settings.list",
+  "settings.get",
+  "settings.edit",
+  "settings.save",
   "config.get",
   "config.edit",
   "config.check",
@@ -7122,6 +7195,8 @@ export const PROTOCOL_METHODS = [
   "connector.list",
   "connector.project_sources",
   "connector.set_project_sources",
+  "connector.delivery_provider",
+  "connector.set_delivery_provider",
   "connector.delivery",
   "connector.set_delivery",
   "connector.install",
@@ -7215,7 +7290,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "project.add": {
-    params: ProjectParams;
+    params: ProjectAddParams;
     result: AckResult;
     minRole: "admin";
     errors: ProtocolErrorCode;
@@ -7580,6 +7655,30 @@ export interface MethodMap {
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
+  "settings.list": {
+    params: EmptyParams;
+    result: SettingsDirectory;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "settings.get": {
+    params: SettingsParams;
+    result: SharedSettingsSource;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "settings.edit": {
+    params: EditSettingsParams;
+    result: ConfigForm;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "settings.save": {
+    params: SaveSettingsParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
   "config.get": {
     params: ConfigGetParams;
     result: ConfigGetResult;
@@ -7882,6 +7981,18 @@ export interface MethodMap {
   };
   "connector.set_project_sources": {
     params: SetProjectSourcesParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.delivery_provider": {
+    params: DeliveryProviderParams;
+    result: DeliveryProviderSettings;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.set_delivery_provider": {
+    params: SetDeliveryProviderParams;
     result: AckResult;
     minRole: "viewer";
     errors: ProtocolErrorCode;

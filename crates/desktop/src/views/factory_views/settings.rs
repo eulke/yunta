@@ -8,7 +8,9 @@ mod controls;
 mod editor;
 mod leeway;
 mod lines;
+mod owners;
 mod sections;
+mod switch;
 mod written;
 
 use super::*;
@@ -43,6 +45,8 @@ pub(super) struct Panel {
     pub(super) scope_focus: FocusHandle,
     section: String,
     section_focus: FocusHandle,
+    owner_focus: FocusHandle,
+    project_focus: FocusHandle,
     sections: Option<sections::Open>,
     pub(super) advanced: bool,
     pending: BTreeMap<Layer, Editor>,
@@ -67,6 +71,8 @@ impl Panel {
             scope_focus: cx.focus_handle().tab_stop(true),
             section: "General".into(),
             section_focus: cx.focus_handle().tab_stop(true),
+            owner_focus: cx.focus_handle().tab_stop(true),
+            project_focus: cx.focus_handle().tab_stop(true),
             sections: None,
             advanced: false,
             pending: BTreeMap::new(),
@@ -91,6 +97,14 @@ impl Panel {
         cx: &mut Context<FactoryWorkspaceView>,
     ) {
         self.search.update(cx, |i, _| i.set_theme(t));
+        if key.0 == ConfigScope::Shared
+            && !matches!(
+                self.section.as_str(),
+                AGENT_PROFILES | role_assignments::SECTION | "Delivery" | "Side chat"
+            )
+        {
+            self.section = AGENT_PROFILES.into();
+        }
         if let Some(editor) = self.pending.get(&key) {
             for field in &editor.fields {
                 for input in std::iter::once(&field.input).chain(&field.arguments) {
@@ -213,6 +227,7 @@ impl Record {
                     "Secret names",
                     Kind::Reference(Reference::Secret),
                 ),
+                ("report", "Test report", Kind::Choice),
                 ("repeatable", "Repeatable", Kind::Toggle),
                 ("flake_sensitive", "Sensitive to flaky tests", Kind::Toggle),
             ],
@@ -221,6 +236,7 @@ impl Record {
                 ("acp", "ACP executable", Kind::Program),
                 ("command", "Override executable (optional)", Kind::Program),
                 ("hosts", "Network hosts", Kind::List),
+                ("loads", "Load settings from", Kind::Choice),
             ],
             Self::Mcp => &[
                 (
@@ -370,6 +386,8 @@ impl FactoryWorkspaceView {
     fn shows_agent_profiles(&self, store: &DesktopStore, cx: &App) -> bool {
         self.active_section == FactorySection::Settings
             && store.active_settings_scope != ConfigScope::Organization
+            && (store.active_settings_scope != ConfigScope::Project
+                || store.config_project_available())
             && !self.settings.advanced
             && !self.settings.editing(store)
             && (self.settings.section == AGENT_PROFILES || !self.settings.query(cx).is_empty())
@@ -388,7 +406,7 @@ impl FactoryWorkspaceView {
     /// Tells the agent profiles and the leeway where they are before the page paints.
     pub(super) fn place_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
-        if !is_open || !self.settings.section_focus.is_focused(window) {
+        if !is_open || !self.settings.menu_focused(window) {
             self.settings.sections = None;
         }
         let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
@@ -512,6 +530,9 @@ impl FactoryWorkspaceView {
                     specs.push(("name".into(), label.into(), Kind::Text, None));
                 }
                 for (field, label, kind) in record.fields() {
+                    if *field == "loads" && key.0 != ConfigScope::Person {
+                        continue;
+                    }
                     let initial = old
                         .and_then(|v| {
                             if *field == "cmd" && v.is_string() {
@@ -699,7 +720,7 @@ impl FactoryWorkspaceView {
         label: &str,
         t: &DesktopTheme,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let id = format!("settings-reset-{}", path.join("."));
         small_btn(
             &id,
@@ -719,14 +740,21 @@ impl FactoryWorkspaceView {
     fn field_row(
         &self,
         field: &ConfigField,
-        value: Option<&Value>,
+        form: &ConfigForm,
         editable: bool,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let key = field.path.join(".");
-        // Effective values arrive after the source. Putting them beside the
-        // label keeps the controls in place as the daemon answers.
+        let value = value_at(&form.values, &field.path);
+        let kind = Kind::of(field);
+        let profile = field.path == ["side_chat", "agent_profile"];
+        let options = if profile && form.catalog.is_some() {
+            role_assignments::profiles(form)
+        } else {
+            field.options.clone()
+        };
+        let selectable = kind == Kind::Toggle || !options.is_empty();
         let mut title = row(t).child(
             div()
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -736,24 +764,21 @@ impl FactoryWorkspaceView {
         let inherited = rules.and_then(|r| r.inherited.as_deref());
         let origin = rules.and_then(|r| r.origin.as_deref());
         let effective = field.effective.as_deref();
-        if value.is_none() {
-            let mut status = origin.map_or_else(
-                || "Inherited".into(),
-                |from| format!("Inherited from {from}"),
-            );
-            if let Some(v) = inherited.or(effective) {
-                status.push_str(&format!(" · {}", format_choice(field, v)));
+        if !selectable && value.is_none() {
+            if let Some(raw) = effective.or(inherited) {
+                title = title.child(hint(format_choice(field, raw), t));
             }
-            title = title.child(hint(status, t));
-        } else if let Some(raw) = inherited {
-            let source = origin.unwrap_or("Inherited");
-            title = title.child(hint(format!("{source} · {}", format_choice(field, raw)), t));
+        }
+        if kind != Kind::Toggle && value.is_none() {
+            if let Some(from) = origin.filter(|from| !field.description.contains(*from)) {
+                title = title.child(hint(format!("From {from}"), t));
+            }
         }
         if let Some(resolved) = effective {
-            if value.is_some_and(|v| !matches_effective(field, v, resolved))
-                || (value.is_none() && inherited.is_some_and(|v| v != resolved))
-            {
-                let label = if resolved.is_empty() && field.path == ["env", "pass"] {
+            if let Some(local) = value.filter(|v| !matches_effective(field, v, resolved)) {
+                let label = if selectable {
+                    format!("Requested · {}", format_choice(field, &as_text(local)))
+                } else if resolved.is_empty() && field.path == ["env", "pass"] {
                     "No environment variables pass through".to_string()
                 } else {
                     format!("Effective · {}", format_choice(field, resolved))
@@ -769,15 +794,9 @@ impl FactoryWorkspaceView {
             .child(title)
             .children(guidance(field).into_iter().map(|text| hint(text, t)));
         let mut controls = row(t);
-        let kind = Kind::of(field);
-        let options = if !editable {
-            Vec::new()
-        } else if kind == Kind::Toggle {
-            vec!["true".to_string(), "false".to_string()]
-        } else {
-            field.options.clone()
-        };
-        if options.is_empty() {
+        if kind == Kind::Toggle {
+            controls = switch::controls(field, value, editable, t, cx);
+        } else if options.is_empty() {
             if let Some(value) = value {
                 let display = if field
                     .path
@@ -795,7 +814,9 @@ impl FactoryWorkspaceView {
                 };
                 controls = controls.child(display);
             }
-            if editable {
+            if (profile || field.section == role_assignments::SECTION) && form.catalog.is_some() {
+                controls = controls.child(hint("No agent profiles available.", t));
+            } else if editable {
                 let id = format!("settings-edit-{key}");
                 let spec = field.clone();
                 controls = controls.child(
@@ -812,22 +833,24 @@ impl FactoryWorkspaceView {
                 );
             }
         } else {
-            if let Some(current) = value.filter(|v| !options.contains(&as_text(v))) {
-                controls = controls.child(hint(format!("Set here · {}", as_text(current)), t));
+            let current = current_choice(field, value);
+            if let Some(raw) = current.as_ref().filter(|raw| !options.contains(raw)) {
+                controls = controls
+                    .child(hint(format!("Unavailable · {raw}"), t).text_color(t.tone_warning_fg()));
             }
-            for option in options {
+            for option in distinct(options).filter(|option| !option.is_empty()) {
                 let path = field.path.clone();
                 let label = format_choice(field, &option);
                 let id = format!("settings-set-{key}-{option}");
                 let Ok(choice) = kind.parse(&option) else {
                     continue;
                 };
-                let active = value == Some(&choice);
-                let reason = rules.and_then(|r| r.blocked.get(&option));
+                let active = current.as_ref() == Some(&option);
+                let reason = restriction(field, &choice, choice.as_u64());
                 let button = small_btn(
                     &id,
                     &label,
-                    reason.is_none(),
+                    editable && reason.is_none(),
                     t,
                     cx.listener(move |this, _, _, cx| {
                         this.patch_settings(
@@ -840,34 +863,18 @@ impl FactoryWorkspaceView {
                     }),
                 )
                 .aria_label(format!("{} · {label}", field.label))
-                .when_some(reason, |btn, message| btn.aria_description(message.clone()))
+                .when_some(reason, |btn, message| {
+                    btn.aria_description(message.to_owned())
+                })
                 .debug_selector(move || id.clone());
                 controls = controls.child(selected(button, active, t));
             }
         }
-        if editable && (value.is_some() || kind == Kind::Toggle) {
-            if kind == Kind::Toggle {
-                let label = inherited.map_or_else(
-                    || "Inherit".into(),
-                    |v| format!("Inherit · {}", format_choice(field, v)),
-                );
-                let path = field.path.clone();
-                let id = format!("settings-reset-{key}");
-                let button = small_btn(
-                    &id,
-                    &label,
-                    true,
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.patch_settings(vec![ConfigEdit::Unset { path: path.clone() }], cx);
-                    }),
-                )
-                .aria_label(format!("{} · {label}", field.label))
-                .debug_selector(move || id.clone());
-                controls = controls.child(selected(button, value.is_none(), t));
-            } else {
-                controls = controls.child(self.reset_button(field.path.clone(), "Reset", t, cx));
-            }
+        if editable && value.is_some() && has_reset_button(field) {
+            controls = controls.child(
+                self.reset_button(field.path.clone(), "Reset", t, cx)
+                    .aria_label(format!("Reset {}", field.label)),
+            );
         }
         row(t)
             .border_t_1()
@@ -1022,9 +1029,10 @@ impl FactoryWorkspaceView {
         let mut body = col(t).p(t.space(Space::Lg));
         let mut head = row(t);
         let title = match scope {
+            ConfigScope::Shared => "Shared defaults".into(),
             ConfigScope::Project => format!(
-                "Project · {}",
-                key.1.as_deref().unwrap_or("Default repository")
+                "Project exceptions · {}",
+                store.config_project_name().unwrap_or("Current folder")
             ),
             ConfigScope::Person => "Personal settings on this host".into(),
             ConfigScope::Organization => "Organization policy".into(),
@@ -1033,7 +1041,10 @@ impl FactoryWorkspaceView {
         if ed.is_dirty() || self.agent_profiles.read(cx).has_identity_edit(cx) {
             head = head.child(hint("Unsaved changes", t));
         }
-        if store.new_run().is_some() && scope == ConfigScope::Project {
+        if store.new_run().is_some()
+            && scope == ConfigScope::Project
+            && store.config_is_launch_project()
+        {
             head = head.child(
                 small_btn(
                     "settings-return-run",
@@ -1077,7 +1088,9 @@ impl FactoryWorkspaceView {
         let is_policy = scope == ConfigScope::Organization;
         body = body.child(self.settings_navigation(form, !query.is_empty(), t, cx));
         let mut results = 0;
-        let mut other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
+        let mut other = if scope != ConfigScope::Shared
+            && (is_policy || !query.is_empty() || self.settings.section == "Other")
+        {
             other_fields(form)
         } else {
             Vec::new()
@@ -1113,6 +1126,9 @@ impl FactoryWorkspaceView {
         };
         if !is_policy {
             for record in RECORDS {
+                if scope == ConfigScope::Shared && !matches!(record, Record::Assignment) {
+                    continue;
+                }
                 if query.is_empty() && self.settings.section != record.id().0 {
                     continue;
                 }
@@ -1143,10 +1159,7 @@ impl FactoryWorkspaceView {
                     self.amount_line(AmountLine { name, fields }, ed, form, editable, t, cx)
                 }
                 None if first.leeway.is_some() => div().child(self.leeway.clone()),
-                None => {
-                    let value = value_at(&form.values, &first.path);
-                    self.field_row(first, value, editable, t, cx)
-                }
+                None => self.field_row(first, form, editable, t, cx),
             });
             results += 1;
         }
@@ -1231,7 +1244,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             Value::Bool(_) => "toggle",
             _ => "json",
         };
-        let (kind, options, description) = match path.as_slice() {
+        let (kind, options, description, effective) = match path.as_slice() {
             [group, _, gateway, property]
                 if group == "providers" && gateway == "gateway" && property == "access" =>
             {
@@ -1239,9 +1252,10 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
                     "select",
                     vec!["public".into(), "private".into()],
                     "Public uses internet hosts. Private allows private networks and loopback.",
+                    node.as_str().map(str::to_owned),
                 )
             }
-            _ => (kind, Vec::new(), ""),
+            _ => (kind, Vec::new(), "", None),
         };
         out.push(ConfigField {
             path: path.clone(),
@@ -1250,7 +1264,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             kind: kind.into(),
             section: "Other".into(),
             description: description.into(),
-            effective: None,
+            effective,
             options,
             rules: None,
             leeway: None,

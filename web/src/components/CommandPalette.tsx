@@ -282,7 +282,7 @@ function SettingsCommands({ access, close }: { access: SettingsAccess; close: ()
   if (!query) return null;
   return visibleSettings(access).flatMap(({ links }) =>
     links.flatMap(([scope, label]) => {
-      const section = scope === "project" ? "general" : scope;
+      const section = scope === "projects" ? "general" : scope;
       const matches = topics.filter(
         (topic) => topic.surface === section && section !== "delivery" && query !== "settings",
       );
@@ -303,7 +303,7 @@ function SettingsCommands({ access, close }: { access: SettingsAccess; close: ()
               close();
               void navigate({
                 to: "/settings/$scope",
-                params: { scope },
+                params: { scope: topic && scope === "projects" ? "project" : scope },
                 ...(topic && { hash: topic.key }),
               });
             }}

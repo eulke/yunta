@@ -28,7 +28,7 @@ An existing daemon keeps its startup configuration. [Start it with the approved 
 
 1. Open **Settings → Connectors**. Look for **Beacon** and the publisher **Example Labs**. Choose **Install**.
 2. Use only the public demo values. Enter `beacon-demo` for **Client ID**, `demo-client-secret` for **Client secret** and `demo-webhook-secret` for **Webhook secret**. Choose **Connect demo account**.
-3. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then choose **Project settings**. Under **Incoming requests**, choose **Link Beacon projects**, select **Harbor** and save the link. Reopen the connection in **Manage accounts** to check the preferences and link.
+3. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then choose **View projects** and open the checkout. Under **Incoming requests**, choose **Link Beacon projects**, select **Harbor** and save the link. Reopen the connection in **Manage accounts** to check the preferences and link.
 4. Under **Webhooks**, find the local listener port. Replace `PORT` below with that number. Run this command on the host.
 
 ```sh

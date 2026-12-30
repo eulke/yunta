@@ -25,6 +25,7 @@ export class Draft {
   private readonly openers = new Set<(run: RunView) => unknown>();
   private focus: Focus | null = null;
   private unanswered: Question | null = null;
+  private linkedWorkflow: string | null = null;
   /** The answers kept back, or `null` while each lands as it comes. */
   private keptBack: (() => void)[] | null = null;
   /** The workspaces the last error offered, when nobody said which one the run is for. */
@@ -90,8 +91,19 @@ export class Draft {
     });
   }
 
+  pickFromLink(workflow: string): void {
+    if (this.model.awaitsWorkflows()) this.linkedWorkflow = workflow;
+    else this.act({ kind: "pick_workflow", workflow });
+  }
+
   workflowsListed(workflows: readonly WorkflowSummaryView[]): void {
-    this.land(() => this.react(this.model.workflowsListed(workflows)));
+    this.land(() => {
+      this.react(this.model.workflowsListed(workflows));
+      if (this.linkedWorkflow) {
+        this.act({ kind: "pick_workflow", workflow: this.linkedWorkflow });
+        this.linkedWorkflow = null;
+      }
+    });
   }
 
   runsListed(runs: readonly RunView[]): void {
@@ -168,7 +180,7 @@ export class Draft {
       (report) => answered(() => this.model.checked(question, report)),
       (error) =>
         answered(() => {
-          this.offered = workspacesOf(error);
+          this.offered = workspacesOf(params, error);
           return this.model.checkFailed(question, daemonError(error));
         }),
     );
@@ -186,7 +198,7 @@ export class Draft {
       run = started;
       windows.began(run.id, this.model.notShown(warnings));
     } catch (error) {
-      this.offered = workspacesOf(error);
+      this.offered = workspacesOf(params, error);
       this.react(this.model.startFailed(daemonError(error)));
       return;
     }
@@ -209,7 +221,8 @@ export class Draft {
   }
 }
 
-function workspacesOf(error: unknown): string[] {
+function workspacesOf(request: RunStartParams, error: unknown): string[] {
+  if (request.workspace || request.follows) return [];
   return offeredPlaces(error).flatMap((place) => ("workspace" in place ? [place.workspace] : []));
 }
 

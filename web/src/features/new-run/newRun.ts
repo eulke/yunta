@@ -37,7 +37,7 @@
 // What a run may use is one more thing a person can set (`./limit`): the daemon reads the amounts
 // and says which limit holds, and a plan that is nearly used is told and holds nothing back.
 
-import type { ProjectChoice } from "../../components/projectChoices";
+import type { ProjectTarget } from "../../components/projectTargets";
 import { shortRunId } from "../../lib/format";
 import { type PresentedError, presentError } from "../../lib/presentError";
 import { counted } from "../../lib/words";
@@ -157,12 +157,6 @@ const NAMED_ANSWER_CHARS = 24;
 
 /** Three runs read at a glance under the box and keep the screen on one page. */
 const RECENT_RUNS_SHOWN = 3;
-
-/** The project and the workspace every request of a screen names, when it names one. */
-export interface Target {
-  readonly project: string | null;
-  readonly workspace: string | null;
-}
 
 /**
  * What a New run screen writes into: the text, one declared input, or an amount of the limit. The
@@ -543,14 +537,14 @@ export class NewRun {
   private start: Start = { kind: "ready" };
 
   private constructor(
-    private readonly target: Target,
+    readonly target: ProjectTarget,
     private readonly subject: Subject,
     /** Trimmed, and one across workflows. */
     private text: string,
   ) {}
 
   /** The screen of `target` with nothing picked. */
-  static of(target: Target): NewRun {
+  static of(target: ProjectTarget): NewRun {
     return new NewRun(target, { kind: "draft", picked: null, sent: null }, "");
   }
 
@@ -559,7 +553,10 @@ export class NewRun {
    * request, or the next request after one that finished. `sendsAs` names it to the daemon, so a
    * start sent again cannot start two runs.
    */
-  static following(target: Target, earlier: RunView, sendsAs: string): NewRun {
+  static following(earlier: RunView, sendsAs: string): NewRun {
+    const target: ProjectTarget = earlier.target?.workspace
+      ? { project: earlier.target.project_id, workspace: earlier.target.workspace }
+      : { project: earlier.target?.project_id ?? earlier.project ?? null, workspace: null };
     const finished = earlier.status === "finished";
     const delivered = finished && earlier.outcome !== "no_changes";
     const followed: Followed = {
@@ -3086,34 +3083,9 @@ function refusedReport(error: DaemonError): PreflightReport | null {
   return Array.isArray(report?.issues) ? (report as PreflightReport) : null;
 }
 
-/**
- * What a person calls the project `name`, which lives at `path`; `null` is the daemon's own. The
- * daemon's name for the directory it was started in says nothing, so that one goes by its
- * directory.
- */
-export function projectLabel(name: string | null, path: string | null | undefined): string {
-  if (name !== null && name !== DAEMON_PROJECT) {
-    return name;
-  }
-  return path?.split("/").findLast((part) => part !== "") ?? "default project";
-}
-
-/**
- * The projects to pick from, each directory once. The daemon lists the one it was started in as
- * its own, and again by name once somebody registers it: the one `inUse` stays, else the one with
- * a name.
- */
-export function projectsToPick(
-  listed: ReadonlyArray<ProjectChoice>,
-  inUse: string | null,
-): ReadonlyArray<ProjectChoice> {
-  const own = listed.find((project) => project.name === null);
-  const named = listed.filter((project) => project !== own && project.path === own?.path);
-  if (!own?.path || named.length === 0) {
-    return listed;
-  }
-  const dropped = inUse === null ? named : [own];
-  return listed.filter((project) => !dropped.includes(project));
+function projectLabel(name: string, path: string | null | undefined): string {
+  if (name !== DAEMON_PROJECT) return name;
+  return path?.split(/[\\/]/).findLast(Boolean) ?? "default project";
 }
 
 function fieldOf(input: WorkflowInputView): Field {

@@ -63,6 +63,22 @@
   display: none;
 }
 
+.settings-topics[data-many] .settings-tabs {
+  gap: 1rem;
+}
+
+@container settings (width < 47rem) {
+  .settings-topics[data-many] .settings-tabs {
+    display: none;
+  }
+
+  .settings-topics[data-many] .settings-compact {
+    display: block;
+    min-width: 0;
+    width: calc(50% - 0.3125rem);
+  }
+}
+
 /* Use the form's width. Opening the main sidebar can leave less room on a wider screen. */
 @container settings (width < 42rem) {
   .settings-tools {

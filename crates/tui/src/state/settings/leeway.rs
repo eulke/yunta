@@ -356,7 +356,7 @@ impl Fields {
                     way.files.iter_mut().for_each(|it| it.most = None);
                 }
             }
-        } else if form.catalog.is_none() && setting.reset.is_none() {
+        } else if form.catalog.is_none() && field.effective.is_none() && setting.reset.is_none() {
             setting
                 .options
                 .iter_mut()

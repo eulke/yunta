@@ -3423,6 +3423,18 @@ impl ListedProject {
     pub fn label(&self) -> &str {
         project_label(&self.name, self.path.as_deref())
     }
+
+    /// A directory name can also be the name of a different registration. In that picker
+    /// the daemon's own registration keeps its literal name.
+    #[must_use]
+    pub fn picker_label(&self, projects: &[Self]) -> &str {
+        let label = self.label();
+        if self.name == DAEMON_PROJECT && projects.iter().any(|other| other.name == label) {
+            DAEMON_PROJECT
+        } else {
+            label
+        }
+    }
 }
 
 /// What a person calls the project `name`, which lives at `path`. The daemon's own name for the
@@ -3435,21 +3447,12 @@ fn project_label<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
         .unwrap_or("default project")
 }
 
-/// The projects to pick from, each directory once. The daemon lists the one it was started in as
-/// its own, and again by name once somebody registers it: the one `in_use` stays, else the one
-/// with a name.
+/// Keep each registered name once, in directory order. Two projects can share a checkout
+/// while inheriting different settings, regardless of which one is currently open.
 #[must_use]
-pub fn projects_to_pick(mut listed: Vec<ListedProject>, in_use: &str) -> Vec<ListedProject> {
-    let own = |project: &ListedProject| project.name == DAEMON_PROJECT;
-    let Some(path) = listed.iter().find(|p| own(p)).and_then(|p| p.path.clone()) else {
-        return listed;
-    };
-    let named = |project: &ListedProject| !own(project) && project.path.as_ref() == Some(&path);
-    if in_use == DAEMON_PROJECT {
-        listed.retain(|project| !named(project));
-    } else if listed.iter().any(named) {
-        listed.retain(|project| !own(project));
-    }
+pub fn projects_to_pick(mut listed: Vec<ListedProject>, _in_use: &str) -> Vec<ListedProject> {
+    let mut names = BTreeSet::new();
+    listed.retain(|project| names.insert(project.name.clone()));
     listed
 }
 

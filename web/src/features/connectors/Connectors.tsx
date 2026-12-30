@@ -63,8 +63,8 @@ async function list(organization: string | undefined, signal: AbortSignal) {
 
 type Selection = { name: string; connection?: string | undefined };
 type Props = {
-  projectSettings?: { project: string; link: ReactNode };
-  pullRequestsLink?: ReactNode;
+  projectsLink?: (organization: string | undefined) => ReactNode;
+  pullRequestsLink?: (organization: string | undefined) => ReactNode;
   initialOrganization?: string | undefined;
   onOrganizationChange?: (organization: string | undefined) => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -74,7 +74,7 @@ type Props = {
 type Notice = string | { installed: string };
 
 export function Connectors({
-  projectSettings,
+  projectsLink,
   onDirtyChange,
   onAccounts,
   pullRequestsLink,
@@ -266,7 +266,7 @@ export function Connectors({
         {error ? (
           <>
             {message}
-            {pullRequestsLink}
+            {pullRequestsLink?.(organization)}
             <ErrorBanner
               error={error}
               onRetry={() => reload(selected?.name, notice, selected?.connection)}
@@ -326,12 +326,7 @@ export function Connectors({
             host={host}
             account={account}
             connectionId={connectionId}
-            projectLink={
-              projectSettings &&
-              host.catalog.targets.some((target) => target.project === projectSettings.project)
-                ? projectSettings.link
-                : null
-            }
+            projectLink={host.catalog.targets.length ? projectsLink?.(scope) : null}
             onSelect={(connection) => {
               setNotice("");
               setSelected({ name: description.name, connection });
@@ -398,7 +393,7 @@ export function Connectors({
         <HostIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
         {hostCaption(host)}
       </p>
-      {pullRequestsLink}
+      {pullRequestsLink?.(scope)}
       {chooseOrganization ? (
         <label className={`${FORM_LABEL_CLASS} mt-4 max-w-[24rem]`}>
           <span className="block">Organization</span>

@@ -15,6 +15,8 @@
 //! and fall back to `"default"` only when no `project_root` was supplied (while global and
 //! person-scoped RPCs fall back to `"default"` for unregistered or removed local contexts).
 //! The engine cache uses the project name and verifies its canonical folder on every lookup.
+//! A local user may keep host preferences. A project only uses them when it is personal,
+//! and a request that arrives through a bridge never borrows them from the host.
 //! A second name for a checkout can share its files but has its own connector permissions.
 //! Explicit non-default project lookups fail closed with `not_found`, while store-backed
 //! historical run reads and cleanup (`run.get`, `run.events`, `run.stop`, `run.close`,
@@ -26,6 +28,7 @@ mod bridges;
 mod connector_access;
 pub(crate) mod connector_routes;
 mod connectors;
+mod defaults;
 mod delivery;
 mod forge_notices;
 mod ingestion;
@@ -389,6 +392,14 @@ pub struct Dispatcher {
     checks_put: Arc<Mutex<ChecksPut>>,
     /// Held from the reading of a merge queue until it is told, so none told later was read before.
     tells_of_a_queue: yunta_blocking::Mutex<()>,
+}
+
+/// Host access and transport are independent. A bridge on a local socket has neither
+/// a personal workflow layer nor the privileges of the local user.
+#[derive(Clone, Copy)]
+struct CallerLayers {
+    person: bool,
+    remote: bool,
 }
 
 impl Dispatcher {
@@ -1736,6 +1747,8 @@ impl Dispatcher {
                         | Method::ConnectorAccess
                         | Method::ConnectorConfigure
                         | Method::ConnectorSetProjectSources
+                        | Method::SettingsSave
+                        | Method::ConnectorSetDeliveryProvider
                         | Method::ConnectorSetDelivery
                         | Method::OrganizationRemove
                         | Method::TeamSave
@@ -2015,6 +2028,17 @@ impl Dispatcher {
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
             "connector.choices" => return self.connector_choices(params, auth),
+            "settings.list" | "settings.get" | "settings.edit" | "settings.save" => {
+                return yunta_blocking::run(|| self.settings_request(auth, method, params))
+            }
+            "connector.delivery_provider" => {
+                return yunta_blocking::run(|| {
+                    self.delivery_provider_settings(auth, parse_params(params)?)
+                })
+            }
+            "connector.set_delivery_provider" => {
+                return Box::pin(self.set_delivery_provider(auth, parse_params(params)?)).await
+            }
             "connector.delivery" => {
                 return yunta_blocking::run(|| self.delivery_settings(auth, parse_params(params)?))
             }
@@ -2049,6 +2073,13 @@ impl Dispatcher {
         let auth = managed.as_ref().unwrap_or(auth);
         self.check_its_run(auth, method, &params)?;
         let actor = auth.actor(surface);
+        let caller = CallerLayers {
+            person: yunta_engine::engine::caller_allows_person(
+                &actor,
+                !auth.remote && !self.is_remote_mode(),
+            ),
+            remote: auth.remote,
+        };
 
         match method {
             "initialize" => {
@@ -2089,14 +2120,11 @@ impl Dispatcher {
                         .is_ok_and(|cfg| cfg != default_mq)
                         || validated_local_root.as_ref().is_some_and(|ctx| match ctx {
                             LocalProjectContext::Bound(root) => {
-                                yunta_engine::engine::load_effective_config(
-                                    root,
-                                    self.engine.person_root(),
-                                    &self.engine.host_paths().home,
-                                )
-                                .run
-                                .merge_queue
-                                    != default_mq
+                                self.local_project_engine(root).is_ok_and(|(_, engine)| {
+                                    engine
+                                        .effective_merge_queue_config()
+                                        .is_ok_and(|cfg| cfg != default_mq)
+                                })
                             }
                             LocalProjectContext::Unregistered(_) => false,
                         })
@@ -2215,14 +2243,44 @@ impl Dispatcher {
                 })
             }
             "project.add" => {
-                let p: ProjectParams = parse_params(params)?;
+                let p: yunta_protocol::methods::ProjectAddParams = parse_params(params)?;
+                if p.create_only {
+                    let name = p.name.as_deref().unwrap_or_default();
+                    if name.is_empty()
+                        || name.trim() != name
+                        || name == "default"
+                        || name.contains('=')
+                        || name.chars().any(char::is_control)
+                    {
+                        return Err(ProtocolError::invalid(
+                            "project_name",
+                            "Choose a name other than default without an equals sign.",
+                        ));
+                    }
+                }
                 let name = p.name.unwrap_or_else(|| "default".to_string());
-                let path = p.path.unwrap_or_else(|| match local_ctx {
-                    Some(
-                        LocalProjectContext::Bound(root) | LocalProjectContext::Unregistered(root),
-                    ) if !auth.remote => root.display().to_string(),
-                    _ => self.engine.project_root().display().to_string(),
-                });
+                let path = if p.create_only {
+                    let path = p.path.unwrap_or_default();
+                    tokio::task::spawn_blocking(move || {
+                        validate_local_project_root_path(&path)
+                            .ok()
+                            .and_then(|root| root.into_os_string().into_string().ok())
+                    })
+                    .await
+                    .map_err(|e| join_err("project.add", e))?
+                    .ok_or_else(|| ProtocolError::invalid(
+                        "project_path",
+                        "Enter the absolute path of an existing checkout on the host running Yunta.",
+                    ))?
+                } else {
+                    p.path.unwrap_or_else(|| match local_ctx {
+                        Some(
+                            LocalProjectContext::Bound(root)
+                            | LocalProjectContext::Unregistered(root),
+                        ) if !auth.remote => root.display().to_string(),
+                        _ => self.engine.project_root().display().to_string(),
+                    })
+                };
                 let path_ref = Path::new(&path);
                 if yunta_engine::workflows::is_unsafe_implicit_init_root(
                     path_ref,
@@ -2251,6 +2309,12 @@ impl Dispatcher {
                         .store_arc()
                         .get_project(&name)
                         .map_err(store_err)?;
+                    if p.create_only && prev.is_some() {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Conflict, Some("project_exists"),
+                            "A project already uses this name. Choose another name or open the existing project.",
+                        ));
+                    }
                     if prev.as_deref() != Some(path.as_str()) {
                         self.require_unbound_project(&name)?;
                     }
@@ -2347,7 +2411,9 @@ impl Dispatcher {
                     false,
                     "list workflows in project",
                 )?;
-                let items = target_engine.workflows().list_scoped(!auth.remote)?;
+                let items = target_engine
+                    .workflows()
+                    .list_scoped(target_engine.allows_person(caller.person))?;
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -2367,7 +2433,7 @@ impl Dispatcher {
             }
             "workflow.get" => {
                 let p: WorkflowGetParams = parse_params(params)?;
-                if auth.remote && matches!(p.place, Some(WorkflowPlace::Person)) {
+                if !caller.person && matches!(p.place, Some(WorkflowPlace::Person)) {
                     return Err(ProtocolError::refused(
                         "remote_person_workflow_forbidden",
                         "remote servers have no personal workflow layer",
@@ -2412,10 +2478,11 @@ impl Dispatcher {
                         return to_val(draft_view);
                     }
                 }
-                let (view, _) =
-                    target_engine
-                        .workflows()
-                        .get_scoped(&p.name, p.place, !auth.remote)?;
+                let (view, _) = target_engine.workflows().get_scoped(
+                    &p.name,
+                    p.place,
+                    target_engine.allows_person(caller.person),
+                )?;
                 to_val(view)
             }
             "workflow.check" => {
@@ -2434,14 +2501,15 @@ impl Dispatcher {
                     } else {
                         self.resolve_request_project_engine(auth, local_ctx, false)?
                     };
-                let cfg = target_engine.load_config();
+                let allow_person = target_engine.allows_person(caller.person);
+                let cfg = target_engine.load_config_scoped(allow_person);
                 let (source, wf_name, wf_path) = if let Some(src) = p.source {
                     (src, None, None)
                 } else if let Some(name) = p.name {
                     let (view, _, path) = target_engine.workflows().get_with_path_scoped(
                         &name,
                         None,
-                        !auth.remote,
+                        allow_person,
                     )?;
                     (view.source, Some(name), Some(path))
                 } else {
@@ -2470,7 +2538,7 @@ impl Dispatcher {
                         wf_name.as_deref(),
                         wf_path.as_deref(),
                         profile,
-                        !auth.remote,
+                        allow_person,
                     );
                 to_val(report)
             }
@@ -2524,7 +2592,7 @@ impl Dispatcher {
                         recorded
                     } else if repo_available {
                         eng.workflows()
-                            .get_scoped(&workflow_name, None, !auth.remote)?
+                            .get_scoped(&workflow_name, None, eng.allows_person(caller.person))?
                             .1
                     } else {
                         return Err(ProtocolError::not_found(
@@ -2537,7 +2605,7 @@ impl Dispatcher {
                     }
                 } else {
                     eng.workflows()
-                        .get_scoped(&workflow_name, None, !auth.remote)?
+                        .get_scoped(&workflow_name, None, eng.allows_person(caller.person))?
                         .1
                 };
                 let mut graph =
@@ -2555,15 +2623,14 @@ impl Dispatcher {
             }
             "workflow.save" => {
                 let p: WorkflowSaveParams = parse_params(params)?;
+                if p.place == WorkflowPlace::Person && !caller.person {
+                    return Err(ProtocolError::refused(
+                        "remote_person_workflow_forbidden",
+                        "This caller cannot save to a personal workflow directory. Choose a project.",
+                    ));
+                }
                 if auth.remote {
                     yunta_engine::workflows::validate_workflow_filename(&p.name)?;
-                    if p.place == WorkflowPlace::Person {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Refused,
-                            Some("remote_person_workflow_forbidden"),
-                            "remote servers have no personal workflow layer; save to `project` to open a draft pull request",
-                        ));
-                    }
                     let (pr_project_id, target_engine) = match &p.place {
                         WorkflowPlace::Project => {
                             let proj = auth.project.as_deref().unwrap_or("default");
@@ -2586,7 +2653,7 @@ impl Dispatcher {
                         }
                         WorkflowPlace::Person => unreachable!(),
                     };
-                    let cfg = target_engine.load_config();
+                    let cfg = target_engine.load_config_scoped(false);
                     let report = target_engine.workflows().check_source_with_context_scoped(
                         &p.source,
                         &cfg,
@@ -2695,7 +2762,7 @@ impl Dispatcher {
                         &p.run,
                         followed.as_ref(),
                         p.mode,
-                        auth,
+                        caller,
                     )
                     .await?;
                 if !auth.remote {
@@ -2724,8 +2791,8 @@ impl Dispatcher {
                     target_engine
                         .ask_for_models_of(
                             &p.run,
-                            &target_engine.load_config(),
-                            !auth.remote,
+                            &target_engine.load_config_scoped(caller.person),
+                            target_engine.allows_person(caller.person),
                             auth.remote,
                         )
                         .await;
@@ -2736,7 +2803,7 @@ impl Dispatcher {
                             &p.run,
                             followed.as_ref(),
                             PreflightMode::Launch,
-                            auth,
+                            caller,
                         )
                         .await?;
                     if let Some(refusal) = report.refusal() {
@@ -2750,7 +2817,7 @@ impl Dispatcher {
                         &p,
                         Some(&project_id),
                         actor.clone(),
-                        !auth.remote,
+                        caller.person,
                         reserved,
                         launch_report,
                     )
@@ -4037,7 +4104,7 @@ impl Dispatcher {
                 if let Some(scope_name) = p.scope {
                     let path = match scope_name.as_str() {
                         "person" => {
-                            if auth.remote {
+                            if !caller.person {
                                 return Err(ProtocolError::new(
                                     ErrorCode::Forbidden,
                                     Some("remote_person_config_forbidden"),
@@ -4093,7 +4160,7 @@ impl Dispatcher {
                         revision,
                     }))
                 } else {
-                    let cfg = target_engine.load_config_scoped(!auth.remote);
+                    let cfg = target_engine.load_config_scoped(caller.person);
                     let redacted = if auth.remote {
                         cfg.redacted_for_remote_wire()
                     } else {
@@ -4106,7 +4173,7 @@ impl Dispatcher {
                 use yunta_domain::config::ConfigScope;
                 let p: yunta_protocol::methods::ConfigEditParams = parse_params(params)?;
                 let scope = match p.scope.as_str() {
-                    "person" if auth.remote => {
+                    "person" if !caller.person => {
                         return Err(ProtocolError::new(
                             ErrorCode::Forbidden,
                             Some("remote_person_config_forbidden"),
@@ -4139,7 +4206,7 @@ impl Dispatcher {
                         _ => self.resolve_request_project_or_default_engine(auth, local_ctx)?,
                     }
                 };
-                let allow_person = !auth.remote;
+                let allow_person = caller.person;
                 let draft = tokio::task::spawn_blocking(move || {
                     engine.preview_config(scope, &p.source, &p.edits, allow_person)
                 })
@@ -4154,7 +4221,7 @@ impl Dispatcher {
             }
             "config.check" => {
                 let p: ConfigCheckParams = parse_params(params)?;
-                if auth.remote {
+                if !caller.person {
                     if p.path.is_some() {
                         return Err(ProtocolError::new(
                             ErrorCode::Forbidden,
@@ -4274,7 +4341,7 @@ impl Dispatcher {
                         });
                     }
                 } else {
-                    let report = target_engine.load_config_report_scoped(!auth.remote);
+                    let report = target_engine.load_config_report_scoped(caller.person);
                     for (layer_scope, state) in report.invalid_layers() {
                         if let Some(req_scope) = p.scope.as_deref() {
                             let wanted = match req_scope {
@@ -4433,7 +4500,7 @@ impl Dispatcher {
                 };
                 let (scope, path) = match p.scope.as_str() {
                     "person" => {
-                        if auth.remote {
+                        if !caller.person {
                             return Err(ProtocolError::new(
                                 ErrorCode::Forbidden,
                                 Some("remote_person_config_forbidden"),
@@ -6921,7 +6988,7 @@ impl Dispatcher {
         req: &RunRequest,
         followed: Option<&FollowedRun>,
         mode: PreflightMode,
-        auth: &AuthContext,
+        caller: CallerLayers,
     ) -> Result<PreflightReport, ProtocolError> {
         let yunta_engine::engine::CheckedPreflight {
             mut report,
@@ -6932,8 +6999,8 @@ impl Dispatcher {
                 req,
                 followed,
                 mode,
-                !auth.remote,
-                auth.remote,
+                caller.person,
+                caller.remote,
                 Some(project_id),
             )
             .await?;
@@ -6944,7 +7011,7 @@ impl Dispatcher {
             project_id,
             &cfg,
             launches.as_deref(),
-            auth.remote,
+            caller.remote,
             now_epoch_ms(),
         ) {
             let rule = err.rule.as_deref().unwrap_or("policy").to_string();

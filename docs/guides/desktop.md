@@ -115,7 +115,7 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**. The title names the project the run works in and the branch it starts from. Choose either one to change it. With workspaces, the project list shows the projects of each one and leads to **Manage workspaces**.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. Select the project in the title to choose another checkout, then choose its branch. To add a local project, drop a Git repository folder into the window. With workspaces, the project list groups projects and leads to **Manage workspaces**. Describe the work, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**.
 
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
@@ -148,10 +148,10 @@ Open **Model** under the text. Each provider lists the newest version of each fa
 
 ### Change settings
 
-Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project in New run. **Person** applies to the local host. A remote server keeps personal configuration private. **Organization** shows the policy in read-only mode. Editing requires administrator access.
+Open **Settings** with **Cmd+,** or **Ctrl+,**. Under **Agents & Delivery**, choose the owner to set defaults for its projects. **Projects** lets you choose a checkout under **Project exceptions** without changing the target in **New run**. **Personal host** is private to this computer. **Policy** is read-only.
 
-1. Select the layer with the left and right arrows on its tab. Open **Settings section** beside search, move with the up and down arrows and press **Enter**. Typing in search finds fields across sections of that layer. Choosing a section clears the search. Unapplied edits stay with their project and layer.
-2. Pick a value or choose **Edit**. Check the inherited value, the effective result, and any restrictions the daemon reports. **Reset** or **Inherit** removes an override. Clearing a number keeps the editor open. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
+1. Move between tabs with the left and right arrows. Open **Settings section** beside search, move with the up and down arrows and press **Enter**. Search finds fields across sections. Choosing a section clears the search. Drafts stay with their owner or project.
+2. A switch shows the effective value. Clear the box beside it to keep the value here and unlock the switch. Check it again to follow the default. For other fields, pick a value or choose **Edit**. Use **Reset** to remove an exception. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
 3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
 

@@ -473,6 +473,9 @@ impl Dispatcher {
             catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
             catalog.actor = auth.actor_id.clone();
             organization.revision = catalog.revision.unsigned_abs();
+            if existing.is_none() {
+                catalog.defaults.register(&organization);
+            }
             catalog.organizations.retain(|o| o.id != organization.id);
             catalog.organizations.push(organization.clone());
             catalog.organizations.sort_by(|a, b| a.id.cmp(&b.id));
@@ -510,6 +513,7 @@ impl Dispatcher {
             catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
             catalog.actor = auth.actor_id.clone();
             catalog.organizations.retain(|o| o.id != p.id);
+            catalog.defaults.forget(&p.id);
             to_val(AckResult {
                 ok: true,
                 detail: None,

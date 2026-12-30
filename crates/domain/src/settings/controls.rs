@@ -193,17 +193,18 @@ pub(super) fn restrict_choices(
             .insert(choice.into(), reason.into());
     };
     match field.path.join(".").as_str() {
-        "defaults.loads" if project => block("person", "A project can only inherit this choice."),
-        "defaults.ask" if base.run.default_ask == AskPolicy::Always => block(
-            "when_needed",
-            "The inherited policy requires a decision every time.",
-        ),
+        "defaults.loads" if project => {
+            block("person", "Only trusted host settings can enable this.")
+        }
+        "defaults.ask" if base.run.default_ask == AskPolicy::Always => {
+            block("when_needed", "A policy requires a decision every time.")
+        }
         "limits.strict_budget" if base.run.limits.strict_budget => block(
             "false",
-            "A parent layer allows only limits a provider holds exactly.",
+            "A policy requires providers to enforce limits exactly.",
         ),
         "side_chat.enabled" if !base.host.side_chat.enabled => {
-            block("true", "A parent layer turned the side chat off.")
+            block("true", "A shared or host setting turned the side chat off.")
         }
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
             let mode = base.host.read.mode;

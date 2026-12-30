@@ -1943,6 +1943,42 @@ nodes:
     }
 }
 
+/// A live choice can change for this owner. Identical settings under a new owner are distinct.
+/// Reached by: `crates/engine/src/side_chat/answerer.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn shared_defaults_do_not_send_earlier_runs_to_a_new_owners_chat_profile() {
+    let world = World::at_the_gate().await;
+    let me = local();
+    let store = world.driver.store_arc();
+    let settings = "agent_profiles: {answerer: {provider: claude, model: sonnet}}\nside_chat: {agent_profile: answerer}\n";
+    let publish = |revision, projects: &[&str]| {
+        let body = json!({
+            "actor": "admin", "revision": revision, "items": [],
+            "organizations": [{"id": "acme", "name": "Acme", "owners": ["admin"], "projects": projects}],
+            "defaults": {
+                "personal": settings,
+                "organizations": {"acme": settings},
+                "generations": {"acme": revision}
+            }
+        });
+        assert!(store
+            .append_workspace_event("catalog", revision, &body.to_string())
+            .unwrap());
+    };
+    publish(1, &[]);
+    let chat = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
+    assert_eq!(chat.answered_by.as_deref(), Some("Sonnet 5.6"));
+    publish(2, &["default"]);
+    let chat = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
+    assert_eq!(chat.unavailable.unwrap().code, "side_chat_owner_changed");
+    let run = world.starts_another_run().await;
+    let chat = world.daemon.side_chat(&run, &me, None).await.unwrap();
+    assert_eq!(chat.answered_by.as_deref(), Some("Sonnet 5.6"));
+    publish(3, &["default"]);
+    let chat = world.daemon.side_chat(&run, &me, None).await.unwrap();
+    assert_eq!(chat.unavailable.unwrap().code, "side_chat_owner_changed");
+}
+
 /// What answers is the run's own provider on its light choice, at the version it lists today. An
 /// organization that does not allow it leaves the run's own model, at its least effort, and one
 /// that allows neither leaves nobody. An earlier answer keeps the name of its own model. A project

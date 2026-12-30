@@ -2065,18 +2065,7 @@ impl Dispatcher {
             ..WorkToAdmit::new(envelope, destination)
         };
         let admitted = target
-            .admit_work_item(
-                &work,
-                policy.as_ref(),
-                &actor,
-                Some(yunta_engine::engine::PreloadedStartConfig {
-                    config: report.effective,
-                    revision: report.revision,
-                    project_raw_bytes: report.project_raw_bytes,
-                }),
-                None,
-                false,
-            )
+            .admit_work_item(&work, policy.as_ref(), &actor, Some(report), None, false)
             .await?;
         let id = admitted.run.run_id;
         let run = match &admitted.to_drive {

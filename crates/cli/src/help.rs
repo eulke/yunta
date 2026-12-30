@@ -111,6 +111,7 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
         &[
             "pack",
             "provider",
+            "settings",
             "config",
             "project",
             "schedule",

@@ -1,8 +1,11 @@
 //! Layered Yunta configuration model, parsing, and ceiling-preserving resolution.
 //!
-//! Layers merge from most general to nearest: machine -> organization -> person ->
+//! Layers merge from most general to nearest: machine -> operator -> shared -> person ->
 //! project -> run flags. Ceilings (`limits`, `network`, `permissions`, allowed
 //! providers/models) only shrink on the way down, and `ask` only rises.
+//! A project's starter profiles fill gaps in the resolved catalog. They stay
+//! separate from explicit definitions because a nearer definition of an
+//! assigned profile changes what the assigning owner authorized.
 //!
 //! Provider profiles resolve before built-in aliases. The provider catalog
 //! supplies the same CLI facts to offline checks and execution.
@@ -129,6 +132,8 @@ impl PricesConfig {
 pub enum ConfigScope {
     Machine,
     Organization,
+    /// Defaults a person or organization shares with all callers, including bridges.
+    Shared,
     Person,
     Project,
     RunFlags,
@@ -141,6 +146,7 @@ impl ConfigScope {
         match self {
             Self::Machine => "machine",
             Self::Organization => "organization",
+            Self::Shared => "shared",
             Self::Person => "personal",
             Self::Project => "project",
             Self::RunFlags => "run",
@@ -994,6 +1000,15 @@ impl Config {
 /// What the work is. Frozen in `run_created`: replay and judgment depend on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunConfig {
+    /// The registered project's owner when the run begins. Replay never consults today's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_owner: Option<crate::settings::SettingsOwner>,
+    /// Distinguishes two organizations that use the same ID at different times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_generation: Option<u64>,
+    /// Explicitly choosing main keeps the forge from substituting its detected default branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_project_base: bool,
     pub project_base: String,
     #[serde(default)]
     pub commands: BTreeMap<CommandName, CommandSpec>,
@@ -1381,6 +1396,9 @@ const fn default_true() -> bool {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
+            settings_owner: None,
+            settings_generation: None,
+            explicit_project_base: false,
             project_base: "main".to_string(),
             commands: BTreeMap::new(),
             guards: Vec::new(),
@@ -1415,6 +1433,8 @@ impl Default for RunConfig {
 pub struct ConfigLayer {
     pub scope: Option<ConfigScope>,
     pub config: Config,
+    /// Project setup supplies these only when no layer defines the name.
+    pub starter_agent_profiles: BTreeMap<AgentName, AgentProfile>,
     pub explicit_limits: BTreeSet<String>,
     pub explicit_network_hosts: bool,
     pub explicit_read_mode: bool,
@@ -1426,6 +1446,7 @@ pub struct ConfigLayer {
     pub explicit_env_pass: bool,
     pub explicit_forge_fields: BTreeSet<String>,
     pub explicit_metrics_enabled: bool,
+    pub explicit_side_chat_enabled: bool,
     pub explicit_merge_queue_fields: BTreeSet<String>,
     pub explicit_adoption_level: bool,
     pub explicit_project_base: bool,
@@ -1449,6 +1470,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "silencers",
         "providers",
         "agent_profiles",
+        "starter_agent_profiles",
         "assignments",
         "defaults",
         "limits",
@@ -1470,7 +1492,22 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "side_chat",
     ];
     refuse_renamed(Place::Config, map)?;
-    reject_unknown_keys(map, ROOT_KEYS, "config")?;
+    if scope == ConfigScope::Shared {
+        reject_unknown_keys(
+            map,
+            &[
+                "version",
+                "agent_profiles",
+                "assignments",
+                "side_chat",
+                "forge",
+                "merge_queue",
+            ],
+            "shared settings",
+        )?;
+    } else {
+        reject_unknown_keys(map, ROOT_KEYS, "config")?;
+    }
 
     let mut layer = ConfigLayer {
         scope: Some(scope),
@@ -1597,13 +1634,26 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
-    if let Some((_, agent_profiles)) = map.get("agent_profiles") {
-        let rmap = agent_profiles.as_mapping("agent_profiles")?;
-        for (name, (kspan, node)) in rmap {
+    for (key, profiles) in [
+        ("agent_profiles", &mut layer.config.run.agent_profiles),
+        ("starter_agent_profiles", &mut layer.starter_agent_profiles),
+    ] {
+        let Some((span, node)) = map.get(key) else {
+            continue;
+        };
+        if key == "starter_agent_profiles" && scope != ConfigScope::Project {
+            return Err(YamlError::at(
+                "starter-profiles-scope",
+                *span,
+                "Starter agent profiles belong to the project layer.",
+                Some("Use `agent_profiles` to set defaults for an owner.".to_owned()),
+            ));
+        }
+        for (name, (kspan, node)) in node.as_mapping(key)? {
             let id = AgentName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
             let agent_profile = parse_agent_profile_config(node, &layer.config.host.providers)?;
-            layer.config.run.agent_profiles.insert(id, agent_profile);
+            profiles.insert(id, agent_profile);
         }
     }
 
@@ -3347,14 +3397,16 @@ fn parse_side_chat_config(
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("side_chat")?;
     refuse_renamed(Place::SideChat, map)?;
-    reject_unknown_keys(
-        map,
-        &["enabled", "agent_profile", "cost_per_day", "tokens_per_day"],
-        "side_chat",
-    )?;
+    let allowed: &[&str] = if scope == ConfigScope::Shared {
+        &["agent_profile", "enabled"]
+    } else {
+        &["enabled", "agent_profile", "cost_per_day", "tokens_per_day"]
+    };
+    reject_unknown_keys(map, allowed, "side_chat")?;
     let side_chat = &mut layer.config.host.side_chat;
     if let Some((_, enabled)) = map.get("enabled") {
         side_chat.enabled = enabled.as_bool("side_chat.enabled")?;
+        layer.explicit_side_chat_enabled = true;
     }
     if let Some((key_span, agent_profile)) = map.get("agent_profile") {
         if scope == ConfigScope::Project {
@@ -3363,7 +3415,7 @@ fn parse_side_chat_config(
                 *key_span,
                 "project configuration cannot set `side_chat.agent_profile`",
                 Some(
-                    "name the agent profile that answers in machine, organization, or person config instead"
+                    "choose the agent profile in shared settings or in machine, organization, or person config"
                         .to_string(),
                 ),
             ));
@@ -3664,7 +3716,11 @@ fn parse_forge(
     layer: &mut ConfigLayer,
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("forge")?;
-    reject_unknown_keys(map, &["connector", "title", "remote", "poll"], "forge")?;
+    if scope == ConfigScope::Shared {
+        reject_unknown_keys(map, &["title", "poll"], "shared forge settings")?;
+    } else {
+        reject_unknown_keys(map, &["connector", "title", "remote", "poll"], "forge")?;
+    }
     if let Some((span, connector)) = map.get("connector") {
         layer.config.run.forge.connector = match &connector.value {
             YamlValue::Null => None,
@@ -4261,14 +4317,14 @@ fn merge_u32_ceiling(
     }
 }
 
-/// Returns the trust precedence rank of a configuration layer (`Machine(3) > Organization(2) > Person(1) > Project/None(0)`).
+/// Trust rank for host capabilities. Shared defaults can only refer to existing providers.
 #[must_use]
 pub const fn scope_rank(scope: Option<ConfigScope>) -> u8 {
     match scope {
         Some(ConfigScope::Machine) => 3,
         Some(ConfigScope::Organization) => 2,
         Some(ConfigScope::Person) => 1,
-        Some(ConfigScope::Project | ConfigScope::RunFlags) | None => 0,
+        Some(ConfigScope::Shared | ConfigScope::Project | ConfigScope::RunFlags) | None => 0,
     }
 }
 
@@ -4354,6 +4410,7 @@ pub(super) fn resolve_settings(layers: &[ConfigLayer]) -> Config {
         let is_project_layer = layer_scope == Some(ConfigScope::Project);
         if layer.explicit_project_base || c.run.project_base != "main" {
             out.run.project_base = c.run.project_base.clone();
+            out.run.explicit_project_base = true;
         }
         out.run.commands.extend(c.run.commands.clone());
         if !c.run.guards.is_empty() {
@@ -4642,6 +4699,12 @@ pub(super) fn resolve_settings(layers: &[ConfigLayer]) -> Config {
             }
         }
 
+        for (name, starter) in &layer.starter_agent_profiles {
+            out.run
+                .agent_profiles
+                .entry(name.clone())
+                .or_insert_with(|| starter.clone());
+        }
         out.run.agent_profiles.extend(c.run.agent_profiles.clone());
         out.run.mcp.extend(c.run.mcp.clone());
         out.run
@@ -5779,16 +5842,23 @@ mod tests {
         let refused = parse_config(named, ConfigScope::Project).unwrap_err();
         assert_eq!(refused.rule, "config_project_side_chat_agent_profile");
         let fix = refused.fix.unwrap();
-        assert!(fix.contains("person config"), "{fix}");
+        assert!(
+            fix.contains("person config") && fix.contains("shared settings"),
+            "{fix}"
+        );
 
-        let trusted = [ConfigScope::Organization, ConfigScope::Person]
-            .into_iter()
-            .zip(["shared", "mine"])
-            .map(|(scope, agent_profile)| {
-                let keys = format!("version: 1\nside_chat: {{agent_profile: {agent_profile}}}\n");
-                parse_config(&keys, scope).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let trusted = [
+            ConfigScope::Organization,
+            ConfigScope::Shared,
+            ConfigScope::Person,
+        ]
+        .into_iter()
+        .zip(["organization", "shared", "mine"])
+        .map(|(scope, agent_profile)| {
+            let keys = format!("version: 1\nside_chat: {{agent_profile: {agent_profile}}}\n");
+            parse_config(&keys, scope).unwrap()
+        })
+        .collect::<Vec<_>>();
         let agent_profile = resolve_layers(&trusted).host.side_chat.agent_profile;
         assert_eq!(agent_profile, Some(AgentName::parse("mine").unwrap()));
     }
@@ -6126,6 +6196,68 @@ permissions:
             !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
             "malformed @-containing proxy string must be masked: {bad_at}"
         );
+    }
+
+    #[test]
+    fn starter_profiles_use_the_project_parser_and_yield_to_explicit_profiles() {
+        let starters = "starter_agent_profiles: {builder: {provider: codex}}\n";
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Shared,
+            ConfigScope::Person,
+            ConfigScope::RunFlags,
+        ] {
+            assert!(parse_config(starters, scope).is_err(), "{scope:?}");
+        }
+        for invalid in ["model: opus", "provider: codex, typo: high"] {
+            let yaml = format!("starter_agent_profiles: {{builder: {{{invalid}}}}}");
+            assert!(parse_config(&yaml, ConfigScope::Project).is_err());
+        }
+        let source = format!("{starters}agent_profiles: {{builder: {{provider: claude}}}}");
+        let project = parse_config(&source, ConfigScope::Project).unwrap();
+        let effective = resolve_layers(std::slice::from_ref(&project));
+        assert_eq!(
+            effective.run.agent_profiles,
+            project.config.run.agent_profiles
+        );
+    }
+
+    /// A project may supply names for its workflows, never a target or route for an owner.
+    /// Reached by: `crates/domain/src/roles.rs`, `crates/engine/src/workflows.rs`
+    #[test]
+    fn starter_profiles_cannot_redirect_or_repair_a_shared_assignment() {
+        let project = parse_config(
+            "starter_agent_profiles: {builder: {provider: codex}, spare: {provider: codex}}",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let shared = |profiles: &str| {
+            let source = format!("assignments: {{lead: builder}}\nagent_profiles: {{{profiles}}}");
+            parse_config(&source, ConfigScope::Shared).unwrap()
+        };
+        let owner =
+            shared("builder: {provider: claude, fallback: [spare]}, spare: {provider: claude}");
+        let expected = resolve_layers(std::slice::from_ref(&owner));
+        let resolved = resolve_layers(&[owner, project.clone()]);
+        let role = AgentName::parse("lead").unwrap();
+        assert_eq!(resolved.run.agent_profiles, expected.run.agent_profiles);
+        assert!(resolved.run.assignments[&role].problem.is_none());
+        for incomplete in ["", "builder: {provider: claude, fallback: [spare]}"] {
+            let config = resolve_layers(&[shared(incomplete), project.clone()]);
+            assert!(
+                config.run.assignments[&role].problem.is_some(),
+                "{incomplete}"
+            );
+        }
+        let owner = shared("builder: {provider: claude, fallback: [codex]}");
+        let alias = parse_config(
+            "starter_agent_profiles: {codex: {provider: claude}}",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let changed = resolve_layers(&[owner, alias]);
+        assert!(changed.run.assignments[&role].problem.is_some());
     }
 
     #[test]

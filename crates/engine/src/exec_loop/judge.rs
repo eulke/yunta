@@ -1642,7 +1642,7 @@ pub async fn execute_open_pull_request(
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
 
     let base_branch = engine
-        .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
+        .base_for_run(pr_node.and_then(|p| p.base.as_deref()), &state.config)
         .await;
     let draft = pr_node.is_some_and(|p| p.draft);
     let rendered = pr_node

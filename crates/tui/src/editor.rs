@@ -511,7 +511,8 @@ pub fn extract_config_span_diagnostics(
     scope: SettingsScope,
 ) -> Vec<EditorSpanDiagnostic> {
     let cfg_scope = match scope {
-        SettingsScope::Project => ConfigScope::Project,
+        SettingsScope::Project | SettingsScope::Registration => ConfigScope::Project,
+        SettingsScope::Shared => ConfigScope::Shared,
         SettingsScope::Person => ConfigScope::Person,
         SettingsScope::Organization => ConfigScope::Organization,
     };

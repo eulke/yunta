@@ -491,6 +491,7 @@ impl OutsidePlanLayers {
     pub(crate) fn of(scope: ConfigScope, said: OutsidePlan) -> Self {
         let mut layers = Self::default();
         let own = match scope {
+            ConfigScope::Shared => return layers,
             ConfigScope::Machine => &mut layers.machine,
             ConfigScope::Organization => &mut layers.organization,
             ConfigScope::Person | ConfigScope::RunFlags => &mut layers.person,

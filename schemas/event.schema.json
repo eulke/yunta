@@ -391,14 +391,23 @@
     },
     "ConfigScope": {
       "description": "Configuration layer precedence from most general to nearest.",
-      "enum": [
-        "machine",
-        "organization",
-        "person",
-        "project",
-        "run_flags"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "machine",
+            "organization",
+            "person",
+            "project",
+            "run_flags"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "shared",
+          "description": "Defaults a person or organization shares with all callers, including bridges.",
+          "type": "string"
+        }
+      ]
     },
     "Cost": {
       "description": "Who puts a price on the tokens of a model.",
@@ -7170,6 +7179,10 @@
         "default_loads": {
           "$ref": "#/$defs/LoadsPolicy"
         },
+        "explicit_project_base": {
+          "description": "Explicitly choosing main keeps the forge from substituting its detected default branch.",
+          "type": "boolean"
+        },
         "forge": {
           "$ref": "#/$defs/ForgeConfig"
         },
@@ -7252,6 +7265,26 @@
         "role_plan": {
           "$ref": "#/$defs/FrozenRoles",
           "description": "What the run fixes in addition to configured agent profiles when it uses a role binding."
+        },
+        "settings_generation": {
+          "description": "Distinguishes two organizations that use the same ID at different times.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "settings_owner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingsOwner"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The registered project's owner when the run begins. Replay never consults today's directory."
         },
         "silencers": {
           "default": [],
@@ -7925,6 +7958,54 @@
         "sandbox"
       ],
       "type": "object"
+    },
+    "SettingsOwner": {
+      "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "personal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "server",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "organization",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SkillName": {
       "description": "Bare project skill name or pack-qualified `publisher/skill` name.",

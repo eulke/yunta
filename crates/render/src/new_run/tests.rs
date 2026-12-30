@@ -1604,30 +1604,40 @@ fn the_project_of_the_daemon_goes_by_its_directory() {
     assert_eq!(titled("default", None), "default project");
 }
 
+/// Each registration chooses its own defaults, even for the checkout the daemon opened.
+/// Reached by: `crates/tui/src/state/new_run.rs`
 #[test]
-fn a_directory_is_offered_once() {
-    let [own, api, web] = ["default=/code/api", "api=/code/api", "web=/code/web"];
+fn a_registration_is_offered_once_even_with_same_directory_aliases() {
     let offered = |entries: &[&str], in_use: &str| -> Vec<(String, String)> {
         let listed = entries.iter().map(|entry| ListedProject::parse(entry));
         let projects = projects_to_pick(listed.collect(), in_use);
-        let read = |project: &ListedProject| pair(&project.name, project.label());
+        let read = |project: &ListedProject| pair(&project.name, project.picker_label(&projects));
         projects.iter().map(read).collect()
     };
-    let (mine, other) = (pair("default", "api"), pair("web", "web"));
-    for (entries, in_use, first) in [
-        (vec![own, api, web], "default", mine.clone()),
-        (vec![own, api, web], "api", pair("api", "api")),
-        (vec![own, api, web], "web", pair("api", "api")),
-        (vec![own, web], "web", mine),
-    ] {
+    let [own, api, web, partner] = [
+        "default=/code/api",
+        "api=/code/api",
+        "web=/code/web",
+        "partner=/code/api",
+    ];
+    for selected in ["default", "api", "web", "partner"] {
         assert_eq!(
-            offered(&entries, in_use),
-            [first, other.clone()],
-            "{in_use}"
+            offered(&[own, api, web, partner, web, own], selected),
+            [
+                pair("default", "default"),
+                pair("api", "api"),
+                pair("web", "web"),
+                pair("partner", "partner")
+            ],
+            "{selected}"
         );
     }
     assert_eq!(
-        offered(&["default=", "api=", "web="], "web").len(),
+        offered(&[own, web], "web"),
+        [pair("default", "api"), pair("web", "web")]
+    );
+    assert_eq!(
+        offered(&["default=", "api=", "web=", "api="], "web").len(),
         3,
         "a reader who learns no path is offered them all"
     );

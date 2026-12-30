@@ -136,14 +136,11 @@ export function AppShell({ children }: { children: ReactNode }) {
     else applyProject(target);
   };
   const projectChoices: ProjectChoices = {
-    offered: activeWorkspace
-      ? access.readableProjects.map((name) => ({ name, path: null }))
-      : registered,
-    selected: selected.project,
-    select: (project) => {
-      if (activeWorkspace === null) selectProject({ project, workspace: null });
-      else if (project !== null) selectProject({ project, workspace: activeWorkspace });
-    },
+    selected,
+    label: unavailable ? "Choose project" : (displayName ?? "Loading…"),
+    status: loadingProject ? "loading" : unavailable ? "unavailable" : "ready",
+    pickerOpen,
+    openPicker,
   };
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -208,7 +205,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       }
       if ((event.metaKey || event.ctrlKey) && event.key === ",") {
         event.preventDefault();
-        void navigate({ to: "/settings/$scope", params: { scope: "project" } });
+        void navigate({ to: "/settings/$scope", params: { scope: "projects" } });
         return;
       }
       if (
@@ -299,7 +296,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <div className="flex min-w-0 items-center justify-end gap-1 @min-[40rem]/shell:gap-2 @max-[18rem]/shell:flex-wrap @max-[18rem]/shell:py-1">
-          {workspaceReady ? (
+          {workspaceReady && !pathname.startsWith("/settings/") ? (
             <button
               ref={switchButton}
               type="button"
@@ -448,11 +445,11 @@ export function AppShell({ children }: { children: ReactNode }) {
           target={setupTarget}
           key={JSON.stringify([initQuery.data.actor_id, activeWorkspace, activeProject])}
           actor={initQuery.data.actor_id}
-          workspace={activeWorkspace}
-          project={activeProject ?? null}
+          workspace={selected.workspace}
+          project={selected.project}
         />
       ) : null}
-      {unavailable && workspaceReady && !loadingProject ? (
+      {unavailable && workspaceReady && !loadingProject && !isNewRunRoute ? (
         <div role="alert" className="bg-tone-warning-bg py-2 px-4 text-label text-tone-warning-fg">
           The selected workspace or project is unavailable.{" "}
           <button type="button" className="underline cursor-pointer" onClick={openPicker}>

@@ -379,7 +379,19 @@ fn a_folded_step_says_that_its_model_changed() {
 fn a_flagged_request_leads_to_who_takes_over() {
     let theme = TuiTheme::plain_unicode();
     let run = flagged_once("Opus 5.6", "Opus 4.8");
+    let mut project = yunta_testkit::new_run::NewRunScript::load()
+        .unwrap()
+        .project;
+    project.name = run
+        .run
+        .project
+        .clone()
+        .expect("the run names its registration");
     let mut watched = watched_by_an_admin(run, WIDE, &theme);
+    watched.tell(News::ProjectLoaded {
+        project: None,
+        view: project,
+    });
     watched.letter('f');
     assert_eq!(watched.at.app.screen, ScreenId::Run, "its line is folded");
     watched.walk("the relay", &is_relay);
@@ -417,4 +429,43 @@ fn a_flagged_request_leads_to_who_takes_over() {
     watched.press(KeyCode::Esc);
     assert_eq!(watched.at.app.screen, ScreenId::Run);
     assert_eq!(watched.at.look().thread(), before.thread());
+}
+
+/// The action in a different project opens that registration's fallback list directly.
+/// Reached by: `crates/tui/src/state/settings/owners.rs`, `crates/tui/src/state/settings/agent_profiles.rs`
+#[test]
+fn choosing_a_fallback_in_another_project_never_edits_the_private_host() {
+    use yunta_protocol::methods::Method;
+    let theme = TuiTheme::plain_unicode();
+    let mut run = flagged_once("Opus 5.6", "Opus 4.8");
+    run.run.project = Some("partner".into());
+    let mut watched = watched_by_an_admin(run, WIDE, &theme);
+    watched.walk("the relay", &is_relay);
+    watched.press(KeyCode::Enter);
+    let sent = watched.at.press(KeyCode::Char('f'));
+    let list = sent
+        .iter()
+        .find(|e| e.method() == Method::SettingsList)
+        .expect("find the owner");
+    let scoped = watched.at.app.apply_news(list.decode_response(json!({"items":[
+        {"owner":{"kind":"personal"},"label":"Personal","can_manage":true,"projects":["other"]},
+        {"owner":{"kind":"organization","id":"org"},"label":"Org","can_manage":false,"projects":["partner"]}
+    ]})));
+    let read = scoped
+        .iter()
+        .find(|e| e.method() == Method::ConfigGet)
+        .expect("the project's settings");
+    assert_eq!(
+        read.to_rpc_params(),
+        json!({"project":"partner","scope":"project"})
+    );
+    watched.tell(read.decode_response(json!({"scope":"project","source":"agent_profiles: {builder: {provider: claude}, reviewer: {provider: claude}}\n"})));
+    let settings = watched.at.look();
+    assert_eq!(
+        settings.says(&settings.grid(), "If builder can't run"),
+        Ok(())
+    );
+    watched.press(KeyCode::Esc);
+    watched.press(KeyCode::Esc);
+    assert_eq!(watched.at.app.screen, ScreenId::Run);
 }

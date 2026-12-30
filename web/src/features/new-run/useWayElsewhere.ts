@@ -1,15 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import type { ProjectTarget } from "../../components/projectTargets";
 import type { RemediationAction, WorkflowSummaryView } from "../../protocol/generated";
 import { useInitialize } from "../../protocol/queries";
 import { type PausedSetup, setupKey } from "../work/SetupReturn";
-import type { Target } from "./newRun";
 
 /**
  * Takes a person where what stops the start is settled, and leaves behind the way back: the
  * screen as it was, which asks again.
  */
-export function useWayElsewhere(selected: Target, paused: PausedSetup) {
+export function useWayElsewhere(selected: ProjectTarget, paused: PausedSetup) {
   const navigate = useNavigate();
   const queries = useQueryClient();
   const actor = useInitialize().data?.actor_id;
@@ -18,16 +18,25 @@ export function useWayElsewhere(selected: Target, paused: PausedSetup) {
       setupKey(actor, selected.project, selected.workspace),
       paused,
     );
+    const project = selected.project ?? "default";
     switch (action.kind) {
       case "init_project":
-        return navigate({ to: "/settings/$scope", params: { scope: "project" } });
+        return navigate({
+          to: "/settings/$scope",
+          params: { scope: "project" },
+          search: { project },
+        });
       case "edit_config":
-        return navigate({ to: "/settings/$scope", params: { scope: action.scope } });
+        return navigate({
+          to: "/settings/$scope",
+          params: { scope: action.scope },
+          search: action.scope === "project" ? { project } : {},
+        });
       case "edit_execution":
         return navigate({
           to: "/settings/$scope",
-          params: { scope: "execution" },
-          search: { layer: action.scope === "person" ? "person" : "project" },
+          params: { scope: action.scope },
+          search: action.scope === "project" ? { project } : {},
           hash: "profiles",
         });
       case "check_providers":

@@ -1150,15 +1150,15 @@
       ]
     },
     {
-      "name": "the_agent_profiles_of_every_project",
-      "rule": "A layer of every project says so.",
+      "name": "the_agent_profiles_outside_a_project",
+      "rule": "When the screen names no project, the profile picker makes no promise about where a change applies.",
       "place": {
         "settings": { "agent_profiles": { "triage": { "provider": "claude", "model": "haiku" } } }
       },
       "steps": [
         {
           "step": "lead_says",
-          "words": "Choose the model, identity and fallback for each profile in every project."
+          "words": "Choose a model, identity and fallback for each profile."
         }
       ]
     },

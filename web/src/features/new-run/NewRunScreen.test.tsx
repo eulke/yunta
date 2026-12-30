@@ -3,12 +3,11 @@
 // follows another, whose draft is whose, a start that ends after they left, the ways out and back,
 // the setup of a project, the pickers under a hand and under a keyboard, and the limit of a run.
 //
-// Reached by: `web/src/protocol/queries.tsx`, `web/src/features/work/SetupReturn.tsx`.
+// Reached by: `web/src/protocol/queries.tsx`, `web/src/features/work/SetupReturn.tsx`, `web/src/components/AppShell.tsx`, `web/src/components/ProjectPicker.tsx`.
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProjectChoice } from "../../components/projectChoices";
 import { onScreenOf, settle } from "../../lib/onScreen";
 import { YuntaRpcError } from "../../protocol/client";
 import type { InitializeResult, PreflightIssue, RunView } from "../../protocol/generated";
@@ -25,7 +24,9 @@ import {
 
 const RUNNER: InitializeResult = { ...ADMIN, role: "runner" };
 const PROJECT = SCRIPT.project.name;
-const SHOP: ProjectChoice = { name: "shop", path: "/code/shop" };
+const projects = () => ({
+  items: [`${PROJECT}=/code/payments-api`, "default=/code/payments-api", "shop=/code/shop"],
+});
 const STARTED = { id: "01JSTARTED0000000000000001", revision: 1 };
 const STOPPED = {
   ...SCRIPT.recent_runs[0],
@@ -67,17 +68,12 @@ const user = userEvent.setup({ delay: null });
 type Options = {
   answers?: ConstructorParameters<typeof DaemonStub>[0];
   person?: InitializeResult;
-  projects?: ProjectChoice[];
 };
 
 /** Opens the app at `at` and answers the first check with `verdict`, or leaves it open on `null`. */
-async function open(
-  at: string,
-  { answers, person, projects }: Options = {},
-  verdict: Verdict | null = {},
-) {
+async function open(at: string, { answers, person }: Options = {}, verdict: Verdict | null = {}) {
   const daemon = new DaemonStub(answers, person);
-  const app = renderApp(at, projects);
+  const app = renderApp(at);
   await settle();
   if (verdict && daemon.sent.length > 0) await check(daemon, verdict);
   return { daemon, ...app };
@@ -157,6 +153,87 @@ describe("who may start", () => {
     expect(daemon.sent).toEqual([]);
   });
 
+  it("opens the picker without a project and only reads an authorized selection", async () => {
+    const items: string[] = [];
+    const project = vi.fn(({ name }) => ({ ...SCRIPT.project, name }));
+    const workflows = vi.fn(() => ({ items: scriptSummaries() }));
+    const { daemon } = await open("/new?workflow=tidy", {
+      answers: {
+        "project.list": () => ({ items: [...items] }),
+        "project.get": project,
+        "workflow.list": workflows,
+      },
+    });
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(project).not.toHaveBeenCalled();
+    expect(workflows).not.toHaveBeenCalled();
+    expect(daemon.sent).toEqual([]);
+    const heading = within(screen.getByRole("heading", { level: 1 }));
+    await user.click(heading.getByRole("button", { name: "Choose project" }));
+    expect(await screen.findByText(/No projects are available/)).toBeTruthy();
+    items.push("shop=/code/shop");
+    await press("Refresh");
+    await press(/^Open shop /);
+    expect(project).toHaveBeenCalledWith({ name: "shop" });
+    expect(workflows).toHaveBeenCalledWith({ project: "shop" });
+    expect(daemon.sentTo("run.preflight").at(-1)?.params).toMatchObject({
+      project: "shop",
+      workflow: "acme/build",
+    });
+  });
+
+  it("keeps workspace permissions, branches and preflight replies with their drafts", async () => {
+    const items = [
+      { id: "review", name: "Review", projects: [PROJECT], project_access: { [PROJECT]: "read" } },
+      {
+        id: "team",
+        name: "Team",
+        projects: [PROJECT, "hidden"],
+        project_access: { [PROJECT]: "run" },
+      },
+    ];
+    const { daemon } = await open("/new?workflow=tidy", {
+      answers: { "workspace.list": () => ({ items }) },
+    });
+    await press("main");
+    await user.click(screen.getByRole("radio", { name: /^release\/2.4/ }));
+    await write("Standalone request");
+    const switchTo = async (row: RegExp) => {
+      await press(PROJECT);
+      await user.click(await screen.findByRole("tab", { name: "Workspaces" }));
+      expect(screen.queryByText("hidden")).toBeNull();
+      await press(row);
+    };
+    await switchTo(/read access in Review$/);
+    expect(words().join()).toContain("Run access is unavailable");
+    expect(screen.queryByRole("button", { name: /^Workflow:/ })).toBeNull();
+    const last = daemon.sentTo("run.preflight").at(-1);
+    expect(last?.params).toMatchObject({ base: "release/2.4", request: "Standalone request" });
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(starts(daemon)).toEqual([]);
+    await switchTo(/run access in Team$/);
+    expect(title()).toBe(`New run in ${PROJECT} from main`);
+    expect(request().value).toBe("");
+    const team = daemon.sentTo("run.preflight").at(-1)?.params;
+    expect(team).toMatchObject({ workspace: "team", project: PROJECT, workflow: "acme/build" });
+    expect(team).not.toHaveProperty("base");
+    last?.reject(new Error("Standalone failure"));
+    await settle();
+    expect(screen.queryByText(/Standalone failure/)).toBeNull();
+    await write("Team request");
+    await press(PROJECT);
+    await press("Leave workspace");
+    expect(request().value).toBe("Standalone request");
+    expect(title()).toBe(`New run in ${PROJECT} from release/2.4`);
+    expect(daemon.sentTo("run.preflight").at(-1)?.params).not.toHaveProperty("workspace");
+    await switchTo(/run access in Team$/);
+    expect(request().value).toBe("Team request");
+    await press("Start run");
+    expect(starts(daemon)).toEqual([
+      expect.objectContaining({ workspace: "team", project: PROJECT, request: "Team request" }),
+    ]);
+  });
+
   it("holds the start in maintenance and leads to the migration", async () => {
     const maintenance = { maintenance_reason: "a migration is pending" };
     const answers = { "daemon.status": () => ({ version: "0.1.0", ...maintenance }) };
@@ -173,11 +250,11 @@ describe("who may start", () => {
 });
 
 describe("a correction", () => {
-  const answers = { "run.get": () => STOPPED };
+  const answers = { "run.get": () => STOPPED, "project.list": projects };
   const at = `/new?follows=${STOPPED.id}`;
 
   it("holds the stopped run's workflow and project, and starts from its request", async () => {
-    const { daemon } = await open(at, { answers, projects: [SHOP] });
+    const { daemon } = await open(at, { answers });
     expect(title()).toBe(`Run a correction in ${PROJECT} from main`);
     expect(request().value).toBe("Round refunds");
     const pill = screen.getByRole<HTMLButtonElement>("button", { name: "Workflow: tidy" });
@@ -186,6 +263,43 @@ describe("a correction", () => {
     await correct(daemon);
     expect(starts(daemon)).toEqual([expect.objectContaining({ follows: STOPPED.id })]);
   });
+
+  it.each(["stopped", "finished"] as const)(
+    "locks a %s run to the recorded project and workspace",
+    async (status) => {
+      const original = {
+        ...STOPPED,
+        status,
+        target: { project_id: "shop", workspace: "team" },
+      };
+      const { daemon } = await open(`${at}&workflow=ship`, {
+        answers: {
+          ...answers,
+          "run.get": () => original,
+          "workspace.list": () => ({
+            items: [
+              { id: "team", name: "Team", projects: ["shop"], project_access: { shop: "run" } },
+            ],
+          }),
+        },
+      });
+      expect(title()).toContain(" in shop");
+      expect(screen.queryByRole("button", { name: "shop" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Workflow: tidy" })).toBeTruthy();
+      if (status === "finished") await write("A second request");
+      await press("Start run");
+      if (status === "stopped") await check(daemon);
+      expect(starts(daemon)).toHaveLength(1);
+      for (const { params } of daemon.sent) {
+        expect(params).toMatchObject({
+          follows: STOPPED.id,
+          project: "shop",
+          workspace: "team",
+          workflow: "tidy",
+        });
+      }
+    },
+  );
 
   it("says why the daemon named no commit, and asks it again with the next try", async () => {
     const { daemon } = await open(at, { answers });
@@ -256,41 +370,56 @@ describe("a run that follows a finished one", () => {
 });
 
 describe("whose draft is whose", () => {
-  it("keeps one per project, and picks the project in the title", async () => {
-    const projects = [{ name: null, path: "/code/payments-api" }, SHOP];
-    const { daemon } = await open("/new?workflow=tidy", { projects });
+  it("keeps distinct drafts even when two projects share a checkout", async () => {
+    const { daemon } = await open("/new?workflow=tidy", { answers: { "project.list": projects } });
     await write("Round refunds");
     await press(PROJECT);
-    const picker = screen.getByRole("dialog", { name: "Project" });
-    const rows = within(picker).getAllByRole("radio");
-    expect(rows.map((row) => row.textContent?.trim())).toEqual([PROJECT, "shop"]);
-    await user.click(within(picker).getByRole("radio", { name: "shop" }));
+    const picker = within(await screen.findByRole("dialog", { name: "Switch project" }));
+    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+    expect(starts(daemon)).toHaveLength(0);
+    expect(
+      picker.getByRole("button", { name: /^Open payments-api \/code/, current: true }),
+    ).toBeTruthy();
+    await user.click(picker.getByRole("button", { name: /^Open payments-api \(default\)/ }));
     await settle();
     expect(request().value).toBe("");
-    expect(daemon.sentTo("run.preflight").at(-1)?.params.project).toBe("shop");
-    await press(/^payments-api/);
-    await user.click(screen.getByRole("radio", { name: new RegExp(`^${PROJECT}`) }));
-    await settle();
+    expect(daemon.sentTo("run.preflight").at(-1)?.params).not.toHaveProperty("project");
+    await press("payments-api (default)");
+    await press(/^Open payments-api \/code/);
     expect(request().value).toBe("Round refunds");
   });
 
-  it("puts the person in the text of another project, and only closes the list on the same", async () => {
-    const answers = {
-      "project.get": ({ name = PROJECT }: Record<string, unknown>) => ({
-        ...SCRIPT.project,
-        name,
-      }),
-    };
-    await open("/new?workflow=tidy", { answers, projects: [SHOP] });
-    const pick = async () => {
-      await user.click(screen.getByRole("radio", { name: "shop" }));
-      await settle();
-    };
+  it("does not apply a workflow link to the next project while its own list is pending", async () => {
+    let finish = (_: unknown) => {};
+    const first = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const { daemon, router } = await open("/new?workflow=tidy", {
+      answers: {
+        "project.list": projects,
+        "workflow.list": ({ project }) =>
+          project === PROJECT ? first : { items: scriptSummaries() },
+      },
+    });
     await press(PROJECT);
-    await pick();
+    await user.click(await screen.findByRole("button", { name: /^Open shop / }));
+    finish({ items: scriptSummaries() });
+    await settle();
+    expect(router.state.location.search).toEqual({});
+    expect(screen.getByRole("button", { name: "Workflow: acme/build" })).toBeTruthy();
+    expect(daemon.sentTo("run.preflight").at(-1)?.params).toMatchObject({
+      project: "shop",
+      workflow: "acme/build",
+    });
+  });
+
+  it("focuses the request of a new target and returns to the trigger on the same target", async () => {
+    await open("/new?workflow=tidy", { answers: { "project.list": projects } });
+    await press(PROJECT);
+    await press(/^Open shop /);
     expect(document.activeElement).toBe(request());
     await press("shop");
-    await pick();
+    await press(/^Open shop /);
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "shop" }));
   });
 
@@ -341,6 +470,18 @@ describe("a start that does not say whose it is", () => {
     data: { workspaces: ["payments", "shop"] },
   });
 
+  it("does not retarget a correction when a refusal suggests another workspace", async () => {
+    const { daemon } = await open(`/new?follows=${STOPPED.id}`, {
+      answers: { "run.get": () => STOPPED },
+    });
+    await correct(daemon);
+    daemon.sentTo("run.start")[0]?.reject(whose);
+    await settle();
+    expect(screen.queryByRole("button", { name: "Start in shop" })).toBeNull();
+    await correct(daemon, "Try again");
+    expect(starts(daemon)[1]).toEqual(starts(daemon)[0]);
+  });
+
   it("offers the workspaces it can be for, starts in the one chosen, and asks the next time", async () => {
     const { daemon } = await open("/new?workflow=tidy");
     await write("Round refunds");
@@ -378,8 +519,8 @@ describe("a way out that leaves the screen", () => {
     const { daemon, router } = await open("/new?workflow=tidy", {}, { issues: [NO_AGENT_PROFILE] });
     await write("Round refunds");
     await press("Open agent settings");
-    expect(router.state.location.pathname).toBe("/settings/execution");
-    expect(router.state.location.search).toEqual({ layer: "project" });
+    expect(router.state.location.pathname).toBe("/settings/project");
+    expect(router.state.location.search).toEqual({ project: "payments-api" });
     expect(router.state.location.hash).toBe("profiles");
     expect(screen.getByText("Setup paused · tidy")).toBeTruthy();
     const asked = daemon.sentTo("run.preflight").length;
@@ -399,8 +540,8 @@ describe("a way out that leaves the screen", () => {
     };
     const { router } = await open("/new?workflow=tidy", {}, { issues: [issue] });
     await press("Open agent settings");
-    expect(router.state.location.pathname).toBe("/settings/execution");
-    expect(router.state.location.search).toEqual({ layer: "person" });
+    expect(router.state.location.pathname).toBe("/settings/person");
+    expect(router.state.location.search).toEqual({});
 
     cleanup();
     const other: PreflightIssue = {
@@ -428,8 +569,8 @@ describe("a way out that leaves the screen", () => {
     );
     expect(screen.getByRole("button", { name: "Open project agent settings" })).toBeTruthy();
     await press("Open personal agent settings");
-    expect(router.state.location.pathname).toBe("/settings/execution");
-    expect(router.state.location.search).toEqual({ layer: "person" });
+    expect(router.state.location.pathname).toBe("/settings/person");
+    expect(router.state.location.search).toEqual({});
   });
 
   it.each(["machine", "organization"])(
@@ -460,8 +601,8 @@ describe("a way out that leaves the screen", () => {
     );
     expect(screen.getByRole("button", { name: "Open Project Settings" })).toBeTruthy();
     await press("Open agent settings");
-    expect(router.state.location.pathname).toBe("/settings/execution");
-    expect(router.state.location.search).toEqual({ layer: "project" });
+    expect(router.state.location.pathname).toBe("/settings/project");
+    expect(router.state.location.search).toEqual({ project: "payments-api" });
   });
 
   it("offers a way to fix a binding that disappears after preflight", async () => {
@@ -480,8 +621,8 @@ describe("a way out that leaves the screen", () => {
     await settle();
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     await press("Open agent settings");
-    expect(router.state.location.pathname).toBe("/settings/execution");
-    expect(router.state.location.search).toEqual({ layer: "project" });
+    expect(router.state.location.pathname).toBe("/settings/project");
+    expect(router.state.location.search).toEqual({ project: "payments-api" });
     expect(router.state.location.hash).toBe("profiles");
   });
 
@@ -531,7 +672,9 @@ describe("the setup of a project", () => {
     expect(init).toHaveBeenCalledWith({ dry_run: false, project: PROJECT });
     expect(daemon.sentTo("run.preflight").length).toBe(asked + 1);
     await check(daemon);
-    expect(screen.getByRole("status").textContent).toBe("Initialized .yunta/config.yaml.");
+    expect(within(screen.getByRole("main")).getByRole("status").textContent).toBe(
+      "Initialized .yunta/config.yaml.",
+    );
     expect(screen.queryByRole("button", { name: "Initialize project config" })).toBeNull();
   });
 
@@ -783,7 +926,9 @@ describe("under a hand and a keyboard", () => {
       const button = screen.getByRole("button", { name: "Start run" });
       return button.getAttribute("aria-disabled") === "true";
     };
-    expect(screen.getByRole("status").textContent).toBe("Loading workflows…");
+    expect(within(screen.getByRole("main")).getByRole("status").textContent).toBe(
+      "Loading workflows…",
+    );
     expect(isOff()).toBe(true);
     await press("Start run");
     expect(starts(daemon)).toEqual([]);

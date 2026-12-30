@@ -1,6 +1,9 @@
 //! The installed program and the host exchange real, single-use repository credentials.
 
-use super::delivery_settings::{change, enable, operator, settings};
+use super::delivery_settings::{
+    change, change_provider, choose, choose_personal, enable, operator, organization, providers,
+    settings,
+};
 use super::*;
 use yunta_forge::port::{ForgeError, ForgeFactory, ForgePort, PullRequestNeeds, UnconfiguredForge};
 
@@ -33,6 +36,7 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
     let root = d.engine().project_root();
     checkout(root, "org/alpha");
     let factory = Factory::attached(&d);
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let forge = factory.build_for_project("default", root);
     let check = forge.clone();
@@ -110,6 +114,7 @@ async fn ci_comparisons_and_discussion_survive_independent_permission_gaps() {
     let root = d.engine().project_root();
     checkout(root, "org/alpha");
     let factory = Factory::attached(&d);
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let forge = factory.build_for_project("default", root);
     let provider = program(&d);
@@ -156,6 +161,7 @@ async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
     create_entry(&d, FIRST, None).await;
     let root = d.engine().project_root();
     checkout(root, "org/alpha");
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let entry = d
         .connectors
@@ -179,7 +185,7 @@ async fn a_notice_needs_the_live_listener_of_the_selected_repository() {
     assert!(notice.authorized(&d, "default", root, port.as_ref()));
     let switch = |provider| {
         d.write_connectors(|book| {
-            book.set_delivery(None, provider);
+            book.set_delivery(&SettingsOwner::Personal {}, provider);
             Ok(())
         })
         .unwrap()
@@ -258,6 +264,7 @@ async fn a_repository_link_never_authorizes_another_name_of_the_folder() {
         })
         .unwrap();
     let factory = Factory::attached(&d);
+    choose_personal(&d).await;
     enable(&d, "shop", FIRST).await;
     let alias = tmp.path().join("checkout");
     symlink(root, &alias).unwrap();
@@ -335,13 +342,30 @@ async fn a_retained_port_never_follows_a_project_into_another_organization() {
         .unwrap();
     let entry = create_entry(&d, FIRST, None).await;
     let factory = Factory::attached(&d);
+    choose_personal(&d).await;
     enable(&d, "shop", FIRST).await;
     let standalone = factory.build_for_project("shop", root);
     standalone.check_publication().unwrap();
     assert_eq!(standalone.default_branch().unwrap(), "trunk");
     assert_eq!(standalone.organization(), None);
 
+    let personal = providers(&d, &operator(), SettingsOwner::Personal {}).await;
+    let consent = settings(&d, &operator(), "shop").await;
     put_shop_in_north(&d).await;
+    assert_eq!(
+        change_provider(&d, &operator(), &personal, json!({"kind":"disable"}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        change(&d, &operator(), &consent, json!({"kind":"disable_project"}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
 
     // Neither a personal choice nor one in host-wide configuration supplies a
     // program for this organization. Its owner chooses an account separately.
@@ -357,6 +381,7 @@ async fn a_retained_port_never_follows_a_project_into_another_organization() {
     assert!(current().connector().is_none());
     create_entry(&d, SECOND, Some("north")).await;
     assert!(current().connector().is_none());
+    choose(&d, &operator(), organization("north"), program(&d).name()).await;
     enable(&d, "shop", SECOND).await;
     let managed = current();
     assert_eq!(managed.organization(), Some("north"));
@@ -373,6 +398,56 @@ async fn a_retained_port_never_follows_a_project_into_another_organization() {
     assert_eq!(managed.default_branch().unwrap(), "trunk");
 }
 
+/// The same account, repository and provider can be available to both modes.
+/// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/forge.rs`, `crates/server/src/connectors/selection.rs`, `crates/server/src/connectors/lifecycle.rs`
+#[tokio::test]
+async fn changing_host_mode_never_transfers_a_choice_or_a_project_grant() {
+    let (_tmp, d) = installed(Installation).await;
+    let root = d.engine().project_root();
+    checkout(root, "org/alpha");
+    let entry = create_entry(&d, FIRST, None).await;
+    let admin = operator();
+    let factory = Factory::attached(&d);
+    let port = || factory.build_for_project("default", root);
+    choose_personal(&d).await;
+    enable(&d, "default", FIRST).await;
+    let local = port();
+    local.check_publication().unwrap();
+    let review = settings(&d, &admin, "default").await;
+
+    d.set_remote_mode(true);
+    assert_eq!(
+        providers(&d, &admin, SettingsOwner::Server {}).await["source"],
+        "unset"
+    );
+    assert!(local.check_publication().is_err());
+    choose(&d, &admin, SettingsOwner::Server {}, &entry.provider).await;
+    let server = settings(&d, &admin, "default").await;
+    assert_eq!(server["connection"]["kind"], "available");
+    assert_eq!(server["editor"]["project"]["granted"], false);
+    assert!(port().check_publication().is_err());
+    assert_eq!(
+        change(&d, &admin, &review, json!({"kind":"disable_project"}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    enable(&d, "default", FIRST).await;
+    let hosted = port();
+    hosted.check_publication().unwrap();
+    assert!(local.check_publication().is_err());
+    let current = settings(&d, &admin, "default").await;
+    change(&d, &admin, &current, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    assert!(hosted.check_publication().is_err());
+
+    d.set_remote_mode(false);
+    local.check_publication().unwrap();
+    assert!(hosted.check_publication().is_err());
+}
+
 /// Retained ports must lose the power to push before the next publication, even
 /// if a fresh checkout of the same project would have a working grant.
 /// Reached by: `crates/server/src/connectors/forge.rs`, `crates/server/src/connectors/selection.rs`, `crates/engine/src/engine.rs`
@@ -383,13 +458,14 @@ async fn every_operation_rechecks_the_provider_and_repository_without_restarting
     checkout(root, "org/alpha");
     let entry = create_entry(&d, FIRST, None).await;
     let factory = Factory::attached(&d);
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let port = factory.build_for_project("default", root);
     port.check_publication().unwrap();
     assert_eq!(port.default_branch().unwrap(), "trunk");
     let choose = |provider| {
         d.write_connectors(|book| {
-            book.set_delivery(None, provider);
+            book.set_delivery(&SettingsOwner::Personal {}, provider);
             Ok(())
         })
         .unwrap();
@@ -471,7 +547,10 @@ async fn both_an_unrestricted_account_and_its_project_need_approval() {
         entry.access.users = Some(["sam".into()].into());
     });
     assert_eq!(view().source, DeliverySource::Unset);
-    assert!(view().choices.is_empty());
+    assert_eq!(
+        providers(&d, &operator(), SettingsOwner::Personal {}).await["choices"],
+        json!([])
+    );
     modify(|entry| {
         entry.policy.routes.clear();
         entry.access.users = None;
@@ -491,6 +570,7 @@ async fn both_an_unrestricted_account_and_its_project_need_approval() {
     .await
     .unwrap();
     assert_eq!(view().source, DeliverySource::Unset);
+    choose_personal(&d).await;
     assert_eq!(view().link, DeliveryLink::Available);
     assert!(view().project.requires_approval);
     enable(&d, "default", FIRST).await;
@@ -509,18 +589,24 @@ async fn both_an_unrestricted_account_and_its_project_need_approval() {
         .await
         .is_err());
     let reviewer = AuthContext::local_admin("reviewer".into());
-    let list = call(&d, &reviewer, "connector.list", json!({}))
-        .await
-        .unwrap();
-    let settings = list["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|p| p["connections"].as_array().unwrap())
-        .find(|c| c["id"] == FIRST)
-        .unwrap();
+    let proposal = async || {
+        let list = call(&d, &reviewer, "connector.list", json!({}))
+            .await
+            .unwrap();
+        let settings = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["connections"].as_array().unwrap())
+            .find(|c| c["id"] == FIRST)
+            .unwrap();
+        settings["proposed_delivery"].clone()
+    };
+    d.set_remote_mode(true);
+    assert!(proposal().await.is_null());
+    d.set_remote_mode(false);
     assert_eq!(
-        settings["proposed_delivery"],
+        proposal().await,
         json!({"project":"default","repository":"org/alpha"})
     );
     call(&d, &reviewer, "connector.control", approve)
@@ -542,7 +628,10 @@ async fn both_an_unrestricted_account_and_its_project_need_approval() {
     modify(|entry| entry.status = Status::Revoking);
     assert!(approved.check_publication().is_err());
     let blocked = view();
-    assert!(blocked.choices.is_empty());
+    assert_eq!(
+        providers(&d, &operator(), SettingsOwner::Personal {}).await["choices"],
+        json!([])
+    );
     assert_eq!(blocked.link, DeliveryLink::Unlinked);
     assert_eq!(blocked.provider, Some(entry.provider));
     assert_eq!(blocked.source, DeliverySource::Selected);
@@ -569,6 +658,7 @@ async fn warm_default_and_named_engines_follow_their_own_delivery_selection() {
     assert!(at(&named).forge_port().connector().is_none());
 
     let link = create_entry(&d, FIRST, None).await;
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let unconfirmed = at(&named);
     assert!(unconfirmed.check_forge_publication().is_err());
@@ -585,6 +675,7 @@ async fn warm_default_and_named_engines_follow_their_own_delivery_selection() {
     }
     put_shop_in_north(&d).await;
     create_entry(&d, SECOND, Some("north")).await;
+    choose(&d, &operator(), organization("north"), program(&d).name()).await;
     enable(&d, "shop", SECOND).await;
     let team = at(&named);
     assert_eq!(team.forge_port().organization(), Some("north"));
@@ -594,7 +685,7 @@ async fn warm_default_and_named_engines_follow_their_own_delivery_selection() {
 
     d.connectors
         .update(|book| {
-            book.set_delivery(None, None);
+            book.set_delivery(&SettingsOwner::Personal {}, None);
             Ok(())
         })
         .unwrap();
@@ -659,6 +750,7 @@ async fn polling_uses_each_projects_own_git_remote_and_only_its_link() {
         connection.bump()
     })
     .unwrap();
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     enable(&d, "shop", FIRST).await;
     assert!(d.connectors.active());
@@ -769,7 +861,7 @@ async fn mixed_case_paths_require_consent_from_the_linked_source_and_the_same_ho
     let factory = Factory::attached(&d);
     let port = || factory.build_for_project("default", root);
     d.write_connectors(|book| {
-        book.set_delivery(None, Some(entry.provider.clone()));
+        book.set_delivery(&SettingsOwner::Personal {}, Some(entry.provider.clone()));
         Ok(())
     })
     .unwrap();
@@ -841,15 +933,7 @@ async fn retained_ports_never_switch_accounts_or_fall_back_after_revocation() {
     let at = || d.engine_for_local_root(root).unwrap();
     let admin = operator();
     let entry = create_entry(&d, FIRST, None).await;
-    let initial = settings(&d, &admin, "default").await;
-    change(
-        &d,
-        &admin,
-        &initial,
-        json!({"kind":"use","provider":entry.provider}),
-    )
-    .await
-    .unwrap();
+    choose_personal(&d).await;
     let unauthorized = at();
     assert!(unauthorized.check_forge_publication().is_err());
     assert!(unauthorized.forge_port().default_branch().is_err());
@@ -876,7 +960,10 @@ async fn retained_ports_never_switch_accounts_or_fall_back_after_revocation() {
     let active = d.connectors.registry().unwrap();
     assert!(active.get(&entry.id).unwrap().projects.is_empty());
     let selected = active.get(&other.id).unwrap();
-    assert!(selected.projects.contains_key("default"));
+    assert!(selected
+        .projects
+        .for_owner(&SettingsOwner::Personal {})
+        .contains_key("default"));
     call(
         &d,
         &admin,
@@ -899,6 +986,7 @@ async fn changed_or_duplicated_sources_never_use_a_previous_confirmation() {
     let root = d.engine().project_root();
     checkout(root, "org/alpha");
     let entry = create_entry(&d, FIRST, None).await;
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let factory = Factory::attached(&d);
     let port = || factory.build_for_project("default", root);
@@ -950,6 +1038,7 @@ async fn a_project_grant_survives_restart_and_rechecks_policy_before_token_excha
     )
     .await
     .unwrap();
+    choose_personal(&d).await;
     enable(&d, "default", FIRST).await;
     let stored = serde_json::to_string(&d.connectors.registry().unwrap()).unwrap();
     assert!(!stored.contains(d.engine().project_root().to_str().unwrap()));

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::id::BridgeName;
+use yunta_domain::settings::SettingsOwner;
 use yunta_protocol::connectors::exchange::Grant;
 use yunta_protocol::connectors::{
     ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorListener,
@@ -18,10 +19,12 @@ use super::{blocked, invalid, now_ms, Connection, Connectors, Registry, Review, 
 use crate::dispatch::connector_routes::resolve_scope;
 
 impl Connection {
-    fn withdraw_project(&mut self, project: &str) -> bool {
-        let mut changed = self.projects.remove(project).is_some();
+    fn withdraw_project(&mut self, owner: &SettingsOwner, project: &str) -> bool {
+        let mut changed = self.projects.for_owner_mut(owner).remove(project).is_some();
         if let Review::Pending { delivery, .. } = &mut self.review {
-            if let Some(proposal) = delivery.take_if(|p| p.project == project) {
+            if let Some(proposal) =
+                delivery.take_if(|p| p.project == project && p.owner.as_ref() == Some(owner))
+            {
                 if let Some(by) = proposal.previous_approval {
                     self.review = Review::Approved { by };
                 }
@@ -34,6 +37,7 @@ impl Connection {
     fn enable_project(
         &mut self,
         actor: &str,
+        owner: &SettingsOwner,
         project: &str,
         grant: ProjectGrant,
         requires_approval: bool,
@@ -46,13 +50,16 @@ impl Connection {
                 by: actor.to_owned(),
                 access: None,
                 delivery: Some(Box::new(DeliveryProposal {
+                    owner: Some(owner.clone()),
                     project: project.to_owned(),
                     grant,
                     previous_approval: Some(by.clone()),
                 })),
             };
         } else {
-            self.projects.insert(project.to_owned(), grant);
+            self.projects
+                .for_owner_mut(owner)
+                .insert(project.to_owned(), grant);
         }
         Ok(())
     }
@@ -64,7 +71,7 @@ impl Connectors {
     pub(crate) fn set_project_grant(
         &self,
         book: &mut Registry,
-        organization: Option<&str>,
+        owner: &SettingsOwner,
         project: &str,
         actor: &str,
         replacement: Option<(&BridgeName, ProjectGrant)>,
@@ -72,7 +79,7 @@ impl Connectors {
         let provider = match &replacement {
             Some((id, _)) => {
                 let selected = book.get(id)?;
-                if selected.organization.as_deref() != organization {
+                if selected.organization.as_deref() != owner.organization() {
                     return Err(blocked());
                 }
                 Some(selected.provider.clone())
@@ -81,17 +88,20 @@ impl Connectors {
         };
         let mut listeners = Vec::new();
         for entry in book.entries.values_mut().filter(|entry| {
-            entry.organization.as_deref() == organization
+            entry.organization.as_deref() == owner.organization()
                 && provider.as_ref().is_none_or(|name| name == &entry.provider)
         }) {
             let selected = replacement.as_ref().filter(|(id, _)| *id == &entry.id);
-            if selected.is_some_and(|(_, grant)| entry.projects.get(project) == Some(grant)) {
+            if selected.is_some_and(|(_, grant)| {
+                entry.projects.for_owner(owner).get(project) == Some(grant)
+            }) {
                 continue;
             }
-            let removed = entry.withdraw_project(project);
+            let removed = entry.withdraw_project(owner, project);
             if let Some((_, grant)) = selected {
                 entry.enable_project(
                     actor,
+                    owner,
                     project,
                     grant.clone(),
                     self.limits().require_approval,
@@ -164,6 +174,22 @@ impl Connectors {
         Ok((state, listeners))
     }
 
+    /// A pending proposal can outlive a project move or a change of host mode.
+    /// Its destination belongs only to the owner that requested approval.
+    fn proposal_owner<'a>(
+        &self,
+        proposal: &'a DeliveryProposal,
+        organization: Option<&str>,
+    ) -> Result<&'a SettingsOwner, ProtocolError> {
+        let owner = proposal.owner.as_ref().ok_or_else(blocked)?;
+        if owner.organization() != organization
+            || self.require_leader()?.delivery_owner(&proposal.project)? != *owner
+        {
+            return Err(blocked());
+        }
+        Ok(owner)
+    }
+
     pub(crate) async fn settings(
         &self,
         entry: &Connection,
@@ -179,6 +205,10 @@ impl Connectors {
         let proposed_delivery = entry
             .proposed_delivery()
             .filter(|_| permissions.delegate || permissions.approve)
+            .filter(|p| {
+                self.proposal_owner(p, entry.organization.as_deref())
+                    .is_ok()
+            })
             .map(|proposal| ProposedDelivery {
                 project: proposal.project.clone(),
                 repository: proposal.grant.repository.name.clone(),
@@ -343,7 +373,11 @@ impl Connectors {
                     entry.access = *proposed;
                 }
                 if let Some(proposed) = delivery.take() {
-                    entry.projects.insert(proposed.project, proposed.grant);
+                    let owner = self.proposal_owner(&proposed, entry.organization.as_deref())?;
+                    entry
+                        .projects
+                        .for_owner_mut(owner)
+                        .insert(proposed.project, proposed.grant);
                 }
                 entry.review = Review::Approved {
                     by: actor.to_owned(),

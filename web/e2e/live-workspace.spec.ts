@@ -310,9 +310,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
     await page.goto(`${BASE_URL}/settings/project`, { waitUntil: "networkidle" });
-    await expect(
-      page.getByRole("heading", { name: "Project", level: 1, exact: true }),
-    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "repo", level: 1, exact: true })).toBeVisible();
     await capture(page, "settings-project");
 
     await page.goto(`${BASE_URL}/settings/policy`, { waitUntil: "networkidle" });
@@ -575,7 +573,7 @@ nodes:
     await expect(stops.getByRole("button").first()).toBeFocused();
     expect(await runsOf(workflow)).toEqual([]);
     await page.getByRole("button", { name: "Open agent settings" }).click();
-    await expect(page).toHaveURL(/\/settings\/execution\?layer=project#profiles$/);
+    await expect(page).toHaveURL(/\/settings\/project\?project=default#profiles$/);
 
     await expect(page.getByText(`Setup paused · ${workflow}`)).toBeVisible();
     const back = page.getByRole("button", { name: "Recheck and continue" });

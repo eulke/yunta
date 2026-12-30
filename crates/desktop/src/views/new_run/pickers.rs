@@ -13,8 +13,9 @@ use gpui::{
 };
 use yunta_domain::workspaces::Access;
 use yunta_render::new_run::{
-    Action, Control, Field, ModelPicker, ModelsAction, NewRun, PillKind, RowModels, StepRow,
-    WorkflowGroup, BACK_TO_DEFAULTS, DECIDE_EARLY, INCLUDE_UNCOMMITTED, NO_WORKFLOW_MATCHES,
+    projects_to_pick, Action, Control, Field, ListedProject, ModelPicker, ModelsAction, NewRun,
+    PillKind, RowModels, StepRow, WorkflowGroup, BACK_TO_DEFAULTS, DECIDE_EARLY,
+    INCLUDE_UNCOMMITTED, NO_WORKFLOW_MATCHES,
 };
 
 use super::page::words;
@@ -33,9 +34,91 @@ use crate::views::picker::{
 use crate::workspace::{DesktopStore, FactorySection};
 use crate::workspaces_model::effective_project_access;
 
+pub(super) const FIND_A_PROJECT: &str = "Find a project";
 pub(super) const FIND_A_WORKFLOW: &str = "Find a workflow";
 
 const PANEL: &str = "new-run-picker";
+
+struct ProjectChoice {
+    row: OptionRow,
+    workspace: Option<String>,
+    project: Option<String>,
+    heading: Option<String>,
+}
+
+/// Searching and pressing Enter use the same authorized destinations as a click.
+fn project_choices(store: &DesktopStore, query: &str) -> Vec<ProjectChoice> {
+    let picker = &store.workspace_picker;
+    let search = query.trim().to_lowercase();
+    let matches = |name: &str| search.is_empty() || name.to_lowercase().contains(&search);
+    let folder = store.launch_folder();
+    let listed = store
+        .standalone_projects()
+        .map(|entry| ListedProject {
+            name: entry.name.clone(),
+            path: (!entry.path.is_empty()).then(|| entry.path.clone()),
+        })
+        .collect();
+    let listed = projects_to_pick(listed, folder.unwrap_or_default());
+    let mut choices = Vec::new();
+    for entry in &listed {
+        let label = entry.picker_label(&listed);
+        let detail = entry.path.as_deref().unwrap_or_default();
+        if !matches(label) && !matches(&entry.name) && !matches(detail) {
+            continue;
+        }
+        let current = folder == Some(entry.name.as_str());
+        let id = if current {
+            "new-run-project-current".into()
+        } else {
+            format!("new-run-project-registered-{}", entry.name)
+        };
+        let project = (!current).then(|| entry.name.clone());
+        let picked = picker.selected.is_none()
+            && picker.project.as_deref().or(folder) == Some(entry.name.as_str());
+        choices.push(ProjectChoice {
+            row: OptionRow {
+                picked,
+                detail: detail.to_owned().into(),
+                ..OptionRow::new(id, label.to_owned())
+            },
+            workspace: None,
+            project,
+            heading: None,
+        });
+    }
+    for workspace in &picker.items {
+        let mut heading = Some(workspace.name.clone());
+        for project in &workspace.projects {
+            let Some(grant) = effective_project_access(workspace, project) else {
+                continue;
+            };
+            if !matches(&workspace.name) && !matches(&workspace.id) && !matches(project) {
+                continue;
+            }
+            let picked = picker.selected.as_ref() == Some(&workspace.id)
+                && picker.project.as_ref() == Some(project);
+            choices.push(ProjectChoice {
+                row: OptionRow {
+                    picked,
+                    detail: if grant >= Access::Run {
+                        SharedString::default()
+                    } else {
+                        "You have read access to this project.".into()
+                    },
+                    ..OptionRow::new(
+                        format!("new-run-project-{}-{project}", workspace.id),
+                        project.clone(),
+                    )
+                },
+                heading: heading.take(),
+                workspace: Some(workspace.id.clone()),
+                project: Some(project.clone()),
+            });
+        }
+    }
+    choices
+}
 
 impl Picker {
     /// What the picker is, for someone who does not see it.
@@ -171,7 +254,7 @@ impl NewRunView {
         let mut rows = Rows::default();
         let mut label = picker.label();
         match picker {
-            Picker::Project => self.projects(store, run, &mut rows, &t, cx),
+            Picker::Project => self.projects(store, &mut rows, &t, cx),
             Picker::StartFrom => self.branches(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Workflow) => self.workflows(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Model) => {
@@ -187,7 +270,7 @@ impl NewRunView {
             Picker::Pill(PillKind::Limit) => self.limit(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Options) => self.options(run, &mut rows, &t, cx),
         }
-        let searches = picker == Picker::Pill(PillKind::Workflow);
+        let searches = matches!(picker, Picker::Project | Picker::Pill(PillKind::Workflow));
         let body = panel_body(&scroll, rows.painted, &t)
             .id("new-run-picker-rows")
             .when_some(rows.group, |body, (role, label)| {
@@ -222,7 +305,12 @@ impl NewRunView {
         open.stops = stops;
         let first = match open.starts_at.take() {
             None => return,
-            Some(StartsAt::Usual) if open.picker == Picker::Pill(PillKind::Workflow) => {
+            Some(StartsAt::Usual)
+                if matches!(
+                    open.picker,
+                    Picker::Project | Picker::Pill(PillKind::Workflow)
+                ) =>
+            {
                 let search = search.focus_handle(cx);
                 window.defer(cx, move |window, cx| search.focus(window, cx));
                 return;
@@ -278,6 +366,14 @@ impl NewRunView {
             return;
         };
         let at = (open.stops.iter()).position(|stop| stop.handle.contains_focused(window, cx));
+        if open.picker == Picker::Project
+            && at.is_some_and(|index| {
+                (!forth && index == 0) || (forth && index + 1 == open.stops.len())
+            })
+        {
+            self.search.focus_handle(cx).focus(window, cx);
+            return;
+        }
         let Some(next) = neighbor(open.stops.len(), at, forth) else {
             return;
         };
@@ -433,59 +529,66 @@ impl NewRunView {
             .into_any_element()
     }
 
+    pub(super) fn pick_found_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = project_choices(self.store.read(cx), self.search.read(cx).text());
+        let exact = choices.iter().find(|choice| choice.row.picked);
+        if let Some(choice) = exact.or_else(|| choices.first()) {
+            self.pick_project(choice.workspace.clone(), choice.project.clone(), window, cx);
+        }
+    }
+
     fn projects(
         &mut self,
         store: &DesktopStore,
-        run: &NewRun,
         rows: &mut Rows,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) {
-        let picker = &store.workspace_picker;
-        let own = picker.selected.is_none();
-        let known = run.title().project.filter(|_| own);
-        let current = OptionRow {
-            detail: known
-                .as_ref()
-                .map(|_| "Current project".into())
-                .unwrap_or_default(),
-            picked: own,
-            ..OptionRow::new(
-                "new-run-project-current",
-                known.unwrap_or_else(|| "Current project".to_string()),
-            )
-        };
         rows.group = Some((Role::RadioGroup, "Project"));
-        let current = self.radio(current, rows, t, cx, |view, window, cx| {
-            view.pick_project(None, None, window, cx);
-        });
-        rows.push(current);
-        for workspace in &picker.items {
-            if workspace.projects.is_empty() {
-                continue;
+        let query = self.search.read(cx).text().to_owned();
+        for choice in project_choices(store, &query) {
+            if let Some(heading) = choice.heading {
+                rows.push(group_heading(heading, t));
             }
-            rows.push(group_heading(workspace.name.clone(), t));
-            for project in &workspace.projects {
-                let picked = picker.selected.as_ref() == Some(&workspace.id)
-                    && picker.project.as_ref() == Some(project);
-                let row = OptionRow {
-                    detail: match effective_project_access(workspace, project) {
-                        Some(access) if access >= Access::Run => SharedString::default(),
-                        Some(Access::Read) => "You have read access to this project.".into(),
-                        _ => "You do not have run access to this project.".into(),
-                    },
-                    picked,
-                    ..OptionRow::new(
-                        format!("new-run-project-{}-{project}", workspace.id),
-                        project.clone(),
-                    )
+            let row = self.radio(choice.row, rows, t, cx, move |view, window, cx| {
+                view.pick_project(choice.workspace.clone(), choice.project.clone(), window, cx);
+            });
+            rows.push(row);
+        }
+        if rows.stops.is_empty() {
+            let empty = if query.is_empty() {
+                "No projects available"
+            } else {
+                "No matching projects"
+            };
+            rows.push(group_heading(empty, t));
+        }
+        if !store.active_daemon.is_preview {
+            let refresh = OptionRow {
+                role: Role::Button,
+                ..OptionRow::new("new-run-refresh-projects", "Refresh projects")
+            };
+            let refresh = self.radio(refresh, rows, t, cx, |view, _, cx| {
+                view.connection
+                    .update(cx, |connection, cx| connection.refresh_all(cx));
+            });
+            rows.push_under(refresh, t);
+            if store.is_admin()
+                && !store.active_daemon.is_remote
+                && store.main_window_shows_new_run()
+            {
+                let connect = OptionRow {
+                    role: Role::Button,
+                    ..OptionRow::new("new-run-connect-project", "Connect repository")
                 };
-                let (workspace, project) = (workspace.id.clone(), project.clone());
-                let row = self.radio(row, rows, t, cx, move |view, window, cx| {
-                    let (workspace, project) = (workspace.clone(), project.clone());
-                    view.pick_project(Some(workspace), Some(project), window, cx);
+                let connect = self.radio(connect, rows, t, cx, |view, window, cx| {
+                    view.close_picker(window, cx);
+                    view.store.update(cx, |s, cx| {
+                        s.needs_project_picker = true;
+                        cx.notify();
+                    });
                 });
-                rows.push(row);
+                rows.push_under(connect, t);
             }
         }
         let manage = OptionRow {
@@ -507,6 +610,10 @@ impl NewRunView {
         cx: &mut Context<Self>,
     ) {
         self.close_picker(window, cx);
+        let selected = &self.store.read(cx).workspace_picker;
+        if selected.selected == workspace && selected.project == project {
+            return;
+        }
         self.connection.update(cx, |connection, cx| {
             connection.select_workspace(workspace, project, cx);
         });

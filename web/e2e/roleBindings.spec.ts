@@ -37,8 +37,8 @@ async function capture(page: Page, project: string, name: string) {
     });
 }
 
-async function save(page: Page) {
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+async function save(page: Page, name = "Save") {
+  await page.getByRole("button", { name, exact: true }).click();
   await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
 }
 
@@ -82,11 +82,16 @@ test("one assignment applies across projects and a project can override and rese
 }, info) => {
   test.setTimeout(90000);
   await yunta.start();
-  const agents = (layer: string) =>
-    page.goto(yunta.at(`/settings/execution?layer=${layer}`), { waitUntil: "networkidle" });
+  const agents = (layer: "shared" | "project") =>
+    page.goto(
+      yunta.at(
+        layer === "project" ? "/settings/project?project=default#roles" : "/settings/execution",
+      ),
+      { waitUntil: "networkidle" },
+    );
   const preview = page.getByRole("list", { name: "Workflow roles" });
   const profile = page.getByRole("combobox", { name: "Agent profile for reviewer" });
-  await agents("person");
+  await agents("shared");
   await page.getByRole("button", { name: "Add agent profile", exact: true }).click();
   await page.getByRole("textbox", { name: "Profile name" }).fill("auditor");
   await page.keyboard.press("Enter");
@@ -96,7 +101,7 @@ test("one assignment applies across projects and a project can override and rese
     .first()
     .click();
   await page.keyboard.press("Escape");
-  await save(page);
+  await save(page, "Save for Personal");
   await settingsTopic(page, "Workflow roles");
   await page.getByRole("button", { name: "Assign role" }).click();
   const dialog = page.getByRole("dialog", { name: "Assign a workflow role" });
@@ -107,10 +112,10 @@ test("one assignment applies across projects and a project can override and rese
   await capture(page, info.project.name, "assign");
   await dialog.getByRole("button", { name: "Add assignment" }).click();
   await expect(profile).toHaveValue("auditor");
-  await save(page);
+  await save(page, "Save for Personal");
   expect(yunta.config()).not.toContain("assignments");
   await agents("project");
-  await settingsTopic(page, "Workflow roles");
+  await expect(page.getByRole("tabpanel", { name: "Agents" })).toBeVisible();
   await expect(profile).toHaveValue("auditor");
   await expect(page.getByRole("button", { name: "Reset reviewer" })).toHaveCount(0);
   await capture(page, info.project.name, "inherited");
@@ -127,13 +132,13 @@ test("one assignment applies across projects and a project can override and rese
   await expect(preview).toContainText(/reviewer.*team.*project assignment.*Opus/i);
   await capture(page, info.project.name, "project");
   await agents("project");
-  await settingsTopic(page, "Workflow roles");
+  await expect(page.getByRole("tabpanel", { name: "Agents" })).toBeVisible();
   await page.getByRole("button", { name: "Reset reviewer" }).click();
   await expect(profile).toHaveValue("auditor");
   await save(page);
   await capture(page, info.project.name, "reset");
   await accessible(page);
   await newRunOf(page, "check");
-  await expect(preview).toContainText(/reviewer.*auditor.*personal assignment.*Haiku/i);
+  await expect(preview).toContainText(/reviewer.*auditor.*shared assignment.*Haiku/i);
   expect(yunta.workflow("check")).toBe(source);
 });

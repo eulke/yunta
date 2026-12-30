@@ -4,12 +4,18 @@
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::model::{adapts, effort_name, ADAPTIVE};
-use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm, LeewaySetting};
+use yunta_domain::settings::{
+    form as local_form, ConfigEdit, ConfigForm, LeewaySetting, SettingsOwner,
+};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, Refresh,
 };
+use yunta_protocol::settings::{
+    EditSettingsParams, SaveSettingsParams, SettingsParams, SharedSettingsSource,
+};
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
+use yunta_render::method_views::{settings_owner, settings_projects};
 use yunta_render::role_assignments;
 use yunta_tui::geometry::sanitize_terminal_text as clean;
 use yunta_tui::settings::{
@@ -17,7 +23,198 @@ use yunta_tui::settings::{
 };
 
 use super::{models, tsv_line, CliOutput, CommandCtx};
-use crate::cli::{ConfigKey, ConfigScopeArg};
+use crate::cli::{ConfigKey, ConfigScopeArg, SettingsAction, SettingsTarget};
+
+pub(super) fn setting_value(value: String, literal: bool) -> Value {
+    if literal {
+        Value::String(value)
+    } else {
+        serde_json::from_str(&value).unwrap_or(Value::String(value))
+    }
+}
+
+fn field_path(ctx: &CommandCtx<'_>, key: &str) -> Result<Vec<String>, CliOutput> {
+    let path: Vec<_> = key.split('.').map(str::to_owned).collect();
+    if path
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+    {
+        return Err(ctx.render_usage_error(
+            "config_key",
+            "Use a dotted key such as agent_profiles.builder.model.\n",
+            2,
+        ));
+    }
+    Ok(path)
+}
+
+async fn review_draft(
+    ctx: &CommandCtx<'_>,
+    scope: ConfigScope,
+    source: &str,
+    form: &ConfigForm,
+) -> Result<Vec<String>, CliOutput> {
+    if form.source == source {
+        return Ok(Vec::new());
+    }
+    let original = local_form(source, scope, &[], None).ok();
+    let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
+    let lists = if yunta_mcp::touches_agent_profiles(form, before) {
+        models::lists(ctx, Refresh::Never).await
+    } else {
+        Vec::new()
+    };
+    yunta_mcp::review_settings(form, before, &lists).map_err(|reason| {
+        ctx.render_usage_error("config_choice", &format!("{}\n", clean(&reason)), 2)
+    })
+}
+
+impl SettingsTarget {
+    fn owner(self) -> SettingsOwner {
+        self.organization.map_or_else(
+            || SettingsOwner::standalone(self.server_defaults),
+            |id| SettingsOwner::Organization { id },
+        )
+    }
+}
+
+pub(super) async fn handle_settings(ctx: &CommandCtx<'_>, action: SettingsAction) -> CliOutput {
+    let (owner, key, value, dry_run) = match action {
+        SettingsAction::List => return ctx.exec(Method::SettingsList, json!({})).await,
+        SettingsAction::Show(target) => {
+            return ctx
+                .exec(
+                    Method::SettingsGet,
+                    json!(SettingsParams {
+                        owner: target.owner()
+                    }),
+                )
+                .await;
+        }
+        SettingsAction::Set {
+            target,
+            key,
+            value,
+            literal,
+            dry_run,
+        } => (
+            target.owner(),
+            key,
+            Some(setting_value(value, literal)),
+            dry_run,
+        ),
+        SettingsAction::Unset {
+            target,
+            key,
+            dry_run,
+        } => (target.owner(), key, None, dry_run),
+    };
+    let path = match field_path(ctx, &key) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let edit = match value {
+        Some(value) => ConfigEdit::Set {
+            path: path.clone(),
+            value,
+        },
+        None => ConfigEdit::Unset { path: path.clone() },
+    };
+    let (current, draft, warnings) = match shared_draft(ctx, owner, edit).await {
+        Ok(result) => result,
+        Err(error) => return error,
+    };
+    if !dry_run && current.source != draft.source {
+        let save = SaveSettingsParams {
+            owner: current.owner,
+            source: draft.source,
+            expected: current.revision,
+        };
+        let mut output = ctx.exec(Method::SettingsSave, json!(save)).await;
+        if output.exit_code == 0 {
+            for warning in warnings {
+                output.stderr.push_str(&format!("{}\n", clean(&warning)));
+            }
+        }
+        return output;
+    }
+    let value = local_value(&draft, &path).map(|v| display_value(&path, v));
+    let status = if dry_run { "preview" } else { "unchanged" };
+    if ctx.flags.json {
+        let result = json!({
+            "owner":current.owner, "projects":current.projects, "revision":current.revision,
+            "key":key, "value":value, "inherited":value.is_none(), "status":status,
+            "warnings":warnings,
+        });
+        return CliOutput::ok(format!("{result}\n"));
+    }
+    let owner = settings_owner(&current.owner);
+    let value = value.map_or_else(|| "inherited".into(), |v| v.to_string());
+    if ctx.flags.tsv {
+        return CliOutput::ok(tsv_line(&[
+            owner,
+            key,
+            value,
+            status.into(),
+            current.projects.join(", "),
+            current.revision.to_string(),
+        ]));
+    }
+    let mut output = format!(
+        "{} · {key} = {}\n{}\n",
+        clean(&owner),
+        clean(&value),
+        clean(&settings_projects(&current.projects))
+    );
+    for warning in warnings {
+        output.push_str(&format!("{}\n", clean(&warning)));
+    }
+    if dry_run {
+        output.push_str(
+            "Preview only. Repeat without --dry-run to apply to new and existing projects.\n",
+        );
+    } else {
+        output.push_str("Already set that way. Nothing written.\n");
+    }
+    CliOutput::ok(output)
+}
+
+/// The revision covers the shared document and the projects affected by it.
+async fn shared_draft(
+    ctx: &CommandCtx<'_>,
+    owner: SettingsOwner,
+    edit: ConfigEdit,
+) -> Result<(SharedSettingsSource, ConfigForm, Vec<String>), CliOutput> {
+    let read = SettingsParams { owner };
+    let result = ctx
+        .invoke(Method::SettingsGet, json!(read))
+        .await
+        .map_err(|error| ctx.render_error(&error))?;
+    let current = serde_json::from_value::<SharedSettingsSource>(result)
+        .ok()
+        .filter(|layer| layer.owner == read.owner)
+        .ok_or_else(|| {
+            ctx.render_error(&ProtocolError::internal(
+                "Cannot verify the settings owner. Nothing saved.",
+            ))
+        })?;
+    let request = EditSettingsParams {
+        owner: read.owner,
+        source: current.source.clone(),
+        edits: vec![edit],
+    };
+    let result = ctx
+        .invoke(Method::SettingsEdit, json!(request))
+        .await
+        .map_err(|error| ctx.render_error(&error))?;
+    let draft = serde_json::from_value::<ConfigForm>(result).map_err(|_| {
+        ctx.render_error(&ProtocolError::internal(
+            "Cannot verify the settings preview. Nothing saved.",
+        ))
+    })?;
+    let warnings = review_draft(ctx, ConfigScope::Shared, &current.source, &draft).await?;
+    Ok((current, draft, warnings))
+}
 
 pub(super) enum FieldAction {
     Get,
@@ -83,24 +280,11 @@ async fn preview(
             ))
         })?;
     let changed = form.source != layer.source;
-    let warnings = if changed {
-        let layer_scope = match scope {
-            ConfigScopeArg::Person => ConfigScope::Person,
-            ConfigScopeArg::Project => ConfigScope::Project,
-        };
-        let original = local_form(&layer.source, layer_scope, &[], None).ok();
-        let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
-        let lists = if yunta_mcp::touches_agent_profiles(&form, before) {
-            models::lists(ctx, Refresh::Never).await
-        } else {
-            Vec::new()
-        };
-        yunta_mcp::review_settings(&form, before, &lists).map_err(|reason| {
-            ctx.render_usage_error("config_choice", &format!("{}\n", clean(&reason)), 2)
-        })?
-    } else {
-        Vec::new()
+    let layer_scope = match scope {
+        ConfigScopeArg::Person => ConfigScope::Person,
+        ConfigScopeArg::Project => ConfigScope::Project,
     };
+    let warnings = review_draft(ctx, layer_scope, &layer.source, &form).await?;
     Ok(Preview {
         form,
         revision: layer.revision,
@@ -160,17 +344,10 @@ pub(super) async fn handle_field(
     action: FieldAction,
 ) -> CliOutput {
     let scope = field.scope.as_str();
-    let path: Vec<_> = field.key.split('.').map(str::to_owned).collect();
-    if path
-        .iter()
-        .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
-    {
-        return ctx.render_usage_error(
-            "config_key",
-            "Use a dotted key such as agent_profiles.builder.model.\n",
-            2,
-        );
-    }
+    let path = match field_path(ctx, &field.key) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
     if let Some(name) = &field.project {
         if matches!(field.scope, ConfigScopeArg::Person) || name.trim().is_empty() {
             return ctx.render_usage_error(
@@ -411,6 +588,17 @@ async fn options(
         field.key,
         clean(&choices.hint)
     );
+    // Outside-plan choices carry their own mark and can include paths or a file count.
+    let current = metadata
+        .filter(|meta| meta.leeway.is_none())
+        .and_then(|meta| meta.effective.as_deref());
+    let mark = |value: &str| {
+        if current == Some(value) {
+            " (current)"
+        } else {
+            ""
+        }
+    };
     for value in &choices.values {
         let detail = choices
             .details
@@ -423,9 +611,10 @@ async fn options(
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "  {}{}{}\n",
+            "  {}{}{}{}\n",
             value.escape_debug(),
             label.escape_debug(),
+            mark(value),
             clean(&detail)
         ));
     }
@@ -435,8 +624,9 @@ async fn options(
             let way = ways.find(|way| way.key == *value);
             let value = way.map_or(value, |way| &way.name);
             out.push_str(&format!(
-                "  {} · Blocked · {}\n",
+                "  {}{} · Blocked · {}\n",
                 value.escape_debug(),
+                mark(value),
                 clean(reason)
             ));
         }
