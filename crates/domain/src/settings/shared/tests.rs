@@ -77,7 +77,7 @@ fn a_shared_source_can_only_describe_work_across_repositories() {
         "starter_agent_profiles: {builder: {provider: claude}}",
         "project: {base: trunk}",
         "forge: {remote: upstream}",
-        "forge: {connector: github}",
+        "forge: {connector: example}",
         "side_chat: {tokens_per_day: 2M}",
         "secrets: {pilot: {env: PILOT_KEY}}",
         "permissions: {read: {mode: open}}",

@@ -118,7 +118,7 @@ pub(super) fn discarded_results(text: &str) -> usize {
     0
 }
 
-/// The tools that only their bridges know. Not GitHub, where Yunta itself opens pull requests.
+/// These tool names belong only to their bridges.
 const TOOLS_OF_BRIDGES: &[&str] = &["jira", "slack"];
 
 /// What a tool calls the work it brings, and Yunta a work item. A screen says it of something else,
@@ -129,6 +129,7 @@ const TICKET: &str = "ticket";
 const CORE_CRATES: &[&str] = &[
     "domain",
     "engine",
+    "forge",
     "protocol",
     "server",
     "store",
@@ -164,9 +165,14 @@ pub(super) fn bridge_tool_outside_bridge(root: &Path) -> Result<usize, String> {
         }
         Ok(())
     };
+    // The CLI verifies releases on GitHub. Core code only knows the forge contract.
+    let mut core_tools = TOOLS_OF_BRIDGES.to_vec();
+    core_tools.push("github");
     for crate_dir in entries(&root.join("crates")) {
         let name = crate_dir.file_name().unwrap_or_default().to_string_lossy();
-        if !name.starts_with("bridge-") {
+        if CORE_CRATES.contains(&name.as_ref()) {
+            read(&crate_dir, &core_tools, false)?;
+        } else if !name.starts_with("bridge-") {
             read(&crate_dir, TOOLS_OF_BRIDGES, false)?;
         }
     }
@@ -1248,6 +1254,18 @@ mod tests {
             "bridge-tool",
             &[
                 ("crates/bridge-jira/src/lib.rs", "//! A ticket of Jira.\n"),
+                ("crates/cli/src/verify.rs", "struct GitHubRelease;\n"),
+                ("crates/connector-github/src/lib.rs", "struct GitHub;\n"),
+                (
+                    "crates/bridge-github/src/lib.rs",
+                    "type Provider = GitHub;\n",
+                ),
+                ("crates/engine/src/review.rs", "use github::Review;\n"),
+                ("crates/forge/src/mock.rs", "struct GitHubCheck;\n"),
+                (
+                    "crates/domain/src/settings/tests.rs",
+                    "const FORGE: &str = \"github\";\n",
+                ),
                 (
                     "crates/domain/src/ingestion.rs",
                     "/// Reached by: `crates/bridge-jira/src/lib.rs`\n\
@@ -1266,7 +1284,7 @@ mod tests {
                 ("web/tests/manual.spec.ts", "slack\n"),
             ],
         );
-        assert_eq!(bridge_tool_outside_bridge(root.path()).unwrap(), 5);
+        assert_eq!(bridge_tool_outside_bridge(root.path()).unwrap(), 8);
     }
 
     #[test]
