@@ -1,24 +1,28 @@
 import { Link, useLocation } from "@tanstack/react-router";
 import { ArrowLeft, Ellipsis, MessageCircleQuestion } from "lucide-react";
 import { DropdownMenu, Tooltip } from "radix-ui";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { RouteRail } from "../../components/RouteRail";
 import { markOf } from "../../lib/marks";
 import { copyText } from "../../lib/ui-helpers";
 import { useRunScreen } from "./runScreen";
 import { type MenuAct, RESUME_FROM_CHECKPOINT, type Header as TopOfTheRun } from "./runWindow";
 import { useClock, useWindow } from "./useLiveRun";
+import { BuilderContext } from "./WorkflowBuilder";
 
 /** What the run is doing, whether it needs the reader, and everything that opens from it. */
 export function Header({
   leads,
   onPick,
+  draftSwitch,
 }: {
   /** Whether an item of the menu leads somewhere from here. */
   leads: (item: MenuAct) => boolean;
   onPick: (item: MenuAct) => void;
+  draftSwitch: ReactNode;
 }) {
   const { live, openChat, goTo } = useRunScreen();
+  const builder = useContext(BuilderContext);
   const now = useClock(live);
   const model = useWindow(live);
   const header = model.header(now);
@@ -40,12 +44,29 @@ export function Header({
           >
             <ArrowLeft aria-hidden />
           </Link>
-          <h1>{header?.title ?? "Run"}</h1>
+          <h1>{builder ? "Workflow Builder" : (header?.title ?? "Run")}</h1>
+          {draftSwitch}
         </div>
         {header ? (
           <>
             <div className="run-meta">
-              <Status {...header} />
+              {builder?.run.status === "finished" ? (
+                <Status
+                  standing={header.standing}
+                  says={
+                    builder.saved
+                      ? builder.remote
+                        ? "Sent for review"
+                        : "Workflow saved"
+                      : builder.accepted
+                        ? "Draft accepted"
+                        : "Builder finished"
+                  }
+                  calm={builder.saved?.name ?? ""}
+                />
+              ) : (
+                <Status {...header} />
+              )}
               {model.sideChatIsOpen ? null : (
                 <Tooltip.Provider>
                   <Tooltip.Root>

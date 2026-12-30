@@ -15,6 +15,7 @@ interface Keyed {
   readonly evidence: Evidence | null;
   closeEvidence(): void;
   closeChat(): void;
+  closeDraft(): boolean;
 }
 
 /**
@@ -66,8 +67,12 @@ function pressMain(live: LiveRun): void {
 }
 
 /** Escape closes the innermost thing: the one the person is in, else what covers the thread. */
-function goBack(at: Element | null, { live, evidence, closeEvidence, closeChat }: Keyed): boolean {
+function goBack(
+  at: Element | null,
+  { live, evidence, closeEvidence, closeChat, closeDraft }: Keyed,
+): boolean {
   const { sideChatIsOpen } = live.model;
+  if (closeDraft()) return true;
   if (at?.closest(".run-chat") && sideChatIsOpen) closeChat();
   else if (document.getElementById(CONFIRMATION)?.contains(at)) live.act({ kind: "back" });
   else if (!at?.closest(".run-side") && closeLeeway(live)) return true;

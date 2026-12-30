@@ -4827,7 +4827,7 @@ export class RunWindow {
   }
 
   /** The option about to be signed, as last read. */
-  private chosenEntry(): { decision: string; entry: DecisionMenuEntry; view: DecisionView } | null {
+  chosenEntry(): { decision: string; entry: DecisionMenuEntry; view: DecisionView } | null {
     const { asks, shown } = this.confirming ?? {};
     if (asks?.kind !== "answer") return null;
     const { decision, option } = asks;

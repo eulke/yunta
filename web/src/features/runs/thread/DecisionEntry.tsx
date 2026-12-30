@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { Minus, Plus } from "lucide-react";
+import { useContext, useState } from "react";
+import ox from "../../../brand/buey.svg?no-inline";
 import { Filled } from "../../../components/count/Total";
 import type { Noun } from "../../../lib/breakdown";
 import { markOf, wordOf } from "../../../lib/marks";
@@ -8,6 +10,7 @@ import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
 import { ANSWER, decisionSays, type QuestionRow } from "../runWindow";
 import { useWindow } from "../useLiveRun";
+import { BuilderContext } from "../WorkflowBuilder";
 import { Fact } from "./Fact";
 import { AnswerBubble } from "./PersonSays";
 
@@ -99,6 +102,7 @@ const QUESTIONS: Noun = ["question", "questions"];
 /** What the run asks before it goes on, answered here and sent from the box. */
 function Questions({ decision }: { decision: string }) {
   const { live } = useRunScreen();
+  const builder = useContext(BuilderContext);
   const card = useWindow(live).questions(decision);
   if (!card) return null;
   const answer = (question: string, words: string | null) =>
@@ -106,7 +110,15 @@ function Questions({ decision }: { decision: string }) {
   return (
     <section className="run-card run-questions" aria-label="Questions">
       <header>
-        <h2>Questions</h2>
+        <h2>
+          {builder ? (
+            <span className="flex items-center gap-2">
+              <img src={ox} width={19} height={19} alt="" /> Workflow Builder
+            </span>
+          ) : (
+            "Questions"
+          )}
+        </h2>
         <Filled
           alone
           counts={card.answered}
@@ -159,6 +171,7 @@ function Question({
   row: QuestionRow;
   onAnswer: (question: string, words: string | null) => void;
 }) {
+  const builder = useContext(BuilderContext);
   const name = `question-${decision}-${id}`;
   if (control.kind === "text") {
     return (
@@ -166,6 +179,54 @@ function Question({
         <label htmlFor={name}>{text}</label>
         <small>{says}</small>
         <AnswerText id={name} answer={answer} onAnswer={(words) => onAnswer(id, words)} />
+      </div>
+    );
+  }
+  if (
+    builder &&
+    control.kind === "choice" &&
+    control.values.length > 2 &&
+    control.values.every(
+      (v, i, all) =>
+        Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(all[0]) + i),
+    )
+  ) {
+    const values = control.values;
+    const at = values.indexOf(answer);
+    return (
+      <div className="run-question builder-count">
+        <label htmlFor={name}>{text}</label>
+        <small>{says}</small>
+        <div>
+          <button
+            type="button"
+            aria-label={`Decrease: ${text}`}
+            disabled={at <= 0}
+            onClick={() => onAnswer(id, values[at - 1] ?? null)}
+          >
+            <Minus aria-hidden size={15} />
+          </button>
+          <select
+            id={name}
+            value={answer}
+            onChange={(event) => onAnswer(id, event.target.value || null)}
+          >
+            <option value="">Choose</option>
+            {values.map((value) => (
+              <option value={value} key={value}>
+                {value}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            aria-label={`Increase: ${text}`}
+            disabled={at === values.length - 1}
+            onClick={() => onAnswer(id, values[at + 1] ?? null)}
+          >
+            <Plus aria-hidden size={15} />
+          </button>
+        </div>
       </div>
     );
   }

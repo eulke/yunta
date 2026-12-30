@@ -104,8 +104,6 @@ export async function workflowDraft(
   if (!review) return { kind: "none" };
   const decision = { run_id, decision_id: review.id, expected_revision: revision };
 
-  // run.events starts after the cursor. Read back from the revision so a long
-  // interview does not have to load before the review.
   let opened = false;
   let end = revision;
   while (end > 0) {

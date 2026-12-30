@@ -26,6 +26,8 @@ const MARK_AGAIN_MS = 2_000;
 /** The clock the header and the box read moves once a second, as a person reads one. */
 const TICK_MS = 1_000;
 
+type LiveAction = Action | { kind: "confirm"; onResolved: (run: RunView) => void };
+
 /** Where the keyboard goes, and the act of the person that sends it there: `null` for an answer. */
 export interface GivenFocus {
   readonly to: Focus;
@@ -152,7 +154,7 @@ export class LiveRun {
 
   // What the person does.
 
-  act(action: Action): void {
+  act(action: LiveAction): void {
     this.react(this.model.act(action, Date.now()), action);
   }
 
@@ -244,10 +246,10 @@ export class LiveRun {
     else answer();
   }
 
-  private react({ send, focus, toTheEnd, open }: Reaction, by: Action | null = null): void {
+  private react({ send, focus, toTheEnd, open }: Reaction, by: LiveAction | null = null): void {
     if (focus) this.focus = { to: focus, by };
     this.goesToTheEnd ||= toTheEnd;
-    for (const call of send) this.send(call);
+    for (const call of send) this.send(call, by && "onResolved" in by ? by.onResolved : undefined);
     if (!this.model.sideChatIsOpen) this.stopWaitingForTheChat();
     this.changed();
     if (open) for (const opener of this.openers) opener(open);
@@ -272,7 +274,7 @@ export class LiveRun {
     this.window.changed();
   }
 
-  private send(call: Call): void {
+  private send(call: Call, onResolved?: (run: RunView) => void): void {
     const { model } = this;
     const refused = (error: ProtocolError) => model.refused(error);
     const acted = (run: RunView) => {
@@ -374,10 +376,12 @@ export class LiveRun {
       case "resolve":
         this.ask(
           "decision.resolve",
-          call.params,
+          onResolved ? { ...call.params, return_after_commit: false } : call.params,
           (result) => {
             this.runMoved(result.run);
-            return model.answered(call.ticket, result, Date.now());
+            const next = model.answered(call.ticket, result, Date.now());
+            onResolved?.(result.run);
+            return next;
           },
           (error) => model.answerRefused(call.ticket, error),
         );
