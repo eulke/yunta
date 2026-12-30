@@ -106,8 +106,27 @@ test("an owner changes side chat once, both checkouts follow and only one opts o
     await expect(follow).toHaveAccessibleName("Use personal default · Answer questions");
     await expect(follow).toBeChecked();
   }
-  await follow.uncheck();
+  await toggle.scrollIntoViewIfNeeded();
+  const switchEdge = () => toggle.evaluate((el) => el.getBoundingClientRect().right);
+  const edge = await switchEdge();
+  await capture(page, "switch-follows");
+  const viewport = page.viewportSize();
+  if (viewport && viewport.width >= 1024) {
+    // Place the control just above the fold. Locator clicks can scroll it back into view.
+    const { x, y, width, height } = await follow.evaluate((el) =>
+      el.getBoundingClientRect().toJSON(),
+    );
+    await page.setViewportSize({ width: viewport.width, height: Math.ceil(y + height + 24) });
+    await page.mouse.click(x + width / 2, y + height / 2);
+  } else {
+    await follow.uncheck();
+  }
   await expect(toggle).toBeEnabled();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  await expect(toggle).toBeInViewport({ ratio: 1 });
+  if (viewport) await page.setViewportSize(viewport);
+  await capture(page, "switch-editable");
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   await toggle.scrollIntoViewIfNeeded();
@@ -133,6 +152,12 @@ test("an owner changes side chat once, both checkouts follow and only one opts o
     await expect(toggle).toBeDisabled();
     await expect(follow).toHaveCount(0);
     await expect(page.getByText(/turned the side chat off/i)).toBeVisible();
+    await expect(toggle).not.toHaveAccessibleDescription(/inherited from shared defaults/i);
+    if (project === "api") {
+      await toggle.scrollIntoViewIfNeeded();
+      await capture(page, "switch-restricted");
+      expect(await switchEdge()).toBeCloseTo(edge, 0);
+    }
   }
   expect(yunta.config()).toBe(config);
   expect(api()).not.toContain("enabled");

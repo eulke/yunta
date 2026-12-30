@@ -360,7 +360,8 @@ pub fn layered_form(
         .zip(requested)
         .zip(inherited.into_iter().zip(local))
     {
-        controls::restrict_choices(field, scope, &layers, &base);
+        let origin = origins.get(&field.path).copied();
+        controls::restrict_choices(field, scope, &layers, &base, origin);
         let overridden = field
             .path
             .iter()
@@ -368,12 +369,11 @@ pub fn layered_form(
             .is_some();
         let rules = field.rules.get_or_insert_default();
         rules.inherited.clone_from(&parent.effective);
-        rules.origin = origins.get(&field.path).map(|s| (*s).to_string());
-        if field.effective != before.effective {
-            rules.impact = Some("Organization policy changes the effective value.".into());
-            field
-                .description
-                .push_str(" Organization policy changes the effective value.");
+        rules.origin = origin.map(str::to_owned);
+        let policy_note = (field.effective != before.effective)
+            .then_some("Organization policy changes the effective value.");
+        if let Some(note) = policy_note {
+            rules.impact = Some(note.into());
         } else if overridden && field.effective != local.effective {
             rules.impact = Some(controls::explain_limit(
                 &field.path,
@@ -381,7 +381,14 @@ pub fn layered_form(
                 field.effective.as_deref(),
             ));
         }
-        if let Some(name) = origins.get(&field.path) {
+        if field.kind == "toggle" {
+            continue;
+        }
+        if let Some(note) = policy_note {
+            field.description.push(' ');
+            field.description.push_str(note);
+        }
+        if let Some(name) = origin {
             if !overridden {
                 field
                     .description
@@ -1533,8 +1540,10 @@ mod tests {
                 .unwrap()
         };
         let on = chat(ConfigScope::Shared, true);
+        let description = switch(ConfigScope::Project, "", vec![]).description;
         let inherited = switch(ConfigScope::Project, "", vec![on.clone()]);
         assert_eq!(inherited.effective.as_deref(), Some("true"));
+        assert_eq!(inherited.description, description);
         let rules = inherited.rules.unwrap();
         assert_eq!(rules.origin.as_deref(), Some("Shared defaults"));
         assert!(rules.blocked.is_empty());
@@ -1545,6 +1554,14 @@ mod tests {
         );
         assert_eq!(local.effective.as_deref(), Some("false"));
         assert_eq!(local.rules.unwrap().inherited.as_deref(), Some("true"));
+        let off = switch(
+            ConfigScope::Project,
+            "",
+            vec![chat(ConfigScope::Shared, false)],
+        );
+        assert_eq!(off.description, description);
+        let reason = &off.rules.unwrap().blocked["true"];
+        assert_eq!(reason, "A shared setting turned the side chat off.");
         let host = chat(ConfigScope::Organization, false);
         for field in [
             switch(
@@ -1555,6 +1572,7 @@ mod tests {
             switch(ConfigScope::Project, "", vec![host, on]),
         ] {
             assert_eq!(field.effective.as_deref(), Some("false"));
+            assert_eq!(field.description, description);
             let rules = field.rules.unwrap();
             assert_eq!(rules.origin.as_deref(), Some("Organization"));
             assert!(rules.blocked.contains_key("true"));

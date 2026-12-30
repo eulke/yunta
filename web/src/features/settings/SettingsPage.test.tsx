@@ -2105,6 +2105,36 @@ describe("Resolved settings controls", () => {
     );
   });
 
+  it.each([
+    ["Machine", "Use machine setting"],
+    ["Personal", "Use this computer’s setting"],
+    ["Organization", "Use organization setting"],
+  ])("names the %s source once on the checkbox", async (origin, name) => {
+    mountFields(({ source }) => ({
+      source,
+      fields: [
+        {
+          ...BASE,
+          path: ["metrics", "enabled"],
+          label: "Collect metrics",
+          description: "Record usage for Health.",
+          kind: "toggle",
+          effective: "true",
+          rules: { inherited: "true", origin },
+        },
+      ],
+      values: {},
+    }));
+    const follow = await screen.findByRole<HTMLInputElement>("checkbox", {
+      name: `${name} · Collect metrics`,
+    });
+    expect(follow.checked).toBe(true);
+    expect(screen.queryByText(/inherited from/i)).toBeNull();
+    expect(
+      screen.getByRole<HTMLButtonElement>("switch", { name: "Collect metrics" }).disabled,
+    ).toBe(true);
+  });
+
   it.each([true, false])(
     "displays %s while following, pins that value, flips and restores it with the keyboard",
     async (initial) => {

@@ -17,6 +17,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -381,6 +382,12 @@ function ConfigurationEditor({
   ]);
 
   const isDirty = initializedFor !== null && (pending || profiles.adding || draft !== loadedSource);
+  useLayoutEffect(() => {
+    const control = document.activeElement;
+    if (isDirty && control?.closest("[data-setting-path]")) {
+      control.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [isDirty]);
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
   useEffect(() => {

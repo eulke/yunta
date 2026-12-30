@@ -46,7 +46,7 @@ In **Delivery**, [choose the pull request provider](../reference/cli-and-config.
 
 Search for a setting, agent profile, role or model ID. Tabs keep your draft as you move between sections. On a narrow screen, use the section menu. Press **Escape** to clear the search. If you leave with edits, you can cancel and keep working.
 
-A switch shows the value that applies. When **Use Acme’s setting** or **Use default** is checked, the switch follows that value and stays locked. Clear the box to keep the current value here, then change it if needed. Check the box again to follow changes to the default. For other fields, use the reset action beside the value. A disabled choice explains which restriction applies.
+A switch shows the value that applies. The checkbox names its source when one is available. When **Use Acme’s setting** or **Use default** is checked, the switch follows that value and stays locked. Clear the box to keep the current value here, then change it if needed. Check the box again to follow changes to the default. For other fields, use the reset action beside the value. A disabled choice explains which restriction applies.
 
 - In **Settings → Agents**, [choose agent profiles and assign workflow roles](#choose-agent-profiles-and-assign-workflow-roles).
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.

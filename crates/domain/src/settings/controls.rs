@@ -183,6 +183,7 @@ pub(super) fn restrict_choices(
     scope: ConfigScope,
     parents: &[ConfigLayer],
     base: &Config,
+    origin: Option<&str>,
 ) {
     let project = scope == ConfigScope::Project;
     let mut block = |choice: &str, reason: &str| {
@@ -204,7 +205,15 @@ pub(super) fn restrict_choices(
             "A policy requires providers to enforce limits exactly.",
         ),
         "side_chat.enabled" if !base.host.side_chat.enabled => {
-            block("true", "A shared or host setting turned the side chat off.")
+            let reason = match origin {
+                Some("Shared defaults") => "A shared setting turned the side chat off.",
+                Some("Organization") => "An organization setting turned the side chat off.",
+                Some("Personal") => "A personal setting turned the side chat off.",
+                Some("Machine") => "A machine setting turned the side chat off.",
+                Some("Organization policy") => "Organization policy turned the side chat off.",
+                _ => "Another setting turned the side chat off.",
+            };
+            block("true", reason)
         }
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
             let mode = base.host.read.mode;

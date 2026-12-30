@@ -43,6 +43,24 @@ export function SettingSwitch(props: ComponentProps<typeof Switch.Root>) {
   );
 }
 
+function sourceLabel(origin?: string | null, owner?: string): string {
+  switch (origin) {
+    case "Shared defaults":
+      if (owner === "Personal") return "Use personal default";
+      if (owner === "Server") return "Use server default";
+      return owner ? `Use ${owner}’s setting` : "Use shared setting";
+    case "Organization policy":
+    case "Organization":
+      return "Use organization setting";
+    case "Personal":
+      return "Use this computer’s setting";
+    case "Machine":
+      return "Use machine setting";
+    default:
+      return "Use default";
+  }
+}
+
 /** Use the resolved boolean for display. Pinning writes it unchanged, even if it
  * matches the default. Following again removes the key from just this draft. */
 function ToggleSetting({
@@ -74,9 +92,9 @@ function ToggleSetting({
   const checked = selected === "true";
   const fixed = Boolean(blocked?.[String(!checked)]);
   return (
-    <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-6 gap-y-1">
+    <div className="flex min-h-11 flex-wrap items-center justify-end gap-x-6 gap-y-1">
       {followLabel && (!fixed || explicit) ? (
-        <label className="flex min-h-11 w-fit cursor-pointer items-center gap-2 text-label text-ink-body">
+        <label className="me-auto flex min-h-11 w-fit cursor-pointer items-center gap-2 text-label text-ink-body">
           <input
             type="checkbox"
             className="size-4 shrink-0 cursor-pointer accent-ctrl-primary-bg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus"
@@ -502,19 +520,9 @@ export function SettingValue({
   const restriction =
     toggle && selected ? rules?.blocked?.[String(selected !== "true")] : undefined;
   const shared = rules?.origin === "Shared defaults" && ownerName;
-  const followLabel = shared
-    ? ownerName === "Personal"
-      ? "Use personal default"
-      : ownerName === "Server"
-        ? "Use server default"
-        : `Use ${ownerName}’s setting`
-    : "Use default";
+  const followLabel = sourceLabel(rules?.origin, ownerName);
   const resetLabel = inherit ? followLabel : (field.resetLabel ?? "Reset");
-  const hint =
-    effect ??
-    (shared && toggle && !restriction
-      ? description?.replace(/ Inherited from Shared defaults\.$/, "")
-      : description);
+  const hint = effect ?? description;
   const labelStyle = "block text-label font-medium text-ink-primary";
   return (
     <div
