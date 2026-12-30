@@ -369,6 +369,80 @@ async fn status(person: &Person, sent: &SlackCommand, id: Option<String>) -> Res
     }
 }
 
+/// Reads a request the same way for the project picker and the standalone bridge.
+pub(super) fn requested(
+    line: &str,
+    origin: WorkSubmitParams,
+) -> Result<WorkSubmitParams, &'static str> {
+    let args = parse(line)?;
+    work(args.command, origin, &yunta_bridge::DefaultPlace::default())
+}
+
+fn parse(line: &str) -> Result<SlashCommand, &'static str> {
+    let tokens = command_words::arguments(line, &WORKSPACE_RUN_FLAGS)
+        .ok_or("Close the quotation marks in your command.")?;
+    let args = SlashCommand::try_parse_from(&tokens).map_err(|_| {
+        "Use /yunta run [workflow] [--workspace <id>] [--project <id>] [--operation <op>] [--input KEY=VALUE] <request> or /yunta request <operation> [--input KEY=VALUE] <request>."
+    })?;
+    if args.run.is_some()
+        && !matches!(
+            args.command,
+            Command::Live(_) | Command::Status { id: None }
+        )
+    {
+        return Err("Use --run only with status or a live command.");
+    }
+    Ok(args)
+}
+
+fn work(
+    command: Command,
+    origin: WorkSubmitParams,
+    defaults: &yunta_bridge::DefaultPlace,
+) -> Result<WorkSubmitParams, &'static str> {
+    let inputs =
+        |raw: &[String]| parse_operation_inputs(raw).map_err(OperationInputError::guidance);
+    match command {
+        Command::Run {
+            workspace,
+            project,
+            operation,
+            inputs: raw,
+            workflow,
+            prompt,
+            text,
+        } => {
+            if operation.as_deref().is_none_or(|op| op.trim().is_empty()) && !raw.is_empty() {
+                return Err(OperationInputError::UnexpectedForNonOperation.guidance());
+            }
+            Ok(WorkSubmitParams {
+                workspace,
+                project: project.or_else(|| defaults.project.clone()),
+                workflow: workflow
+                    .or_else(|| defaults.workflow.clone())
+                    .unwrap_or_default(),
+                request: prompt.into_iter().chain(text).collect::<Vec<_>>().join(" "),
+                operation,
+                inputs: inputs(&raw)?,
+                ..origin
+            })
+        }
+        Command::Request {
+            workspace,
+            inputs: raw,
+            operation,
+            text,
+        } => Ok(WorkSubmitParams {
+            workspace,
+            request: text.join(" "),
+            operation: Some(operation),
+            inputs: inputs(&raw)?,
+            ..origin
+        }),
+        _ => Err("Use /yunta run to request work."),
+    }
+}
+
 /// Answers the command `sent` by `person` when it is for a server with workspaces. `None` leaves it
 /// to the runs of a server without them.
 pub(super) async fn handle_command(
@@ -383,84 +457,27 @@ pub(super) async fn handle_command(
         text: line,
         ..
     } = sent;
-    let Some(tokens) = command_words::arguments(line, &WORKSPACE_RUN_FLAGS) else {
-        return Some(private("Close the quotation marks in your command."));
+    let args = match parse(line) {
+        Ok(args) => args,
+        Err(why) => return Some(private(why)),
     };
-    let Ok(args) = SlashCommand::try_parse_from(&tokens) else {
-        return Some(private(
-            "Use /yunta run [workflow] [--workspace <id>] [--project <id>] [--operation <op>] [--input KEY=VALUE] <request> or /yunta request <operation> [--input KEY=VALUE] <request>.",
-        ));
-    };
-    if args.run.is_some()
-        && !matches!(
-            args.command,
-            Command::Live(_) | Command::Status { id: None }
-        )
-    {
-        return Some(private("Use --run only with status or a live command."));
-    }
     let key = format!("{}/{user}/{name}", place.channel_fact());
     let from_here = work_from(&state.bridge, place, name, &key);
     // An item that somebody names is there already, so its place is not what is wrong.
     let looks_for_a_place = matches!(args.command, Command::Run { .. } | Command::Request { .. });
     let result: Result<WorkItem, ProtocolError> = match args.command {
-        Command::Run {
-            workspace,
-            project,
-            operation,
-            inputs,
-            workflow,
-            prompt,
-            text,
-        } => {
-            let has_operation = operation.as_deref().is_some_and(|op| !op.trim().is_empty());
-            if !has_operation && !inputs.is_empty() {
-                return Some(private(
-                    OperationInputError::UnexpectedForNonOperation.guidance(),
-                ));
-            }
-            let inputs = match parse_operation_inputs(&inputs) {
-                Ok(parsed) => parsed,
-                Err(error) => return Some(private(error.guidance())),
+        command @ (Command::Run { .. } | Command::Request { .. }) => {
+            let wanted = match work(command, from_here, &state.config.place) {
+                Ok(wanted) => wanted,
+                Err(why) => return Some(private(why)),
             };
-            if operation.is_none() {
+            if wanted.operation.is_none() {
                 match state.bridge.has_workspaces().await {
                     Ok(true) => {}
                     Ok(false) => return None,
                     Err(_) => return Some(unavailable()),
                 }
             }
-            let bridge_serves = &state.config.place;
-            let wanted = WorkSubmitParams {
-                workspace,
-                project: project.or_else(|| bridge_serves.project.clone()),
-                workflow: workflow
-                    .or_else(|| bridge_serves.workflow.clone())
-                    .unwrap_or_default(),
-                request: prompt.into_iter().chain(text).collect::<Vec<_>>().join(" "),
-                operation,
-                inputs,
-                ..from_here
-            };
-            person.call("work.submit", &wanted).await
-        }
-        Command::Request {
-            workspace,
-            inputs,
-            operation,
-            text,
-        } => {
-            let inputs = match parse_operation_inputs(&inputs) {
-                Ok(parsed) => parsed,
-                Err(error) => return Some(private(error.guidance())),
-            };
-            let wanted = WorkSubmitParams {
-                workspace,
-                request: text.join(" "),
-                operation: Some(operation),
-                inputs,
-                ..from_here
-            };
             person.call("work.submit", &wanted).await
         }
         Command::Select { id, project } => {

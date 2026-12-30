@@ -18,6 +18,11 @@ impl Catalog {
         self.revision > 0 && !manager(auth) && !matches!(auth.role, Role::Worker | Role::Deployer)
     }
 
+    /// Even a server with no workspaces separates the runs of its connections.
+    pub(super) fn filters_runs(&self, auth: &AuthContext) -> bool {
+        self.restricted(auth) || auth.role == Role::BridgeRelay || auth.relayed.is_some()
+    }
+
     pub fn scope_request(
         &self,
         d: &Dispatcher,
@@ -25,7 +30,7 @@ impl Catalog {
         method: &str,
         params: &Value,
     ) -> Result<Option<AuthContext>, ProtocolError> {
-        if !self.restricted(auth) {
+        if !self.filters_runs(auth) {
             return Ok(None);
         }
         let rpc = Method::parse(method).ok_or_else(denied)?;
@@ -39,6 +44,30 @@ impl Catalog {
             access_of(rpc)
         };
         let run_id = params.get("run_id").and_then(Value::as_str);
+        let scoped = |project| {
+            let mut scoped = auth.clone();
+            scoped.project = Some(project);
+            scoped.authorize(rpc)?;
+            Ok(Some(scoped))
+        };
+        // A full run id skips suffix resolution. Parse a note the same way as its handler,
+        // which selects the batch even when there is also a top-level run id.
+        let run = if rpc == Method::DecisionNote {
+            match parse_params(params.clone())? {
+                DecisionNoteRequest::Batch { batch } => batch.into_iter().next().map(|p| p.run_id),
+                DecisionNoteRequest::Single(p) => Some(p.run_id),
+            }
+        } else {
+            run_id.map(RunId::parse).transpose().map_err(|_| denied())?
+        };
+        if let Some(id) = &run {
+            if let Some(project) = d.connector_run_project(self, auth, id, level)? {
+                return scoped(project);
+            }
+        }
+        if !self.restricted(auth) {
+            return Ok(None);
+        }
         match method {
             "initialize" | "subscribe" | "unsubscribe" | "project.list" | "run.list"
             | "initiative.list" | "daemon.status" | "policy.status" | "provider.list"
@@ -94,15 +123,8 @@ impl Catalog {
         }
         .map(str::trim)
         .filter(|s| !s.is_empty());
-        let batch_run = params
-            .get("batch")
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.first())
-            .and_then(|row| row.get("run_id"))
-            .and_then(Value::as_str);
-        let project = if let Some(raw) = run_id.or(batch_run) {
-            let id = RunId::parse(raw).map_err(|_| denied())?;
-            d.resolve_run_spend_project(&id).ok_or_else(denied)?
+        let project = if let Some(id) = &run {
+            d.resolve_run_spend_project(id).ok_or_else(denied)?
         } else if let Some(id) = requested.or(auth.project.as_deref()) {
             id.to_string()
         } else {
@@ -120,10 +142,7 @@ impl Catalog {
         if !self.accessible(auth, &project, level) {
             return Err(denied());
         }
-        let mut scoped = auth.clone();
-        scoped.project = Some(project);
-        scoped.authorize(rpc)?;
-        Ok(Some(scoped))
+        scoped(project)
     }
 
     pub fn check_launch(
@@ -282,11 +301,28 @@ impl Dispatcher {
         runs: Vec<RunView>,
     ) -> Result<Vec<RunView>, ProtocolError> {
         let restricted = c.restricted(auth);
-        if !restricted && project.is_none() {
+        if !c.filters_runs(auth) && project.is_none() {
             return Ok(runs);
         }
         let mut readable = Vec::with_capacity(runs.len());
         for run in runs {
+            match self.connector_run_project(c, auth, &run.id, Access::Read) {
+                Ok(Some(of)) => {
+                    if project.is_none_or(|project| project == of) {
+                        readable.push(run);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) => {
+                    continue
+                }
+                Err(error) => return Err(error),
+            }
+            if !restricted && project.is_none() {
+                readable.push(run);
+                continue;
+            }
             let Some(of) = self.project_of_run(&run.id)? else {
                 continue;
             };
@@ -309,10 +345,20 @@ impl Dispatcher {
         id: &RunId,
         level: Access,
     ) -> bool {
-        !c.restricted(auth)
-            || self
+        if !c.filters_runs(auth) {
+            return true;
+        }
+        match self.connector_run_project(c, auth, id, level) {
+            Ok(Some(_)) => true,
+            Ok(None) if !c.restricted(auth) => auth
+                .project
+                .as_deref()
+                .is_none_or(|project| self.run_belongs_to_project(id, project)),
+            Ok(None) => self
                 .resolve_run_spend_project(id)
-                .is_some_and(|project| c.accessible(auth, &project, level))
+                .is_some_and(|project| c.accessible(auth, &project, level)),
+            Err(_) => false,
+        }
     }
 
     pub(super) fn initiative_visible(
@@ -341,7 +387,19 @@ impl Dispatcher {
         notif: RpcNotification,
     ) -> Option<RpcNotification> {
         let event: SubscriptionEvent = serde_json::from_value(notif.params.clone()).ok()?;
-        let can_read = |p: &str| c.accessible(auth, p, Access::Read);
+        let managed = if let Some(bridge) = calling_bridge(auth).ok()? {
+            self.connectors
+                .admit(auth, Method::Subscribe, &Value::Null)
+                .ok()?;
+            self.connectors.managed(&bridge).ok()?
+        } else {
+            false
+        };
+        let can_read = |p: &str| {
+            !managed
+                && auth.project.as_deref().is_none_or(|project| p == project)
+                && c.accessible(auth, p, Access::Read)
+        };
         let visible = match event {
             SubscriptionEvent::RunChanged { change, .. } => {
                 self.run_visible(c, auth, &change.run_id)
@@ -354,7 +412,12 @@ impl Dispatcher {
                 project_id.as_deref().is_some_and(can_read)
             }
             SubscriptionEvent::InitiativesChanged { initiative_id, .. } => {
-                self.initiative_visible(c, auth, &initiative_id, Access::Read)
+                !managed
+                    && self.initiative_visible(c, auth, &initiative_id, Access::Read)
+                    && auth
+                        .project
+                        .as_deref()
+                        .is_none_or(|p| self.initiative_belongs_to_project(&initiative_id, p))
             }
             SubscriptionEvent::ResyncRequired { .. } => true,
             SubscriptionEvent::MergeQueueChanged {

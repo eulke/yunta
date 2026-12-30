@@ -1,6 +1,8 @@
 # Write your own bridge
 
-A bridge connects Yunta to a tool your team uses: a tracker, a chat, an alert system or one that only you have. It is a program of yours, in any language, that talks to a Yunta server over HTTP. Yunta has no list of bridges and knows nothing of the tool. [The ones for GitHub, Jira and Slack](bridges.md) use what this page describes and nothing else.
+A bridge connects Yunta to a tool your team uses. Write a program in any language that talks to a Yunta server over HTTP. This guide covers the requests you send from that program.
+
+To offer the program in Settings, [write a connector](writing-connectors.md). The host manages installation, credential exchange, settings and delivery. To run the program yourself, start with a bridge token.
 
 | You want to | The server offers |
 | --- | --- |
@@ -204,7 +206,7 @@ Your token reaches these methods. [The reference](../reference/protocol.md) says
 | For whom | Methods |
 | --- | --- |
 | Itself | `bridge.register`, `ingestion.submit`, `events.since`, `events.ack`, `run.sync`, `workspace.enabled`, `daemon.status` |
-| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened` |
+| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened`, `connector.choices` |
 | A person, once for each `delivery` | `decision.resolve`, `decision.note`, `run.grant`, `session.steer`, `session.interrupt`, `delivery.claim` |
 | A person, once for each `delivery`, or itself on a run of its own | `run.stop`, `run.resume`, `run.close` |
 | A person or itself | `run.list`, `run.get`, `run.link`, `run.thread`, `run.plan`, `run.changes`, `run.receipt`, `decision.list`, `decision.get` |

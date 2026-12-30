@@ -20,6 +20,7 @@
 ## Explicit non-goals
 
 - **No verification off switch:** Criteria and delivery judgments cannot be bypassed with a skip flag; failing criteria route back to fixing or stop for a human decision.
-- **No external secret-manager integration:** Secrets enter via explicit `secrets` or `env.pass` declarations or off-machine key-through-gateway tokens, not built-in Vault/1Password/KMS clients.
+- **Workflow secrets stay separate from connector credentials.** Workflows receive secrets through explicit `secrets` or `env.pass` declarations or off-machine gateway tokens. The engine does not resolve workflow secrets from the host's connector stores.
+- **The connector catalog is private.** An operator decides which programs can run as the daemon user. A public marketplace needs publisher verification, a distribution channel and a way to withdraw unsafe releases.
 - **No crates.io or npm publishing:** Yunta distributes standalone binaries, container images, desktop bundles, and generated JSON Schema protocol contracts.
 - **No runtime-embedded LLM SDKs:** Yunta orchestrates existing provider CLIs (Claude Code, Codex, Antigravity) through their native structured protocols.

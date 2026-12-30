@@ -1,0 +1,68 @@
+{
+  "format": "yunta.connector/1",
+  "name": "slack",
+  "title": "Slack",
+  "authentication": "authorization_code",
+  "action": "Add to Slack",
+  "access_key": "YUNTA_SLACK_BOT_TOKEN",
+  "signature_key": "YUNTA_SLACK_SIGNING_SECRET",
+  "consent": {
+    "url": "https://slack.com/oauth/v2/authorize",
+    "scope": "channels:read,groups:read,commands,app_mentions:read,chat:write",
+    "client_field": "SLACK_CLIENT_ID"
+  },
+  "callback": {
+    "identity": "/team_id",
+    "form_identity": "/team/id",
+    "challenge": "url_verification"
+  },
+  "description": "Use /yunta in a channel to choose projects and start runs.",
+  "help": "https://api.slack.com/apps",
+  "permission": "Show channels the app can see, receive commands and mentions, and post replies. Enable token rotation in Slack.",
+  "source": "channel",
+  "sources": "channels",
+  "mode": "groups",
+  "per_source": false,
+  "api_env": "YUNTA_SLACK_API_URL",
+  "headers": [
+    "x-slack-request-timestamp",
+    "x-slack-signature"
+  ],
+  "fields": [
+    {
+      "key": "SLACK_CLIENT_ID",
+      "label": "Client ID",
+      "kind": "identifier",
+      "hint": "Find the client ID in Basic Information for your Slack app.",
+      "reusable": true
+    },
+    {
+      "key": "SLACK_CLIENT_SECRET",
+      "label": "Client secret",
+      "kind": "secret",
+      "hint": "Use the client secret for this app.",
+      "reusable": true
+    },
+    {
+      "key": "YUNTA_SLACK_SIGNING_SECRET",
+      "label": "Signing secret",
+      "kind": "secret",
+      "hint": "Slack uses this separate secret to sign events and commands.",
+      "reusable": true
+    }
+  ],
+  "endpoints": [
+    {
+      "label": "Event subscriptions",
+      "path": "/slack/events"
+    },
+    {
+      "label": "/yunta command",
+      "path": "/slack/commands"
+    },
+    {
+      "label": "Interactivity and Select Menus (Options Load URL)",
+      "path": "/slack/interactions"
+    }
+  ]
+}

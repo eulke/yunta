@@ -470,6 +470,7 @@ export type AuditExportParams = {
 export type AuditRecord = {
   actor_id: string;
   allowed: boolean;
+  connector?: ConnectorAudit | null | undefined;
   error_code?: ErrorCode | null | undefined;
   method: string;
   project?: string | null | undefined;
@@ -852,6 +853,275 @@ export type ConfigSourceView = {
   revision?: string | null | undefined;
   scope: string;
   source: string;
+};
+
+export type ConnectorAccess = {
+  approvers: Array<string>;
+  editors: Array<string>;
+  managers: Array<string>;
+  rotators: Array<string>;
+  users?: Array<string> | null | undefined;
+};
+
+export type ConnectorAccessParams = {
+  access: ConnectorAccess;
+  connection: BridgeName;
+  revision: number;
+};
+
+export type ConnectorAction = "suspend" | "resume" | "revoke" | "refresh" | "approve" | "reject";
+
+export type ConnectorAudit = {
+  action: string;
+  connection?: BridgeName | null | undefined;
+  organization?: string | null | undefined;
+  provider: BridgeName;
+  revision: number;
+};
+
+export type ConnectorAuthentication = "installation" | "authorization_code" | "service_account";
+
+export type ConnectorAuthorization = {
+  kind: "consent";
+  pending_id: string;
+  url: string;
+} | {
+  kind: "waiting";
+} | {
+  connection: BridgeName;
+  kind: "connected";
+} | {
+  kind: "cancelled";
+};
+
+export type ConnectorAuthorizeParams = {
+  connection?: BridgeName | null | undefined;
+  credentials: Record<string, string>;
+  name: BridgeName;
+  organization?: string | null | undefined;
+  registration?: BridgeName | null | undefined;
+  revision: number;
+};
+
+export type ConnectorCatalog = {
+  targets: Array<ConnectorTarget>;
+  teams: Array<ConnectorTeam>;
+};
+
+export type ConnectorChange = {
+  name: BridgeName;
+  revision: number;
+};
+
+export type ConnectorChoice = {
+  label: string;
+  value: string;
+};
+
+export type ConnectorChoicesParams = {
+  facts: Record<string, Fact>;
+  operation?: string | null | undefined;
+  workflow?: string | null | undefined;
+};
+
+export type ConnectorChoicesResult = {
+  identity: string;
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorCompleteParams = {
+  cancel?: boolean | undefined;
+  pending_id: string;
+};
+
+export type ConnectorConfigureParams = {
+  connection: BridgeName;
+  options?: Record<string, ConnectorValue> | null | undefined;
+  revision: number;
+  routes?: Record<string, ConnectorScope> | null | undefined;
+};
+
+export type ConnectorControl = {
+  default: boolean;
+  kind: "toggle";
+} | {
+  choices: Array<ConnectorChoice>;
+  default: string;
+  kind: "select";
+};
+
+export type ConnectorControlParams = {
+  action: ConnectorAction;
+  connection: BridgeName;
+  revision: number;
+};
+
+export type ConnectorDescription = {
+  action: string;
+  authentication: ConnectorAuthentication;
+  consent?: ConsentEndpoint | null | undefined;
+  description: string;
+  endpoints: Array<ConnectorEndpoint>;
+  fields: Array<ConnectorField>;
+  help: string;
+  icon_png?: string | null | undefined;
+  mode: ConnectorMode;
+  name: BridgeName;
+  options?: Array<ConnectorOption> | undefined;
+  permission: string;
+  source: string;
+  sources: string;
+  title: string;
+};
+
+export type ConnectorEndpoint = {
+  label: string;
+  path: string;
+};
+
+export type ConnectorField = {
+  hint: string;
+  key: string;
+  kind: ConnectorFieldKind;
+  label: string;
+  reusable?: boolean | undefined;
+};
+
+export type ConnectorFieldKind = "secret" | "url" | "identifier" | "private_key";
+
+export type ConnectorLimits = {
+  forbid_all_projects?: boolean | undefined;
+  max_credential_age_days?: number | null | undefined;
+  providers_allow?: Array<string> | undefined;
+  require_approval?: boolean | undefined;
+  stores_allow?: Array<string> | undefined;
+};
+
+export type ConnectorListParams = {
+  organization?: string | null | undefined;
+};
+
+export type ConnectorListResult = {
+  allows_all: boolean;
+  can_install: boolean;
+  can_manage: boolean;
+  catalog: ConnectorCatalog;
+  consent_redirect?: string | null | undefined;
+  items: Array<ConnectorView>;
+  organization?: string | null | undefined;
+  organizations: Array<ConnectorOrganization>;
+  remote: boolean;
+  requires_approval: boolean;
+  store: string;
+  supported: boolean;
+};
+
+export type ConnectorListener = {
+  callback?: string | null | undefined;
+  port: number;
+  received: boolean;
+  running: boolean;
+  source?: string | null | undefined;
+};
+
+export type ConnectorMode = "links" | "groups";
+
+export type ConnectorOption = {
+  control: ConnectorControl;
+  hint: string;
+  key: string;
+  label: string;
+};
+
+export type ConnectorOrganization = {
+  id: string;
+  name: string;
+};
+
+export type ConnectorPermissions = {
+  approve: boolean;
+  delegate: boolean;
+  edit_routes: boolean;
+  manage: boolean;
+  rotate: boolean;
+};
+
+export type ConnectorPolicy = {
+  routes: Record<string, ConnectorScope>;
+  sources: Array<ConnectorSource>;
+};
+
+export type ConnectorPreviewParams = {
+  organization?: string | null | undefined;
+  scope: ConnectorScope;
+};
+
+export type ConnectorPreviewResult = {
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorScope = {
+  kind: "all";
+} | {
+  items: Array<string>;
+  kind: "teams";
+} | {
+  items: Array<ConnectorTarget>;
+  kind: "projects";
+};
+
+export type ConnectorSettings = {
+  access?: ConnectorAccess | null | undefined;
+  account: string;
+  authentication: ConnectorAuthentication;
+  authorized_at_ms: number;
+  expires_at_ms: number;
+  id: BridgeName;
+  listeners: Array<ConnectorListener>;
+  options?: Record<string, ConnectorValue> | undefined;
+  permissions: ConnectorPermissions;
+  policy: ConnectorPolicy;
+  proposed_access?: ConnectorAccess | null | undefined;
+  requested_by?: string | null | undefined;
+  revision: number;
+  state: ConnectorState;
+};
+
+export type ConnectorSource = {
+  facts: Record<string, string>;
+  id: string;
+  title: string;
+};
+
+export type ConnectorState = "available" | "unavailable" | "external" | "installed" | "paused" | "running" | "stopped" | "needs_update" | "suspended" | "awaiting_approval" | "reconnect" | "locked" | "revoking";
+
+export type ConnectorTarget = {
+  project: string;
+  workspace?: string | null | undefined;
+};
+
+export type ConnectorTeam = {
+  id: string;
+  name: string;
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorValue = boolean | string;
+
+export type ConnectorView = {
+  allowed: boolean;
+  can_remove: boolean;
+  connections: Array<ConnectorSettings>;
+  description: ConnectorDescription;
+  publisher?: string | null | undefined;
+  revision: number;
+  state: ConnectorState;
+};
+
+export type ConsentEndpoint = {
+  client_field: string;
+  scope: string;
+  url: string;
 };
 
 export type ContentTrust = "internal" | "external_untrusted";
@@ -2276,6 +2546,7 @@ export type InitializeParams = {
 export type InitializeResult = {
   actor_id: string;
   build_id?: string | null | undefined;
+  can_link_accounts?: boolean | undefined;
   capabilities: Array<Capability>;
   exe_fingerprint?: string | null | undefined;
   exe_path?: string | null | undefined;
@@ -3181,6 +3452,7 @@ export type OrgPolicy = {
   adoption_max_level?: number | undefined;
   allow_personal_private_gateways?: boolean | undefined;
   ask_floor?: Array<string> | undefined;
+  connectors?: ConnectorLimits | undefined;
   environments_registries_allow?: Array<string> | undefined;
   execution?: ExecutionMode | undefined;
   guards_required?: Array<string> | undefined;
@@ -6588,6 +6860,16 @@ export const PROTOCOL_METHODS = [
   "knowledge.sync",
   "bridge.list",
   "bridge.forget",
+  "connector.list",
+  "connector.install",
+  "connector.authorize",
+  "connector.complete",
+  "connector.configure",
+  "connector.control",
+  "connector.access",
+  "connector.preview",
+  "connector.remove",
+  "connector.choices",
   "identity.link",
   "identity.unlink",
   "identity.list",
@@ -7320,6 +7602,66 @@ export interface MethodMap {
     params: BridgeNameParams;
     result: AckResult;
     minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.list": {
+    params: ConnectorListParams;
+    result: ConnectorListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.install": {
+    params: ConnectorChange;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.authorize": {
+    params: ConnectorAuthorizeParams;
+    result: ConnectorAuthorization;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.complete": {
+    params: ConnectorCompleteParams;
+    result: ConnectorAuthorization;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.configure": {
+    params: ConnectorConfigureParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.control": {
+    params: ConnectorControlParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.access": {
+    params: ConnectorAccessParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.preview": {
+    params: ConnectorPreviewParams;
+    result: ConnectorPreviewResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.remove": {
+    params: ConnectorChange;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.choices": {
+    params: ConnectorChoicesParams;
+    result: ConnectorChoicesResult;
+    minRole: "runner";
     errors: ProtocolErrorCode;
   };
   "identity.link": {

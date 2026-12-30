@@ -70,7 +70,14 @@ impl Jira {
     /// The issue that started `run`, when it is one of the site of this bridge.
     fn issue_of(&self, run: &RunView) -> Option<Issue> {
         let mut issues = self.bridge.things_of(run).filter_map(Issue::parse);
-        issues.find(|issue| issue.site() == self.config.site_id)
+        issues.find(|issue| {
+            issue.site() == self.config.site_id
+                && self
+                    .config
+                    .projects
+                    .as_ref()
+                    .is_none_or(|projects| projects.contains(issue.project()))
+        })
     }
 
     /// What an event of a run changes in the issue that started it, or `None` when it changes

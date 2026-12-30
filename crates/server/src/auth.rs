@@ -41,6 +41,8 @@ pub const WEB_SESSION_COOKIE_NAME: &str = "yunta_session";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relayed {
     pub bridge: BridgeName,
+    /// The linked account that asks, so a later confirmation can check the same link.
+    pub account: String,
     /// What names the event of the tool the request comes from.
     pub delivery: Option<String>,
 }
@@ -55,6 +57,19 @@ impl Relayed {
     }
 }
 
+/// Transport facts for this request only. Neither a bearer nor a stored browser session tells
+/// whether this connection can carry credentials or belongs to a managed program.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum Transport {
+    #[default]
+    Network,
+    Protected,
+    Connector {
+        revision: u64,
+        source: Option<String>,
+    },
+}
+
 /// Authenticated caller context attached to every RPC request.
 ///
 /// It is always whoever the request is for. When a bridge asks for a person, it is that person with
@@ -62,6 +77,11 @@ impl Relayed {
 /// there are bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthContext {
+    #[serde(skip)]
+    pub(crate) transport: Transport,
+    /// Binds an in-flight browser consent to its original login, including across sockets.
+    #[serde(skip)]
+    pub(crate) web_session: Option<String>,
     pub actor_id: String,
     pub role: Role,
     #[serde(default)]
@@ -84,6 +104,8 @@ impl AuthContext {
     #[must_use]
     pub fn local_admin(actor_id: String) -> Self {
         Self {
+            transport: Transport::Protected,
+            web_session: None,
             actor_id,
             role: Role::Admin,
             project: None,
@@ -98,6 +120,8 @@ impl AuthContext {
     #[must_use]
     pub fn remote_principal(actor_id: String, role: Role, project: Option<String>) -> Self {
         Self {
+            transport: Transport::Network,
+            web_session: None,
             actor_id,
             role,
             project,
@@ -114,6 +138,7 @@ impl AuthContext {
     pub fn for_person(&self, subject: String, role: Role, relayed: Relayed) -> Self {
         Self {
             relayed: Some(relayed),
+            transport: self.transport.clone(),
             ..Self::remote_principal(subject, role, self.project.clone())
         }
     }

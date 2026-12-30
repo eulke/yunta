@@ -227,7 +227,7 @@ impl SlackApiClient {
                         return Err(ProtocolError::new(
                             code,
                             Some("slack_api_error"),
-                            format!("Slack {endpoint} returned ok=false: {err_code}"),
+                            format!("Slack rejected {endpoint}."),
                         ));
                     }
                     return Ok(body);
@@ -256,8 +256,7 @@ impl SlackApiClient {
                 }
                 Ok(r) => {
                     let status = r.status();
-                    let text = r.text().await.unwrap_or_default();
-                    tracing::warn!(%status, endpoint, %text, "Slack API request rejected");
+                    tracing::warn!(%status, endpoint, "Slack API request rejected");
                     let code = match status {
                         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                             ErrorCode::Invalid

@@ -496,6 +496,7 @@ pub fn link(server: &Dispatcher, account: &str, person: &str) {
 /// A bridge that lets everybody in, vouches for nobody and has no place of its own.
 pub fn config() -> SlackBridgeConfig {
     SlackBridgeConfig {
+        workspace: None,
         listen: ([127, 0, 0, 1], 0).into(),
         signing_secret: SECRET.into(),
         bot_user: BOT.into(),

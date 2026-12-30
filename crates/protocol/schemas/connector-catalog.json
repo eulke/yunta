@@ -1,0 +1,56 @@
+{
+  "$defs": {
+    "CatalogFormat": {
+      "enum": [
+        "yunta.catalog/1"
+      ],
+      "type": "string"
+    },
+    "PackageApproval": {
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "program_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "publisher": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "directory",
+        "publisher",
+        "manifest_sha256",
+        "program_sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Local host configuration. The project catalog used to choose routes is separate.",
+  "properties": {
+    "connectors": {
+      "items": {
+        "$ref": "#/$defs/PackageApproval"
+      },
+      "type": "array"
+    },
+    "format": {
+      "$ref": "#/$defs/CatalogFormat"
+    }
+  },
+  "required": [
+    "format",
+    "connectors"
+  ],
+  "title": "ConnectorPackages",
+  "type": "object"
+}

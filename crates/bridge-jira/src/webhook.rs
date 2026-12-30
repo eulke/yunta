@@ -3,6 +3,7 @@
 //! Jira signs an event with a secret, or an app of Atlassian Connect sends a token with the hash of
 //! the request in it. The token names a person, so an event cannot say that it is by another. A
 //! signature says nothing of who or when, so there the time of the event counts.
+//! A service account requires the signature over the body that identifies its site and project.
 //!
 //! Jira sends an event again for as long as 90 minutes when it has no answer. So the answer says what
 //! was done with the event or why nothing was, and no event waits for a run to go on.
@@ -120,7 +121,7 @@ fn authenticate_jira_request(
     if sig_ok {
         return Ok(JiraAuth::Hmac);
     }
-    if let Some(jwt) = jwt_token {
+    if let Some(jwt) = jwt_token.filter(|_| config.projects.is_none()) {
         let claims = verify_jira_jwt(
             &config.webhook_secret,
             jwt,
@@ -232,11 +233,12 @@ impl Jira {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Value, ProtocolError> {
-        let mut event = parse_jira_webhook_payload(body)?;
+        let mut event = parse_jira_webhook_payload(body, &self.config)?;
         bind_verified_jwt_actor(&mut event, &auth)?;
         if matches!(auth, JiraAuth::Hmac) {
             validate_jira_hmac_timestamp(&event, headers, (self.now_ms)())?;
         }
+        yunta_bridge::managed::signed_delivery().await;
         let name = format!("event/{}", event.webhook_event_id);
         self.deliveries.handle(&name, self.dispatch(&event)).await
     }
@@ -277,7 +279,7 @@ impl Jira {
 
         let is_in = match is_triggered(config, &event.labels, event.status_name.as_deref()) {
             Some(triggered) => triggered,
-            None => self.bridge.has_workspaces().await?,
+            None => yunta_bridge::managed::is_running() || self.bridge.has_workspaces().await?,
         };
         if !is_in {
             return Ok(ignored("no_trigger"));

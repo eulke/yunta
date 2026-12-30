@@ -757,6 +757,8 @@ impl OidcVerifier {
         );
 
         Ok(AuthContext {
+            transport: crate::auth::Transport::Network,
+            web_session: None,
             actor_id: sub.to_string(),
             role,
             project: None,

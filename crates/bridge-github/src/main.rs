@@ -1,5 +1,8 @@
 //! The program `yunta-bridge-github`.
 
+mod authorization;
+mod discover;
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,7 +11,7 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::Parser;
 use yunta_bridge::program::{self, said, BridgeOptions, NotStarted};
 use yunta_bridge::RunningBridge;
-use yunta_bridge_github::{description, GitHubBridgeConfig, Repository};
+use yunta_bridge_github::{description, AppRepository, GitHubBridgeConfig, Repository};
 use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
 use yunta_forge::port::{ForgePort, UnconfiguredForge};
 
@@ -17,6 +20,8 @@ use yunta_forge::port::{ForgePort, UnconfiguredForge};
 #[derive(Debug, Parser)]
 #[command(name = "yunta-bridge-github", version)]
 struct Options {
+    #[arg(skip)]
+    binding: Option<discover::Binding>,
     #[command(flatten)]
     bridge: BridgeOptions,
     /// Address where GitHub sends its webhooks.
@@ -51,11 +56,36 @@ struct Options {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    program::run(start(Options::parse())).await
+    use discover::Credentials;
+    yunta_bridge::managed::launch(
+        start,
+        Credentials::discover,
+        Credentials::configure,
+        authorization::exchange,
+    )
+    .await
 }
 
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     let (repository, forge) = forge_of(&options).await?;
+    let installation = if let Some(binding) = options.binding {
+        let (Some(base), Some(repo), Some(token)) =
+            (&options.github_api_url, &repository, &options.github_token)
+        else {
+            return Err(NotStarted::option("incomplete GitHub App installation"));
+        };
+        let lookup = yunta_bridge::managed::client()
+            .await?
+            .get(format!("{base}/repos/{repo}"))
+            .bearer_auth(token);
+        Some(AppRepository {
+            installation_id: binding.installation,
+            repository_id: binding.repository,
+            lookup: Arc::new(lookup),
+        })
+    } else {
+        None
+    };
     let Options {
         bridge: common,
         listen,
@@ -66,6 +96,7 @@ async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     } = options;
     let bridge = common.connect(&description()).await?;
     let config = GitHubBridgeConfig {
+        installation,
         listen,
         webhook_secret,
         bot_account,

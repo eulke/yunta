@@ -1,0 +1,66 @@
+{
+  "format": "yunta.connector/1",
+  "program_version": "1.0.0",
+  "name": "beacon",
+  "title": "Beacon",
+  "icon_png": "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAADrklEQVR42u1b30sUURQeiN77E3osffChCHqIXgqCDJdK7AfRi2kRSWoKkpQlaRitJmSlO7uhEoU9GIXpS5iVGWi/DQIToqhsg4pUaK097beabe7M7Dhz7925O3PgsMvMvd/5zrczd86w5yqKGVt1aemKLcHcrDy1OdunDmb7ghNZvuDP2Cc5wee4TIAbOIIrOCt2bbmvcVmWT62JgYadkqxpUWKcwR05WEp+ZV5bwayqciWu4RPIZRGp5y/J9gVaMiDxBR5oQW6pk89Tr2de8nMey81QhMz85bWuBP17XiiZUPeLuIuOm7QmYKUUueDlbAvRzf4x+mv4jmMiF8b/ng54XIgKvnpHOz148p4WGo7hnLjaQa2ZL3JEPefX7b1CL8fCpGc4hzGi6oR4sYSqSUTATfu76O2H75TKMAZjRXCKV4yz5S3fQPnlN+jL12kyaxiLOQKugmZlrrbnFqTweC9NTUdosYY5mMtXBHVQ4bn6V/r7KTLzm6wa5gKD59NA4fVW1xB8RNFolOwaMIDF6y1S0ToxfreEAhdqaOehc7hMJK761HgOyAU5aY3RFIBeFc3756GDdC1UTUUV/lixEnB80uAIruAM7om5WBIg0X88PkA9V6voyLEGWlPQ6pikwQWcwA0c9fjbFiDRI8+L6V53BZ2oq6f1ey6mJDnSU2YKFz7SU54SDzERGxzAxQwuUwESPTpaRM/6ysjfWEu5+84TC0wtDGAjBmIhJgtMJgKYCZQODE8ATwBPAPGL4OZCfosgsB2zCLryMejKQsiVpbDrX4bsePHJPvoYniTWBkxgs+bLXAAeySeK4AngdAFcfwtoCWLVeCQsXICmjmHLAmCu9AL03h+3LADmSi+AmX+DjP4lklqAjbtUotISWw4MaQU4VdlhWwBgSCvA7dPttgUAhrQCvGlqtS0AMKQVYOrMWdsCAENKAXK2X6ZodZVtAYABLOkE2Hq4m1kZDCzpBDjaPMBMAGBJJ0DnrVFmAgBLOgFGRj/pNz5EflF9YIjW7u6MO77jmJ4BSzoBJg3aYuraHiaNhwh6BiypBECXl5HhV184B8eMjFfnGJcWmdKGO4bJ6M0zMmDyapFh3iTV2vWUuQDA5NIkxaNNbmD4HXMBgMmlTc5Ko+SG6l6qev2NasMzjnBwASdLjZJWWmWdlHyiCJZaZa00S2eCAPPN0lba5TPhFvjXLp+GDRNO2EmWtJ0uHVtm0uW62+hcvWnK2zbnbZz0ts56m6fduH3+DwIBv8EiJVc2AAAAAElFTkSuQmCC",
+  "authentication": "service_account",
+  "action": "Connect demo account",
+  "access_key": "BEACON_TOKEN",
+  "signature_key": "BEACON_WEBHOOK_SECRET",
+  "description": "Try project links and signed webhooks in an offline demo.",
+  "help": "https://github.com/eulke/yunta/blob/main/docs/guides/writing-connectors.md",
+  "permission": "List two demo projects and verify local test deliveries. Beacon never starts runs.",
+  "source": "project",
+  "sources": "projects",
+  "mode": "links",
+  "per_source": false,
+  "headers": ["x-beacon-signature"],
+  "fields": [
+    {
+      "key": "BEACON_CLIENT_ID",
+      "label": "Client ID",
+      "kind": "identifier",
+      "hint": "Use the demo account in the connector guide."
+    },
+    {
+      "key": "BEACON_CLIENT_SECRET",
+      "label": "Client secret",
+      "kind": "secret",
+      "hint": "Enter only the sample client secret. Never use real credentials."
+    },
+    {
+      "key": "BEACON_WEBHOOK_SECRET",
+      "label": "Webhook secret",
+      "kind": "secret",
+      "hint": "Use the sample webhook secret to sign your test event."
+    }
+  ],
+  "options": [
+    {
+      "key": "events",
+      "label": "Events to receive",
+      "hint": "Choose which signed events count as a delivery.",
+      "control": {
+        "kind": "select",
+        "default": "all",
+        "choices": [
+          { "value": "all", "label": "All events" },
+          { "value": "alerts", "label": "Alerts only" }
+        ]
+      }
+    },
+    {
+      "key": "require_project",
+      "label": "Require a project",
+      "hint": "Accept events only when they name Harbor or Summit.",
+      "control": { "kind": "toggle", "default": false }
+    }
+  ],
+  "endpoints": [
+    {
+      "label": "Demo webhook",
+      "path": "/beacon/events"
+    }
+  ]
+}

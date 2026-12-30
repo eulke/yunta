@@ -1,0 +1,384 @@
+{
+  "$defs": {
+    "BridgeName": {
+      "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+      "type": "string"
+    },
+    "CallbackSelector": {
+      "additionalProperties": false,
+      "properties": {
+        "challenge": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "form_identity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "identity": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "identity"
+      ],
+      "type": "object"
+    },
+    "ConnectorAuthentication": {
+      "enum": [
+        "installation",
+        "authorization_code",
+        "service_account"
+      ],
+      "type": "string"
+    },
+    "ConnectorChoice": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "label"
+      ],
+      "type": "object"
+    },
+    "ConnectorControl": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "toggle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "choices": {
+              "items": {
+                "$ref": "#/$defs/ConnectorChoice"
+              },
+              "type": "array"
+            },
+            "default": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "select",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "default",
+            "choices"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConnectorEndpoint": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ConnectorField": {
+      "additionalProperties": false,
+      "properties": {
+        "hint": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ConnectorFieldKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "reusable": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "kind",
+        "hint"
+      ],
+      "type": "object"
+    },
+    "ConnectorFieldKind": {
+      "enum": [
+        "secret",
+        "url",
+        "identifier",
+        "private_key"
+      ],
+      "type": "string"
+    },
+    "ConnectorMode": {
+      "oneOf": [
+        {
+          "const": "links",
+          "description": "One set of pairs, editable from either side.",
+          "type": "string"
+        },
+        {
+          "const": "groups",
+          "description": "Each source may follow a team's projects as membership changes.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConnectorOption": {
+      "additionalProperties": false,
+      "properties": {
+        "control": {
+          "$ref": "#/$defs/ConnectorControl"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "hint",
+        "control"
+      ],
+      "type": "object"
+    },
+    "ConsentEndpoint": {
+      "additionalProperties": false,
+      "properties": {
+        "client_field": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "scope",
+        "client_field"
+      ],
+      "type": "object"
+    },
+    "ManifestFormat": {
+      "enum": [
+        "yunta.connector/1"
+      ],
+      "type": "string"
+    },
+    "SourceBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "fact": {
+          "type": "string"
+        },
+        "variable": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fact",
+        "variable"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The package's connector.json. Only the description reaches Settings.",
+  "properties": {
+    "access_key": {
+      "type": "string"
+    },
+    "action": {
+      "type": "string"
+    },
+    "api_env": {
+      "description": "Only bundled connectors can inherit their provider's API override.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "authentication": {
+      "$ref": "#/$defs/ConnectorAuthentication"
+    },
+    "binding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceBinding"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "callback": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CallbackSelector"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "consent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConsentEndpoint"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "description": {
+      "type": "string"
+    },
+    "endpoints": {
+      "items": {
+        "$ref": "#/$defs/ConnectorEndpoint"
+      },
+      "type": "array"
+    },
+    "fields": {
+      "items": {
+        "$ref": "#/$defs/ConnectorField"
+      },
+      "type": "array"
+    },
+    "format": {
+      "$ref": "#/$defs/ManifestFormat"
+    },
+    "headers": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "help": {
+      "type": "string"
+    },
+    "icon_png": {
+      "description": "A small, base64-encoded PNG. No network fetch or active content.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mode": {
+      "$ref": "#/$defs/ConnectorMode"
+    },
+    "name": {
+      "$ref": "#/$defs/BridgeName"
+    },
+    "options": {
+      "description": "Public behavior choices. Credentials belong in the write-only registration fields.",
+      "items": {
+        "$ref": "#/$defs/ConnectorOption"
+      },
+      "type": "array"
+    },
+    "per_source": {
+      "type": "boolean"
+    },
+    "permission": {
+      "type": "string"
+    },
+    "program_version": {
+      "description": "External programs report this release in the support probe. Bundled programs follow Yunta.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "signature_key": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "sources": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "format",
+    "name",
+    "title",
+    "description",
+    "help",
+    "permission",
+    "authentication",
+    "action",
+    "source",
+    "sources",
+    "mode",
+    "fields",
+    "endpoints",
+    "access_key",
+    "signature_key",
+    "per_source",
+    "headers"
+  ],
+  "title": "ConnectorManifest",
+  "type": "object"
+}

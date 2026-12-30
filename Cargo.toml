@@ -154,6 +154,7 @@ parse_link_header = { version = "0.5", default-features = false, features = ["ur
 path-clean = "1"
 percent-encoding = "2"
 plist = "1"
+pkcs8 = { version = "0.10", default-features = false }
 portable-pty = "0.9"
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 process-wrap = { version = "11", default-features = false, features = ["process-session", "tokio1"] }
@@ -178,6 +179,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 rustls-platform-verifier = "0.7"
 saphyr-parser = "0.4"
 schemars = "1"
+security-framework = "3.7"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }

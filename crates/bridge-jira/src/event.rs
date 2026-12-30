@@ -1,15 +1,15 @@
 //! What Jira says in an event, read into one shape.
 //!
-//! Jira Cloud sends its own JSON, and a relay in front of the bridge can send a [`JiraWebhookEvent`]
-//! as it is. Whoever Jira does not say anything about counts as a customer: an issue is work of the
-//! organization's own only when Jira says so of everybody who had a hand in it.
+//! A service account needs Jira Cloud's native JSON to check the site and project together.
+//! An independent relay can send a [`JiraWebhookEvent`] directly. An issue counts as internal
+//! only when Jira vouches for everybody who had a hand in it.
 
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use yunta_bridge::domain::id::{DecisionId, RunId};
 use yunta_bridge::domain::ingestion::{ContentTrust, Facts, WorkItemPayload};
-use yunta_bridge::protocol::error::ProtocolError;
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 
 use crate::api::{validate_issue_key, JIRA_BRIDGE_PROPERTY_KEY};
 use crate::issue::Issue;
@@ -111,10 +111,13 @@ fn extract_jira_groups(user_obj: Option<&Value>) -> Vec<String> {
 /// What it gives always names its delivery and who sent it.
 pub(crate) fn parse_jira_webhook_payload(
     raw_body: &[u8],
+    config: &JiraBridgeConfig,
 ) -> Result<JiraWebhookEvent, ProtocolError> {
-    let mut event = match serde_json::from_slice::<JiraWebhookEvent>(raw_body) {
-        Ok(normalized) => normalized,
-        Err(_) => parse_native_payload(raw_body)?,
+    let mut event = if config.projects.is_some() {
+        // Normalized relay events have no signed site or project.
+        parse_native_payload(raw_body, config)?
+    } else {
+        serde_json::from_slice(raw_body).or_else(|_| parse_native_payload(raw_body, config))?
     };
     event.issue_key = validate_issue_key(&event.issue_key)?.to_string();
     if event.actor_account_id.trim().is_empty() {
@@ -130,7 +133,10 @@ pub(crate) fn parse_jira_webhook_payload(
     Ok(event)
 }
 
-fn parse_native_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, ProtocolError> {
+fn parse_native_payload(
+    raw_body: &[u8],
+    config: &JiraBridgeConfig,
+) -> Result<JiraWebhookEvent, ProtocolError> {
     let val: Value = serde_json::from_slice(raw_body).map_err(|e| {
         tracing::debug!(%e, "malformed Jira webhook JSON");
         ProtocolError::invalid(
@@ -152,6 +158,34 @@ fn parse_native_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, ProtocolErr
         })?
         .to_string();
     let fields = issue.get("fields").unwrap_or(&Value::Null);
+    if let Some(projects) = &config.projects {
+        let location = issue
+            .get("self")
+            .and_then(Value::as_str)
+            .and_then(|s| url::Url::parse(s).ok());
+        let same_site = location.is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some(&config.site_id)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.path().starts_with("/rest/api/")
+        });
+        let project = fields.pointer("/project/key").and_then(Value::as_str);
+        let linked = issue_key.rsplit_once('-').is_some_and(|(prefix, number)| {
+            project == Some(prefix)
+                && projects.contains(prefix)
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        });
+        if !same_site || !linked {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("jira_source_mismatch"),
+                "This issue does not belong to a linked project on this Jira site.",
+            ));
+        }
+    }
     let summary = fields
         .get("summary")
         .and_then(Value::as_str)
@@ -461,7 +495,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     pub(crate) fn read(payload: &Value) -> JiraWebhookEvent {
-        parse_jira_webhook_payload(payload.to_string().as_bytes()).unwrap()
+        parse_jira_webhook_payload(payload.to_string().as_bytes(), &crate::tests::config()).unwrap()
     }
 
     #[test]

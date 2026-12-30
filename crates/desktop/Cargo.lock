@@ -8764,6 +8764,7 @@ dependencies = [
  "serde",
  "serde_json",
  "yunta-domain",
+ "zeroize",
 ]
 
 [[package]]

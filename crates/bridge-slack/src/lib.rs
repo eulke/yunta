@@ -8,6 +8,9 @@
 //! there every answer is private, a request waits for the person who made it to confirm it, and
 //! nothing of a run is written in Slack, also when a team lets the bridge read its runs.
 //!
+//! A listener installed through Settings keeps requests private on every server. It offers a
+//! project picker and only sends work that the requester confirms. It follows no run events.
+//!
 //! Every request carries `X-Slack-Signature`, an HMAC-SHA256 of the body and of the time it was
 //! signed at. One that is unsigned or old is refused, and so is every one while there is no secret.
 //! What a bot writes is left out, or the bridge would answer itself.
@@ -19,11 +22,13 @@
 //! - `update`: what happens in the runs, each in a thread of its own.
 //! - `workspaces`: commands on a server with workspaces, with project confirmation and scoped status.
 //! - `mentions`: natural Slack `@yunta` mentions with private ephemeral replies.
+//! - `picker`: managed requests, private project search, review and delivery after confirmation.
 //! - `blocks`: validated Block Kit decision card, review-link button, confirmation modal, and receipt builders.
 
 mod api;
 mod blocks;
 mod mentions;
+mod picker;
 mod place;
 mod runs;
 mod start;
@@ -158,9 +163,18 @@ pub(crate) struct SlackDecisionCard {
     pub blocks: Vec<Block<'static>>,
 }
 
+/// A single Slack installation. Both values come from the bot's OAuth response.
+#[derive(Debug, Clone)]
+pub struct SlackWorkspace {
+    pub team_id: String,
+    pub app_id: String,
+}
+
 /// How the bridge is set up.
 #[derive(Debug, Clone)]
 pub struct SlackBridgeConfig {
+    /// The app and workspace that signed events must name for this OAuth connection.
+    pub workspace: Option<SlackWorkspace>,
     /// Where Slack sends its events, its commands and its interactions.
     pub listen: SocketAddr,
     /// What Slack signs its requests with. An empty one takes none.
@@ -252,6 +266,7 @@ async fn start_with_clocks(
         api,
         now_ms,
         wall_now_secs,
+        picker: picker::Picker::managed()?,
         deliveries: Deliveries::open(config.deliveries.clone()).await,
         thread_begins: Mutex::default(),
         last_action_ms: Mutex::default(),
@@ -266,14 +281,16 @@ async fn start_with_clocks(
         poll_interval,
         ..
     } = state.config;
-    let of_runs = Arc::clone(&state);
-    let on_event = move |event| {
-        let state = Arc::clone(&of_runs);
-        async move { state.tell(event).await }
-    };
-    running
-        .follow(reader.clone(), poll_interval, on_event)
-        .await?;
+    if state.picker.is_none() {
+        let of_runs = Arc::clone(&state);
+        let on_event = move |event| {
+            let state = Arc::clone(&of_runs);
+            async move { state.tell(event).await }
+        };
+        running
+            .follow(reader.clone(), poll_interval, on_event)
+            .await?;
+    }
 
     let routes = Router::new()
         .route("/slack/events", post(handle_slack_events))
@@ -281,6 +298,9 @@ async fn start_with_clocks(
         .route("/slack/interactions", post(handle_slack_interactions))
         .with_state(Arc::clone(&state));
     running.listen(listen, routes).await?;
+    if let Some(picker) = &state.picker {
+        picker.recover(&state).await?;
+    }
     Ok(running)
 }
 
@@ -363,6 +383,7 @@ struct SlackConfirmMetadata {
 /// The bridge at work.
 struct SlackServerState {
     config: SlackBridgeConfig,
+    picker: Option<picker::Picker>,
     bridge: Bridge,
     api: Option<SlackApiClient>,
     now_ms: SlackClock,
@@ -406,6 +427,28 @@ fn verify_slack_headers(
     )
 }
 
+async fn confirm_workspace(
+    state: &SlackServerState,
+    app: Option<&str>,
+    team: Option<&str>,
+    actor_team: Option<&str>,
+) -> Result<(), ProtocolError> {
+    if let Some(expected) = &state.config.workspace {
+        if app != Some(&expected.app_id)
+            || team != Some(&expected.team_id)
+            || actor_team.is_some_and(|id| id != expected.team_id)
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("slack_installation_mismatch"),
+                "This request belongs to another Slack app or workspace.",
+            ));
+        }
+    }
+    yunta_bridge::managed::signed_delivery().await;
+    Ok(())
+}
+
 fn check_allowed_slack_user(
     config: &SlackBridgeConfig,
     user_id: &str,
@@ -443,6 +486,7 @@ fn refused_message(refused: ProtocolError) -> Response {
 
 #[derive(Debug, Deserialize)]
 struct SlackEventEnvelope {
+    api_app_id: Option<String>,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -496,11 +540,24 @@ async fn handle_slack_events(
         }
     };
     if env.kind == "url_verification" {
+        if state.config.workspace.is_none() {
+            yunta_bridge::managed::signed_delivery().await;
+        }
         return (
             StatusCode::OK,
             Json(json!({ "challenge": env.challenge.unwrap_or_default() })),
         )
             .into_response();
+    }
+    if let Err(err) = confirm_workspace(
+        &state,
+        env.api_app_id.as_deref(),
+        env.team_id.as_deref(),
+        env.event.as_ref().and_then(|event| event.team.as_deref()),
+    )
+    .await
+    {
+        return map_err_response(err);
     }
     if env.kind != "event_callback" {
         return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
@@ -533,19 +590,27 @@ async fn handle_slack_events(
         Place::of_request(team, Some(&channel), thread)
     };
     if ev.kind == "app_mention" {
-        match state.bridge.has_workspaces().await {
-            Ok(true) => {
-                let begins = ev.thread_ts.as_deref().or(ev.ts.as_deref());
-                let (place, name) = match (in_thread(begins), name()) {
-                    (Ok(place), Ok(name)) => (place, name),
-                    (Err(err), _) | (_, Err(err)) => return map_err_response(err),
-                };
-                return mentions::handle_workspace_mention(&state, &place, &user, &name, &ev.text)
-                    .await;
+        let private = if state.picker.is_some() {
+            true
+        } else {
+            match state.bridge.has_workspaces().await {
+                Ok(enabled) => enabled,
+                Err(err) => return map_err_response(err),
             }
-            Ok(false) => {}
-            Err(err) => return map_err_response(err),
+        };
+        if private {
+            let begins = ev.thread_ts.as_deref().or(ev.ts.as_deref());
+            let (place, name) = match (in_thread(begins), name()) {
+                (Ok(place), Ok(name)) => (place, name),
+                (Err(err), _) | (_, Err(err)) => return map_err_response(err),
+            };
+            return mentions::handle_workspace_mention(&state, &place, &user, &name, &ev.text)
+                .await;
         }
+    }
+    if state.picker.is_some() {
+        // A mention can also arrive as a message. Only the mention asks for work.
+        return Json(json!({"ok": true})).into_response();
     }
     let thread = ev.thread_ts.as_deref().map(str::trim);
     let Some(thread) = thread.filter(|thread| !thread.is_empty()) else {
@@ -746,6 +811,7 @@ fn run_not_found(why: &str) -> ProtocolError {
 
 #[derive(Debug, Deserialize)]
 struct SlackSlashForm {
+    api_app_id: Option<String>,
     #[serde(default)]
     team_id: String,
     #[serde(default)]
@@ -778,6 +844,7 @@ impl SlackCommand {
     /// Reads `form`, which Slack signed at `sent_at`.
     fn of(form: SlackSlashForm, sent_at: &str) -> Result<Self, ProtocolError> {
         let SlackSlashForm {
+            api_app_id: _,
             team_id,
             text,
             user_id: user,
@@ -816,6 +883,16 @@ async fn handle_slack_commands(
             ));
         }
     };
+    if let Err(err) = confirm_workspace(
+        &state,
+        form.api_app_id.as_deref(),
+        Some(&form.team_id),
+        None,
+    )
+    .await
+    {
+        return map_err_response(err);
+    }
     if check_allowed_slack_user(&state.config, &form.user_id).is_err() {
         return workspaces::unavailable();
     }
@@ -827,6 +904,11 @@ async fn handle_slack_commands(
         Ok(sent) => sent,
         Err(err) => return map_err_response(err),
     };
+    if let Some(picker) = &state.picker {
+        if let Some(reply) = picker.command(&state, &sent).await {
+            return reply;
+        }
+    }
     let event = format!("cmd:{}", sent.name);
     let person = sent.place.person(&state.bridge, &sent.user, &event);
     if let Some(reply) = workspaces::handle_command(&state, &sent, &person).await {
@@ -988,6 +1070,7 @@ struct SlackInteractionForm {
 
 #[derive(Debug, Deserialize)]
 struct SlackInteractionPayload {
+    api_app_id: Option<String>,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -1000,9 +1083,17 @@ struct SlackInteractionPayload {
     #[serde(default)]
     channel: Option<SlackInteractionChannel>,
     #[serde(default)]
+    container: Option<SlackInteractionContainer>,
+    #[serde(default)]
     message: Option<SlackInteractionMessage>,
     #[serde(default)]
     actions: Vec<SlackInteractionAction>,
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
+    block_id: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
     #[serde(default)]
     view: Option<SlackInteractionView>,
 }
@@ -1030,6 +1121,7 @@ impl SlackInteractionPayload {
 #[derive(Debug, Deserialize)]
 struct SlackInteractionTeam {
     id: String,
+    enterprise_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1042,6 +1134,12 @@ struct SlackInteractionUser {
 #[derive(Debug, Deserialize)]
 struct SlackInteractionChannel {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionContainer {
+    channel_id: Option<String>,
+    view_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1063,6 +1161,10 @@ struct SlackInteractionAction {
 
 #[derive(Debug, Deserialize)]
 struct SlackInteractionView {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    root_view_id: Option<String>,
     #[serde(default)]
     callback_id: String,
     #[serde(default)]
@@ -1099,10 +1201,25 @@ async fn handle_slack_interactions(
             ));
         }
     };
+    if let Err(err) = confirm_workspace(
+        &state,
+        payload.api_app_id.as_deref(),
+        payload.team(),
+        payload.user.team_id.as_deref(),
+    )
+    .await
+    {
+        return map_err_response(err);
+    }
     if let Err(err) = check_allowed_slack_user(&state.config, &payload.user.id) {
         return map_err_response(err);
     }
 
+    if let Some(picker) = &state.picker {
+        if let Some(reply) = picker.interaction(&state, &payload).await {
+            return reply;
+        }
+    }
     if let Some(reply) = workspaces::ignore_live_event(&state.bridge).await {
         return reply;
     }

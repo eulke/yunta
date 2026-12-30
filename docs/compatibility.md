@@ -40,7 +40,7 @@ The [canary workflow](../.github/workflows/canary.yml) installs the newest Claud
 |---|---|---|
 | `yunta` | macOS (arm64, x64), Linux musl (arm64, x64) | Full CLI, local Unix daemon, remote HTTP server, TUI, embedded web assets, and MCP server |
 | `yunta` (Windows client) | Windows (x64) | CLI, TUI, and MCP server connected over HTTPS to a remote Unix team server (no local daemon or engine) |
-| `yunta-bridge-github`, `yunta-bridge-jira`, `yunta-bridge-slack` | macOS (arm64, x64), Linux musl (arm64, x64) | One optional [bridge](guides/bridges.md) each, which `yunta bridge install` downloads |
+| `yunta-bridge-github`, `yunta-bridge-jira`, `yunta-bridge-slack` | macOS (arm64, x64), Linux musl (arm64, x64) | Install a [connector](guides/bridges.md) on the host running Yunta in **Settings → Connectors** or manage a standalone program with `yunta bridge install` |
 | `yunta-worker` | macOS (arm64, x64), Linux musl (arm64, x64) | Standalone execution worker over `yunta-exec`, fenced by `lease_epoch`, with zero database, forge, or engine links |
 | `yunta-desktop` | macOS (arm64), Linux (x64), Windows (x64) | Native desktop app built with GPUI |
 | Container images (`ghcr.io/eulke/yunta`, `ghcr.io/eulke/yunta-worker`) | Linux (`amd64`, `arm64`) | Rootless images with `bubblewrap` for team server and cluster worker deployments |

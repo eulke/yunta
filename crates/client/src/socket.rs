@@ -252,6 +252,7 @@ impl UnixSocketClient {
         let init_req = core.build_initialize()?;
         let placeholder_info = InitializeResult {
             supports_criterion_scopes: false,
+            can_link_accounts: false,
             protocol_version: yunta_protocol::methods::PROTOCOL_VERSION,
             server_version: String::new(),
             capabilities: Vec::new(),

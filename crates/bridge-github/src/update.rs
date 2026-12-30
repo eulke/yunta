@@ -1,8 +1,8 @@
 //! What happens in the runs, told on GitHub.
 //!
-//! A run has two places there: the issue or the pull request that asked for it, and the pull request
-//! it opens. The bridge writes in one repository, and a number of another names something else in it.
-//! So a run whose pull request is in another repository is told by the bridge of each.
+//! A run can start on an issue and open a pull request in another repository. An independent
+//! bridge can report on either. A GitHub App listener also checks that the run carries a
+//! reference from its own connection in the repository it serves.
 
 use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::id::DecisionId;
@@ -103,6 +103,9 @@ impl GitHub {
             run_id: event.run_id.clone(),
         };
         let run: RunView = self.bridge.call("run.get", &of_run).await?;
+        if !self.handles(&run) {
+            return Ok(None);
+        }
         let ticket = self.bridge.things_of(&run).find_map(Ticket::parse);
         let places = Places::of(self.config.repository.as_ref(), ticket, opened_by(&run));
         let Some(place) = places.first().cloned() else {

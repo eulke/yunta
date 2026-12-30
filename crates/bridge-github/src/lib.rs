@@ -22,6 +22,7 @@ mod update;
 mod webhook;
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use yunta_bridge::deliveries::Deliveries;
 use yunta_bridge::domain::bridges::{BridgeDescription, BridgeField};
 use yunta_bridge::domain::id::FactName;
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::views::RunView;
 use yunta_bridge::{Bridge, DefaultPlace, RunningBridge};
 use yunta_forge::port::{ForgeError, ForgePort};
 
@@ -41,17 +43,56 @@ const REPOSITORY: FactName = FactName::from_static("repository");
 /// What an item is: `Issue` or `PullRequest`.
 const TYPE: FactName = FactName::from_static("type");
 
+/// The GitHub App installation and the immutable repository ID that this listener serves.
+#[derive(Debug, Clone)]
+pub struct AppRepository {
+    pub installation_id: NonZeroU64,
+    pub repository_id: NonZeroU64,
+    /// An authenticated GET of the exact repository name that the forge uses for comments.
+    pub lookup: Arc<reqwest::RequestBuilder>,
+}
+
+impl AppRepository {
+    async fn verify(&self) -> Result<(), ProtocolError> {
+        #[derive(serde::Deserialize)]
+        struct Current {
+            id: NonZeroU64,
+        }
+        let unavailable = || {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("github_repository"),
+                "GitHub could not confirm the repository.",
+            )
+        };
+        let request = self.lookup.try_clone().ok_or_else(unavailable)?;
+        let (current, _) = yunta_bridge::managed::page::<Current>(request)
+            .await
+            .map_err(|_| unavailable())?;
+        if current.id != self.repository_id {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("github_repository_mismatch"),
+                "The GitHub repository no longer matches this connection.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// How the bridge is set up.
 #[derive(Debug, Clone)]
 pub struct GitHubBridgeConfig {
+    /// Present only for a managed app grant.
+    pub installation: Option<AppRepository>,
     /// Where GitHub sends its events.
     pub listen: SocketAddr,
     /// What GitHub signs its events with. An empty one takes none.
     pub webhook_secret: String,
     /// The login or the account id that writes the comments, whose own events are left out.
     pub bot_account: String,
-    /// The label that brings an issue to Yunta. When it is empty every issue comes in on a server
-    /// with workspaces, whose rules choose, and none on another.
+    /// The label that brings an issue to Yunta. An empty label leaves the choice to server rules
+    /// for a managed connector or a server with workspaces. Otherwise only commands ask for work.
     pub trigger_label: String,
     /// The only repository the bridge is for, or `None` for all those that send it their events.
     pub repository: Option<Repository>,
@@ -129,6 +170,17 @@ pub async fn start(
 }
 
 impl GitHub {
+    /// The same pull request URL can appear on runs from different connections. A managed
+    /// listener also needs a reference that names this connection and its repository.
+    fn handles(&self, run: &RunView) -> bool {
+        self.config.installation.is_none()
+            || self
+                .bridge
+                .things_of(run)
+                .filter_map(ticket::Ticket::parse)
+                .any(|ticket| Some(ticket.repository()) == self.config.repository.as_ref())
+    }
+
     /// Writes `text` as a comment on the issue or the pull request `number`, unless the comment that
     /// has this `name` is there already.
     async fn comment_once(
@@ -140,6 +192,9 @@ impl GitHub {
         let name = format!("comment/{name}");
         let forge = Arc::clone(&self.forge);
         let written = async move {
+            if let Some(installation) = &self.config.installation {
+                installation.verify().await?;
+            }
             let written =
                 tokio::task::spawn_blocking(move || forge.post_comment(number, &text)).await;
             let written = written.map_err(|lost| {
@@ -159,8 +214,21 @@ fn not_written(why: ForgeError) -> ProtocolError {
         ForgeError::NotFound { number } => {
             ProtocolError::not_found("github_issue_or_pr", &number.to_string())
         }
-        ForgeError::AuthRefused(why) => refused(ErrorCode::Forbidden, "forge_auth_refused", why),
-        ForgeError::Conflict(why) => refused(ErrorCode::Conflict, "forge_conflict", why),
-        ForgeError::Transport(why) => refused(ErrorCode::Unavailable, "forge_transport", why),
+        // GitHub errors can echo the request. Keep the retry decision and discard the body.
+        ForgeError::AuthRefused(_) => refused(
+            ErrorCode::Forbidden,
+            "forge_auth_refused",
+            "GitHub refused to post the comment.",
+        ),
+        ForgeError::Conflict(_) => refused(
+            ErrorCode::Conflict,
+            "forge_conflict",
+            "GitHub rejected the comment.",
+        ),
+        ForgeError::Transport(_) => refused(
+            ErrorCode::Unavailable,
+            "forge_transport",
+            "The GitHub comment request failed.",
+        ),
     }
 }

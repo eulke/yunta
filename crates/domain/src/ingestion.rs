@@ -692,7 +692,33 @@ pub fn plain_destinations(
     envelope: &WorkItemEnvelope,
     known_person: bool,
 ) -> Vec<Destination> {
-    let asked = envelope.asked.as_ref();
+    route_plain(rules, envelope, PlainIntake::Bridge { known_person })
+}
+
+/// What a plain server starts for an event when only a rule may ask for work.
+/// A bridge's default workflow alone never starts a run.
+#[must_use]
+pub fn plain_rule_destinations(
+    rules: &[IngestionRouteRule],
+    envelope: &WorkItemEnvelope,
+) -> Vec<Destination> {
+    route_plain(rules, envelope, PlainIntake::RulesOnly)
+}
+
+enum PlainIntake {
+    Bridge { known_person: bool },
+    RulesOnly,
+}
+
+fn route_plain(
+    rules: &[IngestionRouteRule],
+    envelope: &WorkItemEnvelope,
+    intake: PlainIntake,
+) -> Vec<Destination> {
+    let (asked, known_person) = match intake {
+        PlainIntake::Bridge { known_person } => (envelope.asked.as_ref(), known_person),
+        PlainIntake::RulesOnly => (None, false),
+    };
     let asked_project = asked.and_then(|asked| named(asked.project.as_deref()?));
     let asked_workflow = asked.and_then(|asked| named(asked.workflow.as_deref()?));
     let before = envelope.before.as_ref().filter(|_| asked.is_none());
@@ -700,7 +726,6 @@ pub fn plain_destinations(
     let project = asked_project.unwrap_or(&target.project_id);
 
     let mut found: Vec<Destination> = Vec::new();
-    let mut matched = false;
     for rule in rules {
         let rule_project = named(&rule.project_id).unwrap_or(project);
         if asked_project.is_some_and(|asked| asked != rule_project)
@@ -708,10 +733,9 @@ pub fn plain_destinations(
         {
             continue;
         }
-        matched = true;
         let held = before.is_some_and(|before| rule.r#match.holds(envelope, project, before));
-        if !held {
-            let of_the_rule = named(&rule.workflow);
+        let of_the_rule = named(&rule.workflow);
+        if !held && (of_the_rule.is_some() || matches!(intake, PlainIntake::Bridge { .. })) {
             let configured = of_the_rule.unwrap_or(&target.workflow);
             let workflow = asked_workflow
                 .filter(|_| known_person || of_the_rule.is_none())
@@ -740,7 +764,7 @@ pub fn plain_destinations(
             break;
         }
     }
-    if matched || before.is_some() {
+    if !found.is_empty() || before.is_some() || matches!(intake, PlainIntake::RulesOnly) {
         return found;
     }
     let workflow = asked_workflow.unwrap_or(&target.workflow);
@@ -1002,6 +1026,20 @@ mod tests {
             ["shop yunta/fix"],
             "an item no rule knows goes where the bridge sends it"
         );
+    }
+
+    #[test]
+    fn only_a_new_matching_rule_with_a_workflow_starts_an_event() {
+        let rules = [rule("web", "shop", "fix"), rule("mobile", "app", "")];
+        for label in ["unknown", "mobile"] {
+            assert!(plain_rule_destinations(&rules, &item(&[label])).is_empty());
+        }
+        let mut event = item(&["web"]);
+        let found = plain_rule_destinations(&rules, &event);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].workflow, "fix");
+        event.before = Some(labelled(&["web"]));
+        assert!(plain_rule_destinations(&rules, &event).is_empty());
     }
 
     #[test]

@@ -338,6 +338,13 @@ function QuantityInput({
   );
 }
 
+function revealFocusedError(message: HTMLElement | null) {
+  const describedBy = document.activeElement?.getAttribute("aria-describedby");
+  if (message && describedBy?.split(" ").includes(message.id)) {
+    message.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+}
+
 /** Why the daemon or this screen cannot take what a field says. */
 export function FieldIssueText({ issue, label }: { issue: FieldIssue; label: string }) {
   if (!issue.rule) return issue.message;
@@ -420,6 +427,7 @@ export function SettingValue({
     } else set(kind === "toggle" ? choice === "true" : choice);
   };
   const showRequested = explicit && effective != null && formatted(chosen) !== formatted(effective);
+  const showsDefault = selectable && !explicit && !field.required && inherited === effective;
   const labelStyle = "block text-label font-medium text-ink-primary";
   return (
     <div
@@ -436,7 +444,7 @@ export function SettingValue({
         )}
         <div className="space-y-1 text-caption text-ink-muted" id={descriptionId}>
           {description ? <p>{description}</p> : null}
-          {inherit ? (
+          {inherit && (!showsDefault || rules?.origin || rules?.impact) ? (
             <p className={explicit ? "text-tone-accent-fg" : ""}>
               {explicit ? "Set here" : "Inherited"}
               {!explicit && rules?.origin ? ` from ${rules.origin}` : ""}
@@ -556,7 +564,12 @@ export function SettingValue({
           </datalist>
         ) : null}
         {issue ? (
-          <div id={`${id}-error`} role="alert" className="text-caption text-tone-danger-fg">
+          <div
+            ref={revealFocusedError}
+            id={`${id}-error`}
+            role="alert"
+            className="text-caption text-tone-danger-fg"
+          >
             <FieldIssueText issue={issue} label={label} />
           </div>
         ) : null}
@@ -662,7 +675,12 @@ function TreeNode({
         />
       )}
       {issue ? (
-        <p id={`${id}-error`} className="text-caption text-tone-danger-fg" role="alert">
+        <p
+          ref={revealFocusedError}
+          id={`${id}-error`}
+          className="text-caption text-tone-danger-fg"
+          role="alert"
+        >
           {issue.message}
         </p>
       ) : null}

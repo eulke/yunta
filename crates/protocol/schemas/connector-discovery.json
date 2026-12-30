@@ -1,0 +1,51 @@
+{
+  "$defs": {
+    "ConnectorSource": {
+      "properties": {
+        "facts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "facts"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "account": {
+      "type": "string"
+    },
+    "account_label": {
+      "description": "A name people recognize. The listener identifies itself with the stable account id.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/ConnectorSource"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "account",
+    "sources"
+  ],
+  "title": "ConnectorDiscovery",
+  "type": "object"
+}

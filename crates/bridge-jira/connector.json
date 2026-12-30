@@ -1,0 +1,65 @@
+{
+  "format": "yunta.connector/1",
+  "name": "jira",
+  "title": "Jira",
+  "authentication": "service_account",
+  "action": "Connect with Atlassian",
+  "access_key": "YUNTA_JIRA_API_TOKEN",
+  "signature_key": "YUNTA_JIRA_WEBHOOK_SECRET",
+  "binding": {
+    "fact": "project",
+    "variable": "YUNTA_JIRA_PROJECTS"
+  },
+  "description": "Start runs from tickets and post results in comments.",
+  "help": "https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/",
+  "permission": "Read Jira projects and issues, then post comments and links as a service account.",
+  "source": "project",
+  "sources": "projects",
+  "mode": "links",
+  "per_source": false,
+  "api_env": "YUNTA_JIRA_API_URL",
+  "headers": [
+    "x-hub-signature",
+    "x-hub-signature-256",
+    "x-jira-webhook-timestamp",
+    "x-atlassian-webhook-timestamp"
+  ],
+  "fields": [
+    {
+      "key": "YUNTA_JIRA_URL",
+      "label": "Jira Cloud site",
+      "kind": "url",
+      "hint": "Enter the address ending in .atlassian.net."
+    },
+    {
+      "key": "JIRA_CLOUD_ID",
+      "label": "Cloud ID",
+      "kind": "identifier",
+      "hint": "Use the cloud ID for this site from Atlassian Administration."
+    },
+    {
+      "key": "JIRA_CLIENT_ID",
+      "label": "Client ID",
+      "kind": "identifier",
+      "hint": "Choose a service account with read:jira-user, read:jira-work and write:jira-work."
+    },
+    {
+      "key": "JIRA_CLIENT_SECRET",
+      "label": "Client secret",
+      "kind": "secret",
+      "hint": "Use the OAuth credentials for this service account."
+    },
+    {
+      "key": "YUNTA_JIRA_WEBHOOK_SECRET",
+      "label": "Webhook secret",
+      "kind": "secret",
+      "hint": "Use the same secret in your Jira webhook settings."
+    }
+  ],
+  "endpoints": [
+    {
+      "label": "Issue and comment webhook",
+      "path": "/jira/webhook"
+    }
+  ]
+}

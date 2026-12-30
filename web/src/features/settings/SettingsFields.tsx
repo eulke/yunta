@@ -23,45 +23,43 @@ import { at, type Change, record, samePath } from "./useSettingsForm";
 /** What the configuration names one by one, each in a section of its own. */
 type Group = "runners" | ExecutionGroup;
 
-const named: Group[] = ["runners", ...(Object.keys(groups) as ExecutionGroup[])];
+export const named: Group[] = ["runners", ...(Object.keys(groups) as ExecutionGroup[])];
 
-function titleOf(group: Group) {
+export function titleOf(group: Group) {
   return group === "runners" ? "Runners" : groups[group].title;
 }
 
-const nestedLabels: Record<Group, string[]> = {
-  runners: [
-    "Icon",
-    "Personality",
-    "Identity",
-    "Provider",
-    "Model",
-    "Reasoning effort",
-    "Fallback runners",
-    IF_IT_CANNOT_RUN,
-  ],
-  providers: [
-    "Launch with",
-    "CLI",
-    "ACP executable and arguments",
-    "Launch command override",
-    "Allowed hosts",
-    "Load settings from",
-    "Gateway access",
-  ],
-  commands: [
-    "Command",
-    "Environment",
-    "Network hosts",
-    "Secret names",
-    "Test report",
-    "Repeatable",
-    "Sensitive to flaky results",
-  ],
+export const nestedLabels: Record<Group, Record<string, string>> = {
+  runners: {
+    icon: "Icon",
+    personality: "Personality",
+    provider: "Provider",
+    model: "Model",
+    effort: "Reasoning effort",
+    fallback: "Fallback runners",
+  },
+  providers: {
+    cli: "CLI",
+    acp: "ACP executable and arguments",
+    command: "Launch command override",
+    hosts: "Allowed hosts",
+    loads: "Load settings from",
+    gateway: "Gateway access",
+  },
+  commands: {
+    cmd: "Command text",
+    environment: "Environment",
+    network: "Network hosts",
+    secrets: "Secret names",
+    report: "Test report",
+    repeatable: "Repeatable",
+    flake_sensitive: "Sensitive to flaky results",
+  },
 };
 
 function executionTerms(group: ExecutionGroup, values: unknown) {
-  const terms = [...nestedLabels[group]];
+  const terms = Object.values(nestedLabels[group]);
+  if (group === "providers") terms.push("Launch with");
   for (const [name, spec] of Object.entries(record(at(values, [group])))) {
     terms.push(name);
     const data = record(spec);
@@ -121,6 +119,14 @@ function remaining(values: unknown, known: string[][]): Record<string, unknown> 
   return other;
 }
 
+export function otherSettings(values: unknown, fields: ConfigField[]) {
+  return remaining(values, [
+    ...fields.map((field) => field.path),
+    ...named.map((group) => [group]),
+    ["version"],
+  ]);
+}
+
 export function SettingsFields({
   form,
   focusPath,
@@ -143,11 +149,7 @@ export function SettingsFields({
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
   const { fields } = form;
-  const extra = remaining(values, [
-    ...fields.map((f) => f.path),
-    ...named.map((group) => [group]),
-    ["version"],
-  ]);
+  const extra = otherSettings(values, fields);
   const sections = Array.from(
     new Set([
       ...fields.slice(0, 1).map((f) => f.section),
@@ -256,7 +258,8 @@ export function SettingsFields({
   const nested = (group: Group) =>
     Boolean(query) &&
     (group === "runners"
-      ? matches(...nestedLabels.runners) || runners.settings.model.runners().some(isFoundBy(query))
+      ? matches("Identity", IF_IT_CANNOT_RUN, ...Object.values(nestedLabels.runners)) ||
+        runners.settings.model.runners().some(isFoundBy(query))
       : matches(...executionTerms(group, values)));
   const results = sections.filter((section) => {
     if (!query) return section === selected;
@@ -323,9 +326,9 @@ export function SettingsFields({
   return (
     <div
       ref={sectionRef}
-      className="grid min-w-0 gap-4 scroll-mt-48 rounded-lg border border-border-subtle bg-surface-canvas p-3 [overflow-wrap:anywhere] md:grid-cols-[11rem_minmax(0,1fr)] md:gap-6 md:p-4"
+      className="grid min-w-0 gap-4 scroll-mt-48 [overflow-wrap:anywhere] lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-6"
     >
-      <div className="min-w-0 space-y-2 md:sticky md:top-40 md:max-h-[calc(100dvh-15rem)] md:self-start md:overflow-y-auto md:p-0.5">
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-1 lg:sticky lg:top-40 lg:max-h-[calc(100dvh-15rem)] lg:self-start lg:overflow-y-auto lg:p-0.5">
         <div className="relative">
           <Search
             className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted"
@@ -340,14 +343,14 @@ export function SettingsFields({
             onChange={(e) => setFilter(e.currentTarget.value)}
           />
         </div>
-        <nav aria-label="Configuration categories" className="hidden md:block">
+        <nav aria-label="Configuration categories" className="hidden lg:block">
           {sections.map((section) => (
             <button
               type="button"
               key={section}
               onClick={() => pick(section)}
               aria-current={!query && section === selected ? "true" : undefined}
-              className="w-full cursor-pointer rounded-md px-2.5 py-2 text-left text-label text-ink-body hover:bg-ctrl-highlight aria-current:bg-tone-accent-bg aria-current:font-semibold aria-current:text-tone-accent-fg"
+              className="w-full cursor-pointer rounded-md px-2.5 py-2 text-left text-label text-ink-body hover:bg-ctrl-highlight aria-current:bg-ctrl-highlight aria-current:font-semibold aria-current:text-ink-primary"
             >
               {section}
             </button>
@@ -355,7 +358,7 @@ export function SettingsFields({
         </nav>
         <select
           aria-label="Configuration category"
-          className={`${inputStyle} md:hidden`}
+          className={`${inputStyle} lg:hidden`}
           value={query ? "" : selected}
           onChange={(e) => pick(e.currentTarget.value)}
         >
@@ -474,12 +477,17 @@ export function SettingsFields({
                   .
                 </p>
               ) : null}
-              {section === "Integrations" ? (
+              {section === "Environment" && !personal ? (
                 <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
-                  Yunta does not accept hooks or custom MCP servers here.
-                  {!personal
-                    ? " Choose Person to set secret sources, the proxy and the CA bundle on this host."
-                    : ""}
+                  To set the proxy and CA bundle on this machine, open{" "}
+                  <Link
+                    className="text-tone-accent-fg underline"
+                    to="/settings/$scope"
+                    params={{ scope: "person" }}
+                  >
+                    Person
+                  </Link>
+                  .
                 </p>
               ) : null}
             </section>

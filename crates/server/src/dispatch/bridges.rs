@@ -6,9 +6,10 @@
 //! own access, so no method has a rule of its own for bridges. The rejected alternative was a field
 //! in the parameters of each method, with a check in each handler that one could forget.
 //!
-//! What a bridge asks for nobody, it asks as itself, with the access of the workspaces that have
-//! `bridge:<name>` as a member. Of the runs it can reach it ends or continues only those that one of
-//! its own references names ([`Dispatcher::check_its_run`]).
+//! An external bridge acts for itself with the access of workspaces that have `bridge:<name>`
+//! as a member. A managed listener reads only runs of its connection while the originating
+//! account, route and grants hold. Either can end or continue only runs that one of its own
+//! references names ([`Dispatcher::check_its_run`]).
 //!
 //! Nothing here starts a bridge, knows what its tool has or decides what it says to people. A
 //! bridge that never describes itself works as any other: its description only gives screens and
@@ -158,14 +159,15 @@ impl Dispatcher {
         };
         let relayed = Relayed {
             bridge: bridge.clone(),
+            account: account.to_owned(),
             delivery,
         };
         Ok(Some(auth.for_person(subject, role, relayed)))
     }
 
     /// The person this request is for, when a bridge makes it for one. Takes who it is out of
-    /// `params`, so the method reads only what is its own. What the person can do is not checked
-    /// here.
+    /// `params`, so the method reads only what is its own. A managed connection also checks
+    /// who may use it here. The method itself checks the person's grants.
     pub(super) fn person_behind(
         &self,
         auth: &AuthContext,
@@ -209,7 +211,13 @@ impl Dispatcher {
         }
         let bridge = bridge_of(auth)?;
         match self.linked_person(auth, &bridge, &account, delivery)? {
-            Some(person) => Ok(Some(person)),
+            Some(person) => {
+                if let Some(routing) = self.connectors.routing(&bridge)? {
+                    self.catalog()?
+                        .check_connector_user(&routing, &person.actor_id)?;
+                }
+                Ok(Some(person))
+            }
             None => Err(not_linked(&bridge, &account)),
         }
     }
@@ -284,15 +292,16 @@ impl Dispatcher {
             }
             "bridge.forget" => {
                 let BridgeNameParams { name } = parse_params(params)?;
-                let _teams_stay = self.project_register_lock.lock().map_err(|_| conflict())?;
-                self.is_let_in_nowhere(&name)?;
-                // Whoever takes the name later would speak for the people of the old one.
-                let had_links = self.engine.unlink_accounts_of(&name)?;
-                if !self.known_bridges()?.1.contains_key(&name) && !had_links {
-                    return Err(ProtocolError::not_found("bridge", name.as_str()));
-                }
-                self.change_bridges(|known| {
-                    known.remove(&name);
+                self.connectors.forget(&name, |reserved| {
+                    let _teams_stay = self.project_register_lock.lock().map_err(|_| conflict())?;
+                    self.is_let_in_nowhere(&name)?;
+                    let had_links = self.engine.unlink_accounts_of(&name)?;
+                    if !reserved && !had_links && !self.known_bridges()?.1.contains_key(&name) {
+                        return Err(ProtocolError::not_found("bridge", name.as_str()));
+                    }
+                    self.change_bridges(|known| {
+                        known.remove(&name);
+                    })
                 })?;
                 done()
             }
@@ -374,7 +383,7 @@ impl Dispatcher {
         Err(refused.with_data(json!({ "workspaces": teams })))
     }
 
-    fn known_bridges(&self) -> Result<(i64, Known), ProtocolError> {
+    pub(super) fn known_bridges(&self) -> Result<(i64, Known), ProtocolError> {
         let head = self.engine.store_arc().workspace_head(BRIDGES);
         match head.map_err(store_err)? {
             Some((revision, body)) => Ok((
@@ -387,7 +396,7 @@ impl Dispatcher {
 
     /// Applies `change` over what the store holds. Bridges start together and several servers can
     /// share a store, so whoever writes second applies its change again over the other's.
-    fn change_bridges(&self, change: impl Fn(&mut Known)) -> Result<(), ProtocolError> {
+    pub(super) fn change_bridges(&self, change: impl Fn(&mut Known)) -> Result<(), ProtocolError> {
         loop {
             let (revision, known) = self.known_bridges()?;
             let mut changed = known.clone();

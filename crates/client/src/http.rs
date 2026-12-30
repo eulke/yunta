@@ -204,6 +204,7 @@ impl HttpClient {
         let surface_header = surface_wire_name(surface);
         let placeholder_info = InitializeResult {
             supports_criterion_scopes: false,
+            can_link_accounts: false,
             protocol_version: PROTOCOL_VERSION,
             server_version: String::new(),
             capabilities: Vec::new(),

@@ -10,6 +10,11 @@ description = "Connects GitHub with Yunta: issues and comments start runs, and c
 [dependencies]
 axum.workspace = true
 clap.workspace = true
+jiff.workspace = true
+jsonwebtoken.workspace = true
+pkcs8.workspace = true
+reqwest.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-markdown.workspace = true
@@ -18,9 +23,11 @@ tracing.workspace = true
 url.workspace = true
 yunta-bridge.workspace = true
 yunta-forge.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
 tempfile.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
