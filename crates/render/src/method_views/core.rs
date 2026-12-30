@@ -5,7 +5,7 @@ use serde_json::Value;
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::breakdown::counted;
-use yunta_domain::config::{provider_name, Config, RunnerConfig};
+use yunta_domain::config::{provider_name, AgentProfile, Config};
 use yunta_domain::event::Event;
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
@@ -386,11 +386,11 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
             .iter()
             .map(|conversation| {
                 let last = conversation.last();
-                let runners = conversation.each_once(|s| s.runner.as_str());
+                let agent_profiles = conversation.each_once(|s| s.agent_profile.as_str());
                 let providers = conversation.each_once(|s| s.provider.as_str());
                 TableRow::new(vec![
                     cell_strong(last.id.as_str()),
-                    cell_plain(runners.join(", ")),
+                    cell_plain(agent_profiles.join(", ")),
                     cell_plain(providers.join(", ")),
                     cell_plain(conversation.figure().to_string()),
                     cell_plain(last.standing.word()),
@@ -400,7 +400,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
         let table = table_block(
             vec![
                 col_left("Session"),
-                col_left("Runner"),
+                col_left("Agent profile"),
                 col_left("Provider"),
                 col_left("Model"),
                 col_left("State"),
@@ -600,15 +600,16 @@ fn provider_models_blocks(list: &ProviderModelsView) -> Vec<Block> {
     blocks
 }
 
-/// What the configuration of a runner says about its model, in words. The document has no list
+/// What the configuration of an agent profile says about its model, in words. The document has no list
 /// beside it, so it says the rule and never which version that is.
-fn rule_in_words(runner: &RunnerConfig, cfg: &Config) -> String {
-    let cli = runner.known_cli(cfg);
+fn rule_in_words(agent_profile: &AgentProfile, cfg: &Config) -> String {
+    let cli = agent_profile.known_cli(cfg);
     let unlisted = ProviderModels {
         cli,
         ..ProviderModels::default()
     };
-    ModelRule::read(runner.model.as_deref(), &unlisted).label(&provider_name(&runner.provider, cli))
+    ModelRule::read(agent_profile.model.as_deref(), &unlisted)
+        .label(&provider_name(&agent_profile.provider, cli))
 }
 
 /// Renders resolved configuration (`yunta config show`) or raw scoped source (`yunta config show --scope ...`).
@@ -651,35 +652,59 @@ pub fn render_config_value(val: &Value) -> Document {
         ),
     ]));
 
-    if !cfg.run.runners.is_empty() {
+    if !cfg.run.agent_profiles.is_empty() {
         let rows = cfg
             .run
-            .runners
+            .agent_profiles
             .iter()
-            .map(|(name, runner)| {
+            .map(|(name, agent_profile)| {
                 TableRow::new(vec![
                     cell_strong(name.as_str()),
-                    cell_plain(runner.provider.as_str()),
-                    cell_plain(rule_in_words(runner, &cfg)),
+                    cell_plain(agent_profile.provider.as_str()),
+                    cell_plain(rule_in_words(agent_profile, &cfg)),
                     cell_toned(
                         Tone::Muted,
-                        (runner.effort.as_deref())
+                        (agent_profile.effort.as_deref())
                             .map_or_else(|| "Model default".to_owned(), effort_name),
                     ),
                 ])
             })
             .collect();
         doc = doc.with(section(
-            "Runners",
+            "Agent profiles",
             vec![table_block(
                 vec![
-                    col_left("Runner"),
+                    col_left("Agent profile"),
                     col_left("Provider"),
                     col_left("Model"),
                     col_left("Effort"),
                 ],
                 rows,
             )],
+        ));
+    }
+
+    if !cfg.run.assignments.is_empty() {
+        let rows = cfg
+            .run
+            .assignments
+            .iter()
+            .map(|(role, assignment)| {
+                let mut description = format!(
+                    "{} · {} assignment",
+                    assignment.agent_profile,
+                    assignment.source.adjective()
+                );
+                if let Some(problem) = &assignment.problem {
+                    description.push_str(" · ");
+                    description.push_str(problem);
+                }
+                kv(role.as_str(), description)
+            })
+            .collect();
+        doc = doc.with(section(
+            crate::role_assignments::SECTION,
+            vec![kv_block(rows)],
         ));
     }
 

@@ -2125,7 +2125,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
                 ConfigScope::Project,
                 yunta_protocol::views::ConfigSourceView {
                     scope: "project".to_string(),
-                    source: "runners: {}\n".to_string(),
+                    source: "agent_profiles: {}\n".to_string(),
                     revision: Some("rev-cached-before-maint".to_string()),
                 },
             ),
@@ -2141,7 +2141,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         c.load_config_scope(ConfigScope::Organization, cx);
         c.save_config_scope(
             ConfigScope::Project,
-            "runners:\n  builder: {}\n".to_string(),
+            "agent_profiles:\n  builder: {}\n".to_string(),
             yunta_protocol::views::ExpectedRevision::Absent,
             cx,
         );
@@ -2896,14 +2896,14 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
             c.init_project(false, cx);
             c.save_config_scope(
                 ConfigScope::Project,
-                "runners: {}\n".to_string(),
+                "agent_profiles: {}\n".to_string(),
                 ExpectedRevision::Absent,
                 cx,
             );
             c.load_config_scope(ConfigScope::Person, cx);
             c.save_config_scope(
                 ConfigScope::Person,
-                "runners: {}\n".to_string(),
+                "agent_profiles: {}\n".to_string(),
                 ExpectedRevision::Absent,
                 cx,
             );
@@ -3175,7 +3175,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             detected_providers: vec!["claude".to_string()],
                             test_command: "cargo test".to_string(),
                             read_allow: vec![".".to_string()],
-                            config_yaml: "runners:\n  builder:\n    provider: claude\n"
+                            config_yaml: "agent_profiles:\n  builder:\n    provider: claude\n"
                                 .to_string(),
                             starter_pack: Some(if dry_run {
                                 "starter".to_string()
@@ -3214,7 +3214,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
                         source: if is_init {
-                            "runners:\n  builder:\n    provider: claude\n".to_string()
+                            "agent_profiles:\n  builder:\n    provider: claude\n".to_string()
                         } else {
                             String::new()
                         },
@@ -3754,7 +3754,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
-                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        source: "agent_profiles:\n  builder:\n    provider: claude\n".to_string(),
                         revision: Some("rev-server-1".to_string()),
                     })
                     .unwrap()),
@@ -3867,7 +3867,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
 
     store.update(&mut main_cx, |s, cx| {
         let ed = s.config_editors.get_mut(&ConfigScope::Project).unwrap();
-        ed.draft_source = "runners:\n  builder:\n    provider: codex\n".to_string();
+        ed.draft_source = "agent_profiles:\n  builder:\n    provider: codex\n".to_string();
         ed.conflict_notice = Some("Revision mismatch on disk".to_string());
         cx.notify();
     });
@@ -3942,7 +3942,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     store.read_with(&main_cx, |s, _| {
         let ed = s.config_editors.get(&ConfigScope::Project).unwrap();
         assert_eq!(
-            ed.draft_source, "runners:\n  builder:\n    provider: codex\n",
+            ed.draft_source, "agent_profiles:\n  builder:\n    provider: codex\n",
             "live push frames must never overwrite a dirty Settings YAML draft"
         );
         assert_eq!(
@@ -4140,7 +4140,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
                     .unwrap()),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
-                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        source: "agent_profiles:\n  builder:\n    provider: claude\n".to_string(),
                         revision: Some("rev-live-1".to_string()),
                     })
                     .unwrap()),
@@ -5212,9 +5212,9 @@ fn multi_window_isolation_canvas_server_check_and_project_grouping_hold() {
         yunta_protocol::views::WorkflowCheckView {
             ok: false,
             diagnostics: vec![yunta_protocol::views::WorkflowDiagnosticView {
-                rule: "unknown_runner".to_string(),
-                message: "runner not configured".to_string(),
-                fix: "configure runner".to_string(),
+                rule: "unknown_agent_profile".to_string(),
+                message: "agent profile not configured".to_string(),
+                fix: "configure agent profile".to_string(),
                 line: Some(3),
                 column: None,
                 length: None,
@@ -5694,7 +5694,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
                             available: true,
                             hosts: Vec::new(),
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
                                 builtin: false,
                                 origin: Some("http://127.0.0.1:18787".to_string()),
@@ -5709,7 +5709,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
                             available: true,
                             hosts: Vec::new(),
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
                                 builtin: false,
                                 origin: None,
@@ -6783,7 +6783,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
                             available: true,
                             hosts: vec!["api.anthropic.com".into()],
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: None,
                             issues: vec![self.issue.clone()],
                         },
@@ -6793,7 +6793,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
                             available: true,
                             hosts: vec!["api.openai.com".into()],
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: None,
                             issues: Vec::new(),
                         },
@@ -7419,8 +7419,8 @@ mod new_run_script {
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
         DecisionResolveParams, DecisionSubmission, PreflightMode, ProviderModelsParams, Refresh,
-        Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams, RunStartResult,
-        SessionMessageParams,
+        ResumeSubmission, Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams,
+        RunStartResult, SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
@@ -7795,8 +7795,9 @@ mod new_run_script {
                         Ok(json!({ "ok": true }))
                     }
                     Method::RunResume => {
-                        let asked = serde_json::from_value(params).expect("run.resume reads");
-                        self.sent.lock().unwrap().push_back(Request::Resume(asked));
+                        let ResumeSubmission { resume, .. } =
+                            serde_json::from_value(params).expect("run.resume reads");
+                        self.sent.lock().unwrap().push_back(Request::Resume(resume));
                         // The run stays stopped, so a case can go on with it again.
                         Err(ProtocolError::new(ErrorCode::Refused, None, "Not yet."))
                     }
@@ -7929,13 +7930,13 @@ mod new_run_script {
     }
 
     /// The agent at `node`, the `visit`th there.
-    fn agent(node: &str, runner: &str, visit: u32) -> SessionView {
+    fn agent(node: &str, agent_profile: &str, visit: u32) -> SessionView {
         SessionView {
             accounting: None,
             id: SessionId::example(),
             node: NodePath::parse(node).unwrap(),
             visit,
-            runner: runner.to_string(),
+            agent_profile: agent_profile.to_string(),
             icon: None,
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
@@ -7969,7 +7970,7 @@ mod new_run_script {
             ),
             (None, Some(agent)) => (
                 json!({ "kind": "session", "session": agent.id }),
-                format!("To {} · {}", agent.node, agent.runner),
+                format!("To {} · {}", agent.node, agent.agent_profile),
             ),
             (None, None) => (
                 json!({ "kind": "next_agent", "node": "plan" }),
@@ -9754,7 +9755,7 @@ mod new_run_script {
             "step": "preflight_sent",
             "workflow": "acme/build",
             "models": [{
-                "runner": "builder",
+                "role": "builder",
                 "provider": "antigravity",
                 "model": "gemini-carbon"
             }]

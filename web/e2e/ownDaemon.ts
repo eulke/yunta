@@ -59,7 +59,7 @@ export function testOver({ config, workflows, files = {} }: Project) {
             path.join(yunta, `workflows/${name}.yaml`),
             `version: 1
 ${nodes.includes("inputs.request") ? "inputs: { request: { type: text } }\n" : ""}defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
 ${nodes}`,

@@ -52,7 +52,7 @@ import {
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
-import { useProjectRunners } from "./RunnerFields";
+import { useRoleChoices } from "./RoleFields";
 import {
   connectionsFor,
   RelatedNodes,
@@ -215,7 +215,6 @@ export function WorkflowStudioPage({
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
       ? effectiveConfigQuery.data
       : null;
-  const runnersHere = useProjectRunners(checkProject, effectiveConfig);
   const waysQuery = useOutsidePlanWays(checkProject, workspaceReady);
 
   const usageQuery = useWorkflowUsage(
@@ -728,6 +727,20 @@ export function WorkflowStudioPage({
       requestFocus(...(graph?.nodes.map((n) => n.id) ?? []));
     }
   };
+
+  const roleChoices = useRoleChoices(
+    checkProject,
+    effectiveConfigQuery.isLoading ? undefined : effectiveConfig,
+    graph,
+    () => {
+      selectNode(null);
+      requestAnimationFrame(() =>
+        inspector.current
+          ?.querySelector<HTMLButtonElement>(".workflow-roles .step-role-add")
+          ?.focus(),
+      );
+    },
+  );
 
   const applyEditOp = (op: WorkflowEditOp, then?: WorkflowEditOp): boolean => {
     if (!wasmEngine || editingLocked) return false;
@@ -1542,7 +1555,7 @@ export function WorkflowStudioPage({
             {checkResult?.graph?.nodes.length ? (
               <WorkflowCanvas
                 graph={checkResult.graph}
-                runners={effectiveConfig?.runners}
+                profiles={effectiveConfig?.agent_profiles}
                 diagnostics={diagnostics}
                 selectedNodeId={selectedNodeId}
                 overlayRun={overlay}
@@ -1649,7 +1662,7 @@ export function WorkflowStudioPage({
                 allNodeIds={allNodeIds}
                 edges={checkResult?.graph?.edges ?? []}
                 rootProperties={checkResult?.graph?.properties ?? []}
-                runners={runnersHere}
+                roleChoices={roleChoices}
                 ways={waysQuery.data ?? null}
                 past={usageQuery.data ?? null}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}

@@ -64,8 +64,12 @@ impl TuiApp {
         self.selected_provider = self.selected_provider.min(last);
         let mut asked: Vec<Effect> = Vec::new();
         for cfg in [&mut self.person_config, &mut self.project_config] {
-            let runners = &mut cfg.fields.runners.settings;
-            asked.extend(runners.models_listed(refresh, lists.to_vec()).map(ask));
+            let agent_profiles = &mut cfg.fields.agent_profiles.settings;
+            asked.extend(
+                agent_profiles
+                    .models_listed(refresh, lists.to_vec())
+                    .map(ask),
+            );
         }
         asked.extend(self.models_in_new_runs(refresh, Some(lists)));
         for asked in asked {
@@ -80,7 +84,7 @@ impl TuiApp {
     pub(super) fn model_lists_failed(&mut self, refresh: Refresh) {
         self.model_lists.unanswered(refresh);
         for cfg in [&mut self.person_config, &mut self.project_config] {
-            cfg.fields.runners.settings.models_unlisted(refresh);
+            cfg.fields.agent_profiles.settings.models_unlisted(refresh);
         }
         self.models_in_new_runs(refresh, None);
     }

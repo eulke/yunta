@@ -1,5 +1,5 @@
 //! The keys of an open model picker, the same in its three places: a row of New run, the model a
-//! stopped run goes on with, and the rule of a runner in Settings.
+//! stopped run goes on with, and the rule of an agent profile in Settings.
 //!
 //! What a picker shows and what each step does to it is [`yunta_render::model_picker`]'s. Here is
 //! only what a terminal has beside it: where the keys are ([`Spot`]) and the text cursor of the

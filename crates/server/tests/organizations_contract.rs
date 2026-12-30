@@ -39,7 +39,7 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::parity::until;
 
 const ORG_CFG: &str = r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -48,7 +48,7 @@ runners:
 const ORG_WF: &str = r#"version: 1
 description: Plan gate, PR, and external approval for org policy verification
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -230,7 +230,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         ask_always: false,
         base: None,
         with_changes: false,
-        runners: BTreeMap::new(),
+        agent_profiles: BTreeMap::new(),
         models: Vec::new(),
         idempotency_key: Some("org-1".into()),
         project: None,
@@ -603,7 +603,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,

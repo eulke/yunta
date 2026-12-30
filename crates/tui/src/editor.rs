@@ -440,7 +440,7 @@ fn merge_daemon_and_local_diagnostics(
 }
 
 fn locate_fallback_span(source: &str, message: &str) -> (usize, usize, usize) {
-    // Extract first backtick-quoted token (e.g. runner/node/command name) to locate its line cleanly.
+    // Extract first backtick-quoted token (e.g. agent profile/node/command name) to locate its line cleanly.
     if let Some(start) = message.find('`') {
         if let Some(rest) = message.get(start + 1..) {
             if let Some(end) = rest.find('`') {

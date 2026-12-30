@@ -183,7 +183,7 @@ mod unix_personal_content {
         write(
             &proj.join(".yunta/config.yaml"),
             &format!(
-                "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{key_entry}runners:\n  builder:\n    provider: {id}\n",
+                "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{key_entry}agent_profiles:\n  builder:\n    provider: {id}\n",
                 id = cli.provider,
                 double = cli.double,
                 script = script.display(),
@@ -227,7 +227,7 @@ mod unix_personal_content {
                 "personal",
                 &WorkflowPlace::Project,
                 &format!(
-                    "version: 1\ndescription: Says what personal content the CLI loaded\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  look:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    loads: {loads}\n    prompt: Say what personal content you loaded.\n"
+                    "version: 1\ndescription: Says what personal content the CLI loaded\ndefaults:\n  role: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  look:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    loads: {loads}\n    prompt: Say what personal content you loaded.\n"
                 ),
                 &ExpectedRevision::Absent,
             )

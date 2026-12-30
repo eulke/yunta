@@ -9,7 +9,7 @@ use serde_json::json;
 use yunta_desktop::run_window::Evidence;
 use yunta_desktop::workspace::StatusNotice;
 use yunta_desktop::WindowOrigin;
-use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, KnownCli};
 use yunta_domain::document::Receipt;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::launch::SessionLaunch;
@@ -438,44 +438,47 @@ fn a_private_recipient_stays_when_a_decision_opens_before_the_first_word() -> Ou
     Ok(())
 }
 
-/// Two agents on one model keep their session runners in the thread and the recipient list.
-/// A private question names neither runner.
+/// Two agents on one model keep their session agent profiles in the thread and the recipient list.
+/// A private question names neither agent profile.
 ///
 /// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`,
 /// `crates/desktop/src/views/run_window/thread/step.rs`
 #[test]
-fn the_recipient_and_its_step_name_the_same_runner() -> Outcome {
+fn the_recipient_and_its_step_name_the_same_agent_profile() -> Outcome {
     let mut seen = Seen::after("building", TALL, |daemon| {
         let mut served = daemon.served();
         let sessions = &mut served.at.run.sessions;
         sessions.reverse();
         for session in sessions {
             if session.id.as_str() == "01J000000000000000000S0VER" {
-                session.runner = "reviewer".into();
-                session.icon = Some(RunnerIcon::Owl);
+                session.agent_profile = "reviewer".into();
+                session.icon = Some(AgentProfileIcon::Owl);
             } else {
-                session.icon = Some(RunnerIcon::Helmet);
+                session.icon = Some(AgentProfileIcon::Helmet);
             }
         }
     })?;
     let desk = &mut seen.desk;
     let reviewer = |desk: &mut Desk, id: &str| -> Outcome {
         let face = desk.bounds(id).ok_or("the reviewer has a face")?;
-        assert_eq!(desk.label(id), "Runner: reviewer");
+        assert_eq!(desk.label(id), "Agent profile: reviewer");
         desk.cx
             .simulate_mouse_move(face.center(), None, gpui::Modifiers::none());
         desk.passes(600)?;
-        assert_eq!(desk.label("tip"), "Runner: reviewer");
+        assert_eq!(desk.label("tip"), "Agent profile: reviewer");
         Ok(())
     };
-    assert_eq!(desk.label("step:build:cap/runner"), "Runner: builder");
-    reviewer(desk, "step:build:overflow/runner")?;
+    assert_eq!(
+        desk.label("step:build:cap/agent-profile"),
+        "Agent profile: builder"
+    );
+    reviewer(desk, "step:build:overflow/agent-profile")?;
     let recipient = "run-recipient";
-    assert_eq!(desk.at(recipient)?.description, "Runner: builder");
+    assert_eq!(desk.at(recipient)?.description, "Agent profile: builder");
     desk.click(recipient)?;
-    reviewer(desk, "run-recipient-value-1/runner")?;
+    reviewer(desk, "run-recipient-value-1/agent-profile")?;
     desk.pick(recipient, "To overflow · builder")?;
-    assert_eq!(desk.at(recipient)?.description, "Runner: reviewer");
+    assert_eq!(desk.at(recipient)?.description, "Agent profile: reviewer");
     desk.pick(recipient, "Side chat")?;
     let private = desk.at(recipient)?;
     assert_eq!(private.value, "Side chat");
@@ -525,7 +528,7 @@ fn a_private_draft_stays_private_when_the_agent_starts() -> Outcome {
     Ok(())
 }
 
-/// A question already addressed to the side chat waits there when it loses its runner.
+/// A question already addressed to the side chat waits there when it loses its agent profile.
 /// Reached by: `crates/render/src/run_window/asking.rs`, `crates/render/src/run_window/writing.rs`
 #[test]
 fn a_private_question_waits_when_the_chat_becomes_unavailable() -> Outcome {
@@ -622,7 +625,7 @@ fn the_route_is_one_row_that_shows_where_the_run_is() -> Outcome {
                 Ordering::Equal => StepStanding::Running,
                 Ordering::Greater => StepStanding::Ahead,
             },
-            runners: Vec::new(),
+            roles: Vec::new(),
         });
         stops.collect::<Vec<_>>()
     };
@@ -1275,11 +1278,11 @@ fn the_picker_of_models_keeps_its_letters() -> Outcome {
     Ok(())
 }
 
-/// Changing the model leaves the runner that receives the retry beside the pick.
+/// Changing the model leaves the workflow role that receives the retry beside the pick.
 ///
 /// Reached by: `crates/render/src/next_model.rs`, `crates/desktop/src/views/run_window/going_on.rs`
 #[test]
-fn choosing_another_model_keeps_the_stopped_runner() -> Outcome {
+fn choosing_another_model_keeps_the_stopped_role() -> Outcome {
     let mut seen = Seen::after("stopped", SMALLEST.1, |daemon| {
         let mut served = daemon.served();
         let stopped = served
@@ -1288,19 +1291,20 @@ fn choosing_another_model_keeps_the_stopped_runner() -> Outcome {
             .stopped_on
             .as_mut()
             .expect("the stopped session");
-        stopped.icon = Some(RunnerIcon::Cat);
+        stopped.icon = Some(AgentProfileIcon::Cat);
     })?;
     let desk = &mut seen.desk;
     desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
     let model = desk.label(PILL);
-    let runner = "run-model-pill/runner";
-    assert_eq!(desk.label(runner), "Runner: builder");
+    let agent_profile = "run-model-pill/agent-profile";
+    assert_eq!(desk.label(agent_profile), "Workflow role: builder");
     desk.click(PILL)?;
     desk.press("down escape")?;
     assert_ne!(desk.label(PILL), model);
-    assert_eq!(desk.label(runner), "Runner: builder");
+    assert_eq!(desk.label(agent_profile), "Workflow role: builder");
     assert!(
-        desk.bounds(runner).ok_or("runner")?.right() < desk.bounds(PILL).ok_or("model")?.left()
+        desk.bounds(agent_profile).ok_or("agent_profile")?.right()
+            < desk.bounds(PILL).ok_or("model")?.left()
     );
     Ok(())
 }
@@ -1381,9 +1385,9 @@ fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
 #[test]
 fn the_record_says_the_models_of_the_steps() -> Outcome {
     let seats = json!([
-        {"role": "reviewer", "runner": "reviewer", "icon": "owl", "cli": "claude",
+        {"role": "reviewer", "agent_profile": "reviewer", "icon": "owl", "cli": "claude",
             "model": "Opus 5.6 · High", "picked": false},
-        {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
+        {"role": "reviewer-alt", "agent_profile": "reviewer-alt", "cli": "antigravity",
             "model": "Antigravity default", "picked": true},
     ]);
     let is_reviewed = |node: &NodeRouteView| node.path.as_str() == "review";
@@ -1410,9 +1414,9 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         "reviewer-alt: Antigravity default",
     ];
     assert_eq!(models(&mut seen.desk), starts);
-    let mark = "page/step:review/model/0/runner";
-    assert_eq!(seen.desk.label(mark), "Runner: reviewer");
-    assert!(!seen.desk.shows("page/step:review/model/1/runner"));
+    let mark = "page/step:review/model/0/agent-profile";
+    assert_eq!(seen.desk.label(mark), "Agent profile: reviewer");
+    assert!(!seen.desk.shows("page/step:review/model/1/agent-profile"));
 
     let run = {
         let mut served = seen.desk.daemon.served();
@@ -1425,8 +1429,8 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         let goes_on = SessionView {
             id: SessionId::from_parts(7, 2),
             goes_on_from: Some(stopped.id.clone()),
-            runner: "backup".to_owned(),
-            icon: Some(RunnerIcon::Fox),
+            agent_profile: "backup".to_owned(),
+            icon: Some(AgentProfileIcon::Fox),
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
             model_name: "GPT 6.2 Sol".to_string(),
@@ -1449,7 +1453,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     seen.desk.settle()?;
     let runs = "Opus 5.6 then GPT 6.2 Sol, out of quota";
     assert_eq!(models(&mut seen.desk), [runs]);
-    assert_eq!(seen.desk.label(mark), "Runner: backup");
+    assert_eq!(seen.desk.label(mark), "Agent profile: backup");
     Ok(())
 }
 

@@ -157,7 +157,7 @@ pub struct PastSessionUsage {
 /// What the daemon knows of prices, returned by `provider.prices`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderPricesView {
-    /// The models the runners of the project stand for and the ones its runs used, by provider.
+    /// The models the agent profiles of the project stand for and the ones its runs used, by provider.
     /// A model that costs more over some context has a row for each rate.
     pub models: Vec<ModelPriceView>,
     /// When the list of published prices was downloaded. Absent while the copy that comes with
@@ -1072,7 +1072,7 @@ mod tests {
     use super::*;
     use yunta_domain::event::{Actor, CapKind, Event, EventBody, TurnAllocation, TurnMetrics};
     use yunta_domain::fold::fold;
-    use yunta_domain::id::{RunnerName, Seq, StepId, TaskId};
+    use yunta_domain::id::{AgentName, Seq, StepId, TaskId};
     use yunta_domain::project_limit::LimitPeriod;
     use yunta_domain::spend::{Cost, MeterLevel, Usd, WrittenLimit};
 
@@ -1163,7 +1163,7 @@ mod tests {
             cli: KnownCli::lookup(provider),
             effort: None,
             review_role: None,
-            runner_name: None,
+            agent_profile_name: None,
             launch: yunta_domain::launch::SessionLaunch::example(),
         }
     }
@@ -1817,10 +1817,11 @@ mod tests {
 
     #[test]
     fn a_plan_that_is_nearly_used_is_told_when_it_limits_a_model_of_the_run() {
-        use crate::views::{ExecutionRunner, ExecutionSeat, ExecutionStep};
+        use crate::views::{ExecutionAgentProfile, ExecutionSeat, ExecutionStep};
         let claude = ProviderId::parse("claude").unwrap();
-        let runner = |name: &str, model: Option<&str>| ExecutionRunner {
-            name: RunnerName::parse(name).unwrap(),
+        let agent_profile = |name: &str, model: Option<&str>| ExecutionAgentProfile {
+            workflow_role: None,
+            name: AgentName::parse(name).unwrap(),
             icon: None,
             provider: claude.clone(),
             rule: name.to_string(),
@@ -1835,21 +1836,22 @@ mod tests {
             fallback: Vec::new(),
             blocked: BTreeMap::new(),
         };
-        let plan = |runner_name: &str| ExecutionPlan {
+        let plan = |agent_profile_name: &str| ExecutionPlan {
             steps: vec![ExecutionStep {
                 path: node("build"),
                 seats: vec![ExecutionSeat {
-                    role: RunnerName::parse(runner_name).unwrap(),
-                    runner: RunnerName::parse(runner_name).unwrap(),
+                    binding: None,
+                    role: AgentName::parse(agent_profile_name).unwrap(),
+                    agent_profile: AgentName::parse(agent_profile_name).unwrap(),
                     picked: None,
                 }],
                 distinct: None,
                 loads: yunta_domain::config::LoadsPolicy::default(),
             }],
-            runners: vec![
-                runner("fable", Some(FABLE)),
-                runner("haiku", Some(HAIKU)),
-                runner("unknown", None),
+            agent_profiles: vec![
+                agent_profile("fable", Some(FABLE)),
+                agent_profile("haiku", Some(HAIKU)),
+                agent_profile("unknown", None),
             ],
             ..ExecutionPlan::default()
         };
@@ -1876,8 +1878,8 @@ mod tests {
                 not_installed: false,
             }],
         };
-        let told = |runner: &str, now| -> Vec<String> {
-            LowQuotaView::of_plan(&plan(runner), &quotas, Timestamp::from_millis(now))
+        let told = |agent_profile: &str, now| -> Vec<String> {
+            LowQuotaView::of_plan(&plan(agent_profile), &quotas, Timestamp::from_millis(now))
                 .into_iter()
                 .map(|low| low.window.name)
                 .collect()

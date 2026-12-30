@@ -1,17 +1,17 @@
 //! The models of one provider on its card: what it runs by default, when that was asked, its
-//! versions by family, and what the runners on it say. The card has the state of the provider
+//! versions by family, and what the agent profiles on it say. The card has the state of the provider
 //! itself.
 
 use std::collections::BTreeMap;
 
 use gpui::{div, prelude::*, Div, FontWeight, SharedString, Text};
 use yunta_domain::id::Timestamp;
-use yunta_protocol::views::{ModelListSource, ProviderModelsView, RunnerModelView};
-use yunta_render::views::{by_family, default_model_words, runner_model_words};
+use yunta_protocol::views::{AgentProfileModelView, ModelListSource, ProviderModelsView};
+use yunta_render::views::{agent_profile_model_words, by_family, default_model_words};
 use yunta_render::words::time_ago;
 
 use crate::theme::DesktopTheme;
-use crate::views::components::runner_face;
+use crate::views::components::agent_profile_face;
 
 /// Holds the name of a family, so that its versions read as a column.
 const FAMILY_WIDTH: f32 = 96.;
@@ -129,23 +129,27 @@ pub(super) fn models(
         .children(families)
 }
 
-/// What the runners on a provider say of their model, and what each is today.
-pub(super) fn runners(
+/// What the agent profiles on a provider say of their model, and what each is today.
+pub(super) fn agent_profiles(
     provider: &str,
-    runners: &BTreeMap<String, RunnerModelView>,
+    agent_profiles: &BTreeMap<String, AgentProfileModelView>,
     t: &DesktopTheme,
 ) -> Option<Div> {
-    let rows = runners.iter().map(|(name, model)| {
-        let id = format!("provider-runner-{provider}-{name}");
+    let rows = agent_profiles.iter().map(|(name, model)| {
+        let id = format!("provider-profile-{provider}-{name}");
         let who = div()
             .flex()
             .items_center()
             .gap(t.scaled(5.))
-            .children(model.icon.map(|icon| runner_face(Some(icon), t, 18.)))
+            .children(
+                model
+                    .icon
+                    .map(|icon| agent_profile_face(Some(icon), t, 18.)),
+            )
             .child(div().min_w_0().child(name.clone()));
-        pair(id, who, runner_model_words(model), t)
+        pair(id, who, agent_profile_model_words(model), t)
     });
-    (!runners.is_empty()).then(|| {
+    (!agent_profiles.is_empty()).then(|| {
         div()
             .pt(t.scaled(10.))
             .border_t_1()
@@ -157,7 +161,7 @@ pub(super) fn runners(
                 div()
                     .text_size(t.scaled(12.))
                     .text_color(t.ink_muted())
-                    .child("Runners"),
+                    .child("Agent profiles"),
             )
             .children(rows)
     })

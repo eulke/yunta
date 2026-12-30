@@ -886,14 +886,14 @@ pub async fn execute_parsed(
             run,
             grant,
             cap,
-            runner,
+            agent_profile,
             model,
         } => {
             let grant = grant.map(|amount| {
                 let cap = cap.unwrap_or_else(|| CapKind::of_amount(&amount));
                 (cap, amount)
             });
-            runs::handle_resume(&ctx, run, grant, runner, model).await
+            runs::handle_resume(&ctx, run, grant, agent_profile, model).await
         }
         Command::Grant {
             run,

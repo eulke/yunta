@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::config::KnownCli;
 use crate::id::{
-    CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
-    PackRef, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
+    AgentName, CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId,
+    OutputName, PackRef, ProviderId, RunId, Seq, SessionId, TaskId, Timestamp,
 };
 use crate::session_model::{StandInView, TookOverView};
 use crate::spend::{Spend, SpendLimit};
@@ -973,7 +973,7 @@ pub struct ReceiptSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<RunnerName>,
+    pub role: Option<AgentName>,
     pub provider: ProviderId,
     /// The CLI of `provider`. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]

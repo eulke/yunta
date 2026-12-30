@@ -1,8 +1,8 @@
 //! What the models of a project cost and who says so, for `provider.prices`.
 //!
-//! The models are the ones the runners of the project stand for and the ones its last runs used,
+//! The models are the ones the agent profiles of the project stand for and the ones its last runs used,
 //! which can be others: a subagent runs its own, and a person picks one for a run. Two IDs of one
-//! version, as with its date, are one row under the ID the runner has.
+//! version, as with its date, are one row under the ID the agent profile has.
 //!
 //! Who prices a turn is known as it ends, so a row says who will: the person who set a rate, or
 //! the CLI when it says what its turns cost, or the published list. What the last runs recorded
@@ -101,7 +101,7 @@ impl FoundModels {
 }
 
 impl Engine {
-    /// What each model of this project costs: those of its runners, and those of the last runs
+    /// What each model of this project costs: those of its agent profiles, and those of the last runs
     /// that `counts` accepts. `refresh` says whether the published list is asked for first. The
     /// caller decides who may ask, as for [`Engine::provider_models`].
     pub async fn provider_prices(
@@ -116,8 +116,8 @@ impl Engine {
         let host = &config.host;
         let mut found = FoundModels::default();
         let providers = self.providers(&config);
-        for runner in config.run.runners.values() {
-            let versions = providers.versions(runner);
+        for agent_profile in config.run.agent_profiles.values() {
+            let versions = providers.versions(agent_profile);
             for model in versions.own.iter().chain(versions.fallback.values()) {
                 let provider = host.launches_as(&model.provider);
                 found.add(PricedModel::new(provider, model.cli, &model.id));

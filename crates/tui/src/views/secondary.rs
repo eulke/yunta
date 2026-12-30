@@ -17,12 +17,13 @@ use yunta_domain::spend::{write_tokens, Billing, CostSource, Rate};
 use yunta_protocol::methods::{ProbeRowTone, ProviderProbeResult};
 use yunta_protocol::usage::ModelPriceView;
 use yunta_protocol::views::{
-    DaemonNoticeTone, ModelListSource, ProviderModelsView, ProviderStatusView, RunnerModelView,
+    AgentProfileModelView, DaemonNoticeTone, ModelListSource, ProviderModelsView,
+    ProviderStatusView,
 };
 use yunta_render::model_picker::words_of_provider;
 use yunta_render::provider_probe::ProviderProbe;
 use yunta_render::usage::PRICES_HIDDEN;
-use yunta_render::views::{by_family, default_model_words, runner_model_words};
+use yunta_render::views::{agent_profile_model_words, by_family, default_model_words};
 use yunta_render::words::time_ago;
 
 use crate::editor::format_diagnostic_snippet;
@@ -993,7 +994,7 @@ fn render_pack_detail(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Renders the Providers screen: whether each starts, its models and the runners it plays.
+/// Renders the Providers screen: whether each starts, its models and the agent profiles it plays.
 pub(crate) fn render_providers(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1297,8 +1298,8 @@ fn render_provider_detail(
 
     lines.extend(provider_model_lines(app, id, inner_w, theme));
     lines.extend(provider_price_lines(app, id, inner_w, theme));
-    if let Some(runners) = status.map(|status| &status.runner_models) {
-        lines.extend(provider_runner_lines(runners, inner_w, theme));
+    if let Some(agent_profiles) = status.map(|status| &status.agent_profile_models) {
+        lines.extend(provider_agent_profile_lines(agent_profiles, inner_w, theme));
     }
 
     let total = lines.len();
@@ -1620,21 +1621,21 @@ fn rate_columns<'a>(
     columns
 }
 
-/// What the runners of a provider say about their models, and what each is today.
-fn provider_runner_lines(
-    runners: &BTreeMap<String, RunnerModelView>,
+/// What the agent profiles of a provider say about their models, and what each is today.
+fn provider_agent_profile_lines(
+    agent_profiles: &BTreeMap<String, AgentProfileModelView>,
     width: usize,
     theme: &TuiTheme,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if runners.is_empty() {
+    if agent_profiles.is_empty() {
         return lines;
     }
     lines.push(Line::default());
-    lines.push(Line::styled("Runners", theme.primary()));
-    for (name, model) in runners {
-        let name = crate::theme::with_runner_icon(name, model.icon);
-        let words = theme.words(&format!("{name}: {}", runner_model_words(model)));
+    lines.push(Line::styled("Agent profiles", theme.primary()));
+    for (name, model) in agent_profiles {
+        let name = crate::theme::with_agent_profile_icon(name, model.icon);
+        let words = theme.words(&format!("{name}: {}", agent_profile_model_words(model)));
         for chunk in wrapped(&words, width) {
             lines.push(Line::styled(chunk, theme.body()));
         }

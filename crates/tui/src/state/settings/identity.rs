@@ -1,17 +1,17 @@
-//! One edit covers both parts of a runner's identity. The Settings text buffer holds the
+//! One edit covers both parts of an agent profile's identity. The Settings text buffer holds the
 //! personality until Enter, even while the keys move through the icons.
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
-use yunta_domain::config::{RunnerIcon, RunnerPersonality};
-use yunta_render::runner_settings::{RunnerRef, RunnersAction};
+use yunta_domain::config::{AgentProfileIcon, AgentProfilePersonality};
+use yunta_render::agent_profile_settings::{AgentProfileRef, AgentProfilesAction};
 
 use super::{Edit, Edited, TuiApp};
 use crate::state::new_run::{picker_cells, PICKER_SIDE};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {
-    pub(crate) runner: RunnerRef,
-    pub(crate) icon: Option<RunnerIcon>,
+    pub(crate) agent_profile: AgentProfileRef,
+    pub(crate) icon: Option<AgentProfileIcon>,
     pub(crate) on: Field,
 }
 
@@ -22,19 +22,19 @@ pub(crate) enum Field {
 }
 
 /// The default comes first and removes the override.
-pub(crate) fn icons() -> impl Iterator<Item = Option<RunnerIcon>> {
-    std::iter::once(None).chain(RunnerIcon::ALL.iter().copied().map(Some))
+pub(crate) fn icons() -> impl Iterator<Item = Option<AgentProfileIcon>> {
+    std::iter::once(None).chain(AgentProfileIcon::ALL.iter().copied().map(Some))
 }
 
 impl TuiApp {
-    pub(super) fn edit_identity(&mut self, runner: RunnerRef) -> Edited {
+    pub(super) fn edit_identity(&mut self, agent_profile: AgentProfileRef) -> Edited {
         let fields = &self.config_state(self.settings_scope).fields;
         let row = fields
-            .runners
-            .row(&runner)
-            .ok_or("Select a runner first.")?;
+            .agent_profiles
+            .row(&agent_profile)
+            .ok_or("Select an agent profile first.")?;
         let identity = Identity {
-            runner,
+            agent_profile,
             icon: row.icon,
             on: Field::Icon,
         };
@@ -54,14 +54,14 @@ impl TuiApp {
             KeyCode::Enter => {
                 let text = self.settings_edit_line.as_str();
                 if !text.trim().is_empty() {
-                    text.parse::<RunnerPersonality>()?;
+                    text.parse::<AgentProfilePersonality>()?;
                 }
-                let effects = self.act_on_runners(RunnersAction::SetIdentity {
-                    runner: edit.runner,
+                let effects = self.act_on_agent_profiles(AgentProfilesAction::SetIdentity {
+                    agent_profile: edit.agent_profile,
                     icon: edit.icon,
                     personality: text.to_owned(),
                 });
-                // A new runner and an unchanged one have no YAML edit to close the field.
+                // A new agent profile and an unchanged one have no YAML edit to close the field.
                 if self
                     .config_state(self.settings_scope)
                     .fields
@@ -79,10 +79,12 @@ impl TuiApp {
                 };
             }
             KeyCode::Home if edit.on == Field::Icon => edit.icon = None,
-            KeyCode::End if edit.on == Field::Icon => edit.icon = RunnerIcon::ALL.last().copied(),
+            KeyCode::End if edit.on == Field::Icon => {
+                edit.icon = AgentProfileIcon::ALL.last().copied()
+            }
             KeyCode::Left | KeyCode::Right if edit.on == Field::Icon => {
                 let at = icons().position(|icon| icon == edit.icon).unwrap_or(0);
-                let count = RunnerIcon::ALL.len() + 1;
+                let count = AgentProfileIcon::ALL.len() + 1;
                 let step = if key.code == KeyCode::Left {
                     count - 1
                 } else {

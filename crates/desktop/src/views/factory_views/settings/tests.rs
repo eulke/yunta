@@ -6,8 +6,8 @@ use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use serde_json::json;
 use std::sync::Arc;
 
+mod agent_profiles;
 mod leeway;
-mod runners;
 
 /// What a screen reader gets of one thing of the window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,7 +211,7 @@ fn native_command_keeps_multiline_text_and_rejects_blank_input(cx: &mut TestAppC
 
 fn catalog(form: &mut ConfigForm) {
     let resolved = json!({
-        "providers":[],"runners":[],
+        "providers":[],"agent_profiles":[],
         "commands":["check","lint"],"environments":["ci"],"secrets":["CI_TOKEN"]
     });
     form.catalog = Some(serde_json::from_value(resolved).unwrap());
@@ -429,4 +429,58 @@ fn native_cli_to_acp_preserves_launch_override(cx: &mut TestAppContext) {
         s.draft().values["providers"]["team"],
         json!({"acp":["agent"],"command":["wrapper","one arg",""]})
     );
+}
+
+/// An assignment names an available profile and can be reset independently of its definition.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/desktop/src/views/factory_views/settings/controls.rs`
+#[gpui::test]
+fn native_workflow_role_assignments_edit_only_the_chosen_layer(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\nagent_profiles:\n  build: {provider: claude}\n  spare: {provider: codex}\n",
+        |_| {},
+    );
+    let profiles = s.draft().values["agent_profiles"].clone();
+    s.click("settings-section-Workflow roles");
+    s.click("settings-add-assignments");
+    s.enter("settings-field-name", "writer");
+    s.click("settings-choice-agent_profile-0");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["assignments"]["writer"], "build");
+    s.click("settings-set-assignments.writer-spare");
+    assert_eq!(s.draft().values["assignments"]["writer"], "spare");
+    s.click("settings-reset-assignments.writer");
+    assert!(s.draft().values["assignments"]["writer"].is_null());
+    assert_eq!(s.draft().values["agent_profiles"], profiles);
+    s.enter("settings-search", "workflow roles");
+    assert!(s.ui.debug_bounds("settings-add-assignments").is_some());
+}
+
+/// An inherited choice can be overridden without copying the inherited profile into the project.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/desktop/src/views/factory_views/settings.rs`
+#[gpui::test]
+fn a_personal_assignment_can_be_overridden_in_the_project(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\n", |form| {
+        form.catalog = Some(
+            serde_json::from_value(json!({
+                "providers": [], "commands": [], "environments": [], "secrets": [],
+                "agent_profiles": [
+                    {"name": "build", "provider": "codex", "fallback": []},
+                    {"name": "check", "provider": "claude", "fallback": []}
+                ],
+                "assignments": {"writer": {"agent_profile": "build", "source": "person"}}
+            }))
+            .unwrap(),
+        );
+    });
+    s.click("settings-section-Workflow roles");
+    assert!(s
+        .ui
+        .debug_bounds("settings-reset-assignments.writer")
+        .is_none());
+    s.click("settings-set-assignments.writer-check");
+    assert_eq!(s.draft().values["assignments"]["writer"], "check");
+    assert!(s.draft().values["agent_profiles"].is_null());
+    s.click("settings-reset-assignments.writer");
+    assert!(s.draft().values["assignments"]["writer"].is_null());
 }

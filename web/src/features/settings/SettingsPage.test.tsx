@@ -35,7 +35,7 @@ import type {
   ProjectInitView,
   PullRequestDelivery,
 } from "../../protocol/generated";
-import { editedRunners, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
+import { editedAgentProfiles, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
 import {
   asWritten,
   fieldSaying,
@@ -111,7 +111,7 @@ const INIT_PREVIEW: ProjectInitView = {
   detected_providers: ["claude"],
   test_command: "cargo test",
   read_allow: [],
-  config_yaml: "runners:\n  builder:\n    provider: claude\n",
+  config_yaml: "agent_profiles:\n  builder:\n    provider: claude\n",
 };
 
 const BASE: ConfigField = {
@@ -173,6 +173,7 @@ function mountFields(
     actor_id: "alice",
   });
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+    if (method === "project.list") return { items: ["default=/repos/home"] } as never;
     if (method === "daemon.status") return READY_STATUS as never;
     if (method === "organization.list")
       return { can_manage: true, can_create: role === "admin", items: [] } as never;
@@ -586,7 +587,7 @@ describe("SettingsPage", () => {
     }
     fireEvent.change(input, { target: { value: "-" } });
     fireEvent.click(screen.getByRole("button", { name: "General" }));
-    await userEvent.click(screen.getByRole("link", { name: "Person" }));
+    await userEvent.click(screen.getByRole("link", { name: "Personal defaults" }));
     await screen.findByRole("dialog", { name: /Discard unsaved/ });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(await screen.findByRole("button", { name: "Fix Step visits" }));
@@ -674,9 +675,10 @@ describe("SettingsPage", () => {
     expect(navigation.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
       "/settings/access",
       "/settings/appearance",
-      "/settings/person",
       "/settings/project",
+      "/settings/execution",
       "/settings/delivery",
+      "/settings/person",
       "/settings/connectors",
       "/settings/accounts",
     ]);
@@ -693,7 +695,7 @@ describe("SettingsPage", () => {
     expect(call).not.toHaveBeenCalledWith("config.get", expect.anything());
     expect(call).toHaveBeenCalledWith("organization.list", {});
     expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
-    await user.click(navigation.getByRole("link", { name: "Person" }));
+    await user.click(navigation.getByRole("link", { name: "Personal defaults" }));
     await screen.findByLabelText("Base branch");
     expect(screen.queryByLabelText("Theme")).toBeNull();
     expect(current.getAttribute("aria-current")).toBeNull();
@@ -1006,7 +1008,7 @@ describe("SettingsPage", () => {
       await userEvent.click(screen.getByRole("link", { name: "Open delivery settings" }));
       const input = await screen.findByLabelText<HTMLInputElement>("Pull request title");
       expect(screen.getByLabelText<HTMLSelectElement>("Settings for").value).toBe(scope);
-      expect(screen.getByRole("option", { name: "This project" })).toBeTruthy();
+      expect(screen.getByRole("option", { name: /^This project · / })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
       expect(screen.queryByRole("textbox", { name: "Repository" })).toBeNull();
       expect(screen.queryByLabelText("Base branch")).toBeNull();
@@ -1145,14 +1147,14 @@ describe("SettingsPage", () => {
     ).toContain("good");
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
-  describe("the runners of the project", () => {
-    /** A daemon whose drafts write runners, or that refuses the edits `refuses` finds wrong. */
-    const mountRunners = (
-      runners: Record<string, unknown>,
+  describe("the profiles of the project", () => {
+    /** A daemon whose drafts write profiles, or that refuses the edits `refuses` finds wrong. */
+    const mountAgentProfiles = (
+      profiles: Record<string, unknown>,
       refuses: (edits: ConfigEdit[]) => string[] | undefined = () => undefined,
-      { search, role }: { search?: string; role?: "admin" | "runner" } = {},
+      { search = "?layer=project", role }: { search?: string; role?: "admin" | "runner" } = {},
     ) => {
-      let written = runners;
+      let written = profiles;
       let drafts = 0;
       const preview = ({ source, edits = [] }: ConfigEditParams): ConfigForm => {
         const path = refuses(edits);
@@ -1164,7 +1166,7 @@ describe("SettingsPage", () => {
             data: { path },
           });
         if (edits.length > 0) {
-          written = editedRunners(written, edits);
+          written = editedAgentProfiles(written, edits);
           drafts += 1;
         }
         const form = formOf({}, written);
@@ -1174,17 +1176,19 @@ describe("SettingsPage", () => {
           fields: [BASE],
         };
       };
-      return mountFields(preview, role, undefined, undefined, search);
+      return mountFields(preview, role, "execution", undefined, search);
     };
     const button = (name: string | RegExp) =>
       screen.getByRole<HTMLButtonElement>("button", { name });
-    const openRunners = async () =>
-      userEvent.click(await screen.findByRole("button", { name: "Runners" }));
-    const takingTheDraft = ["Save", "Review changes", "Advanced YAML"];
+    const openAgentProfiles = async () =>
+      userEvent.click(await screen.findByRole("button", { name: "Agent profiles" }));
+    const takingTheDraft = ["Save", "Review changes"];
 
     it("change with one edit for each key, whatever their name has in it", async () => {
-      const { call } = mountRunners({ "code.review": { provider: "claude", model: "sonnet" } });
-      await openRunners();
+      const { call } = mountAgentProfiles({
+        "code.review": { provider: "claude", model: "sonnet" },
+      });
+      await openAgentProfiles();
       await userEvent.click(
         await screen.findByRole("button", { name: /^Model for code.review: / }),
       );
@@ -1193,7 +1197,7 @@ describe("SettingsPage", () => {
         expect(call).toHaveBeenCalledWith(
           "config.edit",
           expect.objectContaining({
-            edits: [{ op: "set", path: ["runners", "code.review", "model"], value: "opus" }],
+            edits: [{ op: "set", path: ["agent_profiles", "code.review", "model"], value: "opus" }],
           }),
         ),
       );
@@ -1201,18 +1205,18 @@ describe("SettingsPage", () => {
     });
 
     it("are saved with the one being added, once it has a name and a model", async () => {
-      const { call } = mountRunners({ builder: { provider: "claude", model: "opus" } });
-      await openRunners();
-      await userEvent.click(button("Add runner"));
+      const { call } = mountAgentProfiles({ builder: { provider: "claude", model: "opus" } });
+      await openAgentProfiles();
+      await userEvent.click(button("Add agent profile"));
       await userEvent.keyboard("docs");
       expect(screen.getByText("unsaved")).toBeTruthy();
       for (const name of takingTheDraft) expect(button(name).disabled).toBe(true);
       expect(screen.getByText(/needs a name and a model/)).toBeTruthy();
 
       // Another category does not drop it.
-      await userEvent.click(button("General"));
-      await userEvent.click(button("Runners"));
-      const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Runner name" });
+      await userEvent.click(button("Workflow roles"));
+      await userEvent.click(button("Agent profiles"));
+      const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Profile name" });
       expect(name.value).toBe("docs");
       await userEvent.type(name, "{Enter}");
       await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
@@ -1229,7 +1233,7 @@ describe("SettingsPage", () => {
           edits: [
             {
               op: "set",
-              path: ["runners", "docs"],
+              path: ["agent_profiles", "docs"],
               value: { provider: "claude", model: "sonnet" },
             },
           ],
@@ -1243,15 +1247,16 @@ describe("SettingsPage", () => {
     });
 
     it("go back to the draft when the daemon refuses a model, which it points at", async () => {
-      const { call } = mountRunners({ builder: { provider: "claude", model: "opus" } }, (edits) =>
-        edits.length > 0 ? ["runners", "builder", "model"] : undefined,
+      const { call } = mountAgentProfiles(
+        { builder: { provider: "claude", model: "opus" } },
+        (edits) => (edits.length > 0 ? ["agent_profiles", "builder", "model"] : undefined),
       );
-      await openRunners();
+      await openAgentProfiles();
       await userEvent.click(await screen.findByRole("button", { name: /^Model for builder: / }));
       await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
       await userEvent.keyboard("{Escape}");
       expect(await screen.findByText("This model is not allowed")).toBeTruthy();
-      await userEvent.click(button("General"));
+      await userEvent.click(button("Workflow roles"));
       await userEvent.click(button("Fix model"));
       expect(document.activeElement).toBe(button(/^Model for builder: Latest Sonnet/));
       await userEvent.click(button("Undo pending edits"));
@@ -1260,23 +1265,34 @@ describe("SettingsPage", () => {
     });
 
     it("lose the one being added when the person discards the draft", async () => {
-      mountRunners({ builder: { provider: "claude", model: "opus" } });
-      await openRunners();
-      await userEvent.click(button("Add runner"));
+      mountAgentProfiles({ builder: { provider: "claude", model: "opus" } });
+      await openAgentProfiles();
+      await userEvent.click(button("Add agent profile"));
       await userEvent.click(button("Discard"));
       const confirm = await screen.findByRole<HTMLButtonElement>("button", {
         name: "Discard changes",
       });
       await waitFor(() => expect(confirm.disabled).toBe(false));
       await userEvent.click(confirm);
-      expect(screen.queryByRole("textbox", { name: "Runner name" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "Profile name" })).toBeNull();
       expect(screen.queryByText("unsaved")).toBeNull();
       expect(await screen.findByRole("button", { name: /^Model for builder: / })).toBeTruthy();
     });
 
+    it("focus the project table when a link points at agent profiles", async () => {
+      const profiles = { builder: { provider: "claude", model: "opus" } };
+      mountAgentProfiles(profiles, undefined, { search: "?layer=project#profiles" });
+      const title = await screen.findByRole("heading", { name: "Agent profiles" });
+      await waitFor(() => expect(document.activeElement).toBe(title));
+      expect(button(/^Model for builder: /)).toBeTruthy();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
     it("open on who takes over from the one the address names, with the person in it", async () => {
-      const runners = { builder: { provider: "claude", model: "opus" } };
-      mountRunners(runners, undefined, { search: "?takes_over_from=builder" });
+      const profiles = { builder: { provider: "claude", model: "opus" } };
+      mountAgentProfiles(profiles, undefined, {
+        search: "?layer=project&takes_over_from=builder#profiles",
+      });
       const list = await screen.findByRole("dialog", { name: "If builder can't run" });
       expect(list.contains(document.activeElement)).toBe(true);
       await userEvent.keyboard("{Escape}");
@@ -1285,7 +1301,7 @@ describe("SettingsPage", () => {
     });
 
     it("keep the person on the entry they move, though another one reads the same", async () => {
-      const { call } = mountRunners({
+      const { call } = mountAgentProfiles({
         builder: {
           provider: "claude",
           model: "opus",
@@ -1293,7 +1309,7 @@ describe("SettingsPage", () => {
         },
         triage: { provider: "claude", model: "haiku" },
       });
-      await openRunners();
+      await openAgentProfiles();
       await userEvent.click(button(/^If builder can't run: /));
       const [first] = screen.getAllByRole("button", { name: "Move Codex default down" });
       if (first) await userEvent.click(first);
@@ -1305,7 +1321,7 @@ describe("SettingsPage", () => {
             edits: [
               {
                 op: "set",
-                path: ["runners", "builder", "fallback"],
+                path: ["agent_profiles", "builder", "fallback"],
                 value: ["codex/auto:default", "triage", "codex"],
               },
             ],
@@ -1317,16 +1333,19 @@ describe("SettingsPage", () => {
     it.each<[string, string, "admin" | "runner"]>([
       ["the address names one that is not there", "spare", "admin"],
       ["the person may only read them", "builder", "runner"],
-    ])("open on their table when %s", async (_when, runner, role) => {
-      const runners = { builder: { provider: "claude", model: "opus" } };
-      mountRunners(runners, undefined, { search: `?takes_over_from=${runner}`, role });
-      const title = await screen.findByRole("heading", { name: "Runners" });
+    ])("open on their table when %s", async (_when, profile, role) => {
+      const profiles = { builder: { provider: "claude", model: "opus" } };
+      mountAgentProfiles(profiles, undefined, {
+        search: `?layer=project&takes_over_from=${profile}#profiles`,
+        role,
+      });
+      const title = await screen.findByRole("heading", { name: "Agent profiles" });
       await waitFor(() => expect(document.activeElement).toBe(title));
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 
     it("are found by what their rule reads and by what it stands for today", async () => {
-      mountRunners({
+      mountAgentProfiles({
         builder: { provider: "claude", model: "opus" },
         reviewer: { provider: "codex", model: "gpt-6.2-sol" },
       });
@@ -1342,11 +1361,17 @@ describe("SettingsPage", () => {
   ] as const)(
     "creates %s in the draft and waits for an explicit save",
     async (section, entry, field, value, expected) => {
-      const { call } = mountFields(({ source, edits }) => ({
-        source: edits ? `${source}# staged` : source,
-        fields: [BASE],
-        values: edits ? { [section.toLowerCase()]: { checks: expected } } : {},
-      }));
+      const { call } = mountFields(
+        ({ source, edits }) => ({
+          source: edits ? `${source}# staged` : source,
+          fields: [BASE],
+          values: edits ? { [section.toLowerCase()]: { checks: expected } } : {},
+        }),
+        "admin",
+        section === "Providers" ? "execution" : "project",
+        undefined,
+        "?layer=project",
+      );
       fireEvent.click(await screen.findByRole("button", { name: section }));
       fireEvent.click(screen.getByRole("button", { name: `Add ${entry}` }));
       fireEvent.change(screen.getByLabelText("Name"), { target: { value: "checks" } });
@@ -1562,7 +1587,7 @@ describe("SettingsPage", () => {
               severity: "advisory",
               risk: "user_file_edit",
               target: ".yunta/config.yaml",
-              summary: "Remove prior starter pinned model from 1 runner",
+              summary: "Remove prior starter pinned model from 1 profile",
               preview: "-    model: claude-sonnet-4-6\n",
               reversible: true,
               expected_revision: "sha-before-mig",
@@ -1598,7 +1623,7 @@ describe("SettingsPage", () => {
   it("shows advisory ConfigYaml migration diff and applies with CAS expected_revisions without false conflict on save", async () => {
     let projectConfig: ConfigSourceView = {
       scope: "project",
-      source: "runners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+      source: "agent_profiles:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
       revision: "sha-before-mig",
     };
     let migrated = false;
@@ -1635,7 +1660,7 @@ describe("SettingsPage", () => {
                   severity: "advisory",
                   risk: "user_file_edit",
                   target: ".yunta/config.yaml",
-                  summary: "Remove prior starter pinned model from 1 runner",
+                  summary: "Remove prior starter pinned model from 1 profile",
                   preview: "-    model: claude-sonnet-4-6\n",
                   reversible: true,
                   expected_revision: "sha-before-mig",
@@ -1647,7 +1672,7 @@ describe("SettingsPage", () => {
         migrated = true;
         projectConfig = {
           scope: "project",
-          source: "runners:\n  builder:\n    provider: claude\n",
+          source: "agent_profiles:\n  builder:\n    provider: claude\n",
           revision: "sha-after-mig",
         };
         return {
@@ -1657,7 +1682,7 @@ describe("SettingsPage", () => {
             {
               id: "config.project.auto_models",
               domain: "config_yaml",
-              detail: "removed pinned model from 1 runner",
+              detail: "removed pinned model from 1 profile",
             },
           ],
           remaining: [],
@@ -1711,7 +1736,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
     const textarea = screen.getByLabelText("project configuration YAML");
     fireEvent.change(textarea, {
-      target: { value: "runners:\n  builder:\n    provider: claude\n# comment\n" },
+      target: { value: "agent_profiles:\n  builder:\n    provider: claude\n# comment\n" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -1758,7 +1783,7 @@ describe("SettingsPage", () => {
               severity: "advisory",
               risk: "user_file_edit",
               target: ".yunta/config.yaml",
-              summary: "Remove prior starter pinned model from 1 runner",
+              summary: "Remove prior starter pinned model from 1 profile",
               preview: "-    model: claude-sonnet-4-6\n",
               reversible: true,
               expected_revision: planVersion === 1 ? "sha-stale" : "sha-fresh",
@@ -1781,7 +1806,7 @@ describe("SettingsPage", () => {
         if (p.scope === "project") {
           return {
             scope: "project",
-            source: "runners:\n  builder:\n    provider: claude\n",
+            source: "agent_profiles:\n  builder:\n    provider: claude\n",
             revision: planVersion === 1 ? "sha-stale" : "sha-fresh",
           } as never;
         }
@@ -1857,7 +1882,7 @@ describe("SettingsPage", () => {
         if (p.scope === "project") {
           return {
             scope: "project",
-            source: "runners:\n  builder:\n    provider: claude\n",
+            source: "agent_profiles:\n  builder:\n    provider: claude\n",
             revision: "rev-1",
           } as never;
         }
@@ -1993,7 +2018,7 @@ describe("Resolved settings controls", () => {
       commands: ["check", "lint", "test"],
       environments: [],
       providers: [],
-      runners: [],
+      agent_profiles: [],
       secrets: [],
     };
     const { call } = mountFields(({ source, edits }) => ({
@@ -2060,7 +2085,7 @@ describe("Resolved settings controls", () => {
     const variable = await screen.findByLabelText<HTMLInputElement>("Environment variables 1");
     expect(
       within(screen.getByRole("region", { name: "Environment settings" }))
-        .getByRole("link", { name: "Person" })
+        .getByRole("link", { name: "Personal defaults" })
         .getAttribute("href"),
     ).toBe("/settings/person");
     expect(variable.value).toBe("RESTRICTED");
@@ -2253,23 +2278,27 @@ describe("Resolved settings controls", () => {
   it("shows the prices a person set of a model as one line, and removes them together", async () => {
     const rate = { input: "$1", cache_read: "$0.10", output: "$4" };
     const fields = Object.entries({ input: "Input", cache_read: "Cache read", output: "Output" });
-    const { call } = mountFields(({ source, edits }) => ({
-      source: edits ? `${source}# price` : source,
-      fields: fields.map(
-        ([key, label]): ConfigField => ({
-          label,
-          row: "internal-coder-2",
-          path: ["prices", "models", "internal-coder-2", key],
-          section: "Prices",
-          kind: "text",
-          description: "Dollars for a million tokens.",
-          options: [],
-          effective: rate[key as keyof typeof rate],
-          rules: { quantity: "money" },
-        }),
-      ),
-      values: { prices: { models: { "internal-coder-2": rate } } },
-    }));
+    const { call } = mountFields(
+      ({ source, edits }) => ({
+        source: edits ? `${source}# price` : source,
+        fields: fields.map(
+          ([key, label]): ConfigField => ({
+            label,
+            row: "internal-coder-2",
+            path: ["prices", "models", "internal-coder-2", key],
+            section: "Prices",
+            kind: "text",
+            description: "Dollars for a million tokens.",
+            options: [],
+            effective: rate[key as keyof typeof rate],
+            rules: { quantity: "money" },
+          }),
+        ),
+        values: { prices: { models: { "internal-coder-2": rate } } },
+      }),
+      "admin",
+      "execution",
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Prices" }));
     const read = screen.getByLabelText<HTMLInputElement>("internal-coder-2: Cache read");
     expect(read.value).toBe("0.10");
@@ -2286,32 +2315,46 @@ describe("Resolved settings controls", () => {
     );
   });
 
-  it("finds nested labels and visible model IDs without indexing command bodies or credentials", async () => {
-    mountFields(({ source }) => ({
-      source,
-      fields: [BASE],
-      values: {
-        commands: { test: { cmd: "echo unlisted", secrets: ["PRIVATE_KEY"], environment: "ci" } },
-        runners: { builder: { provider: "claude", model: "sonnet" } },
-        providers: { internal: { env: { key: "unlisted-secret" } } },
-      },
-    }));
-    const search = await screen.findByLabelText("Search settings");
-    for (const [term, group] of [
-      ["Reasoning effort", "Runners"],
-      ["sonnet", "Runners"],
-      ["Secret names", "Commands"],
-      ["Environment", "Commands"],
-      ["ACP executable", "Providers"],
-    ] as const) {
-      fireEvent.change(search, { target: { value: term } });
-      expect(screen.getByRole("region", { name: `${group} settings` })).toBeTruthy();
-    }
-    for (const term of ["unlisted", "PRIVATE_KEY"]) {
-      fireEvent.change(search, { target: { value: term } });
-      expect(screen.getByText("No matching settings")).toBeTruthy();
-    }
-  });
+  it.each(["project", "execution"] as const)(
+    "finds visible values in %s without indexing command bodies or credentials",
+    async (scope) => {
+      mountFields(
+        ({ source }) => ({
+          source,
+          fields: [BASE],
+          values: {
+            commands: {
+              test: { cmd: "echo unlisted", secrets: ["PRIVATE_KEY"], environment: "ci" },
+            },
+            agent_profiles: { builder: { provider: "claude", model: "sonnet" } },
+            providers: { internal: { env: { key: "unlisted-secret" } } },
+          },
+        }),
+        "admin",
+        scope,
+      );
+      const search = await screen.findByLabelText("Search settings");
+      const terms =
+        scope === "execution"
+          ? [
+              ["Reasoning effort", "Agent profiles"],
+              ["sonnet", "Agent profiles"],
+              ["ACP executable", "Providers"],
+            ]
+          : [
+              ["Secret names", "Commands"],
+              ["Environment", "Commands"],
+            ];
+      for (const [term, group] of terms) {
+        fireEvent.change(search, { target: { value: term } });
+        expect(screen.getByRole("region", { name: `${group} settings` })).toBeTruthy();
+      }
+      for (const term of ["unlisted", "PRIVATE_KEY"]) {
+        fireEvent.change(search, { target: { value: term } });
+        expect(screen.getByText("No matching settings")).toBeTruthy();
+      }
+    },
+  );
 });
 
 describe("Settings access and recovery", () => {

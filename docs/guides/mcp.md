@@ -34,7 +34,7 @@ For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routin
 
 ## Choose the models before launch
 
-Ask the assistant which model each step of the run starts with. It reads them in `run_preflight`: `execution.steps` has the sessions of each step, and `execution.runners` the exact model each runner stands for.
+Ask the assistant which model each step starts with. In `run_preflight`, each seat in `execution.steps` identifies its role and agent profile. Match the seat’s `agent_profile` to a name in `execution.agent_profiles` to find its model and fallbacks.
 
 > Show me the models `yunta/fragua` would use for this request. Then list the other versions I can pick, with their effort levels.
 
@@ -43,11 +43,12 @@ For the second part the assistant calls `provider_models`, which lists the model
 ```json
 { "models": [
   { "provider": "claude", "model": "claude-opus-5-6", "effort": "high" },
-  { "step": "review-direct", "provider": "codex", "model": "gpt-6.3-astra" }
+  { "step": "review-direct", "provider": "codex", "model": "gpt-6.3-astra" },
+  { "step": "review-thorough", "role": "reviewer-alt", "provider": "codex", "model": "gpt-6.3-astra" }
 ] }
 ```
 
-The first entry is for every step and the second for one. The assistant repeats `run_preflight` with the choice and uses the same arguments for `run_start`. A wrong step, model or level comes back with what to write instead. The assistant leaves the models as they are when you ask for none.
+The first entry covers the whole run, the second targets one step and the third targets a single reviewer. Use the workflow’s role name even if the project assigns it to a profile with a different name. The assistant repeats `run_preflight` with the choice and uses the same arguments for `run_start`. A wrong step, model or level comes back with what to write instead. The assistant leaves the models as they are when you ask for none.
 
 A quota warning describes a recent refusal in this project. Resolve sign-in problems separately. To see how much of a plan is left, ask the assistant for `provider_quotas`. For credits, check the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
 
@@ -74,8 +75,8 @@ Write a cost, tokens, or both. `"none"` lifts a limit that is configured. The as
 ## Preview and save settings
 
 1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
-2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft's providers, runners, commands, environments and permitted secret names. An absent catalog means references remain unverified.
-3. A runner's `model` is a rule: leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. A `fallback` is an ordered list of runner names, provider IDs or models as `<provider>/<model>[:<effort>]`, such as `codex/gpt-6.3-astra:high`. Exclude the runner itself and duplicates. Review unresolved references before launch.
+2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft’s providers, agent profiles, role assignments, commands, environments and permitted secret names. An absent catalog means references remain unverified.
+3. An agent profile’s `model` is a rule. Leave it out for the CLI's default, use a family such as `opus` for its newest version, or an exact ID to stay on it. `provider_models` lists them with the effort levels of each model. A `fallback` is an ordered list of agent profile names, provider IDs or models as `<provider>/<model>[:<effort>]`, such as `codex/gpt-6.3-astra:high`. Exclude the profile itself and duplicates. Review unresolved references before launch.
 4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
 5. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 

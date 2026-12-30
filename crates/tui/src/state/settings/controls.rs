@@ -1,7 +1,7 @@
 //! Pickers read the current preview on every keystroke. A reference list owns
 //! its rows until Enter applies the whole sequence as one edit.
 
-use super::runners::RunnerLine;
+use super::agent_profiles::AgentProfileLine;
 use super::*;
 use crate::settings::{field_choices, readable, Choices};
 use yunta_domain::id::{CommandName, SecretName};
@@ -56,17 +56,20 @@ impl Edit {
 fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut rows = Vec::new();
-    let runners = fields.runners.settings.runners();
+    let agent_profiles = fields.agent_profiles.settings.agent_profiles();
     for (at, field) in form.fields.iter().enumerate() {
         let path = field.path.join(".");
         let mut label = full_label(field);
-        // Search only visible values. Keep runner instructions, command bodies and credentials out.
-        let value = match (runner_line(field), &field.leeway) {
-            (Some(RunnerLine::Runner(runner)), _) => {
-                let Some(row) = runners.iter().find(|row| row.runner == runner) else {
+        // Search only visible values. Keep agent profile instructions, command bodies and credentials out.
+        let value = match (agent_profile_line(field), &field.leeway) {
+            (Some(AgentProfileLine::AgentProfile(agent_profile)), _) => {
+                let Some(row) = agent_profiles
+                    .iter()
+                    .find(|row| row.agent_profile == agent_profile)
+                else {
                     continue;
                 };
-                label = crate::theme::with_runner_icon(&label, row.icon);
+                label = crate::theme::with_agent_profile_icon(&label, row.icon);
                 let model = row
                     .model
                     .as_ref()
@@ -93,7 +96,7 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     }
     Menu {
         rows,
-        hint: "Search labels, paths and runner values.".into(),
+        hint: "Search labels, paths and profile values.".into(),
     }
 }
 
@@ -178,6 +181,8 @@ impl TuiApp {
         }
         if query.is_empty()
             && matches!(edit, Edit::Pick { .. })
+            && (field.section != role_assignments::SECTION
+                || local_value(form, &field.path).is_some())
             && !matches!(field.path.as_slice(), [g, _, k] if g == "providers" && k=="cli")
         {
             let inherited = current.rules.as_ref().and_then(|r| r.inherited.as_deref());

@@ -86,7 +86,7 @@ fn blocking_agent_workflow_yaml() -> String {
         "nodes:\n",
         "  work:\n",
         "    kind: agent\n",
-        "    runner: worker\n",
+        "    role: worker\n",
         "    permissions: edit\n",
         "    scope: tree\n",
         "    prompt: \"Wait until interrupted by graceful shutdown\"\n",
@@ -449,7 +449,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     //    Compose stacks.
     std::fs::write(
         project.join(".yunta/config.yaml"),
-        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\ncommands:\n  ok: \"true\"\nagent_profiles:\n  worker:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
@@ -618,7 +618,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -1038,7 +1038,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     std::fs::write(project.join("README.md"), "base\n").unwrap();
     std::fs::write(
         project.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  worker:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     std::fs::write(
@@ -1051,7 +1051,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
             "nodes:\n",
             "  edit:\n",
             "    kind: agent\n",
-            "    runner: worker\n",
+            "    role: worker\n",
             "    permissions: edit\n",
             "    scope: tree\n",
             "    prompt: Make a change\n",

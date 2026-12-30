@@ -125,7 +125,7 @@ async fn providers(ctx: &CommandCtx<'_>) -> Vec<ProviderStatusView> {
         .unwrap_or_default()
 }
 
-/// The model of `list` a runner that writes `model` stands for today, when the list says it.
+/// The model of `list` an agent profile that writes `model` stands for today, when the list says it.
 pub(super) fn stands_for(
     list: &ProviderModelsView,
     model: Option<&str>,
@@ -194,7 +194,7 @@ pub(super) enum Asked {
 }
 
 impl Asked {
-    /// Those a start of the request `report` is about needs: the ones of the runners its steps
+    /// Those a start of the request `report` is about needs: the ones of the agent profiles its steps
     /// can use whose version nobody said, the ones `picks` names, and any when a pick names none.
     pub(super) fn by_a_start(report: Option<&PreflightReport>, picks: &[ModelPick]) -> Self {
         let named = picks.iter().map(|pick| pick.provider.clone());
@@ -203,20 +203,24 @@ impl Asked {
         };
         if let Some(plan) = report.map(|report| &report.execution) {
             let seats = plan.steps.iter().flat_map(|step| &step.seats);
-            let mut names: Vec<_> = seats.map(|seat| &seat.runner).collect();
+            let mut names: Vec<_> = seats.map(|seat| &seat.agent_profile).collect();
             let mut seen = BTreeSet::new();
             while let Some(name) = names.pop() {
                 if !seen.insert(name) {
                     continue;
                 }
-                match plan.runners.iter().find(|runner| runner.name == *name) {
-                    Some(runner) => {
-                        if runner.model.is_none() {
-                            providers.insert(runner.provider.clone());
+                match plan
+                    .agent_profiles
+                    .iter()
+                    .find(|agent_profile| agent_profile.name == *name)
+                {
+                    Some(agent_profile) => {
+                        if agent_profile.model.is_none() {
+                            providers.insert(agent_profile.provider.clone());
                         }
-                        for next in &runner.fallback {
+                        for next in &agent_profile.fallback {
                             match next {
-                                ExecutionFallback::Runner { name } => names.push(name),
+                                ExecutionFallback::AgentProfile { name } => names.push(name),
                                 ExecutionFallback::Model {
                                     provider, model, ..
                                 } => {
@@ -225,7 +229,7 @@ impl Asked {
                             }
                         }
                     }
-                    // A runner nobody defines is the provider of that name.
+                    // An agent profile nobody defines is the provider of that name.
                     None => providers.extend(ProviderId::parse(name.as_str())),
                 }
             }
@@ -265,23 +269,23 @@ mod tests {
     /// what nobody said yet.
     #[test]
     fn a_start_asks_the_providers_it_can_reach() {
-        let runner = |name: &str, provider: &str, next: &[&str]| {
+        let agent_profile = |name: &str, provider: &str, next: &[&str]| {
             let next = next
                 .iter()
-                .map(|name| json!({ "kind": "runner", "name": name }));
+                .map(|name| json!({ "kind": "agent_profile", "name": name }));
             let next: Vec<Value> = next.collect();
             json!({ "name": name, "provider": provider, "rule": "", "fallback": next })
         };
         let mut plan = json!({
             "steps": [{
                 "path": "fix", "loads": "person",
-                "seats": [{ "role": "builder", "runner": "builder" }],
+                "seats": [{ "role": "builder", "agent_profile": "builder" }],
             }],
-            "runners": [
-                runner("builder", "claude", &["spare"]),
+            "agent_profiles": [
+                agent_profile("builder", "claude", &["spare"]),
                 // It falls back to the one that falls back to it.
-                runner("spare", "codex", &["builder"]),
-                runner("reader", "gemini", &[]),
+                agent_profile("spare", "codex", &["builder"]),
+                agent_profile("reader", "gemini", &[]),
             ],
             "providers": [], "truncated": false,
         });
@@ -310,7 +314,7 @@ mod tests {
         assert_eq!(asked(None, &["x"]), Asked::Unlisted, "any can have it");
         assert!(asked(None, &[]).is_nobody());
 
-        plan["runners"][0]["model"] =
+        plan["agent_profiles"][0]["model"] =
             json!({ "provider": "claude", "id": "claude-opus-5-6", "name": "Opus 5.6" });
         assert_eq!(asked(Some(&report(&plan)), &[]), of(&["codex"]));
 

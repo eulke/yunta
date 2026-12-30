@@ -1,5 +1,5 @@
 //! Every case of the model picker's script on the two places that open the picker outside New
-//! run: the box of a run that stopped or asks how to go on, and the runners in Settings.
+//! run: the box of a run that stopped or asks how to go on, and the agent profiles in Settings.
 
 use yunta_desktop::workspace::ConfigScope as DesktopScope;
 use yunta_domain::config::ConfigScope;
@@ -13,8 +13,8 @@ use yunta_protocol::views::{
     WorkflowCheckView,
 };
 use yunta_testkit::model_picker::{
-    ModelPickerScript, Place, ScriptCase as PickerCase, SettingsPlace, ShownFallback,
-    ShownFallbacks, ShownRule, ShownRunner, Step as PickerStep,
+    ModelPickerScript, Place, ScriptCase as PickerCase, SettingsPlace, ShownAgentProfile,
+    ShownFallback, ShownFallbacks, ShownRule, Step as PickerStep,
 };
 
 use super::picker::some;
@@ -44,12 +44,15 @@ pub(super) struct Layer {
 
 impl Layer {
     pub(super) fn new(script: &ModelPickerScript, place: &SettingsPlace) -> Self {
-        let runners = place.runners.iter().map(|(name, entry)| ConfigEdit::Set {
-            path: vec!["runners".into(), name.clone()],
-            value: entry.clone(),
-        });
-        let runners: Vec<_> = runners.collect();
-        let source = form("version: 1\n", Self::scope(place), &runners, None);
+        let agent_profiles = place
+            .agent_profiles
+            .iter()
+            .map(|(name, entry)| ConfigEdit::Set {
+                path: vec!["agent_profiles".into(), name.clone()],
+                value: entry.clone(),
+            });
+        let agent_profiles: Vec<_> = agent_profiles.collect();
+        let source = form("version: 1\n", Self::scope(place), &agent_profiles, None);
         Self {
             script: script.clone(),
             place: place.clone(),
@@ -64,10 +67,13 @@ impl Layer {
         }
     }
 
-    /// The form of `source` with `edits`, with what the runners of `place` can be.
+    /// The form of `source` with `edits`, with what the agent profiles of `place` can be.
     fn form(&self, source: &str, edits: &[ConfigEdit]) -> ConfigForm {
         let draft = form(source, Self::scope(&self.place), edits, None).expect("the draft reads");
-        let written = draft.values.get("runners").and_then(Value::as_object);
+        let written = draft
+            .values
+            .get("agent_profiles")
+            .and_then(Value::as_object);
         let written = written.cloned().unwrap_or_default();
         ConfigForm {
             catalog: self.script.form(&self.place, &written).catalog,
@@ -324,18 +330,18 @@ impl Desk {
     }
 
     /// One line of the table, from the control of its model.
-    fn runner(&mut self, control: &Painted) -> ShownRunner {
+    fn agent_profile(&mut self, control: &Painted) -> ShownAgentProfile {
         let painted = self.painted();
         let find = |id: &str| painted.iter().find(|at| at.id == id);
         let says = |id: String| find(&id).map(|at| at.says().to_string());
-        let is_new = control.id == "new-runner-model";
+        let is_new = control.id == "new-agent-profile-model";
         let line = after(&control.label, "Model for ");
         let (whose, model) = line.split_once(": ").expect("the control says its model");
         let name = if is_new {
             let field = painted
                 .iter()
-                .find(|at| at.is_text() && at.label == "Runner name");
-            field.expect("a new runner is named").value.clone()
+                .find(|at| at.is_text() && at.label == "Profile name");
+            field.expect("a new agent profile is named").value.clone()
         } else {
             whose.to_string()
         };
@@ -345,11 +351,11 @@ impl Desk {
         };
         let (model, provider) = (rule != "Choose a model").then(|| model_of(rule)).unzip();
         let is_newer = |state: &String| state.ends_with(" is out");
-        let removes = find(&format!("runner-remove-{name}"));
+        let removes = find(&format!("agent-profile-remove-{name}"));
         let named_by = removes.and_then(|at| some(&at.description));
-        let fallbacks = find(&format!("runner-fallback-{name}")).filter(|_| !is_new);
+        let fallbacks = find(&format!("agent-profile-fallback-{name}")).filter(|_| !is_new);
         let problem = if is_new { "new" } else { "problem" };
-        ShownRunner {
+        ShownAgentProfile {
             model,
             provider,
             today: state.clone().filter(|state| !is_newer(state)),
@@ -358,19 +364,21 @@ impl Desk {
                 .map(|at| after(&at.label, &format!("If {name} can't run: ")).to_string()),
             inherited: !is_new && removes.is_none(),
             named_by,
-            problem: says(format!("runner-{problem}-{name}")),
+            problem: says(format!("agent-profile-{problem}-{name}")),
             name,
         }
     }
 
-    fn runners(&mut self) -> Vec<ShownRunner> {
+    fn agent_profiles(&mut self) -> Vec<ShownAgentProfile> {
         let painted = self.painted().into_iter();
         let controls: Vec<_> = painted
-            .filter(|at| at.id == "new-runner-model" || at.id.starts_with("runner-model-"))
+            .filter(|at| {
+                at.id == "new-agent-profile-model" || at.id.starts_with("agent-profile-model-")
+            })
             .collect();
         controls
             .iter()
-            .map(|control| self.runner(control))
+            .map(|control| self.agent_profile(control))
             .collect()
     }
 
@@ -378,7 +386,7 @@ impl Desk {
         let tabs = ["model-tab-latest", "model-tab-fixed"].map(|id| self.at(id));
         let tab = tabs.into_iter().find(|tab| tab.on);
         ShownRule {
-            title: self.at("runner-model").label,
+            title: self.at("agent-profile-model").label,
             tab: tab.expect("one tab is on screen").label,
             yaml: self.at("model-yaml").label,
             follow_latest: self
@@ -403,7 +411,7 @@ impl Desk {
                 Some((line, problem)) => (line, Some(problem.to_string())),
                 None => (label, None),
             };
-            // A runner says its name before its model. A model is its own name.
+            // An agent profile says its name before its model. A model is its own name.
             let (name, model) = match line.splitn(3, ", ").collect::<Vec<_>>()[..] {
                 [name, model, _] => (Some(name), Some(model)),
                 [model, _] => (None, Some(model)),
@@ -422,7 +430,7 @@ impl Desk {
         let moves = of("fallback-up-").next().is_some();
         let others = of("fallback-add-");
         ShownFallbacks {
-            title: self.at("runner-fallbacks").label,
+            title: self.at("agent-profile-fallbacks").label,
             entries,
             moves,
             others: others.map(|at| read(&at.label)).collect(),
@@ -442,10 +450,10 @@ impl Desk {
 
     fn sets(&mut self, step: &PickerStep) {
         match step {
-            PickerStep::OpenModels { runner } => {
-                let control = match runner {
-                    Some(name) => format!("runner-model-{name}"),
-                    None => "new-runner-model".to_string(),
+            PickerStep::OpenModels { agent_profile } => {
+                let control = match agent_profile {
+                    Some(name) => format!("agent-profile-model-{name}"),
+                    None => "new-agent-profile-model".to_string(),
                 };
                 self.click(&control);
                 assert!(self.at(&control).open, "a press opens the picker");
@@ -456,15 +464,23 @@ impl Desk {
                 self.click(tab.expect("the picker has the tab"));
             }
             PickerStep::FollowLatest {} => self.click("model-follow-latest"),
-            PickerStep::OpenFallbacks { runner } => {
-                self.click(&format!("runner-fallback-{runner}"));
-                assert!(self.find("runner-fallbacks").is_some(), "a press opens it");
+            PickerStep::OpenFallbacks { agent_profile } => {
+                self.click(&format!("agent-profile-fallback-{agent_profile}"));
+                assert!(
+                    self.find("agent-profile-fallbacks").is_some(),
+                    "a press opens it"
+                );
             }
             PickerStep::CloseFallbacks {} => {
                 self.press("escape");
-                assert!(self.find("runner-fallbacks").is_none(), "Escape closes it");
+                assert!(
+                    self.find("agent-profile-fallbacks").is_none(),
+                    "Escape closes it"
+                );
             }
-            PickerStep::AddFallback { runner } => self.click(&format!("fallback-add-{runner}")),
+            PickerStep::AddFallback { agent_profile } => {
+                self.click(&format!("fallback-add-{agent_profile}"))
+            }
             PickerStep::AnotherModel {} => {
                 let open = self.at("fallbacks-another").open;
                 self.click("fallbacks-another");
@@ -480,39 +496,41 @@ impl Desk {
             PickerStep::RemoveFallback { entry } => {
                 self.press_in_list(&format!("Remove {entry}"));
             }
-            PickerStep::RemoveRunner { runner } => {
-                let button = format!("runner-remove-{runner}");
+            PickerStep::RemoveAgentProfile { agent_profile } => {
+                let button = format!("agent-profile-remove-{agent_profile}");
                 let named_by = self.at(&button).description;
                 self.click(&button);
                 if !named_by.is_empty() {
                     // Others count on it, so it asks first and says who.
-                    let asks = self.at(&format!("runner-named-{runner}"));
+                    let asks = self.at(&format!("agent-profile-named-{agent_profile}"));
                     same(&asks.says().to_string(), &named_by, "who falls back to it");
-                    self.click("runner-remove");
+                    self.click("agent-profile-remove");
                 }
             }
-            PickerStep::AddRunner {} => self.click("settings-add-runners"),
-            PickerStep::NameRunner { name } => {
-                self.click("new-runner-name");
+            PickerStep::AddAgentProfile {} => self.click("settings-add-agent-profiles"),
+            PickerStep::NameAgentProfile { name } => {
+                self.click("new-agent-profile-name");
                 self.press(&primary("a"));
                 self.press("backspace");
                 self.cx.simulate_input(name);
                 self.settle();
             }
-            PickerStep::CreateRunner {} => self.click("settings-save-btn"),
-            PickerStep::CancelRunner {} => self.click("new-runner-cancel"),
+            PickerStep::CreateAgentProfile {} => self.click("settings-save-btn"),
+            PickerStep::CancelAgentProfile {} => self.click("new-agent-profile-cancel"),
             PickerStep::LeadSays { words } => {
                 same(
-                    &self.at("runners-lead").says().to_string(),
+                    &self.at("agent-profiles-lead").says().to_string(),
                     words,
                     "the lead",
                 );
             }
-            PickerStep::RunnersShow { runners } => same(&self.runners(), runners, "the table"),
-            PickerStep::RunnerShows(stated) => {
-                let mut rows = self.runners().into_iter();
+            PickerStep::AgentProfilesShow { agent_profiles } => {
+                same(&self.agent_profiles(), agent_profiles, "the table")
+            }
+            PickerStep::AgentProfileShows(stated) => {
+                let mut rows = self.agent_profiles().into_iter();
                 let row = rows.find(|row| row.name == stated.name);
-                same(&row.as_ref(), &Some(stated), "the runner");
+                same(&row.as_ref(), &Some(stated), "the agent profile");
             }
             PickerStep::RuleShows(stated) => same(&self.rule(), stated, "the rule"),
             PickerStep::CheckedSays { words } => {
@@ -523,7 +541,7 @@ impl Desk {
                 same(&self.fallbacks(), stated, "what takes over");
             }
             PickerStep::CanSave { can } => {
-                let tab = self.at("settings-section-Runners").label;
+                let tab = self.at("settings-section-Agent profiles").label;
                 same(
                     &!tab.ends_with("unfinished"),
                     can,
@@ -579,7 +597,7 @@ fn run_stopped(
     desk.no_list_awaited();
 }
 
-/// The window on the runners of `layer`.
+/// The window on the agent profiles of `layer`.
 fn settings_desk(
     cx: &mut TestAppContext,
     script: &ModelPickerScript,
@@ -598,7 +616,7 @@ fn settings_desk(
     }
     desk.click("nav-settings");
     desk.click(&format!("settings-scope-{}", scope_of(place).api_scope()));
-    desk.click("settings-section-Runners");
+    desk.click("settings-section-Agent profiles");
     desk
 }
 
@@ -645,7 +663,7 @@ fn stopped_sessions(
     })
 }
 
-/// The cases about the runners of a layer, with the layer.
+/// The cases about the agent profiles of a layer, with the layer.
 fn layers(script: &ModelPickerScript) -> impl Iterator<Item = (&PickerCase, &SettingsPlace)> {
     script.cases.iter().filter_map(|case| match &case.place {
         Place::Settings(place) => Some((case, place)),
@@ -684,13 +702,13 @@ fn a_failure_decision_runs_every_case_of_the_script(cx: &mut TestAppContext) {
     run_every_stopped_case(cx, Asks::Decision);
 }
 
-/// Every case of the model picker's script about the runners of a layer runs in Settings: what
+/// Every case of the model picker's script about the agent profiles of a layer runs in Settings: what
 /// the table and each rule say, and what every step writes in the draft.
 ///
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`,
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/agent_profile_settings.rs`,
 /// `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[gpui::test]
-fn the_runners_run_every_case_of_the_script(cx: &mut TestAppContext) {
+fn the_agent_profiles_run_every_case_of_the_script(cx: &mut TestAppContext) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
     each_case(
         &layers(&script).collect::<Vec<_>>(),
@@ -699,23 +717,25 @@ fn the_runners_run_every_case_of_the_script(cx: &mut TestAppContext) {
     );
 }
 
-/// The row of a runner being added comes in sight, however many are over it in a small window.
+/// The row of an agent profile being added comes in sight, however many are over it in a small window.
 ///
 /// Reached by: `crates/desktop/src/views/factory_views/settings.rs`,
-/// `crates/desktop/src/views/factory_views/settings/runners.rs`
+/// `crates/desktop/src/views/factory_views/settings/agent_profiles.rs`
 #[gpui::test]
-fn a_runner_being_added_is_in_sight(cx: &mut TestAppContext) {
+fn an_agent_profile_being_added_is_in_sight(cx: &mut TestAppContext) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
     let (case, place) = layers(&script)
-        .find(|(_, place)| place.project.is_some() && place.runners.len() > 1)
-        .expect("a project has several runners");
+        .find(|(_, place)| place.project.is_some() && place.agent_profiles.len() > 1)
+        .expect("a project has several agent profiles");
     let layer = Arc::new(Layer::new(&script, place));
     let mut desk = settings_desk(cx, &script, case, &layer);
     let small = gpui::size(px(728.), px(520.));
     desk.cx.simulate_resize(small);
     desk.settle();
-    desk.click("settings-add-runners");
-    let name = desk.bounds("new-runner-name").expect("the name is painted");
+    desk.click("settings-add-agent-profiles");
+    let name = desk
+        .bounds("new-agent-profile-name")
+        .expect("the name is painted");
     let table = desk.bounds("settings-body").expect("the page is painted");
     assert!(table.bottom() <= small.height);
     assert!(
@@ -727,7 +747,7 @@ fn a_runner_being_added_is_in_sight(cx: &mut TestAppContext) {
 /// A person who never touches the pointer adds a model to a list. A pick is written at once, so the
 /// arrows go over the models without one, and Escape closes them before it closes the list.
 ///
-/// Reached by: `crates/render/src/runner_settings.rs`,
+/// Reached by: `crates/render/src/agent_profile_settings.rs`,
 /// `crates/testkit/data/model_picker_script.json`
 #[gpui::test]
 fn the_keys_add_another_model(cx: &mut TestAppContext) {
@@ -737,7 +757,7 @@ fn the_keys_add_another_model(cx: &mut TestAppContext) {
         .expect("one opens the models of a list");
     let layer = Arc::new(Layer::new(&script, place));
     let mut desk = settings_desk(cx, &script, case, &layer);
-    desk.click("runner-fallback-builder");
+    desk.click("agent-profile-fallback-builder");
     let written = desk.draft(DesktopScope::Project);
     let to_another = |desk: &mut Desk| {
         // More presses than the list has controls.
@@ -779,14 +799,14 @@ fn the_keys_add_another_model(cx: &mut TestAppContext) {
     assert!(!desk.shows_models());
     assert!(desk.at("fallbacks-another").focused);
     desk.press("escape");
-    assert_eq!(desk.find("runner-fallbacks"), None);
-    assert!(desk.at("runner-fallback-builder").focused);
+    assert_eq!(desk.find("agent-profile-fallbacks"), None);
+    assert!(desk.at("agent-profile-fallback-builder").focused);
 }
 
 /// Two entries of a list can read the same. A person who moves one of them stays on it, so the
 /// next press of the same key moves that one again.
 ///
-/// Reached by: `crates/render/src/runner_settings.rs`
+/// Reached by: `crates/render/src/agent_profile_settings.rs`
 #[gpui::test]
 fn the_keys_stay_on_the_entry_they_move(cx: &mut TestAppContext) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
@@ -795,7 +815,7 @@ fn the_keys_stay_on_the_entry_they_move(cx: &mut TestAppContext) {
         .expect("one has two entries that read the same");
     let layer = Arc::new(Layer::new(&script, place));
     let mut desk = settings_desk(cx, &script, case, &layer);
-    desk.click("runner-fallback-builder");
+    desk.click("agent-profile-fallback-builder");
     let order = |desk: &mut Desk| {
         let entries = desk.fallbacks().entries.into_iter();
         let entries = entries.map(|it| it.name.or(it.model).unwrap_or_default());

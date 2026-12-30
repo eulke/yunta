@@ -1,6 +1,6 @@
 # Configure a repository for real changes
 
-Start with a Git repository that has an initial base commit. Decide which runner role executes each job, which test command proves a change works, and how pull requests publish.
+Start with a Git repository that has an initial base commit. Decide which agent profile handles each workflow role, which test command proves a change works, and how pull requests publish.
 
 ## Install Yunta
 
@@ -37,27 +37,29 @@ Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunt
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Person** for your own machine when you connect locally.
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings → Agents**. When you connect locally, choose **Personal defaults** to share your setup across projects or **This project** to configure just this repository.
 
-1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Follow the CLI's default, the newest version of a family such as Opus, or one version you choose.
-2. In **Commands**, add `test` and enter the command that tests your repository.
-3. Check the effective values before you save. An organization limit can still cap a value you enter. Reset a field to remove the override in this layer.
-4. Review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
+1. In **Agent profiles**, configure `builder` and add `auditor`. For each profile, choose a provider and a model. You can follow the CLI’s default, follow a family such as Opus or select a fixed version.
+2. In **Workflow roles**, choose **Assign role**. Enter `reviewer`, select `auditor` and choose **Add assignment**. Review your changes and save.
+3. Under **Settings → Project → Commands**, set `test` to the command that tests your repository.
+4. Check the effective values, review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
 
 **Advanced YAML** opens the same draft. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
 
 ```yaml config=project
 version: 1
-runners:
+agent_profiles:
   builder: { provider: codex }
-  reviewer: { provider: codex }
+  auditor: { provider: codex }
+assignments:
+  reviewer: auditor
 commands:
   test: { cmd: "sh tests/retry.sh" }
 ```
 
-A workflow names a **runner** and each project chooses its model. You can also give the runner an [icon and personality](../reference/language.md#runner-identity) or [pick another model for one run](../reference/cli-and-config.md#pick-the-models-of-one-run).
+A **role** describes a job in a workflow. An **agent profile** says which provider and model do that job. Here, `yunta/fix` uses the profile named `builder` for its `builder` role. The `reviewer` role in `yunta/review` uses `auditor`. The assignment also covers other workflows that ask for `reviewer`, even when they supply a [default model](../reference/language.md#workflow-roles-and-agent-profiles).
 
-To share a runner with your team, save it in **Project** and commit the project configuration. Editing an inherited runner copies its entire definition into this layer. Review the personality before sharing it.
+To share an agent profile with your team, save it in **This project** and commit the project configuration. Editing an inherited profile copies its entire definition into this layer. Review its [icon and personality](../reference/language.md#agent-profile-identity) before sharing it. **Reset** on a role removes this layer’s assignment and restores inheritance.
 
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 
@@ -65,7 +67,7 @@ Enter the whole command, including any line breaks. To remove a command, delete 
 
 ### Choose a provider for one run
 
-Open **New run**, pick a workflow and choose the model button under the text. Pick one model for all steps, or one for each step. Steps that require several reviewers keep all their seats. If a provider is unavailable, the screen says so and offers a model that can launch. To add another one, save a runner in Settings and return to your draft.
+Open **New run**, pick a workflow and choose the model button under the text. Pick one model for all steps, or one for each step. Steps that require several reviewers keep all their seats. If a provider is unavailable, the screen says so and offers a model that can launch. To add another one, save an agent profile in **Settings → Agents** and return to your draft.
 
 Your choices apply to this run only. **Workflow default** undoes them.
 
@@ -97,17 +99,17 @@ Questions about a run need no setup when the run uses Claude Code, or Codex 0.17
 
 ```yaml
 version: 1
-runners:
+agent_profiles:
   answers:
     provider: codex
 side_chat:
-  runner: answers
+  agent_profile: answers
   cost_per_day: $1
 ```
 
-- **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
+- **Name an agent profile** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
 - **Give Codex an API key** on Linux, or when it keeps its login in the Keychain. A question cannot use those logins. Declare the key as a [secret of the provider](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets).
-- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the limit of the day. It cannot name the runner or raise the limit.
+- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the limit of the day. It cannot choose the agent profile or raise the limit.
 - **Limit the day** with `cost_per_day`, `tokens_per_day`, or both. Each person has their own 24 hours. Without either, there is no limit.
 - **Nobody can ask** with `sandbox: external`, or while the project is at the [limit of its organization](organizations.md#limit-what-projects-spend).
 
@@ -187,7 +189,7 @@ yunta check yunta/fix
 | A provider cannot launch | Follow the fix of each issue the preflight and `yunta provider status` name by code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`): the issues a session would be refused with. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. The [recovery table](recovery.md#quick-symptom-table) gives the fix for each login and link issue. (`yunta doctor` can exit `1` even when command-only runs work.) |
 | Sandbox unavailable | Review [OS confinement prerequisites](../explanation/security-and-sessions.md). |
 | Gateway unavailable or denied | Confirm the gateway is listening, test `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy errors. |
-| Unknown runner or command | Match workflow `runner:` and `run:` names to keys under `runners:` and `commands:`. |
+| Unknown agent profile or command | Check the [role assignment or workflow default](../reference/language.md#workflow-roles-and-agent-profiles). Without either, define an agent profile with the same name as the role. Match `run:` to a key under `commands:`. |
 | Wrong base commit or dirty tree | Check `project.base` and `git status`; pass `--base <ref>` or `--with-changes` explicitly when intended. |
 
 ## Take a fix to a pull request

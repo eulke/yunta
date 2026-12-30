@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use yunta_domain::id::{NodePath, RunnerName};
+use yunta_domain::id::{AgentName, NodePath};
 use yunta_domain::visits::{VisitReason, VisitTarget};
 
 use super::Row;
@@ -31,7 +31,7 @@ pub(super) enum Tells {
 pub(super) struct VisitTold {
     pub(super) target: VisitTarget,
     /// Whose review it is, in a step that has several.
-    pub(super) reviewer: Option<RunnerName>,
+    pub(super) reviewer: Option<AgentName>,
     /// What brought the run here, or to the earliest of the visits inside the row.
     pub(super) reason: Option<VisitReason>,
 }

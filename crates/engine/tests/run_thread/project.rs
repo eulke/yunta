@@ -38,7 +38,7 @@ const NAME: &str = "payments-api";
 
 const CONFIG: &str = "version: 1
 project: { base: main }
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus }
   reviewer: { provider: claude, model: opus }
   reviewer-alt: { provider: claude, model: sonnet }
@@ -203,9 +203,9 @@ impl Project {
         self.builder_is("{ provider: claude, model: sonnet }");
     }
 
-    fn builder_is(&self, runner: &str) {
+    fn builder_is(&self, agent_profile: &str) {
         let had = "builder: { provider: claude, model: opus }";
-        let config = CONFIG.replacen(had, &format!("builder: {runner}"), 1);
+        let config = CONFIG.replacen(had, &format!("builder: {agent_profile}"), 1);
         self.commits("config.yaml", &config);
     }
 
@@ -720,7 +720,7 @@ pub fn answer_to(run: &RunId, decision: &DecisionId, option: &str) -> DecisionRe
     }
 }
 
-/// Claude Code says which versions it runs, so a run fixes one for each runner.
+/// Claude Code says which versions it runs, so a run fixes one for each agent profile.
 fn lists_its_models(engine: &Engine) {
     let versions = ["claude-opus-5-6", "claude-sonnet-5-6"].map(|id| ListedModel {
         id: id.to_owned(),

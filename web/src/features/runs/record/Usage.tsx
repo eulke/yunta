@@ -3,9 +3,9 @@ import { flushSync } from "react-dom";
 import { UsageMeter } from "../../../components/UsageMeter";
 import { formatCount, formatDollars, formatTokens } from "../../../lib/format";
 import type { RunView } from "../../../protocol/generated";
+import { AgentName } from "../../models/AgentName";
 import { ModelFigure } from "../../models/ModelFigure";
 import { ProviderMark } from "../../models/ProviderMark";
-import { RunnerName } from "../../models/RunnerName";
 import { alone, figureOf } from "../../models/relay";
 import { bySession, SENTENCES, SESSIONS_SHOWN, type SessionUse, showAll } from "../recordWords";
 import {
@@ -218,11 +218,17 @@ function OneSession({ use }: { use: SessionUse }) {
       <details>
         <summary title={title}>
           <b>
-            {about === session.runner ? <RunnerName name={about} icon={session.icon} /> : about}
+            {about === session.agent_profile ? (
+              <AgentName name={about} icon={session.icon} />
+            ) : (
+              about
+            )}
             {marks.map((mark) => `, ${mark}`)}
           </b>
           <span>
-            {about !== session.runner && <RunnerName name={session.runner} icon={session.icon} />}{" "}
+            {about !== session.agent_profile && (
+              <AgentName name={session.agent_profile} icon={session.icon} />
+            )}{" "}
             <ModelFigure of={figureOf(alone(session))} /> <span>visit {session.visit}</span>
           </span>
           <strong>{cost}</strong>

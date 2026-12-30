@@ -55,11 +55,11 @@ const NO_CLAUDE: PreflightIssue = {
   remediation: { kind: "check_providers" },
 };
 /** What a person settles on another page. */
-const NO_RUNNER: PreflightIssue = {
-  kind: { code: "missing_runners", runners: ["reviewer"] },
-  message: "runner `reviewer` is not configured",
-  fix: "add it to `runners`",
-  remediation: { kind: "edit_config", scope: "project" },
+const NO_AGENT_PROFILE: PreflightIssue = {
+  kind: { code: "missing_agent_profiles", agent_profiles: ["reviewer"] },
+  message: "agent profile `reviewer` is not configured",
+  fix: "add it to `agent_profiles`",
+  remediation: { kind: "edit_execution", scope: "project" },
 };
 
 const user = userEvent.setup({ delay: null });
@@ -375,10 +375,12 @@ describe("a start that does not say whose it is", () => {
 
 describe("a way out that leaves the screen", () => {
   it("leaves the way back, which asks again about what was held", async () => {
-    const { daemon, router } = await open("/new?workflow=tidy", {}, { issues: [NO_RUNNER] });
+    const { daemon, router } = await open("/new?workflow=tidy", {}, { issues: [NO_AGENT_PROFILE] });
     await write("Round refunds");
-    await press("Open Project Settings");
-    expect(router.state.location.pathname).toBe("/settings/project");
+    await press("Open agent settings");
+    expect(router.state.location.pathname).toBe("/settings/execution");
+    expect(router.state.location.search).toEqual({ layer: "project" });
+    expect(router.state.location.hash).toBe("profiles");
     expect(screen.getByText("Setup paused · tidy")).toBeTruthy();
     const asked = daemon.sentTo("run.preflight").length;
     await press("Recheck and continue");
@@ -388,20 +390,115 @@ describe("a way out that leaves the screen", () => {
     expect(screen.queryByText("Setup paused · tidy")).toBeNull();
   });
 
+  it("takes an assignment issue to its layer and leaves other configuration in Settings", async () => {
+    const issue: PreflightIssue = {
+      kind: { code: "workflow_invalid", rule: "agent_profile_binding" },
+      message: "The assignment for reviewer is missing its profile.",
+      fix: "Choose an agent profile for reviewer.",
+      remediation: { kind: "edit_execution", scope: "person" },
+    };
+    const { router } = await open("/new?workflow=tidy", {}, { issues: [issue] });
+    await press("Open agent settings");
+    expect(router.state.location.pathname).toBe("/settings/execution");
+    expect(router.state.location.search).toEqual({ layer: "person" });
+
+    cleanup();
+    const other: PreflightIssue = {
+      ...issue,
+      kind: { code: "missing_commands", commands: ["test"] },
+      remediation: { kind: "edit_config", scope: "person" },
+      message: "Missing test command.",
+      fix: "Set a test command.",
+    };
+    const otherApp = await open("/new?workflow=tidy", {}, { issues: [other] });
+    await press("Open Person Settings");
+    expect(otherApp.router.state.location.pathname).toBe("/settings/person");
+    expect(otherApp.router.state.location.search).toEqual({});
+  });
+
+  it("distinguishes the personal and project layers when both need a profile", async () => {
+    const personal: PreflightIssue = {
+      ...NO_AGENT_PROFILE,
+      remediation: { kind: "edit_execution", scope: "person" },
+    };
+    const { router } = await open(
+      "/new?workflow=tidy",
+      {},
+      { issues: [NO_AGENT_PROFILE, personal] },
+    );
+    expect(screen.getByRole("button", { name: "Open project agent settings" })).toBeTruthy();
+    await press("Open personal agent settings");
+    expect(router.state.location.pathname).toBe("/settings/execution");
+    expect(router.state.location.search).toEqual({ layer: "person" });
+  });
+
+  it.each(["machine", "organization"])(
+    "keeps a %s assignment problem visible without sending the person to a different layer",
+    async (scope) => {
+      const issue: PreflightIssue = {
+        ...NO_AGENT_PROFILE,
+        message: "The assignment for reviewer is missing its profile.",
+        remediation: { kind: "edit_execution", scope },
+      };
+      await open("/new?workflow=tidy", {}, { issues: [issue] });
+      expect(screen.getByText(issue.message)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /agent settings/i })).toBeNull();
+    },
+  );
+
+  it("distinguishes agent profiles from other settings when both need attention", async () => {
+    const commands: PreflightIssue = {
+      kind: { code: "missing_commands", commands: ["test"] },
+      message: "Missing test command.",
+      fix: "Set a test command.",
+      remediation: { kind: "edit_config", scope: "project" },
+    };
+    const { router } = await open(
+      "/new?workflow=tidy",
+      {},
+      { issues: [NO_AGENT_PROFILE, commands] },
+    );
+    expect(screen.getByRole("button", { name: "Open Project Settings" })).toBeTruthy();
+    await press("Open agent settings");
+    expect(router.state.location.pathname).toBe("/settings/execution");
+    expect(router.state.location.search).toEqual({ layer: "project" });
+  });
+
+  it("offers a way to fix a binding that disappears after preflight", async () => {
+    const { daemon, router } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await press("Start run");
+    daemon.sentTo("run.start")[0]?.reject(
+      new YuntaRpcError({
+        code: "invalid",
+        rule: "agent_profile_binding",
+        problem: "The assignment for reviewer is missing its profile.",
+        fix: "Choose an agent profile for reviewer.",
+        data: null,
+      }),
+    );
+    await settle();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    await press("Open agent settings");
+    expect(router.state.location.pathname).toBe("/settings/execution");
+    expect(router.state.location.search).toEqual({ layer: "project" });
+    expect(router.state.location.hash).toBe("profiles");
+  });
+
   it("comes back to the correction it was paused on", async () => {
     const answers = { "run.get": () => STOPPED };
     const at = `/new?follows=${STOPPED.id}`;
-    const { router } = await open(at, { answers }, { issues: [NO_RUNNER] });
-    await press("Open Project Settings");
+    const { router } = await open(at, { answers }, { issues: [NO_AGENT_PROFILE] });
+    await press("Open agent settings");
     await press("Recheck and continue");
     expect(router.state.location.search).toEqual({ follows: STOPPED.id });
     expect(screen.queryByText("Setup paused · tidy")).toBeNull();
   });
 
   it("forgets what was held when the person discards the setup", async () => {
-    await open("/new?workflow=tidy", {}, { issues: [NO_RUNNER] });
+    await open("/new?workflow=tidy", {}, { issues: [NO_AGENT_PROFILE] });
     await write("Round refunds");
-    await press("Open Project Settings");
+    await press("Open agent settings");
     await press("Discard setup");
     await follow("Open New run");
     await user.click(screen.getByRole("button", { name: /^Workflow: / }));
@@ -544,7 +641,7 @@ describe("under a hand and a keyboard", () => {
     expect(starts(daemon)).toEqual([
       expect.objectContaining({
         models: [
-          { runner: "reviewer", provider: "claude", model: "claude-sonnet-5-6", effort: "xhigh" },
+          { role: "reviewer", provider: "claude", model: "claude-sonnet-5-6", effort: "xhigh" },
         ],
       }),
     ]);
@@ -565,12 +662,12 @@ describe("under a hand and a keyboard", () => {
     expect(document.activeElement).toBe(pill);
   });
 
-  it("keeps the runner of a step on a model override, and leaves a shared pick unnamed", async () => {
+  it("keeps the profile of a step on a model override, and leaves a shared pick unnamed", async () => {
     const { daemon } = await open("/new", {}, null);
     const asked = daemon.sentTo("run.preflight").at(-1);
     if (!asked) throw new Error("no check to answer");
     const report = reportOf(asked.params, "readiness", {});
-    const builder = report.execution?.runners.find(({ name }) => name === "builder");
+    const builder = report.execution?.agent_profiles.find(({ name }) => name === "builder");
     if (!builder) throw new Error("the workflow needs a builder");
     builder.icon = "fox";
     asked.resolve(report);
@@ -589,6 +686,57 @@ describe("under a hand and a keyboard", () => {
     await user.click(picker.getByRole("button", { name: "Back to every step" }));
     expect(row().textContent).toContain("Opus 5.6");
     expect(row().querySelector('[data-face="fox"]')).toBeTruthy();
+  });
+
+  it("shows each role's source and model without exposing the workflow's private key", async () => {
+    const { daemon } = await open("/new", {}, null);
+    const asked = daemon.sentTo("run.preflight").at(-1);
+    if (!asked) throw new Error("no check to answer");
+    const report = reportOf(asked.params, "readiness", {});
+    const plan = report.execution;
+    const builder = plan?.agent_profiles.find(({ name }) => name === "builder");
+    const reviewer = plan?.agent_profiles.find(({ name }) => name === "reviewer");
+    if (!plan || !builder || !reviewer) throw new Error("expected the build plan");
+    const privateName = "workflow-role-1";
+    plan.agent_profiles.push({ ...reviewer, name: "auditor", icon: "owl" });
+    plan.agent_profiles.push({ ...builder, name: privateName, workflow_role: "builder" });
+    for (const seat of plan.steps.flatMap((step) => step.seats)) {
+      if (seat.agent_profile === "reviewer") {
+        seat.binding = { role: seat.agent_profile, source: "project" };
+        seat.agent_profile = "auditor";
+      } else if (seat.agent_profile === "builder") {
+        seat.binding = { role: seat.agent_profile, source: "workflow" };
+        seat.agent_profile = privateName;
+      }
+    }
+    asked.resolve(report);
+    await settle();
+    const preview = screen.getByRole("list", { name: "Workflow roles" });
+    expect(preview.textContent).toMatch(/reviewer.*auditor.*project assignment.*Opus 5.6/);
+    expect(preview.textContent).toMatch(/builder.*workflow default.*GPT 6.2 Sol/);
+    await openModels();
+    const review = screen.getByRole("button", { name: /^plan, review: / });
+    expect(review.getAttribute("aria-label")).toMatch(/reviewer.*auditor.*project assignment/);
+    expect(review.querySelector('[data-face="owl"]')).toBeTruthy();
+    const implement = screen.getByRole("button", { name: /^implement: / });
+    expect(implement.textContent).toMatch(/builder.*workflow default/);
+    expect(document.body.innerHTML).not.toContain(privateName);
+    await user.click(review);
+    const assigned = within(screen.getByRole("dialog", { name: "Model" }));
+    expect(assigned.getByText("Assigned model")).toBeTruthy();
+    expect(assigned.queryByText("Workflow default")).toBeNull();
+    await user.click(assigned.getByRole("button", { name: "Back to every step" }));
+    await user.click(screen.getByRole("button", { name: /^implement: / }));
+    const picker = within(screen.getByRole("dialog", { name: "Model" }));
+    expect(picker.getByText(/workflow default/)).toBeTruthy();
+    expect(document.body.innerHTML).not.toContain(privateName);
+    await user.click(picker.getByRole("radio", { name: /^Haiku 5.5/ }));
+    await user.keyboard("{Escape}{Escape}");
+    await settle();
+    expect(preview.textContent).toMatch(/builder.*workflow default.*Haiku 5.5/);
+    expect(daemon.sentTo("run.preflight").at(-1)?.params.models).toEqual([
+      expect.objectContaining({ role: "builder", model: "claude-haiku-5-5" }),
+    ]);
   });
 
   // The mark of a CLI is a drawing, so a screen reader hears the provider in words.

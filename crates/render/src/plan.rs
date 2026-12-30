@@ -35,9 +35,9 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
-    FindingView, GrantProposalView, LaunchIssueView, NoteDestination, NoteState, NoteView,
-    PartDiffState, PreflightReport, RoundComparisonView, RunnerChangeView, WrittenAmount,
+    AgentProfileChangeView, BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView,
+    DocumentDelivererView, FindingView, GrantProposalView, LaunchIssueView, NoteDestination,
+    NoteState, NoteView, PartDiffState, PreflightReport, RoundComparisonView, WrittenAmount,
 };
 
 use self::card::{Reader, Reading};
@@ -569,12 +569,12 @@ fn leeway_line(option: &LeewayOption) -> String {
 }
 
 /// What the configuration says now that differs from what the run froze, in the engine's words:
-/// its heading, each runner `rebind` would apply, `from -> to`, and what a live run keeps.
+/// its heading, each agent profile `rebind` would apply, `from -> to`, and what a live run keeps.
 fn build_config_drift_block(drift: &ConfigDriftView) -> Block {
     let mut lines: Vec<Block> = drift
-        .runners
+        .agent_profiles
         .iter()
-        .map(|change| note(runner_change_line(change)))
+        .map(|change| note(agent_profile_change_line(change)))
         .collect();
     if let Some(kept) = &drift.kept {
         lines.push(prose(kept));
@@ -582,20 +582,20 @@ fn build_config_drift_block(drift: &ConfigDriftView) -> Block {
     section(drift.heading.clone(), lines)
 }
 
-/// One runner `rebind` applies, as the decision shows it:
-/// `runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity`.
+/// One agent profile `rebind` applies, as the decision shows it:
+/// `agent_profiles.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity`.
 #[must_use]
-pub fn runner_change_line(change: &RunnerChangeView) -> String {
+pub fn agent_profile_change_line(change: &AgentProfileChangeView) -> String {
     format!(
-        "runners.{}  {} -> {}",
-        change.runner,
+        "agent_profiles.{}  {} -> {}",
+        change.agent_profile,
         change.from.as_deref().unwrap_or("(not in this run)"),
         change.to
     )
 }
 
-/// The lines every surface says after a resolution, in order: `Applied runners.builder  Latest
-/// Opus on Claude Code -> Gemini Neon on Antigravity` for each runner `rebind` applied, then the
+/// The lines every surface says after a resolution, in order: `Applied agent_profiles.builder  Latest
+/// Opus on Claude Code -> Gemini Neon on Antigravity` for each agent profile `rebind` applied, then the
 /// sentence of what `grant` raised, then the [`goes_on_lines`] of a `retry` or a `rebind`. They
 /// are the result's rows, never the rows the decision showed, because `rebind` applies the
 /// configuration as it stands when the answer is recorded. Empty when the answer applied none of
@@ -616,11 +616,11 @@ pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
 /// to tell, as after a note or a stop. Not whether the command ran: one that did not is an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
-    /// The runner definitions `rebind` applied, each beside the one the run had.
-    pub rebound: Vec<RunnerChangeView>,
+    /// The agent profile definitions `rebind` applied, each beside the one the run had.
+    pub rebound: Vec<AgentProfileChangeView>,
     /// What a grant raised, in the words the engine wrote for it.
     pub granted: Option<String>,
-    /// The model the run goes on with, when the person gave it one or a runner.
+    /// The model the run goes on with, when the person gave it one or an agent profile.
     pub model: Option<ExactModel>,
     /// What the person should know of what they gave the run.
     pub warnings: Vec<String>,
@@ -688,12 +688,12 @@ fn refused_lines(command: &str, refused: &ProtocolError) -> Vec<String> {
 }
 
 fn lines_of_applied(
-    rebound: &[RunnerChangeView],
+    rebound: &[AgentProfileChangeView],
     granted: Option<&str>,
     model: Option<&ExactModel>,
     warnings: &[String],
 ) -> Vec<String> {
-    let changes = rebound.iter().map(runner_change_line);
+    let changes = rebound.iter().map(agent_profile_change_line);
     changes
         .map(|change| format!("Applied {change}"))
         .chain(granted.map(str::to_owned))
@@ -702,7 +702,7 @@ fn lines_of_applied(
 }
 
 /// The lines every surface says of a run that goes on: `Goes on with GPT 6.3 Astra · Low` for the
-/// model a person gave it, by itself or through a runner, then each warning of what they gave.
+/// model a person gave it, by itself or through an agent profile, then each warning of what they gave.
 /// Empty when it goes on as it was.
 #[must_use]
 pub fn goes_on_lines(model: Option<&ExactModel>, warnings: &[String]) -> Vec<String> {
@@ -801,9 +801,9 @@ fn with_shown_plan(
 }
 
 fn who_delivered(by: &DocumentDelivererView) -> String {
-    match (&by.runner, &by.model) {
-        (Some(runner), Some(model)) => format!("{runner} · {model}"),
-        (Some(runner), None) => runner.clone(),
+    match (&by.agent_profile, &by.model) {
+        (Some(agent_profile), Some(model)) => format!("{agent_profile} · {model}"),
+        (Some(agent_profile), None) => agent_profile.clone(),
         _ => by.node.to_string(),
     }
 }

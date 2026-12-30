@@ -1,13 +1,14 @@
 import { ChevronDown, SquareTerminal } from "lucide-react";
 import { Fragment, memo, type ReactNode, useContext, useState } from "react";
+import { AgentFace } from "../../../components/AgentFace";
 import { Part } from "../../../components/count/Total";
-import { RunnerFace } from "../../../components/RunnerFace";
 import { exceptionsOf, totalOf } from "../../../lib/breakdown";
 import { marked } from "../../../lib/marks";
 import { counted } from "../../../lib/words";
 import type { RunView, SessionView } from "../../../protocol/generated";
-import { RunnerName } from "../../models/RunnerName";
+import { AgentName } from "../../models/AgentName";
 import type { Along, Relay } from "../../models/relay";
+import { sessionSeat } from "../../models/roleBinding";
 import type { Step } from "../evidenceWords";
 import { ModelRelay } from "../ModelRelay";
 import { PlainText } from "../PlainText";
@@ -22,7 +23,7 @@ import {
   TOOLS,
   type ToolRow,
 } from "../runWindow";
-import { useClock, useListening, useOfWindow, useTalk } from "../useLiveRun";
+import { useClock, useListening, useRun, useTalk } from "../useLiveRun";
 import { Mark } from "./Mark";
 
 /** The heading names the original role. A handoff or a separate review role needs its own byline. */
@@ -30,18 +31,29 @@ function namedInHeading(run: RunView | null, sessions: readonly string[]): Sessi
   if (sessions.length !== 1) return;
   const author = run?.sessions.find(({ id }) => id === sessions[0]);
   const role = author?.accounting?.review_role;
-  if (!author?.runner || author.took_over || author.goes_on_from) return;
-  if (role && role !== author.runner) return;
+  if (!author?.agent_profile || author.took_over || author.goes_on_from) return;
+  if (role && role !== author.agent_profile) return;
   return author;
 }
 
 export function StepBy({ step }: { step: Step }) {
   const { live } = useRunScreen();
-  const icon = useOfWindow(live, ({ run }) => namedInHeading(run, step.sessions)?.icon ?? null);
+  const run = useRun(live);
+  const author = namedInHeading(run, step.sessions);
+  const seat = author && sessionSeat(run, author);
+  const icon = author?.icon;
   return (
     <span className="run-step-by">
-      {icon && <RunnerFace icon={icon} size={18} className="mr-1.5" />}
-      {step.by}
+      {seat?.binding && author?.agent_profile === seat.agent_profile ? (
+        <AgentName name={seat.agent_profile} icon={icon} binding={seat.binding}>
+          {step.by}
+        </AgentName>
+      ) : (
+        <>
+          {icon && <AgentFace icon={icon} size={18} className="mr-1.5" />}
+          {step.by}
+        </>
+      )}
     </span>
   );
 }
@@ -134,15 +146,24 @@ function SessionTalk({
   const problem = model.voiceProblem(session);
   const last = lines.at(-1);
   const first = lines[0];
+  const seat = author && sessionSeat(model.run, author);
   const namedByRelay =
     first?.kind === "relay" &&
-    first.runner === author?.runner &&
+    first.agent_profile === author?.agent_profile &&
     first.icon === (author?.icon ?? null);
   return (
-    <article className="run-talk" data-live={working || undefined} aria-label={author?.runner}>
-      {author?.runner && (first || working) && !namedByRelay ? (
+    <article
+      className="run-talk"
+      data-live={working || undefined}
+      aria-label={author?.agent_profile}
+    >
+      {author?.agent_profile && (first || working) && !namedByRelay ? (
         <small className="run-author">
-          <RunnerName name={author.runner} icon={author.icon} />
+          <AgentName
+            name={author.agent_profile}
+            icon={author.icon}
+            binding={seat?.agent_profile === author.agent_profile ? seat.binding : null}
+          />
         </small>
       ) : null}
       {goesFurtherBack || problem ? (

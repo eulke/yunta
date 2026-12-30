@@ -21,7 +21,7 @@ function unobscured(element: Element) {
 
 async function category(page: Page, name: string) {
   const picker = page.getByLabel("Configuration category");
-  await expect(page.getByRole("heading", { name: "Project", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^(Project|Agents)$/ })).toBeVisible();
   await expect(picker).toBeAttached();
   if (await picker.isVisible()) await picker.selectOption({ label: name });
   else await page.getByRole("button", { name, exact: true }).first().click();
@@ -40,7 +40,7 @@ async function capture(page: Page, project: string, step: string) {
   ).toBeLessThanOrEqual(1);
 }
 
-test("edits command lines and what takes over from a runner in the same draft, saves the exact values and reopens them", async ({
+test("saves commands and limits in Project and the profile fallback order in Agents", async ({
   page,
 }, info) => {
   test.setTimeout(60_000);
@@ -64,7 +64,7 @@ commands:
       echo one
       echo two
     repeatable: true
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet, effort: high, fallback: [peer, backup] }
   peer: { provider: codex }
   backup: { provider: claude }
@@ -131,29 +131,6 @@ runners:
     await cmd.fill(script);
     await expect(save).toBeEnabled();
     await capture(page, info.project.name, "command");
-    await category(page, "Runners");
-    const identity = page.getByRole("button", { name: "Edit identity for builder" });
-    const personality = page.getByRole("textbox", { name: "Personality" });
-    const guidance = "State your assumptions.\nAsk for evidence before making a claim.";
-    await identity.click();
-    await page.getByRole("radio", { name: "Cat" }).click();
-    await page.keyboard.down("ArrowRight");
-    await expect(page.getByRole("radio", { name: "Owl" })).toBeChecked();
-    await page.keyboard.up("ArrowRight");
-    await personality.fill(guidance);
-    await capture(page, info.project.name, "identity");
-    await page.getByRole("button", { name: "Done", exact: true }).click();
-    const order = page.getByRole("button", { name: /^If builder can't run: / });
-    await expect(order).toHaveAccessibleName("If builder can't run: peer, then backup");
-    await order.click();
-    const move = page.getByRole("button", { name: "Move backup up" });
-    await move.press("Enter");
-    await expect(move).toBeDisabled();
-    await expect(move).toBeFocused();
-    await capture(page, info.project.name, "order");
-    await page.keyboard.press("Escape");
-    await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
-    await expect(save).toBeEnabled();
     await category(page, "Limits");
     const visits = page.getByLabel("Step visits", { exact: true });
     await expect(visits).toHaveValue("3");
@@ -176,8 +153,6 @@ runners:
     const settings = diff.getByRole("list", { name: "Changed settings" });
     await expect(settings.getByText("Step visits")).toBeVisible();
     await expect(settings.getByText("lint", { exact: true })).toBeVisible();
-    await expect(settings.getByText("builder", { exact: true })).toBeVisible();
-    await expect(settings).toContainText("Icon · Personality · Fallback runners");
     await expect(settings.getByText("Command text", { exact: true })).toBeVisible();
     await expect(settings).not.toContainText("echo first");
     await expect(diff.getByText(/Keep the project note/)).toHaveCount(0);
@@ -193,12 +168,49 @@ runners:
     await page.reload({ waitUntil: "networkidle" });
     await category(page, "Limits");
     await expect(visits).toHaveValue("4");
-    await category(page, "Runners");
+    await choose("Agents");
+    const layer = page.getByRole("combobox", { name: "Settings for" });
+    await expect(layer).toHaveValue("person");
+    await layer.selectOption("project");
+    await expect(layer).toHaveValue("project");
+    await category(page, "Agent profiles");
+    const identity = page.getByRole("button", { name: "Edit identity for builder" });
+    const personality = page.getByRole("textbox", { name: "Personality" });
+    const guidance = "State your assumptions.\nAsk for evidence before making a claim.";
+    await identity.click();
+    await page.getByRole("radio", { name: "Cat" }).click();
+    await page.keyboard.down("ArrowRight");
+    await expect(page.getByRole("radio", { name: "Owl" })).toBeChecked();
+    await page.keyboard.up("ArrowRight");
+    await personality.fill(guidance);
+    await capture(page, info.project.name, "identity");
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    const order = page.getByRole("button", { name: /^If builder can't run: / });
+    await expect(order).toHaveAccessibleName("If builder can't run: peer, then backup");
+    await order.click();
+    const move = page.getByRole("button", { name: "Move backup up" });
+    await move.press("Enter");
+    await expect(move).toBeDisabled();
+    await expect(move).toBeFocused();
+    await capture(page, info.project.name, "order");
+    await page.keyboard.press("Escape");
+    await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
+    await expect(save).toBeEnabled();
+    await page.getByRole("button", { name: "Review changes" }).click();
+    await expect(settings.getByText("builder", { exact: true })).toBeVisible();
+    await expect(settings).toContainText("Icon · Personality · Fallback profiles");
+    await diff.getByRole("button", { name: "Back to settings" }).click();
+    await save.click();
+    await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(layer).toHaveValue("project");
+    await category(page, "Agent profiles");
     await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
     await identity.click();
     await expect(page.getByRole("radio", { name: "Owl" })).toBeChecked();
     await expect(personality).toHaveValue(guidance);
     await page.keyboard.press("Escape");
+    await choose("Project");
     await category(page, "Commands");
     await page.getByRole("button", { name: /lint.*echo/ }).click();
     await expect(cmd).toHaveValue(script);

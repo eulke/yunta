@@ -57,6 +57,16 @@ function changes(before: ConfigForm, after: ConfigForm): Change[] {
       const previous = at(was, [label]);
       const next = at(now, [label]);
       if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+      if (group === "assignments") {
+        rows.push({
+          path,
+          section: titleOf(group),
+          label,
+          from: typeof previous === "string" ? previous : "Inherited",
+          to: typeof next === "string" ? next : "Inherited",
+        });
+        continue;
+      }
       const to = entryChange(nestedLabels[group], previous, next);
       rows.push({ path, section: titleOf(group), label, to });
     }

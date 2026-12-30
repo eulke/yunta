@@ -12,7 +12,7 @@ use crate::project::{ids, lines, Project};
 use crate::stories::small;
 
 const HEADER: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 nodes:
 ";
 
@@ -168,7 +168,7 @@ async fn each_reviewer_holds_its_own_reviews() {
     let nodes = "  review:
     kind: agent
     permissions: read
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     prompt: Review the guide.
     criteria:
       - { cmd: \"test -f fixed.txt\", proves: Somebody fixed it }

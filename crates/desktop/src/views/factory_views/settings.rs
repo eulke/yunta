@@ -2,30 +2,31 @@
 //! input until Apply. Only a validated patch enters the shared YAML draft.
 //! The daemon supplies effective values for display and owns the checked save.
 
+mod agent_profiles;
 mod choices;
 mod controls;
 mod editor;
 mod leeway;
 mod lines;
-mod runners;
 mod written;
 
 use super::*;
 use crate::workspace::{ConfigScopeEditorState, SettingsAt};
+use agent_profiles::Place;
+pub(in crate::views::factory_views) use agent_profiles::{AgentProfileEdits, AgentProfilesView};
 use choices::*;
 pub(in crate::views::factory_views) use leeway::{LeewayEdit, LeewayView};
 use lines::{empty_means, inherited, lines_of, AmountLine, LimitPart};
-use runners::Place;
-pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
-use yunta_domain::config::{KnownCli, RunnerConfig};
+use yunta_domain::config::{AgentProfile, KnownCli};
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 use yunta_protocol::methods::ProjectUsageView;
+use yunta_render::role_assignments;
 
 type Layer = (ConfigScope, Option<String>);
 
-/// The section of the table of runners.
-const RUNNERS: &str = "Runners";
+/// The section of the table of agent profiles.
+const AGENT_PROFILES: &str = "Agent profiles";
 
 /// The section of what runs may use of the machine and of the providers.
 const LIMITS: &str = "Limits";
@@ -47,8 +48,8 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn new(theme: DesktopTheme, cx: &mut Context<FactoryWorkspaceView>) -> Self {
         let search = cx.new(|cx| {
-            TextInput::new("Find a setting or runner", false, theme, cx)
-                .into_form_field("Find a setting or runner")
+            TextInput::new("Find a setting or profile", false, theme, cx)
+                .into_form_field("Find a setting or profile")
         });
         cx.subscribe(&search, |_, field, event, cx| {
             if matches!(event, TextInputEvent::Cancelled) {
@@ -173,6 +174,7 @@ impl Kind {
 
 #[derive(Clone, Copy)]
 enum Record {
+    Assignment,
     Command,
     Provider,
     Mcp,
@@ -181,6 +183,11 @@ enum Record {
 impl Record {
     fn id(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Self::Assignment => (
+                role_assignments::SECTION,
+                role_assignments::KEY,
+                "role assignment",
+            ),
             Self::Command => ("Commands", "commands", "command"),
             Self::Provider => ("Providers", "providers", "provider"),
             Self::Mcp => ("MCP", "mcp", "MCP server"),
@@ -189,6 +196,7 @@ impl Record {
 
     fn fields(self) -> &'static [(&'static str, &'static str, Kind)] {
         match self {
+            Self::Assignment => &[("agent_profile", "Agent profile", Kind::Text)],
             Self::Command => &[
                 ("cmd", "Command", Kind::Script),
                 ("environment", "Environment", Kind::Text),
@@ -225,7 +233,12 @@ impl Record {
     }
 }
 
-const RECORDS: [Record; 3] = [Record::Provider, Record::Command, Record::Mcp];
+const RECORDS: [Record; 4] = [
+    Record::Assignment,
+    Record::Provider,
+    Record::Command,
+    Record::Mcp,
+];
 
 #[derive(Clone)]
 enum Editing {
@@ -317,9 +330,9 @@ impl FactoryWorkspaceView {
             t,
             cx.listener(move |this, _, window, cx| {
                 if !this.settings.advanced
-                    && !this
-                        .runners
-                        .update(cx, |runners, cx| runners.apply_identity(window, cx))
+                    && !this.agent_profiles.update(cx, |agent_profiles, cx| {
+                        agent_profiles.apply_identity(window, cx)
+                    })
                 {
                     return;
                 }
@@ -336,13 +349,13 @@ impl FactoryWorkspaceView {
         .debug_selector(|| "settings-mode".into())
     }
 
-    /// Whether the runners of the layer are on the page: their section, or a search over all.
-    fn shows_runners(&self, store: &DesktopStore, cx: &App) -> bool {
+    /// Whether the agent profiles of the layer are on the page: their section, or a search over all.
+    fn shows_agent_profiles(&self, store: &DesktopStore, cx: &App) -> bool {
         self.active_section == FactorySection::Settings
             && store.active_settings_scope != ConfigScope::Organization
             && !self.settings.advanced
             && !self.settings.editing(store)
-            && (self.settings.section == RUNNERS || !self.settings.query(cx).is_empty())
+            && (self.settings.section == AGENT_PROFILES || !self.settings.query(cx).is_empty())
     }
 
     /// Whether the page is the section of how far a step goes by itself.
@@ -355,16 +368,17 @@ impl FactoryWorkspaceView {
             && of_it.is_some_and(|field| field.section == self.settings.section)
     }
 
-    /// Tells the runners and the leeway where they are before the page paints.
-    pub(super) fn place_runners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Tells the agent profiles and the leeway where they are before the page paints.
+    pub(super) fn place_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
         let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
         if let Some(at) = at.flatten() {
-            if let SettingsAt::FallbacksOf(runner) = at {
-                self.runners
-                    .update(cx, |runners, _| runners.opens_fallbacks_of(runner));
+            if let SettingsAt::FallbacksOf(agent_profile) = at {
+                self.agent_profiles.update(cx, |agent_profiles, _| {
+                    agent_profiles.opens_fallbacks_of(agent_profile)
+                });
             }
-            self.settings.section = RUNNERS.into();
+            self.settings.section = AGENT_PROFILES.into();
             self.settings.advanced = false;
             self.settings
                 .search
@@ -373,22 +387,28 @@ impl FactoryWorkspaceView {
         let store = self.store.read(cx);
         let width = super::super::components::pane_width(store, self.origin, window);
         let place = Place {
-            shows: self.shows_runners(store, cx),
+            shows: self.shows_agent_profiles(store, cx),
             width,
             query: self.settings.query(cx),
         };
         let on_its_page = self.is_on_the_leeway(store, cx);
         self.leeway
             .update(cx, |leeway, cx| leeway.paints_in(width, on_its_page, cx));
-        self.runners
-            .update(cx, |runners, cx| runners.paints_at(place, window, cx));
+        self.agent_profiles.update(cx, |agent_profiles, cx| {
+            agent_profiles.paints_at(place, window, cx)
+        });
     }
 
-    pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {
+    pub(super) fn edit_agent_profiles(
+        &mut self,
+        edits: &AgentProfileEdits,
+        cx: &mut Context<Self>,
+    ) {
         self.patch_settings(edits.edits.clone(), cx);
         if self.settings.error.is_some() {
-            self.runners
-                .update(cx, |runners, cx| runners.read_again(edits, cx));
+            self.agent_profiles.update(cx, |agent_profiles, cx| {
+                agent_profiles.read_again(edits, cx)
+            });
         }
     }
 
@@ -402,20 +422,23 @@ impl FactoryWorkspaceView {
         }
     }
 
-    /// The draft of `scope` with any open identity and new runner. Keep both if the patch fails.
+    /// The draft of `scope` with any open identity and new agent profile. Keep both if the patch fails.
     pub(super) fn draft_to_save(
         &mut self,
         scope: ConfigScope,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx))?;
+        let edits = self
+            .agent_profiles
+            .update(cx, |agent_profiles, cx| agent_profiles.finish(cx))?;
         if !edits.is_empty() {
             self.patch_settings(edits, cx);
         }
         if self.settings.error.is_some() {
             return None;
         }
-        self.runners.update(cx, |runners, cx| runners.accepted(cx));
+        self.agent_profiles
+            .update(cx, |agent_profiles, cx| agent_profiles.accepted(cx));
         let editor = self.store.read(cx).config_editors.get(&scope)?;
         Some(editor.draft_source.clone())
     }
@@ -460,7 +483,12 @@ impl FactoryWorkspaceView {
                     .as_ref()
                     .and_then(|name| form.values.get(group)?.get(name));
                 if name.is_none() {
-                    specs.push(("name".into(), "Name".into(), Kind::Text, None));
+                    let label = if matches!(record, Record::Assignment) {
+                        "Workflow role"
+                    } else {
+                        "Name"
+                    };
+                    specs.push(("name".into(), label.into(), Kind::Text, None));
                 }
                 for (field, label, kind) in record.fields() {
                     let initial = old
@@ -842,6 +870,8 @@ impl FactoryWorkspaceView {
         let mut body = col(t);
         let mut shown = false;
         let show_group = query.is_empty()
+            || section.to_lowercase().contains(query)
+            || label.contains(query)
             || group.contains(query)
             || record
                 .fields()
@@ -864,8 +894,12 @@ impl FactoryWorkspaceView {
             );
         }
         body = body.child(top);
+        if matches!(record, Record::Assignment) {
+            return show_group.then(|| body.child(hint(role_assignments::GUIDE, t)));
+        }
         for (name, value) in values[group].as_object().into_iter().flatten() {
             let summary = match record {
+                Record::Assignment => String::new(),
                 Record::Command => value["environment"]
                     .as_str()
                     .map(|name| format!("Environment · {name}"))
@@ -957,8 +991,8 @@ impl FactoryWorkspaceView {
             .min_h_0()
             .overflow_y_scroll()
             .debug_selector(|| "settings-body".into())
-            .when(self.shows_runners(store, cx), |page| {
-                page.track_scroll(self.runners.read(cx).page())
+            .when(self.shows_agent_profiles(store, cx), |page| {
+                page.track_scroll(self.agent_profiles.read(cx).page())
             })
             .when_some(self.leeway.read(cx).page(), |page, scroll| {
                 page.track_scroll(scroll)
@@ -975,7 +1009,7 @@ impl FactoryWorkspaceView {
             ConfigScope::Organization => "Organization policy".into(),
         };
         head = head.child(super::super::components::heading(title, 16., t));
-        if ed.is_dirty() || self.runners.read(cx).has_identity_edit(cx) {
+        if ed.is_dirty() || self.agent_profiles.read(cx).has_identity_edit(cx) {
             head = head.child(hint("Unsaved changes", t));
         }
         if store.new_run().is_some() && scope == ConfigScope::Project {
@@ -1035,7 +1069,7 @@ impl FactoryWorkspaceView {
                 .iter()
                 .take(1)
                 .map(|field| field.section.as_str())
-                .chain([RUNNERS])
+                .chain([AGENT_PROFILES])
                 .chain(RECORDS.iter().map(|record| record.id().0))
                 .chain(
                     form.fields
@@ -1053,7 +1087,8 @@ impl FactoryWorkspaceView {
                 let id = format!("settings-section-{section}");
                 let current = query.is_empty() && self.settings.section == section;
                 let name = section.to_string();
-                let is_unfinished = (section == RUNNERS && self.runners.read(cx).is_unfinished(cx))
+                let is_unfinished = (section == AGENT_PROFILES
+                    && self.agent_profiles.read(cx).is_unfinished(cx))
                     || (Some(section) == of_the_leeway && self.leeway.read(cx).is_unfinished(cx));
                 let label = if is_unfinished {
                     format!("{section} · unfinished")
@@ -1093,11 +1128,14 @@ impl FactoryWorkspaceView {
         }
         let mut results = 0;
         let mut last_part = None;
-        let other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
+        let mut other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
             other_fields(form)
         } else {
             Vec::new()
         };
+        if !is_policy && (!query.is_empty() || self.settings.section == role_assignments::SECTION) {
+            other.extend(role_assignments::fields(form));
+        }
         let is_limits = query.is_empty() && !is_policy && self.settings.section == LIMITS;
         let mut fields: Vec<&ConfigField> = form.fields.iter().chain(&other).collect();
         if is_limits {
@@ -1165,8 +1203,8 @@ impl FactoryWorkspaceView {
                     ),
             );
         }
-        if self.shows_runners(store, cx) && self.runners.read(cx).is_found(cx) {
-            body = body.child(self.runners.clone());
+        if self.shows_agent_profiles(store, cx) && self.agent_profiles.read(cx).is_found(cx) {
+            body = body.child(self.agent_profiles.clone());
             results += 1;
         }
         if !is_policy {
@@ -1203,7 +1241,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             return;
         }
         let is_in_table =
-            |group: &str, key: &str| group == "runners" && RunnerConfig::KEYS.contains(&key);
+            |group: &str, key: &str| group == "agent_profiles" && AgentProfile::KEYS.contains(&key);
         if matches!(path.as_slice(), [key] if key == "version")
             || matches!(path.as_slice(), [group, _, key] if is_in_table(group, key))
         {

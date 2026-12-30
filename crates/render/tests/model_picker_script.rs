@@ -15,15 +15,16 @@ use yunta_domain::id::Timestamp;
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::ProviderModelsView;
+use yunta_render::agent_profile_settings::{
+    AgentProfileRef, AgentProfileRow, AgentProfileSettings, AgentProfilesAction, FallbackKind,
+    FallbackList, FallbackModels, FallbackRow, OpenView, RulePicker, RuleState, Tab,
+    FALLBACKS_IN_ORDER,
+};
 use yunta_render::model_picker::{About, Dock, EffortView, ModelsView, PickerAction, Section};
 use yunta_render::next_model::NextModel;
-use yunta_render::runner_settings::{
-    FallbackKind, FallbackList, FallbackModels, FallbackRow, OpenView, RulePicker, RuleState,
-    RunnerRef, RunnerRow, RunnerSettings, RunnersAction, Tab, FALLBACKS_IN_ORDER,
-};
 use yunta_testkit::model_picker::{
-    ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
-    ShownList, ShownRule, ShownRunner, Step,
+    ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownAgentProfile,
+    ShownFallback, ShownFallbacks, ShownList, ShownRule, Step,
 };
 
 use shown::{
@@ -169,11 +170,11 @@ impl<'a, M: Model> Screen<'a, M> {
             | Step::MoveFallbackUp { .. }
             | Step::MoveFallbackDown { .. }
             | Step::RemoveFallback { .. }
-            | Step::RemoveRunner { .. }
-            | Step::AddRunner {}
-            | Step::NameRunner { .. }
-            | Step::CreateRunner {}
-            | Step::CancelRunner {} => {
+            | Step::RemoveAgentProfile { .. }
+            | Step::AddAgentProfile {}
+            | Step::NameAgentProfile { .. }
+            | Step::CreateAgentProfile {}
+            | Step::CancelAgentProfile {} => {
                 let ask = self.model.act(step, self.script.now)?;
                 self.ask(ask);
                 Ok(())
@@ -245,11 +246,11 @@ const NO_DOCK: Dock = Dock {
     effort: EffortView::Unsaid,
 };
 
-/// The runners of a layer, with its draft as a screen keeps it.
+/// The agent profiles of a layer, with its draft as a screen keeps it.
 struct Settings<'a> {
     script: &'a ModelPickerScript,
     place: &'a SettingsPlace,
-    model: RunnerSettings,
+    model: AgentProfileSettings,
     /// The configuration being edited.
     source: String,
     /// Whether the daemon answers each edit with the form of the draft.
@@ -264,13 +265,22 @@ impl<'a> Settings<'a> {
         place: &'a SettingsPlace,
         answers: bool,
     ) -> Result<Self, String> {
-        let runners = place.runners.iter().map(|(name, entry)| ConfigEdit::Set {
-            path: vec!["runners".into(), name.clone()],
-            value: entry.clone(),
-        });
-        let source = form("", ConfigScope::Project, &runners.collect::<Vec<_>>(), None)?.source;
-        let mut model = RunnerSettings::new(place.project.clone());
-        model.form_read(&script.form(place, &place.runners));
+        let agent_profiles = place
+            .agent_profiles
+            .iter()
+            .map(|(name, entry)| ConfigEdit::Set {
+                path: vec!["agent_profiles".into(), name.clone()],
+                value: entry.clone(),
+            });
+        let source = form(
+            "",
+            ConfigScope::Project,
+            &agent_profiles.collect::<Vec<_>>(),
+            None,
+        )?
+        .source;
+        let mut model = AgentProfileSettings::new(place.project.clone());
+        model.form_read(&script.form(place, &place.agent_profiles));
         model.providers_read(&script.statuses(&place.stops));
         Ok(Self {
             script,
@@ -291,7 +301,10 @@ impl<'a> Settings<'a> {
         self.source = draft.source;
         self.edits.extend(edits);
         if self.answers {
-            let written = draft.values.get("runners").and_then(|all| all.as_object());
+            let written = draft
+                .values
+                .get("agent_profiles")
+                .and_then(|all| all.as_object());
             let written = written.cloned().unwrap_or_default();
             self.model
                 .form_read(&self.script.form(self.place, &written));
@@ -319,74 +332,84 @@ impl<'a> Settings<'a> {
     }
 
     /// The action of `step`, found in what the screen offers.
-    fn action(&self, step: &Step, now: Timestamp) -> Result<RunnersAction, String> {
+    fn action(&self, step: &Step, now: Timestamp) -> Result<AgentProfilesAction, String> {
         let at = |name: &String| {
             let entries = self.fallbacks(now)?.entries;
             let at = entries.iter().position(|entry| entry.name == *name);
             at.ok_or_else(|| "the list has no such entry".to_owned())
         };
         let row = |name: &String| {
-            let mut rows = self.model.runners().into_iter();
-            let row = rows.find(|row| row.runner == RunnerRef::Named(name.clone()));
-            row.ok_or("the table has no such runner")
+            let mut rows = self.model.agent_profiles().into_iter();
+            let row = rows.find(|row| row.agent_profile == AgentProfileRef::Named(name.clone()));
+            row.ok_or("the table has no such agent profile")
         };
         let adds = || {
-            let mut rows = self.model.runners().into_iter();
-            let new = rows.find(|row| row.runner == RunnerRef::New);
-            new.ok_or("no runner is being added")
+            let mut rows = self.model.agent_profiles().into_iter();
+            let new = rows.find(|row| row.agent_profile == AgentProfileRef::New);
+            new.ok_or("no agent profile is being added")
         };
         Ok(match step {
-            Step::OpenModels { runner: None } => RunnersAction::OpenModel(adds()?.runner),
-            Step::OpenModels { runner: Some(name) } => RunnersAction::OpenModel(row(name)?.runner),
+            Step::OpenModels {
+                agent_profile: None,
+            } => AgentProfilesAction::OpenModel(adds()?.agent_profile),
+            Step::OpenModels {
+                agent_profile: Some(name),
+            } => AgentProfilesAction::OpenModel(row(name)?.agent_profile),
             Step::CloseModels {} => {
                 self.rule(now)?;
-                RunnersAction::Close
+                AgentProfilesAction::Close
             }
             Step::ShowTab { tab } => {
                 let mut tabs = [Tab::Latest, Tab::Fixed].into_iter();
-                RunnersAction::ShowTab(tabs.find(|each| each.label() == tab).ok_or("no such tab")?)
+                AgentProfilesAction::ShowTab(
+                    tabs.find(|each| each.label() == tab).ok_or("no such tab")?,
+                )
             }
             Step::FollowLatest {} => {
                 let offered = self.rule(now)?.follow_latest;
                 offered.ok_or("nothing offers it")?;
-                RunnersAction::FollowLatest
+                AgentProfilesAction::FollowLatest
             }
-            Step::OpenFallbacks { runner } => RunnersAction::OpenFallbacks(row(runner)?.name),
+            Step::OpenFallbacks { agent_profile } => {
+                AgentProfilesAction::OpenFallbacks(row(agent_profile)?.name)
+            }
             Step::CloseFallbacks {} => {
                 self.fallbacks(now)?;
-                RunnersAction::Close
+                AgentProfilesAction::Close
             }
-            Step::AddFallback { runner } => {
+            Step::AddFallback { agent_profile } => {
                 let others = self.fallbacks(now)?.others;
-                let offered = others.into_iter().find(|other| other.name == *runner);
-                RunnersAction::AddFallback(offered.ok_or("the list does not offer it")?.name)
+                let offered = others
+                    .into_iter()
+                    .find(|other| other.name == *agent_profile);
+                AgentProfilesAction::AddFallback(offered.ok_or("the list does not offer it")?.name)
             }
             Step::AnotherModel {} => {
                 self.fallbacks(now)?;
-                RunnersAction::AnotherModel
+                AgentProfilesAction::AnotherModel
             }
-            Step::MoveFallbackUp { entry } => RunnersAction::MoveFallbackUp(at(entry)?),
-            Step::MoveFallbackDown { entry } => RunnersAction::MoveFallbackDown(at(entry)?),
-            Step::RemoveFallback { entry } => RunnersAction::RemoveFallback(at(entry)?),
-            Step::RemoveRunner { runner } => {
-                same(&row(runner)?.inherited, &false)?;
-                RunnersAction::RemoveRunner(runner.clone())
+            Step::MoveFallbackUp { entry } => AgentProfilesAction::MoveFallbackUp(at(entry)?),
+            Step::MoveFallbackDown { entry } => AgentProfilesAction::MoveFallbackDown(at(entry)?),
+            Step::RemoveFallback { entry } => AgentProfilesAction::RemoveFallback(at(entry)?),
+            Step::RemoveAgentProfile { agent_profile } => {
+                same(&row(agent_profile)?.inherited, &false)?;
+                AgentProfilesAction::RemoveAgentProfile(agent_profile.clone())
             }
-            Step::AddRunner {} => RunnersAction::AddRunner,
-            Step::NameRunner { name } => {
+            Step::AddAgentProfile {} => AgentProfilesAction::AddAgentProfile,
+            Step::NameAgentProfile { name } => {
                 adds()?;
-                RunnersAction::NameRunner(name.clone())
+                AgentProfilesAction::NameAgentProfile(name.clone())
             }
-            Step::CreateRunner {} => RunnersAction::CreateRunner,
-            Step::CancelRunner {} => RunnersAction::CancelRunner,
+            Step::CreateAgentProfile {} => AgentProfilesAction::CreateAgentProfile,
+            Step::CancelAgentProfile {} => AgentProfilesAction::CancelAgentProfile,
             in_picker => match self.models_to_add(now) {
                 Some(models) => {
                     let taken = taken(in_picker, &models.sections, &NO_DOCK)?;
-                    RunnersAction::FallbackModels(taken)
+                    AgentProfilesAction::FallbackModels(taken)
                 }
                 None => {
                     let rule = self.rule(now)?;
-                    RunnersAction::Picker(taken(in_picker, &rule.sections, &rule.dock)?)
+                    AgentProfilesAction::Picker(taken(in_picker, &rule.sections, &rule.dock)?)
                 }
             },
         })
@@ -408,7 +431,7 @@ impl Model for Settings<'_> {
         let reaction = self.model.act(action);
         self.edit(reaction.edits)?;
         if in_a_rule && matches!(step, Step::EnterInSearch {}) {
-            let closed = self.model.act(RunnersAction::Close);
+            let closed = self.model.act(AgentProfilesAction::Close);
             self.edit(closed.edits)?;
         }
         Ok(reaction.ask)
@@ -421,14 +444,21 @@ impl Model for Settings<'_> {
                 same(&is_open, open)
             }
             Step::LeadSays { words } => same(&self.model.lead(), words),
-            Step::RunnersShow { runners } => {
-                let shown = self.model.runners().into_iter().map(shown_runner);
-                same(&shown.collect(), runners)
+            Step::AgentProfilesShow { agent_profiles } => {
+                let shown = self
+                    .model
+                    .agent_profiles()
+                    .into_iter()
+                    .map(shown_agent_profile);
+                same(&shown.collect(), agent_profiles)
             }
-            Step::RunnerShows(stated) => {
-                let mut rows = self.model.runners().into_iter();
+            Step::AgentProfileShows(stated) => {
+                let mut rows = self.model.agent_profiles().into_iter();
                 let row = rows.find(|row| row.name == stated.name);
-                same(&shown_runner(row.ok_or("no such runner")?), stated)
+                same(
+                    &shown_agent_profile(row.ok_or("no such agent profile")?),
+                    stated,
+                )
             }
             Step::RuleShows(stated) => {
                 let rule = self.rule(now)?;
@@ -476,14 +506,14 @@ impl Model for Settings<'_> {
     }
 }
 
-fn shown_runner(row: RunnerRow) -> ShownRunner {
+fn shown_agent_profile(row: AgentProfileRow) -> ShownAgentProfile {
     let (today, newer) = match row.model.as_ref().and_then(|model| model.state.clone()) {
         Some(RuleState::Today(words)) => (Some(words), None),
         Some(RuleState::NewerIsOut(words)) => (None, Some(words)),
         None => (None, None),
     };
     let (model, provider) = (row.model.map(|model| (model.label, model.provider))).unzip();
-    ShownRunner {
+    ShownAgentProfile {
         name: row.name,
         model,
         provider,
@@ -498,7 +528,7 @@ fn shown_runner(row: RunnerRow) -> ShownRunner {
 
 fn shown_fallback(row: FallbackRow) -> ShownFallback {
     ShownFallback {
-        name: (row.kind == FallbackKind::Runner).then_some(row.name),
+        name: (row.kind == FallbackKind::AgentProfile).then_some(row.name),
         model: row.model.map(|model| model.label),
         problem: row.problem,
     }

@@ -47,8 +47,8 @@ export function ModelPrices({
             <PriceTable models={data.models} onSetPrice={canSetPrice ? setPriced : null} />
           ) : (
             <p className="px-4 py-4 text-label text-ink-muted">
-              The models of your runners show here once Yunta has listed them, and the ones your
-              runs use.
+              The models in your agent profiles show here once Yunta has listed them, and the ones
+              your runs use.
             </p>
           )}
           <PriceList prices={data} project={project} now={now} />

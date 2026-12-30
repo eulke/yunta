@@ -1,6 +1,6 @@
 import type {
+  AgentProfileChangeView,
   Part,
-  RunnerChangeView,
   RunStatus,
   SpendLimit,
   StopReason,
@@ -24,9 +24,9 @@ export function decodeUlidTimestampMs(id: string): number | null {
   return Number.isFinite(ts) && ts > 0 ? ts : null;
 }
 
-/** One runner a `rebind` would apply: `runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */
-export function formatRunnerChange(change: RunnerChangeView): string {
-  return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
+/** One profile a `rebind` would apply: `agent_profiles.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */
+export function formatAgentProfileChange(change: AgentProfileChangeView): string {
+  return `agent_profiles.${change.agent_profile}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
 }
 
 export function shortCommit(commit: string): string {

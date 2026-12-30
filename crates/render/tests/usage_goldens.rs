@@ -385,7 +385,7 @@ fn at_work() -> RunView {
 fn session(at: &str, model: &str, used: Option<(&str, &str)>, active: bool) -> SessionView {
     let mut session: SessionView = serde_json::from_value(json!({
         "id": SessionId::from_parts(at.len() as u64, 0), "node": at, "visit": 1,
-        "runner": "builder", "provider": "claude", "model": "the-id", "model_name": model,
+        "agent_profile": "builder", "provider": "claude", "model": "the-id", "model_name": model,
         "active": active, "standing": if active { "running" } else { "closed" },
         "backend": "seatbelt",
     }))
@@ -533,7 +533,7 @@ fn one_turn_paid_by(billing: Billing) -> Vec<Event> {
         cli: Some(KnownCli::Claude),
         effort: None,
         review_role: None,
-        runner_name: None,
+        agent_profile_name: None,
         goes_on_from: None,
         launch: yunta_domain::launch::SessionLaunch::example(),
     };
@@ -783,8 +783,8 @@ fn preflight() -> PreflightReport {
         "ok": true, "mode": "readiness", "workflow": "fragua", "base_sha": "4f1c2ab", "warnings": [],
         "issues": [], "project_initialized": true, "inputs": [],
         "execution": { "steps": [{ "path": "sort", "loads": "run",
-            "seats": [{ "role": "builder", "runner": "builder" }] }],
-            "runners": [], "providers": [], "truncated": false },
+            "seats": [{ "role": "builder", "agent_profile": "builder" }] }],
+            "agent_profiles": [], "providers": [], "truncated": false },
     }))
     .unwrap();
     report.execution.limit = SpendLimit {

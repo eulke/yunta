@@ -1718,7 +1718,7 @@ button.run-to:hover,
   filter: brightness(0.92);
 }
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .runner-face {
+  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .agent_profile-face {
     transform-origin: 24% 38%;
     animation: run-greet 600ms var(--s-ease-standard);
   }

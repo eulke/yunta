@@ -14,7 +14,7 @@ import { yuntaClient } from "../../protocol/client";
 import type { LeewaySetting } from "../../protocol/generated";
 import { layerSaying } from "../outside-plan/layerScript";
 import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
-import { useProjectRunners } from "./RunnerFields";
+import { useRoleChoices } from "./RoleFields";
 
 const LIMIT: [string, string | null][] = [
   ["max_cost", "$0.50"],
@@ -50,7 +50,7 @@ async function inspect(
   let pending: string | null = null;
   const route = createRootRoute({
     component: function Inspector() {
-      const runners = useProjectRunners("payments-api", null);
+      const roleChoices = useRoleChoices("payments-api", null);
       const [draft, setDraft] = useState<InspectorDraft>({ rename: null, edit: null });
       pending = pendingName(draft);
       return (
@@ -60,7 +60,7 @@ async function inspect(
           edges={[]}
           rootProperties={[]}
           past={null}
-          runners={runners}
+          roleChoices={roleChoices}
           ways={ways}
           faults={[]}
           readOnly={readOnly}

@@ -3314,7 +3314,7 @@ impl Dispatcher {
                     .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
                 let asked = self.asked_by(auth, &actor)?;
                 self.authorize_handoff_entry_gate_resolve(&catalog, auth, &eng, p)?;
-                // Another model and a runner's new definition are fixed from the lists there are
+                // Another model and an agent profile's new definition are fixed from the lists there are
                 // when the answer is written.
                 if p.model.is_some() || p.option.as_str() == "rebind" {
                     let provider = p.model.as_ref().and_then(|pick| pick.provider.as_ref());
@@ -4360,14 +4360,36 @@ impl Dispatcher {
                             }
                         }
                     }
+                    for (role, assignment) in &report.effective.run.assignments {
+                        if p.scope.is_some()
+                            && scope != assignment.source
+                            && scope != yunta_domain::config::ConfigScope::Project
+                        {
+                            continue;
+                        }
+                        if let Some(problem) = &assignment.problem {
+                            diagnostics.push(WorkflowDiagnosticView {
+                                rule: "agent_profile_binding".to_owned(),
+                                message: problem.clone(),
+                                fix: format!("assign `{role}` to an available agent profile or remove its assignment"),
+                                line: None,
+                                column: None,
+                                length: None,
+                            });
+                        }
+                    }
                     if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
                         let effective = &report.effective;
                         diagnostics.extend(target_engine.levels_written_wrong(effective));
-                        for (runner_name, runner) in &effective.run.runners {
-                            for (message, fix) in runner.level_mistakes(&effective.host.providers) {
+                        for (agent_profile_name, agent_profile) in &effective.run.agent_profiles {
+                            for (message, fix) in
+                                agent_profile.level_mistakes(&effective.host.providers)
+                            {
                                 diagnostics.push(WorkflowDiagnosticView {
                                     rule: "invalid-effort".to_string(),
-                                    message: format!("runner `{runner_name}`: {message}"),
+                                    message: format!(
+                                        "agent profile `{agent_profile_name}`: {message}"
+                                    ),
                                     fix,
                                     line: None,
                                     column: None,
@@ -4382,8 +4404,8 @@ impl Dispatcher {
                         {
                             diagnostics.push(WorkflowDiagnosticView {
                                 rule: "project_not_initialized".to_string(),
-                                message: "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string(),
-                                fix: "run `yunta init` to configure runners and commands".to_string(),
+                                message: "repository is not initialized (missing `.yunta/config.yaml` and no configured agent profiles)".to_string(),
+                                fix: "run `yunta init` to configure agent profiles and commands".to_string(),
                                 line: None,
                                 column: None,
                                 length: None,
@@ -4758,18 +4780,22 @@ impl Dispatcher {
                     if hits.is_empty() {
                         continue;
                     }
-                    let runner_names: Vec<String> = hits.into_iter().map(|(r, _)| r).collect();
-                    let runner_refs: Vec<&str> = runner_names.iter().map(String::as_str).collect();
-                    let updated =
-                        yunta_domain::edit::migrate_config_remove_pinned_models(&src, &runner_refs)
-                            .map_err(|e| {
-                                tracing::warn!(error = %e, "config migration edit failed");
-                                ProtocolError::invalid(
-                                    "config_migration_edit",
-                                    "failed updating configuration during migration",
-                                )
-                                .with_fix("Inspect configuration YAML syntax and retry migration.")
-                            })?;
+                    let agent_profile_names: Vec<String> =
+                        hits.into_iter().map(|(r, _)| r).collect();
+                    let agent_profile_refs: Vec<&str> =
+                        agent_profile_names.iter().map(String::as_str).collect();
+                    let updated = yunta_domain::edit::migrate_config_remove_pinned_models(
+                        &src,
+                        &agent_profile_refs,
+                    )
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "config migration edit failed");
+                        ProtocolError::invalid(
+                            "config_migration_edit",
+                            "failed updating configuration during migration",
+                        )
+                        .with_fix("Inspect configuration YAML syntax and retry migration.")
+                    })?;
                     yunta_domain::config::parse_config(&updated, cfg_scope).map_err(|e| {
                         let mut out = yaml_error_to_protocol(e);
                         out.rule = Some("config_migration_invalid".into());
@@ -4784,18 +4810,18 @@ impl Dispatcher {
                     .await
                     .map_err(|e| join_err("migration.apply", e))?
                     .map_err(io_error_to_protocol)?;
-                    let runner_noun = if runner_names.len() == 1 {
-                        "runner"
+                    let agent_profile_noun = if agent_profile_names.len() == 1 {
+                        "agent profile"
                     } else {
-                        "runners"
+                        "agent profiles"
                     };
                     applied.push(AppliedMigrationView {
                         id: item.id,
                         domain: MigrationDomain::ConfigYaml,
                         backup_path: None,
                         detail: format!(
-                            "removed prior starter pinned models from {runner_noun}: {}",
-                            runner_names.join(", ")
+                            "removed prior starter pinned models from {agent_profile_noun}: {}",
+                            agent_profile_names.join(", ")
                         ),
                     });
                 }
@@ -6856,13 +6882,13 @@ impl Dispatcher {
             let revision = yunta_engine::workflows::sha256_hex(&bytes);
             let preview_list = hits
                 .iter()
-                .map(|(runner, model)| format!("{runner} ({model})"))
+                .map(|(agent_profile, model)| format!("{agent_profile} ({model})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let (model_noun, runner_noun) = if hits.len() == 1 {
-                ("model", "runner")
+            let (model_noun, agent_profile_noun) = if hits.len() == 1 {
+                ("model", "agent profile")
             } else {
-                ("models", "runners")
+                ("models", "agent profiles")
             };
             items.push(PendingMigrationView {
                 id: id.to_string(),
@@ -6873,7 +6899,7 @@ impl Dispatcher {
                 summary: if id == "config.project.auto_models" {
                     yunta_engine::engine::starter_pin_warning(&preview_list)
                 } else {
-                    format!("Remove prior starter pinned {model_noun} from {} {runner_noun} to follow automatic provider defaults", hits.len())
+                    format!("Remove prior starter pinned {model_noun} from {} {agent_profile_noun} to follow automatic provider defaults", hits.len())
                 },
                 preview: format!("remove pinned model keys: {preview_list}"),
                 backup_path: None,
@@ -6931,7 +6957,7 @@ impl Dispatcher {
                 let fix = if rule == PROJECT_LIMIT {
                     "wait until it starts again, or ask an organization administrator for a higher limit"
                 } else {
-                    "update runner/provider configuration or contact an organization administrator"
+                    "update agent profile/provider configuration or contact an organization administrator"
                 };
                 report.issues.push(PreflightIssue {
                     kind: PreflightIssueKind::PolicyDenied { rule },
@@ -7114,7 +7140,7 @@ impl Dispatcher {
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: Some(format!(
                 "{}schedule:{}:g{schedule_generation}@{fire_at_ms}",
@@ -8800,7 +8826,7 @@ self.engine.person_root(),
             inputs: rendered_inputs,
             gates: BTreeMap::new(),
             ask_always: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             base: None,
             with_changes: false,

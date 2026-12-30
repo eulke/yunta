@@ -552,6 +552,12 @@ impl NewRunView {
                 let scope = ConfigScope::named(scope).unwrap_or(ConfigScope::Project);
                 self.open_settings(scope, cx);
             }
+            RemediationAction::EditExecution { scope } => {
+                let scope = ConfigScope::named(scope).unwrap_or(ConfigScope::Project);
+                self.connection.update(cx, |connection, cx| {
+                    connection.open_agent_profiles(scope, cx)
+                });
+            }
             RemediationAction::CheckProviders => self.open_section(FactorySection::Providers, cx),
             RemediationAction::RunMigrate => self.open_section(FactorySection::Migrations, cx),
             RemediationAction::InspectWorkflow { workflow } if workflow.is_empty() => {

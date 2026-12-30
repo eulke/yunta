@@ -1471,7 +1471,7 @@ mod tests {
         let owner = NodePath::parse("implement").unwrap();
         let workflow = yunta_domain::workflow::parse_workflow(
             r#"version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   proofs: {kind: agent, after: [plan], prompt: Prove, outputs: {checks: spec}}
@@ -1480,7 +1480,7 @@ nodes:
         )
         .unwrap();
         let config = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let checked =

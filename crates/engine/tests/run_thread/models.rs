@@ -2,7 +2,7 @@
 //! a person picked.
 
 use serde_json::json;
-use yunta_domain::id::RunnerName;
+use yunta_domain::id::AgentName;
 use yunta_domain::model::ModelPick;
 use yunta_domain::session_model::RelayCause;
 use yunta_protocol::methods::RunResumeParams;
@@ -14,7 +14,7 @@ use crate::project::{ana, lines, Project};
 use crate::stories::SMALL_REQUEST;
 
 const SAY: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 inputs: { request: { type: text } }
 nodes:
   answer: { kind: agent, permissions: read, prompt: Say when the wait stops growing., outputs: { summary: text } }
@@ -57,7 +57,7 @@ fn opus_is_not_on_this_plan(scene: &Scene<'_>) -> Vec<Act> {
 
 pub fn sonnet() -> ModelPick {
     ModelPick {
-        runner: Some(RunnerName::parse("builder").unwrap()),
+        role: Some(AgentName::parse("builder").unwrap()),
         model: "claude-sonnet-5-6".into(),
         ..ModelPick::default()
     }
@@ -86,13 +86,13 @@ async fn an_answer_with_another_model_says_which_one_the_run_goes_on_with() {
 }
 
 /// A run that stopped in the middle of its step goes on with what the person gives it, and says
-/// the model of it: they pick a model, or name a runner, which says nothing by its name.
+/// the model of it: they pick a model, or name an agent profile, which says nothing by its name.
 ///
 /// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
 async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
-    let alt = RunnerName::parse("reviewer-alt").unwrap();
-    for (model, runner_override, how, by) in [
+    let alt = AgentName::parse("reviewer-alt").unwrap();
+    for (model, agent_profile_override, how, by) in [
         (
             Some(sonnet()),
             None,
@@ -117,7 +117,7 @@ async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
         let resume = RunResumeParams {
             run_id: run.clone(),
             grant: None,
-            runner_override,
+            agent_profile_override,
             model,
         };
         at.engine.resume_run(&resume, ana()).await.unwrap();
@@ -191,7 +191,7 @@ async fn a_row_does_not_name_who_answered_in_an_earlier_visit() {
 
 /// The configuration changes while the question waits, and the answer applies it.
 #[tokio::test]
-async fn an_answer_that_applies_the_configuration_says_what_its_runner_runs() {
+async fn an_answer_that_applies_the_configuration_says_what_its_agent_profile_runs() {
     let mut at = Project::with(&[("say", SAY)], opus_has_no_quota);
     let run = at.runs("say", Some(SMALL_REQUEST)).await;
     at.builder_runs_sonnet();
@@ -206,10 +206,10 @@ async fn an_answer_that_applies_the_configuration_says_what_its_runner_runs() {
 }
 
 const REVIEWED: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 inputs: { request: { type: text } }
 nodes:
-  review: { kind: agent, permissions: read, runners: [reviewer, reviewer-alt], independence: model, prompt: Review the wait., outputs: { summary: text } }
+  review: { kind: agent, permissions: read, roles: [reviewer, reviewer-alt], independence: model, prompt: Review the wait., outputs: { summary: text } }
 ";
 
 /// Both CLIs say which model answers. The one of the first reviewer says `not_opus`.

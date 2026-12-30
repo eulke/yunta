@@ -21,7 +21,7 @@ import { type PausedSetup, setupKey } from "../work/SetupReturn";
 import type { Draft } from "./draft";
 import { fieldId } from "./InputField";
 import { NoticeArea } from "./NoticeArea";
-import { type Focus, wayOutLabel } from "./newRun";
+import { type Focus, noticeButtonLabel } from "./newRun";
 import { Outline } from "./Outline";
 import type { OpenPicker } from "./openPicker";
 import { RecentRuns } from "./RecentRuns";
@@ -123,7 +123,7 @@ export function NewRunScreen({
   });
   const moveTo = (focus: Focus) => {
     if (focus.kind === "way_out") {
-      const label = wayOutLabel(focus.wayOut);
+      const label = noticeButtonLabel(focus.wayOut, notice);
       const ways = [...(noticeBox.current?.querySelectorAll("button") ?? [])];
       (ways.find((way) => way.dataset.wayOut === label) ?? ways[0] ?? noticeBox.current)?.focus();
       return;

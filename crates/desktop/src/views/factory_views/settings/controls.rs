@@ -494,6 +494,14 @@ impl FactoryWorkspaceView {
                     options.push(String::new());
                     options.extend(KnownCli::ALL.iter().map(|c| c.profile().id.to_owned()));
                 }
+                "agent_profile" => {
+                    options = role_assignments::profiles(form);
+                    show_input = form.catalog.is_none();
+                    if !show_input && options.is_empty() {
+                        group =
+                            group.child(hint("Add an agent profile before assigning a role.", t));
+                    }
+                }
                 "environment" => {
                     options.push(String::new());
                     if let Some(catalog) = &form.catalog {

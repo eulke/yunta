@@ -919,8 +919,8 @@ impl PolicyManager {
     /// Evaluates active organization policy ceilings for `project_id` before starting or resuming a run.
     ///
     /// `launches` are the models the run's sessions can launch with, a person's picks and the
-    /// runners' fallbacks among them, so a runner no session takes never blocks a run. With
-    /// `None`, when nobody knows them, every configured runner is judged as it is written.
+    /// agent profiles' fallbacks among them, so an agent profile no session takes never blocks a run. With
+    /// `None`, when nobody knows them, every configured agent profile is judged as it is written.
     pub fn check_run_start_for_project_with_launches(
         &self,
         project_id: &str,
@@ -962,8 +962,9 @@ impl PolicyManager {
         match launches {
             Some(launches) => (launches.iter())
                 .try_for_each(|each| judge(&each.provider, each.model.as_deref()))?,
-            None => (config.run.runners.values())
-                .try_for_each(|runner| judge(&runner.provider, runner.model.as_deref()))?,
+            None => (config.run.agent_profiles.values()).try_for_each(|agent_profile| {
+                judge(&agent_profile.provider, agent_profile.model.as_deref())
+            })?,
         }
 
         let prices = policy.prices();
@@ -1431,7 +1432,7 @@ mod tests {
         assert!(manager.check_rate_limit("alice", 60_000).is_ok());
     }
 
-    /// A runner can write the name of the CLI a profile binds, or that of the CLI's program. The
+    /// An agent profile can write the name of the CLI a profile binds, or that of the CLI's program. The
     /// policy has each provider by the name it is listed by.
     /// Reached by: `crates/domain/src/config.rs`
     #[test]
@@ -1450,7 +1451,7 @@ mod tests {
             ("codex", Some("policy_provider_denied")),
         ] {
             let yaml = format!(
-                "version: 1\nproviders: {{claude-corp: {{cli: claude, gateway: 'https://gateway.example.test'}}}}\nrunners: {{build: {{provider: {provider}}}}}\n"
+                "version: 1\nproviders: {{claude-corp: {{cli: claude, gateway: 'https://gateway.example.test'}}}}\nagent_profiles: {{build: {{provider: {provider}}}}}\n"
             );
             let layer = parse_config(&yaml, ConfigScope::Machine).unwrap();
             let checked = mgr.check_run_start(&resolve_layers(&[layer]), false, 3_000);

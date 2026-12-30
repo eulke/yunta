@@ -334,9 +334,9 @@ impl RunWindowView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.ink_primary())
                     .children(
-                        line.runner
+                        line.agent_profile
                             .as_ref()
-                            .map(|runner| runner.draw(&row.key, t, 18.)),
+                            .map(|agent_profile| agent_profile.draw(&row.key, t, 18.)),
                     )
                     .child(div().min_w_0().child(line.about.clone())),
             )

@@ -15,11 +15,11 @@
 // `crates/render/src/relay.rs`. The cases of `crates/testkit/data/relay.json` hold both.
 
 import type {
+  AgentProfileIcon,
   KnownCli,
   NodeRouteView,
   ReceiptSession,
   RelayCause,
-  RunnerIcon,
   SeatView,
   SessionView,
   StandInView,
@@ -62,7 +62,7 @@ function factsOf(session: SessionRecord): SessionFacts {
     standIn: session.stand_in ?? null,
     earlier: session.earlier_stand_ins ?? [],
   };
-  return "runner" in session
+  return "agent_profile" in session
     ? {
         ...said,
         task: session.accounting?.task ?? null,
@@ -416,20 +416,20 @@ export function wordsOf(because: RelayCause): string {
   return CAUSES[because].words;
 }
 
-/** The runner that owns the work, even when its model changes. */
-export interface RunnerIdentity {
-  readonly runner: string | null;
-  readonly icon: RunnerIcon | null;
+/** The profile that owns the work, even when its model changes. */
+export interface AgentProfileIdentity {
+  readonly agent_profile: string | null;
+  readonly icon: AgentProfileIcon | null;
 }
 
-export function runnerOf(agent: SessionView | SeatView | undefined): RunnerIdentity {
-  return agent?.runner
-    ? { runner: agent.runner, icon: agent.icon ?? null }
-    : { runner: null, icon: null };
+export function profileOf(agent: SessionView | SeatView | undefined): AgentProfileIdentity {
+  return agent?.agent_profile
+    ? { agent_profile: agent.agent_profile, icon: agent.icon ?? null }
+    : { agent_profile: null, icon: null };
 }
 
 /** Another model comes in here. */
-export interface Relay extends RunnerIdentity {
+export interface Relay extends AgentProfileIdentity {
   /** The session where it answers. */
   readonly session: string;
   /**
@@ -442,7 +442,7 @@ export interface Relay extends RunnerIdentity {
   /** What happened, in whole sentences. */
   readonly sentence: string;
   /**
-   * The runner whose list says who takes over the next time, where that list changes anything. Only
+   * The profile whose list says who takes over the next time, where that list changes anything. Only
    * for a flagged request that the CLI gave to a model of its own: no list of Yunta comes before a
    * chain that the person wrote in the CLI. Never for a reviewer that must differ from the others,
    * which nobody takes over from.
@@ -450,7 +450,7 @@ export interface Relay extends RunnerIdentity {
   readonly listOf: string | null;
 }
 
-export interface Author extends RunnerIdentity {
+export interface Author extends AgentProfileIdentity {
   /** `Opus 4.8`. */
   readonly name: string;
   readonly cli: KnownCli | null;
@@ -671,7 +671,7 @@ function givesBack<E>(after: readonly Step<E>[], stretch: string): boolean {
 
 function authorOf({ session, isPick }: Turn<SessionView>, writer: Writer): Author {
   return {
-    ...runnerOf(session),
+    ...profileOf(session),
     name: writer === "own" ? session.model_name : writer.model_name,
     cli: session.cli ?? null,
     isPick: writer === "own" && isPick,
@@ -679,21 +679,22 @@ function authorOf({ session, isPick }: Turn<SessionView>, writer: Writer): Autho
 }
 
 /**
- * The runner whose list says who takes over from the session of `turn`: the one its step names, or
- * the one a person has named since. One that took over does so in the place of that runner, and a
+ * The profile whose list says who takes over from the session of `turn`: the one its step names, or
+ * the one a person has named since. One that took over does so in the place of that profile, and a
  * session after a restart is where the one before it was.
  */
 function leads(conversation: Conversation<SessionView>, turn: Turn<SessionView>): string {
   for (const { session, before } of backFrom(conversation, turn)) {
-    if (!session.took_over && before?.runner !== session.runner) return session.runner;
+    if (!session.took_over && before?.agent_profile !== session.agent_profile)
+      return session.agent_profile;
   }
-  return conversation[0].session.runner;
+  return conversation[0].session.agent_profile;
 }
 
-/** The CLI of `session`, which `runner` leads, went on with `standIn`. */
+/** The CLI of `session`, which `profile` leads, went on with `standIn`. */
 function swap(
   session: SessionView,
-  runner: string,
+  profile: string,
   standIn: StandInView,
   isBack: boolean,
 ): Omit<Relay, "nth"> {
@@ -701,12 +702,12 @@ function swap(
   const chose = cliName(session);
   return {
     session: session.id,
-    ...runnerOf(session),
+    ...profileOf(session),
     figure: figureOfStandIn(standIn, session.cli ?? null),
     sentence: because
       ? `${from} ${wordsOf(because)}. ${chose} chose ${to}${isBack ? " for this one" : ""}.`
       : `${chose} answered with ${to} in place of ${from} and gave no reason.`,
-    listOf: because === "flagged" && !session.distinct ? runner : null,
+    listOf: because === "flagged" && !session.distinct ? profile : null,
   };
 }
 
@@ -719,8 +720,8 @@ function takeover(role: string, before: SessionView, next: SessionView): Omit<Re
   const from = took_over && !wasCut ? took_over.from : answered;
   const on = from === to ? ` on ${cliName(next)}` : "";
   const handoff =
-    next.runner && next.runner !== role && next.runner !== before.runner
-      ? `${next.runner} takes over as ${role}`
+    next.agent_profile && next.agent_profile !== role && next.agent_profile !== before.agent_profile
+      ? `${next.agent_profile} takes over as ${role}`
       : `${role} goes on`;
   let why = "A person changed the model.";
   if (took_over) {
@@ -731,7 +732,7 @@ function takeover(role: string, before: SessionView, next: SessionView): Omit<Re
   }
   return {
     session: next.id,
-    ...runnerOf(next),
+    ...profileOf(next),
     figure: relay(
       { name: from, cli: before.cli ?? null },
       { name: to, cli: next.cli ?? null },
@@ -748,18 +749,20 @@ export function cliName({ provider, cli }: Pick<SessionView, "provider" | "cli">
 }
 
 /**
- * The role that `conversation` is of: which reviewer it is, or the runner its step names. A session
- * that took over can run another runner, and is still of that role.
+ * The role that `conversation` is of: which reviewer it is, or the profile its step names. A session
+ * that took over can run another profile, and is still of that role.
  */
 export function roleOf(conversation: Conversation<SessionView>): string {
-  const { accounting, runner } = conversation[0].session;
-  return accounting?.review_role ?? runner;
+  const { accounting, agent_profile } = conversation[0].session;
+  return accounting?.review_role ?? agent_profile;
 }
 
 /** Who works in a step. */
-export interface StepAgent extends RunnerIdentity {
+export interface StepAgent extends AgentProfileIdentity {
   /** Which reviewer it is, or which task it is at. `null` where the whole step reads the same. */
   readonly role: string | null;
+  /** The original choice stays visible when another profile takes over. */
+  readonly seat: SeatView | undefined;
   readonly figure: Figure;
 }
 
@@ -785,11 +788,11 @@ export function stepAgents(
   const ofTheStep = conversations(sessions).filter((it) => lastOf(it).node === path);
   const isOfThisVisit = (it: Conversation<SessionView>) => lastOf(it).visit === visits;
   const starts = (seat: SeatView) => ({
-    ...runnerOf(seat),
+    ...profileOf(seat),
     figure: modelFigure(seat.model, seat.cli ?? null),
   });
   const worked = (it: Conversation<SessionView>) => ({
-    ...runnerOf(lastOf(it)),
+    ...profileOf(lastOf(it)),
     figure: figureOf(it),
   });
   if (seats.length > 1) {
@@ -800,20 +803,23 @@ export function stepAgents(
           ? lastOf(it).id === review
           : roleOf(it) === seat.role && (standing.kind === "done" || isOfThisVisit(it)),
       );
-      return { role: seat.role, ...(own ? worked(own) : starts(seat)) };
+      return { role: seat.role, seat, ...(own ? worked(own) : starts(seat)) };
     });
   }
   const ran = ofTheStep.filter(isOfThisVisit);
   const agents = ran.map((it) => ({
     role: it[0].session.accounting?.task ?? roleOf(it),
+    seat: seats[0],
     ...worked(it),
   }));
   const [first, ...others] = agents;
-  if (!first) return seats.map((seat) => ({ role: null, ...starts(seat) }));
+  if (!first) return seats.map((seat) => ({ role: null, seat, ...starts(seat) }));
   const model = JSON.stringify(first.figure);
   const same = others.every(
-    ({ runner, icon, figure }) =>
-      runner === first.runner && icon === first.icon && JSON.stringify(figure) === model,
+    ({ agent_profile, icon, figure }) =>
+      agent_profile === first.agent_profile &&
+      icon === first.icon &&
+      JSON.stringify(figure) === model,
   );
   return same ? [{ ...first, role: null }] : agents;
 }

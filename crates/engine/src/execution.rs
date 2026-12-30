@@ -4,25 +4,25 @@
 //! A workflow can be called at several paths, so each call site is a step of its own; the checks
 //! never expand that graph. `reach` holds both readings.
 //!
-//! Every configured runner and every provider is asked whether it launches here, not only the
+//! Every configured agent profile and every provider is asked whether it launches here, not only the
 //! ones the workflow uses: a person picks among all of them before any is used.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use yunta_domain::config::{provider_name, Config, HostConfig, LoadsPolicy, RunnerConfig};
-use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
+use yunta_domain::config::{provider_name, AgentProfile, Config, HostConfig, LoadsPolicy};
+use yunta_domain::id::{AgentName, ProviderId, Timestamp};
 use yunta_domain::model::{Candidate, ExactModel, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
 use yunta_protocol::views::{
-    ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
+    ExecutionAgentProfile, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionSeat,
     ExecutionStep, LaunchIssueView,
 };
 
 use crate::engine::{provider_bindings, validate_launches_against_policy, POLICY_REFUSAL_FIX};
-use crate::launch_check::{runner_providers, LaunchCheck};
+use crate::launch_check::{agent_profile_providers, LaunchCheck};
 use crate::model_picks::{launches_judged, Providers};
 use crate::reach::{Place, ReachedWorkflows};
 
@@ -33,7 +33,7 @@ const NOTICE_MS: i64 = 60 * 60 * 1000;
 const NOTICE_LIMIT: usize = 128;
 
 /// The providers whose accounts ran out of quota lately, each as it launches
-/// ([`HostConfig::launches_as`]): a runner that writes an alias and the row of its provider are
+/// ([`HostConfig::launches_as`]): an agent profile that writes an alias and the row of its provider are
 /// one.
 #[derive(Default)]
 pub(crate) struct QuotaNotices(Mutex<VecDeque<(PathBuf, ProviderId, Timestamp)>>);
@@ -83,7 +83,7 @@ impl QuotaNotices {
 pub(crate) struct Request<'a> {
     pub(crate) config: &'a Config,
     pub(crate) providers: &'a Providers<'a>,
-    /// What its runners stand for and what people pick for the run.
+    /// What its agent profiles stand for and what people pick for the run.
     pub(crate) models: &'a RunModels,
     pub(crate) policy: Option<&'a OrgPolicy>,
     /// When a provider last ran out of quota, if that is recent.
@@ -127,15 +127,16 @@ pub(crate) fn plan(
     let sessions = reached.sessions(cfg, request.models);
     let candidates = sessions.iter().flat_map(|session| &session.candidates);
     let unsaid: Vec<&Candidate> = candidates.filter(|start| start.name.is_none()).collect();
-    let said = |runner: &RunnerName, origin: &Origin, model: Option<&ExactModel>| {
-        let its = |start: &&&Candidate| start.runner == *runner && start.origin == *origin;
+    let said = |agent_profile: &AgentName, origin: &Origin, model: Option<&ExactModel>| {
+        let its =
+            |start: &&&Candidate| start.agent_profile == *agent_profile && start.origin == *origin;
         let model = model.filter(|_| !unsaid.iter().any(|start| its(&start)))?;
         Some(by_its_list(&cfg.host, model))
     };
-    for (name, runner) in &cfg.run.runners {
+    for (name, agent_profile) in &cfg.run.agent_profiles {
         let refused_by_policy = |loads| {
             let org = request.policy?;
-            let mut launches = (request.models).line_of_a_runner(cfg, loads, name);
+            let mut launches = (request.models).line_of_an_agent_profile(cfg, loads, name);
             if !falls_back(&plan.steps, name, loads) {
                 launches.truncate(1);
             }
@@ -149,17 +150,17 @@ pub(crate) fn plan(
             })
         };
         let mut stop_at = |loads| {
-            let mut through = |id| Some(stop_through(runner, &id, stop(&id, loads)?));
+            let mut through = |id| Some(stop_through(agent_profile, &id, stop(&id, loads)?));
             let mut providers = providers_in(&plan.steps, cfg, name, loads).into_iter();
             refused_by_policy(loads).or_else(|| providers.find_map(&mut through))
         };
         let takes_over = |next: &Candidate| {
-            let name = next.runner.clone();
+            let name = next.agent_profile.clone();
             let Origin::Fallback(model) = &next.origin else {
-                return Some(ExecutionFallback::Runner { name });
+                return Some(ExecutionFallback::AgentProfile { name });
             };
             let runs = next.definition(cfg)?;
-            let versions = request.models.runners.get(&name);
+            let versions = request.models.agent_profiles.get(&name);
             let exact = versions.and_then(|versions| versions.fallback.get(model));
             Some(ExecutionFallback::Model {
                 provider: cfg.host.launches_as(&runs.provider),
@@ -173,22 +174,23 @@ pub(crate) fn plan(
             if !falls_back(&plan.steps, name, loads) {
                 continue;
             }
-            let line = request.models.line_of_a_runner(cfg, loads, name);
+            let line = request.models.line_of_an_agent_profile(cfg, loads, name);
             for next in line.iter().skip(1).filter_map(takes_over) {
                 if !fallback.contains(&next) {
                     fallback.push(next);
                 }
             }
         }
-        let versions = request.models.runners.get(name);
+        let versions = request.models.agent_profiles.get(name);
         let own = versions.and_then(|versions| versions.own.as_ref());
-        plan.runners.push(ExecutionRunner {
+        plan.agent_profiles.push(ExecutionAgentProfile {
             name: name.clone(),
-            icon: runner.icon,
-            provider: cfg.host.launches_as(&runner.provider),
-            rule: request.providers.rule_of(runner),
-            model: said(name, &Origin::Runner, own),
-            effort: runner.effort.clone(),
+            workflow_role: cfg.run.role_plan.workflow_role(name).cloned(),
+            icon: agent_profile.icon,
+            provider: cfg.host.launches_as(&agent_profile.provider),
+            rule: request.providers.rule_of(agent_profile),
+            model: said(name, &Origin::AgentProfile, own),
+            effort: agent_profile.effort.clone(),
             fallback,
             blocked: (loads.iter())
                 .filter_map(|&loads| Some((loads, stop_at(loads)?)))
@@ -198,7 +200,7 @@ pub(crate) fn plan(
     plan
 }
 
-/// `model`, which a run fixed for a runner as it writes its provider, under the name the list of
+/// `model`, which a run fixed for an agent profile as it writes its provider, under the name the list of
 /// that provider has.
 pub(crate) fn by_its_list(host: &HostConfig, model: &ExactModel) -> ExactModel {
     ExactModel {
@@ -211,8 +213,9 @@ fn steps(reached: &ReachedWorkflows, request: &Request<'_>) -> ExecutionPlan {
     let (places, truncated) = reached.places(&request.config.run);
     let step = |place: Place| {
         let seat = |seat: &Seat| ExecutionSeat {
+            binding: seat.binding.clone(),
             role: seat.role.clone(),
-            runner: seat.runner.clone(),
+            agent_profile: seat.agent_profile.clone(),
             picked: request.models.picked_for(&place.path, seat).cloned(),
         };
         ExecutionStep {
@@ -230,7 +233,7 @@ fn steps(reached: &ReachedWorkflows, request: &Request<'_>) -> ExecutionPlan {
 }
 
 /// Blocks the providers `stop` names a reason against under the settings a step loads, and the
-/// runners that launch on one or fall back to one: what only a dial of a gateway finds. What
+/// agent profiles that launch on one or fall back to one: what only a dial of a gateway finds. What
 /// [`plan`] blocked keeps the reason it has.
 pub(crate) fn block(
     plan: &mut ExecutionPlan,
@@ -245,53 +248,58 @@ pub(crate) fn block(
             }
         }
     }
-    for runner in &mut plan.runners {
-        let Some(definition) = cfg.run.runners.get(&runner.name) else {
+    for agent_profile in &mut plan.agent_profiles {
+        let Some(definition) = cfg.run.agent_profiles.get(&agent_profile.name) else {
             continue;
         };
         for loads in &loads {
             let through = |id| Some(stop_through(definition, &id, stop(&id, *loads)?));
-            let mut providers = providers_in(&plan.steps, cfg, &runner.name, *loads).into_iter();
+            let mut providers =
+                providers_in(&plan.steps, cfg, &agent_profile.name, *loads).into_iter();
             if let Some(stop) = providers.find_map(through) {
-                runner.blocked.entry(*loads).or_insert(stop);
+                agent_profile.blocked.entry(*loads).or_insert(stop);
             }
         }
     }
 }
 
-/// Whether the list of `runner` takes over in the `steps` that load `loads` and use it. It does not
-/// in one whose reviewers must differ. A runner none of them uses is told whole: a person can still
+/// Whether the list of `agent_profile` takes over in the `steps` that load `loads` and use it. It does not
+/// in one whose reviewers must differ. An agent profile none of them uses is told whole: a person can still
 /// give it one.
-fn falls_back(steps: &[ExecutionStep], runner: &RunnerName, loads: LoadsPolicy) -> bool {
+fn falls_back(steps: &[ExecutionStep], agent_profile: &AgentName, loads: LoadsPolicy) -> bool {
     let mut on_it = (steps.iter())
         .filter(|step| step.loads == loads)
-        .filter(|step| step.seats.iter().any(|seat| seat.runner == *runner))
+        .filter(|step| {
+            step.seats
+                .iter()
+                .any(|seat| seat.agent_profile == *agent_profile)
+        })
         .peekable();
     on_it.peek().is_none() || on_it.any(|step| step.distinct.is_none())
 }
 
-/// The providers a session of `runner` would try in the `steps` that load `loads`, in order.
+/// The providers a session of `agent_profile` would try in the `steps` that load `loads`, in order.
 fn providers_in(
     steps: &[ExecutionStep],
     cfg: &Config,
-    runner: &RunnerName,
+    agent_profile: &AgentName,
     loads: LoadsPolicy,
 ) -> Vec<ProviderId> {
-    let mut providers = runner_providers(cfg, runner);
-    if !falls_back(steps, runner, loads) {
+    let mut providers = agent_profile_providers(cfg, agent_profile);
+    if !falls_back(steps, agent_profile, loads) {
         providers.truncate(1);
     }
     providers
 }
 
-/// The `stop` of `provider` as it stops `runner`. A start is refused for a provider its runner
+/// The `stop` of `provider` as it stops `agent_profile`. A start is refused for a provider its agent profile
 /// only falls back to, whose name alone does not say why it is in the way.
 fn stop_through(
-    runner: &RunnerConfig,
+    agent_profile: &AgentProfile,
     provider: &ProviderId,
     stop: LaunchIssueView,
 ) -> LaunchIssueView {
-    if *provider == runner.provider {
+    if *provider == agent_profile.provider {
         return stop;
     }
     LaunchIssueView {

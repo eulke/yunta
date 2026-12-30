@@ -4,7 +4,7 @@ import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WasmGraphNode } from "../../lib/domainWasm";
 import { type InspectorDraft, NodeInspector, type NodeInspectorProps } from "./NodeInspector";
-import { useProjectRunners } from "./RunnerFields";
+import { useRoleChoices } from "./RoleFields";
 
 afterEach(cleanup);
 
@@ -41,7 +41,7 @@ function Inspector({
       edges={[]}
       rootProperties={[]}
       past={null}
-      runners={useProjectRunners("shop", null)}
+      roleChoices={useRoleChoices("shop", null)}
       ways={null}
       faults={[]}
       readOnly={false}

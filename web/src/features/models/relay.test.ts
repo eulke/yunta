@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import casesJson from "../../../../crates/testkit/data/relay.json";
 import type {
+  AgentProfileIcon,
   Distinct,
   KnownCli,
   RelayCause,
-  RunnerIcon,
   SeatView,
   SessionView,
   StandInView,
@@ -32,8 +32,8 @@ interface SaidOfSession {
   goes_on_from?: number;
   node?: string;
   visit?: number;
-  runner?: string;
-  icon?: RunnerIcon;
+  agent_profile?: string;
+  icon?: AgentProfileIcon;
   task?: string;
   review_role?: string;
   distinct?: Distinct;
@@ -71,7 +71,12 @@ interface Cases {
     review_roles?: Record<string, number | null>;
     seats: (Pick<SeatView, "role" | "model"> & Partial<SeatView>)[];
     sessions: SaidOfSession[];
-    agents: { role?: string; runner: string | null; icon?: RunnerIcon; figure: string }[];
+    agents: {
+      role?: string;
+      agent_profile: string | null;
+      icon?: AgentProfileIcon;
+      figure: string;
+    }[];
   }[];
 }
 const cases = casesJson as unknown as Cases;
@@ -82,7 +87,7 @@ function sessionOf({ id, goes_on_from, is_over, task, review_role, ...said }: Sa
   return {
     node: "build",
     visit: 1,
-    runner: "builder",
+    agent_profile: "builder",
     provider,
     cli: provider as KnownCli,
     model_name,
@@ -117,16 +122,16 @@ function partsOf({ parts }: Figure): string[] {
 // Reached by: `crates/testkit/data/relay.json`, `crates/render/src/relay.rs`,
 // `crates/domain/src/relay.rs`
 describe("who answers in a run", () => {
-  it("keeps the runner of each answer through a fallback, a CLI swap and a rebind", () => {
+  it("keeps the profile of each answer through a fallback, a CLI swap and a rebind", () => {
     const standIn = { from: "Opus 5.6", model_name: "Opus 4.8", because: "flagged" } as const;
     const sessions: SessionView[] = [
-      sessionOf({ id: 1, runner: "builder", icon: "cat" }),
+      sessionOf({ id: 1, agent_profile: "builder", icon: "cat" }),
       {
-        ...sessionOf({ id: 2, goes_on_from: 1, runner: "reserve", icon: "owl" }),
+        ...sessionOf({ id: 2, goes_on_from: 1, agent_profile: "reserve", icon: "owl" }),
         took_over: { from: "Opus 5.6", because: "down" },
         stand_in: standIn,
       },
-      sessionOf({ id: 3, goes_on_from: 2, runner: "reserve", icon: "fox" }),
+      sessionOf({ id: 3, goes_on_from: 2, agent_profile: "reserve", icon: "fox" }),
     ];
     const [conversation] = conversations(sessions);
     if (!conversation) throw new Error("the sessions share a conversation");
@@ -137,11 +142,11 @@ describe("who answers in a run", () => {
     ]);
     const { lines } = threadOf(conversation, entries);
     expect(lines).toMatchObject([
-      { kind: "said", author: { name: "Opus 5.6", runner: "builder", icon: "cat" } },
-      { kind: "relay", runner: "reserve", icon: "owl" },
-      { kind: "relay", runner: "reserve", icon: "owl", listOf: "builder" },
-      { kind: "said", author: { name: "Opus 4.8", runner: "reserve", icon: "owl" } },
-      { kind: "said", author: { name: "Opus 5.6", runner: "reserve", icon: "fox" } },
+      { kind: "said", author: { name: "Opus 5.6", agent_profile: "builder", icon: "cat" } },
+      { kind: "relay", agent_profile: "reserve", icon: "owl" },
+      { kind: "relay", agent_profile: "reserve", icon: "owl", listOf: "builder" },
+      { kind: "said", author: { name: "Opus 4.8", agent_profile: "reserve", icon: "owl" } },
+      { kind: "said", author: { name: "Opus 5.6", agent_profile: "reserve", icon: "fox" } },
     ]);
   });
 
@@ -204,16 +209,16 @@ describe("who answers in a run", () => {
     const node = {
       path: "build",
       visits: step.visits,
-      seats: step.seats.map((seat) => ({ runner: seat.role, picked: false, ...seat })),
+      seats: step.seats.map((seat) => ({ agent_profile: seat.role, picked: false, ...seat })),
       standing: step.standing ?? ({ kind: "running" } as const),
       review_roles: Object.fromEntries(
         reviews.map(([role, session]) => [role, session === null ? null : String(session)]),
       ),
     };
     const read = stepAgents(sessions.map(sessionOf), node).map(
-      ({ role, runner, icon, figure }) => ({
+      ({ role, agent_profile, icon, figure }) => ({
         ...(role === null ? {} : { role }),
-        runner,
+        agent_profile,
         ...(icon === null ? {} : { icon }),
         figure: plainFigure(figure),
       }),

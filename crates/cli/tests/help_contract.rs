@@ -282,6 +282,8 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (
             &["run", "--help"],
             vec![
+                "--agent-profile <PATH=PROFILE>",
+                "default=PROFILE",
                 "--model",
                 "opus:high",
                 "@builder=opus",
@@ -299,7 +301,11 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (&["status", "--help"], vec!["--full", "--follow"]),
         (
             &["resume", "--help"],
-            vec!["--runner", "--model", "codex/gpt-6.3-astra"],
+            vec![
+                "--agent-profile <PROFILE>",
+                "--model",
+                "codex/gpt-6.3-astra",
+            ],
         ),
         (&["decide", "--help"], vec!["--model", "retry"]),
         (&["doctor", "--help"], vec![doctor_usage.as_str()]),

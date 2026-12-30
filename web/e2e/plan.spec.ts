@@ -29,7 +29,7 @@ const WIDTHS = [1440, 1024, 728, 390, 360];
 const test = testOver({
   files: Object.fromEntries(FILES.map((file: string) => [file, "// A line.\n".repeat(40)])),
   config: `project: { base: main }
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high }
 `,
   workflows: {

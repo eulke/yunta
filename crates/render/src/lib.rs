@@ -13,11 +13,12 @@
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
 //! - `plan`: A decision and a plan as a page, the card of a plan as text with its drawings in characters, the line of each option, and what an answer brings before a person gives it.
-//! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `project_agent_profiles`: The agent profiles a project has, for who writes a workflow: the rule of each and what it runs here.
 //! - `provider_probe`: Where the probe of one provider stands, for the screens that ask for one and wait.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
+//! - `role_assignments`: Workflow roles and profile choices in native Settings.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
-//! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
+//! - `agent_profile_settings`: The agent profiles in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `usage`: What every screen says of what was used: the meter and its parts, who pays, each model, each step, and the plans behind them.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
@@ -25,6 +26,7 @@
 //! - `words`: Lists, sentences and how long ago something was, written one way.
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
+pub mod agent_profile_settings;
 pub(crate) mod blocks;
 pub mod columns;
 pub mod mark;
@@ -33,11 +35,11 @@ pub mod model_picker;
 pub mod new_run;
 pub mod next_model;
 pub mod plan;
-pub mod project_runners;
+pub mod project_agent_profiles;
 pub mod provider_probe;
 pub mod relay;
+pub mod role_assignments;
 pub mod run_window;
-pub mod runner_settings;
 pub mod stories;
 pub mod usage;
 pub mod views;
@@ -105,7 +107,7 @@ mod tests {
         use yunta_protocol::views::GrantProposalView;
 
         use crate::method_views::render_method_result;
-        use crate::plan::{applied_lines, runner_change_line};
+        use crate::plan::{agent_profile_change_line, applied_lines};
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../testkit/data/live_change_decisions.json"
@@ -142,7 +144,7 @@ mod tests {
                 "Stop run"
             ]
         );
-        let row = runner_change_line(&drift.runners[0]);
+        let row = agent_profile_change_line(&drift.agent_profiles[0]);
         assert!(failure_lines.contains(&row));
         let after: Vec<String> =
             serde_json::from_value(fixture["failure"]["after_rebind"].clone()).unwrap();
@@ -178,7 +180,7 @@ mod tests {
         });
         for (result, after) in [
             (
-                serde_json::json!({ "run": run, "rebound": drift.runners }),
+                serde_json::json!({ "run": run, "rebound": drift.agent_profiles }),
                 &after,
             ),
             (
@@ -215,7 +217,7 @@ mod tests {
                 failure_lines,
                 vec![
                     "1. Retry as it was (retry)",
-                    "2. Apply the new runner from here (rebind)",
+                    "2. Apply the new agent profile from here (rebind)",
                     "3. Stop run (stop)",
                 ],
             ),

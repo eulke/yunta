@@ -1,0 +1,165 @@
+/* Roles and profiles a step names, each with what it runs at this destination. */
+.step-roles {
+  container: role-field / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.step-roles h3 {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--s-ink-primary);
+}
+.step-roles > p {
+  margin-top: 1px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--s-ink-muted);
+  text-wrap: pretty;
+}
+.workflow-roles {
+  padding-top: 10px;
+  border-top: 1px solid var(--s-border-subtle);
+}
+.workflow-roles input::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+.workflow-role {
+  min-width: 0;
+  padding-block: 4px;
+}
+.workflow-role strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.step-roles p[data-warns="true"],
+.role-choice[data-warns="true"] > em {
+  color: var(--s-tone-warning-fg);
+}
+.studio-inspector .profile-control {
+  height: 36px;
+  padding: 0 9px 0 11px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.step-roles .profile-control > span {
+  flex: 1 1 7em;
+  font-weight: 600;
+}
+.step-roles .profile-control > span[data-empty="true"] {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.step-roles .profile-control > small {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.step-roles .profile-control > small[data-state="missing"] {
+  color: var(--s-tone-warning-fg);
+}
+.step-reviewer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio-inspector .step-reviewer > .profile-control {
+  flex: 1;
+}
+.studio-inspector .step-role-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+}
+.step-role-remove:hover {
+  background: var(--s-ctrl-highlight);
+  color: var(--s-ink-primary);
+}
+.step-role-remove:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.step-role-remove > svg,
+.step-role-add > svg {
+  width: 14px;
+  height: 14px;
+}
+.step-role-add {
+  justify-self: start;
+  gap: 5px;
+}
+.picker .role-choice {
+  min-height: 36px;
+}
+.picker .role-choice > :is(b, small) {
+  font-size: 13px;
+  line-height: 20px;
+}
+.picker .role-choice > small {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 14em;
+  overflow-wrap: anywhere;
+}
+.picker .role-choice > em {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.picker .role-choice > svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The inspector can be narrower than a phone even on a wide screen. */
+@container role-field (width < 320px) {
+  .studio-inspector .profile-control:has(small) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 6px;
+    height: auto;
+    padding-block: 6px;
+  }
+  .profile-control > small {
+    grid-column: 1;
+  }
+  .profile-control > svg:last-child {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+}
+
+@media (width < 685px) {
+  .studio-inspector .profile-control {
+    height: 44px;
+  }
+  .studio-inspector .step-role-remove {
+    width: 40px;
+    min-height: 44px;
+  }
+}
+@media (pointer: coarse) {
+  .studio-inspector .workflow-roles :is(button, input, select) {
+    min-height: 44px;
+  }
+  .studio-inspector .workflow-role button[aria-label] {
+    min-width: 44px;
+  }
+}
+@media (width < 560px) {
+  .picker-sheet .role-choice {
+    min-height: 46px;
+  }
+}

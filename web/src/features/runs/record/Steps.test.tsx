@@ -35,7 +35,7 @@ const step = (path: string, more: Partial<NodeRouteView> = {}): NodeRouteView =>
 });
 const stop = (node: string) =>
   ({ kind: "agent", label: node, standing: { kind: "ahead" }, node }) as RouteStop;
-const seat = { runner: "builder", picked: false };
+const seat = { agent_profile: "builder", picked: false };
 
 /** What the record says of each step, one text for each. */
 async function steps(
@@ -71,7 +71,7 @@ it("stand in the order of the rail, and the ones it leaves out come after", asyn
 it("say the model they start with, whose it is among several, and then the ones that ran", async () => {
   const session = {
     visit: 1,
-    runner: "builder",
+    agent_profile: "builder",
     provider: "claude",
     cli: "claude",
     model: "claude-haiku-5-5",
@@ -92,7 +92,7 @@ it("say the model they start with, whose it is among several, and then the ones 
           { ...seat, role: "reviewer", icon: "fox", cli: "claude", model: "Opus 5.6 · High" },
           {
             ...seat,
-            runner: "auditor",
+            agent_profile: "auditor",
             role: "reviewer-2",
             icon: "robot",
             cli: null,
@@ -109,7 +109,7 @@ it("say the model they start with, whose it is among several, and then the ones 
         ...session,
         id: "01J0000000000000000DRAFT02",
         node: "draft",
-        runner: "backup",
+        agent_profile: "backup",
         icon: "owl",
         provider: "codex",
         cli: "codex",
@@ -130,6 +130,52 @@ it("say the model they start with, whose it is among several, and then the ones 
   expect(review).toContain("reviewer-2 auditor Antigravity default");
   expect(screen.getByText("auditor").querySelector('[data-face="robot"]')).toBeTruthy();
   expect(ship).toBe("shipnot started");
+});
+
+it("keeps the assigned role, source and each reviewer identity beside the effective model", async () => {
+  const [review, plan] = await steps(
+    [
+      step("review", {
+        seats: ["review-1", "review-2"].map((role) => ({
+          ...seat,
+          role,
+          agent_profile: "auditor",
+          binding: { role: "reviewer", source: "person" },
+          icon: "owl",
+          model: "Opus 5.6",
+        })),
+      }),
+      step("plan", {
+        visits: 1,
+        standing: { kind: "running" },
+        seats: [
+          {
+            ...seat,
+            role: "planner",
+            agent_profile: "planner",
+            binding: { role: "planner", source: "workflow" },
+            model: "Haiku 5.5",
+          },
+        ],
+      }),
+    ],
+    ["review", "plan"],
+    [
+      {
+        id: "01J0000000000000000DRAFT01",
+        visit: 1,
+        node: "plan",
+        agent_profile: "planner",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        model_name: "Opus 5.6",
+      },
+    ],
+  );
+  expect(review).toMatch(/review-1.*reviewer.*auditor.*personal assignment.*Opus 5.6/);
+  expect(review).toMatch(/review-2.*reviewer.*auditor.*personal assignment.*Opus 5.6/);
+  expect(plan).toMatch(/planner.*workflow default.*Opus 5.6/);
+  expect(plan).not.toContain("Haiku");
 });
 
 /** Its thread takes longer than everything else a page reads. */

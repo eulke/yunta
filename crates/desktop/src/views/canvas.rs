@@ -8,10 +8,10 @@
 //! `tree-sitter-yaml` highlighted editor and CAS `workflow.save` workflow.
 
 mod inspector;
-mod runners;
+mod roles;
 
 use inspector::{InspectorForm, Target};
-use runners::RunnerPicker;
+use roles::RolePicker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::breakdown::counted;
 use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::graph::{workflow_edges, EdgeKind, WorkflowEdge};
-use yunta_domain::id::RunnerName;
+use yunta_domain::id::AgentName;
 use yunta_domain::workflow::{
     parse_workflow, FailureRoute, Node, NodeKind, TaskPlanSource, Workflow,
 };
@@ -74,7 +74,7 @@ const MAX_CANVAS_ZOOM: f32 = 2.2;
 /// Canvas zoom step per toolbar button press or scroll wheel detent (`12%`).
 const CANVAS_ZOOM_STEP: f32 = 0.12;
 
-/// Holds the name of a runner beside the model it runs, on one line.
+/// Holds the name of a role beside the model it runs, on one line.
 const INSPECTOR_WIDTH_PX: f32 = 332.0;
 
 /// Height of the bottom synced YAML editor drawer when visible (`228px`).
@@ -160,10 +160,10 @@ pub struct CanvasNode {
     pub outputs: Vec<String>,
     pub options: Vec<CanvasGateOption>,
     pub properties: Vec<(String, Option<String>)>,
-    /// The runner it names, when it names one alone.
-    pub runner: Option<RunnerName>,
-    /// The runners it names as reviewers.
-    pub runners: Vec<RunnerName>,
+    /// The role it names, when it names one alone.
+    pub role: Option<AgentName>,
+    /// The roles it names as reviewers.
+    pub roles: Vec<AgentName>,
     pub failure_routes: Vec<(String, FailureRoute)>,
     pub standby: bool,
     pub invariant: bool,
@@ -208,8 +208,9 @@ pub struct WorkflowGraph {
     pub edges: Vec<CanvasEdge>,
     pub parse_error: Option<String>,
     pub properties: Vec<(String, Option<String>)>,
-    /// The runner of the steps that name none.
-    pub default_runner: Option<RunnerName>,
+    /// The role of the steps that name none.
+    pub default_role: Option<AgentName>,
+    pub role_defaults: BTreeMap<AgentName, yunta_domain::roles::PortableAgentProfile>,
 }
 
 /// Parses `source` and lays out its nodes into a wrapped multi-row DAG (`<= MAX_CANVAS_COLUMNS`
@@ -341,7 +342,8 @@ fn layout_parsed_workflow(wf: &Workflow) -> WorkflowGraph {
         edges,
         parse_error: None,
         properties: Vec::new(),
-        default_runner: wf.defaults.runner.clone(),
+        default_role: wf.defaults.role.clone(),
+        role_defaults: wf.defaults.roles.clone(),
     }
 }
 
@@ -374,9 +376,9 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
     let (kind_label, detail, options) = match &node.kind {
         NodeKind::Agent(a) => {
             let d = a
-                .runner
+                .role
                 .as_ref()
-                .map(|r| format!("runner: {r}"))
+                .map(|r| format!("role: {r}"))
                 .unwrap_or_else(|| "agent node".to_string());
             ("agent", d, Vec::new())
         }
@@ -445,9 +447,9 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         .map(|(k, (_, route))| (k.clone(), route.clone()))
         .collect();
 
-    let (runner, runners) = match &node.kind {
-        NodeKind::Agent(agent) => (agent.runner.clone(), agent.runners.clone()),
-        NodeKind::Tasks(tasks) => (tasks.runner.clone(), Vec::new()),
+    let (role, roles) = match &node.kind {
+        NodeKind::Agent(agent) => (agent.role.clone(), agent.roles.clone()),
+        NodeKind::Tasks(tasks) => (tasks.role.clone(), Vec::new()),
         NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::Call(_) | NodeKind::PullRequest(_) => {
             (None, Vec::new())
         }
@@ -461,8 +463,8 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         outputs,
         options,
         properties: Vec::new(),
-        runner,
-        runners,
+        role,
+        roles,
         failure_routes,
         standby: node.common.standby,
         invariant: node.is_invariant(),
@@ -502,7 +504,7 @@ pub struct WorkflowCanvasView {
     add_node_kind: &'static str,
     rename_input: Entity<TextInput>,
     forms: BTreeMap<String, InspectorForm>,
-    runner_picker: RunnerPicker,
+    role_picker: RolePicker,
     inspector_scroll: gpui::ScrollHandle,
     last_synced_yaml: String,
     cached_graph_sig: Option<(u64, usize)>,
@@ -578,7 +580,7 @@ impl WorkflowCanvasView {
             add_node_kind: "agent",
             rename_input,
             forms: BTreeMap::new(),
-            runner_picker: RunnerPicker::default(),
+            role_picker: RolePicker::default(),
             inspector_scroll: gpui::ScrollHandle::new(),
             last_synced_yaml: String::new(),
             cached_graph_sig: None,
@@ -701,9 +703,9 @@ impl WorkflowCanvasView {
             self.cached_yaml_sig = None;
             self.cached_yaml_lines.clear();
             self.yaml_input.update(cx, |inp, cx| inp.clear(cx));
-            self.runner_picker.close();
+            self.role_picker.close();
         }
-        self.read_runners(cx);
+        self.read_roles(cx);
         self.sync_inputs_from_store(cx);
     }
 
@@ -2322,7 +2324,7 @@ impl WorkflowCanvasView {
                     cx,
                 )));
             }
-            panel = panel.children(self.runners_of(node, graph, theme, cx));
+            panel = panel.children(self.roles_of(node, graph, theme, cx));
             panel = panel.child(section_heading("DEPENDENCIES", theme));
             for (i, dep) in node.after.iter().enumerate() {
                 panel = panel.child(self.form_button(
@@ -2377,7 +2379,7 @@ impl WorkflowCanvasView {
             panel = panel.child(self.properties(Some(node), &node.properties, theme, cx));
         } else {
             panel = panel
-                .child(self.default_runner(graph, theme, cx))
+                .child(self.default_role(graph, theme, cx))
                 .child(self.properties(None, &graph.properties, theme, cx));
         }
 
@@ -2879,7 +2881,7 @@ mod tests {
 version: 1
 description: Commented workflow for lossless canvas edits
 defaults:
-  runner: builder
+  role: builder
   on_failure: { \"*\": ask }
 nodes:
   # Planning agent comment
@@ -2956,7 +2958,7 @@ nodes:
         editor
             .apply_workflow_edit(&WorkflowEdit::SetKey {
                 node: Some("plan".to_string()),
-                key: "runner".to_string(),
+                key: "role".to_string(),
                 value: "planner".to_string(),
             })
             .expect("SetKey");
@@ -2964,7 +2966,7 @@ nodes:
         editor
             .apply_workflow_edit(&WorkflowEdit::RemoveKey {
                 node: Some("plan".to_string()),
-                key: "runner".to_string(),
+                key: "role".to_string(),
             })
             .expect("RemoveKey");
         // 8. AddOption

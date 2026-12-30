@@ -44,12 +44,12 @@ fn init_sample_git_repo(dir: &Path) {
     std::fs::write(dir.join("tracked.txt"), "initial-content\n").unwrap();
     std::fs::write(
         dir.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n",
+        "version: 1\nagent_profiles:\n  builder: { provider: claude, model: sonnet }\n",
     )
     .unwrap();
     std::fs::write(
         dir.join(".yunta/workflows/demo.yaml"),
-        "version: 1\ndescription: Worker demo workflow\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  approve:\n    kind: gate\n    ask: always\n    options:\n      - { id: go, label: Go }\n",
+        "version: 1\ndescription: Worker demo workflow\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\nnodes:\n  approve:\n    kind: gate\n    ask: always\n    options:\n      - { id: go, label: Go }\n",
     )
     .unwrap();
     git.commit_all(dir, "initial commit").unwrap();

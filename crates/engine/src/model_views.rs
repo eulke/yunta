@@ -14,11 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use yunta_domain::config::{
-    provider_name, HostConfig, KnownCli, LoadsPolicy, RunConfig, RunnerConfig, RunnerIcon,
+    provider_name, AgentProfile, AgentProfileIcon, HostConfig, KnownCli, LoadsPolicy, RunConfig,
 };
 use yunta_domain::event::{DecisionKind, Event, EventBody, SessionFailureCause, StopReason};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
+use yunta_domain::id::{AgentName, Digest, NodePath, OutputName, ProviderId, SessionId, TaskId};
 use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels, RunModels};
 use yunta_domain::relay::{conversations, Figure, SessionFacts, SessionRecord};
 use yunta_domain::session_model::{RelayCause, SessionModel, StandInView, TookOverView};
@@ -38,7 +38,7 @@ struct Ran<'e> {
     session: &'e SessionId,
     work: Work<'e>,
     visit: u32,
-    runner: Option<&'e RunnerName>,
+    agent_profile: Option<&'e AgentName>,
     /// The model and the level its CLI was launched with, or [`UNSAID`].
     asked: (&'e str, Option<&'e str>),
     model: SessionModel,
@@ -111,7 +111,7 @@ pub(crate) fn asked_model(
     }
 }
 
-/// What `model`, as a runner writes it, stands for while nothing says the version: it is called
+/// What `model`, as an agent profile writes it, stands for while nothing says the version: it is called
 /// by its rule.
 fn by_its_rule(
     provider: &ProviderId,
@@ -139,7 +139,7 @@ fn sessions(events: &[Event]) -> Vec<Ran<'_>> {
         EventBody::SessionOpened {
             session,
             visit,
-            runner_name,
+            agent_profile_name,
             model,
             effort,
             ..
@@ -147,7 +147,7 @@ fn sessions(events: &[Event]) -> Vec<Ran<'_>> {
             session,
             work: Work::opened(&event.body)?.1,
             visit: *visit,
-            runner: runner_name.as_ref(),
+            agent_profile: agent_profile_name.as_ref(),
             asked: (model, effort.as_deref()),
             model: models.take(session)?,
         }),
@@ -204,7 +204,7 @@ pub(crate) fn sessions_that_went_on(events: &[Event]) -> BTreeMap<SessionId, Wen
 /// `builder · Opus 5.6 → GPT 6.3 Astra`.
 #[derive(Debug, Clone)]
 pub(crate) struct Worker {
-    /// Which reviewer it is, or the runner that its conversation began with.
+    /// Which reviewer it is, or the agent profile that its conversation began with.
     pub(crate) role: String,
     /// The model its conversation began with and who answers, as this session leaves it.
     pub(crate) figure: Figure,
@@ -233,7 +233,7 @@ impl SessionRecord for Recorded<'_> {
             goes_on_from: went_on.map(|it| &it.from),
             node: self.ran.work.step,
             task: self.ran.work.task.map(TaskId::as_str),
-            role: self.ran.work.role.map(RunnerName::as_str),
+            role: self.ran.work.role.map(AgentName::as_str),
             provider: own.provider.as_str(),
             cli: own.cli,
             model: &own.id,
@@ -248,6 +248,10 @@ impl SessionRecord for Recorded<'_> {
 
 /// Who does the work of each session of `events`.
 pub(crate) fn workers(events: &[Event]) -> BTreeMap<SessionId, Worker> {
+    let config = events.iter().find_map(|event| match &event.body {
+        EventBody::RunCreated { config, .. } => Some(config),
+        _ => None,
+    });
     let mut went_on = sessions_that_went_on(events);
     let recorded = sessions(events).into_iter().map(|ran| Recorded {
         went_on: went_on.remove(ran.session),
@@ -259,9 +263,13 @@ pub(crate) fn workers(events: &[Event]) -> BTreeMap<SessionId, Worker> {
     let mut workers = BTreeMap::new();
     for conversation in conversations(&recorded) {
         let first = &conversation.first().ran;
-        let runner = first.work.role.or(first.runner);
+        let agent_profile = first.work.role.or_else(|| {
+            first
+                .agent_profile
+                .map(|id| config.map_or(id, |cfg| cfg.agent_profile_label(id)))
+        });
         let provider = first.model.own().provider.as_str();
-        let role = runner.map_or(provider, RunnerName::as_str);
+        let role = agent_profile.map_or(provider, AgentName::as_str);
         for so_far in conversation.as_it_grew() {
             let last = &so_far.last().ran;
             let worker = Worker {
@@ -293,9 +301,9 @@ fn could_not_go_on(lost: &SessionModel, cause: &SessionFailureCause) -> TookOver
     }
 }
 
-/// A bare provider has no runner icon.
-pub(crate) fn runner_icon(state: &RunState, name: &RunnerName) -> Option<RunnerIcon> {
-    state.config.runners.get(name)?.icon
+/// A bare provider has no agent profile icon.
+pub(crate) fn agent_profile_icon(state: &RunState, name: &AgentName) -> Option<AgentProfileIcon> {
+    state.config.agent_profiles.get(name)?.icon
 }
 
 /// The sessions a visit of `node`, at `step`, opens in the run of `state`, each with the model it
@@ -311,11 +319,15 @@ pub(crate) fn seat_views(
     let view = |seat: Seat| {
         let (model, picked) = start_of(step, loads, &seat, &state.models, &state.config)?;
         Some(SeatView {
+            binding: seat.binding,
             cli: model.cli,
             model: model.to_string(),
             role: seat.role,
-            icon: runner_icon(state, &seat.runner),
-            runner: seat.runner,
+            icon: agent_profile_icon(state, &seat.agent_profile),
+            agent_profile: state
+                .config
+                .agent_profile_label(&seat.agent_profile)
+                .clone(),
             picked,
         })
     };
@@ -332,7 +344,7 @@ pub(crate) fn start_of(
     config: &RunConfig,
 ) -> Option<(ExactModel, bool)> {
     let picked = models.picked_for(step, seat);
-    if let Some(exact) = picked.or_else(|| models.fixed(config, loads, &seat.runner)) {
+    if let Some(exact) = picked.or_else(|| models.fixed(config, loads, &seat.agent_profile)) {
         return Some((exact.clone(), picked.is_some()));
     }
     let first = models.start(config, loads, step, seat)?;
@@ -341,16 +353,16 @@ pub(crate) fn start_of(
     Some((model, false))
 }
 
-/// What `runner`, whose provider runs `cli`, asks for: `Latest Opus · High`.
-pub(crate) fn rule_in_words(runner: &RunnerConfig, cli: Option<KnownCli>) -> String {
-    let (model, effort) = (runner.model.as_deref(), runner.effort.clone());
-    by_its_rule(&runner.provider, cli, model, effort).to_string()
+/// What `agent_profile`, whose provider runs `cli`, asks for: `Latest Opus · High`.
+pub(crate) fn rule_in_words(agent_profile: &AgentProfile, cli: Option<KnownCli>) -> String {
+    let (model, effort) = (agent_profile.model.as_deref(), agent_profile.effort.clone());
+    by_its_rule(&agent_profile.provider, cli, model, effort).to_string()
 }
 
 /// A finished review of a step.
 #[derive(Clone)]
 pub(crate) struct Review<'e> {
-    pub(crate) role: &'e RunnerName,
+    pub(crate) role: &'e AgentName,
     pub(crate) session: &'e SessionId,
     pub(crate) candidate: &'e str,
     pub(crate) contract: &'e Digest,
@@ -476,7 +488,7 @@ impl<'e> Reviews<'e> {
     }
 
     /// What each reviewer whose review counts ran.
-    pub(crate) fn models(&self) -> BTreeMap<RunnerName, Vec<ExactModel>> {
+    pub(crate) fn models(&self) -> BTreeMap<AgentName, Vec<ExactModel>> {
         let counted = self.counted.iter();
         counted
             .map(|review| (review.role.clone(), review.models.clone()))
@@ -633,7 +645,7 @@ pub(crate) fn stopped_on(
     let loads = loads(node, defaults, &state.config);
     let distinct = distinct(&node.kind);
     let finished = reviews_done(events, state, step, distinct).models();
-    let is_owed = |role: &RunnerName| !finished.contains_key(role);
+    let is_owed = |role: &AgentName| !finished.contains_key(role);
     let ran = sessions(events);
     let last = last_visit(&ran, events, step)
         .into_iter()
@@ -667,12 +679,13 @@ pub(crate) fn stopped_on(
         Some(ran) => ran.clone(),
         None => start(other).into_iter().collect(),
     });
-    let is_one_of_several = seat.role != seat.runner && distinct.is_some();
+    let role = seat.requested();
+    let is_one_of_several = seat.role != *role && distinct.is_some();
     Some(StoppedSessionView {
         step: step.clone(),
-        runner: seat.runner.clone(),
-        icon: runner_icon(state, &seat.runner),
-        role: is_one_of_several.then(|| seat.role.clone()),
+        role: role.clone(),
+        icon: agent_profile_icon(state, &seat.agent_profile),
+        review_role: is_one_of_several.then(|| seat.role.clone()),
         provider,
         model: model.map(listed),
         refused: refused_models(events, step)
@@ -821,10 +834,10 @@ pub(crate) fn nobody_left(
         _ if is_unsaid => format!("The default model of {account} {words}"),
         _ => format!("{model} {words}"),
     };
-    let runner = out.runner?;
-    let falls_back = |name: &RunnerName| {
-        let runner = state.config.runners.get(name);
-        runner.is_some_and(|runner| !runner.fallback.is_empty())
+    let agent_profile = out.agent_profile?;
+    let falls_back = |name: &AgentName| {
+        let agent_profile = state.config.agent_profiles.get(name);
+        agent_profile.is_some_and(|agent_profile| !agent_profile.fallback.is_empty())
     };
     let went_on = sessions_that_went_on(events);
     let before = line.iter().take(at + 1).rev();
@@ -833,8 +846,9 @@ pub(crate) fn nobody_left(
         .next();
     let was = if let Some(TookOverView { from, because }) = took_over {
         format!("went on with {model} because {from} {}", because.words())
-    } else if !falls_back(runner) {
-        format!("was using {model}, and {runner} has no fallback")
+    } else if !falls_back(agent_profile) {
+        let agent_profile = state.config.agent_profile_label(agent_profile);
+        format!("was using {model}, and {agent_profile} has no fallback")
     } else if at + 1 < line.len() {
         format!("was using {model}, and its fallbacks could not go on either")
     } else {
@@ -858,7 +872,7 @@ mod tests {
     /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/live_models.rs`
     #[test]
     fn of_two_reviews_by_one_model_the_one_whose_cli_moved_is_made_again() {
-        let [logic, style] = ["logic", "style"].map(|role| RunnerName::parse(role).unwrap());
+        let [logic, style] = ["logic", "style"].map(|role| AgentName::parse(role).unwrap());
         let session = SessionId::from_parts(20, 7);
         let contract = Digest::of_bytes(b"inputs");
         let outputs = BTreeMap::new();

@@ -2640,8 +2640,9 @@ impl DaemonConnection {
                     detected_providers: vec!["claude".to_string(), "codex".to_string()],
                     test_command: "cargo test".to_string(),
                     read_allow: vec![".".to_string()],
-                    config_yaml: "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
-                        .to_string(),
+                    config_yaml:
+                        "agent_profiles:\n  builder:\n    provider: claude\n    effort: medium\n"
+                            .to_string(),
                     starter_pack: Some("fragua".to_string()),
                     detail: Some("Preview starter configuration ready.".to_string()),
                 });
@@ -2732,7 +2733,7 @@ impl DaemonConnection {
                     .as_ref()
                     .map(|p| p.config_yaml.clone())
                     .unwrap_or_else(|| {
-                        "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
+                        "agent_profiles:\n  builder:\n    provider: claude\n    effort: medium\n"
                             .to_string()
                     });
                 s.bump_config_scope_seq(ConfigScope::Project);
@@ -4223,7 +4224,7 @@ impl DaemonConnection {
                     // best-effort: refresh the advisory config migration plan.
                     let _ = entity.update(cx, |conn, cx| {
                         conn.load_migration_plan(cx);
-                        conn.read_project_runners(cx);
+                        conn.read_project_agent_profiles(cx);
                         if conn.store.read(cx).config_target(scope) == saved_project {
                             conn.preview_settings(scope, cx);
                         }

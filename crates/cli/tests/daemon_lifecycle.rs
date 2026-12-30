@@ -454,7 +454,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -974,7 +974,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -1488,11 +1488,11 @@ async fn whoever_waits_over_the_network_hears_from_a_daemon_that_stops() {
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let config = format!(
         "version: 1\nproviders:\n  claude: {{ cli: claude, command: [\"{}\"] }}\n\
-         runners:\n  builder: {{ provider: claude, model: sonnet }}\n",
+         agent_profiles:\n  builder: {{ provider: claude, model: sonnet }}\n",
         agent.display()
     );
     std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
-    let workflow = "version: 1\ndefaults: { runner: builder, on_failure: { \"*\": ask } }\n\
+    let workflow = "version: 1\ndefaults: { role: builder, on_failure: { \"*\": ask } }\n\
                     nodes:\n  talk: { kind: agent, prompt: Talk, outputs: { said: text } }\n";
     std::fs::write(repo.join(".yunta/workflows/talks.yaml"), workflow).unwrap();
     // One that listens is a server, which reads no personal configuration.

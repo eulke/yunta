@@ -16,7 +16,7 @@ import {
   type WorkflowUsageView,
 } from "../../protocol/generated";
 import type { WrittenWay } from "../outside-plan/written";
-import { DefaultRunner, hasRunner, type RunnersHere, StepRunners } from "./RunnerFields";
+import { DefaultRole, hasRole, type RoleChoices, StepRoles } from "./RoleFields";
 import { OUTSIDE_PLAN, StepOutsidePlan, showsOutsidePlan } from "./StepOutsidePlan";
 import type { LimitDraft } from "./StudioLimit";
 import {
@@ -26,8 +26,10 @@ import {
   StudioProperties,
 } from "./StudioProperties";
 import { dependencyCycle } from "./studioLayout";
+import { type RoleDraft, WorkflowRoles } from "./WorkflowRoles";
 
 type OpenEdit =
+  | RoleDraft
   | PropertyDraft
   | LimitDraft
   | { kind: "outside_plan"; way: WrittenWay }
@@ -41,6 +43,8 @@ export interface InspectorDraft {
 
 export function pendingName(draft: InspectorDraft) {
   switch (draft.edit?.kind) {
+    case "role":
+      return "the workflow role";
     case "property":
       return propertyName(draft.edit.key);
     case "limit":
@@ -61,8 +65,8 @@ export interface NodeInspectorProps {
   allNodeIds: readonly string[];
   edges: readonly WasmGraphEdge[];
   rootProperties: [string, string | null][];
-  /** The runners of the project the workflow is checked in. */
-  runners: RunnersHere;
+  /** The role choices for this workflow and project. */
+  roleChoices: RoleChoices;
   /** The ways a step can go outside its plan. `null` until they are read. */
   ways: LeewaySetting | null;
   past: WorkflowUsageView | null;
@@ -493,7 +497,7 @@ export function NodeInspector({
   allNodeIds,
   edges,
   rootProperties,
-  runners,
+  roleChoices,
   ways,
   past,
   faults,
@@ -513,24 +517,34 @@ export function NodeInspector({
   const open = edit?.kind === "property" || edit?.kind === "limit" ? edit : null;
   const properties = (
     <StudioProperties
-      runners={
+      roleChoices={
         node ? (
-          hasRunner(node) && (
-            <StepRunners
+          hasRole(node) && (
+            <StepRoles
               node={node}
               workflow={rootProperties}
-              runners={runners}
+              roleChoices={roleChoices}
               disabled={readOnly || blocked}
               apply={apply}
             />
           )
         ) : rootProperties.length > 0 ? (
-          <DefaultRunner
-            workflow={rootProperties}
-            runners={runners}
-            disabled={readOnly || blocked}
-            apply={apply}
-          />
+          <>
+            <DefaultRole
+              workflow={rootProperties}
+              roleChoices={roleChoices}
+              disabled={readOnly || blocked}
+              apply={apply}
+            />
+            <WorkflowRoles
+              roleChoices={roleChoices}
+              readOnly={readOnly}
+              disabled={blocked && edit?.kind !== "role"}
+              draft={edit?.kind === "role" ? edit : null}
+              setDraft={setEdit}
+              apply={apply}
+            />
+          </>
         ) : null
       }
       outsidePlan={
@@ -587,6 +601,7 @@ export function NodeInspector({
         </>
       ) : (
         <>
+          {!readOnly && <h2 className="sr-only">Properties of {node.id}</h2>}
           <div className="studio-kind flex gap-2 items-center">
             <code>
               {node.kind.charAt(0).toUpperCase() + node.kind.slice(1).replaceAll("_", " ")}

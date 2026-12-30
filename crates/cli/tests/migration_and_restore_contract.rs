@@ -1019,7 +1019,7 @@ async fn end_to_end_drifted_sqlite_offline_and_online_evolution_with_lossless_co
 version: 1
 project:
   base: main
-runners:
+agent_profiles:
   # Claude starter pin to remove
   builder:
     provider: claude
@@ -1044,7 +1044,7 @@ commands:
 version: 1
 project:
   base: main
-runners:
+agent_profiles:
   # Claude starter pin to remove
   builder:
     provider: claude
@@ -1200,7 +1200,7 @@ commands:
         .unwrap()
         .iter()
         .find(|p| p["id"] == "claude")
-        .unwrap()["runner_models"];
+        .unwrap()["agent_profile_models"];
     assert_eq!(models["automatic"]["rule"]["kind"], "provider_default");
     assert_eq!(models["family"]["rule"]["kind"], "latest");
     assert_eq!(models["specialist"]["rule"]["kind"], "fixed");
@@ -1286,7 +1286,7 @@ commands:
         .iter()
         .find(|p| p["id"] == "claude")
         .unwrap();
-    let builder = &claude["runner_models"]["builder"];
+    let builder = &claude["agent_profile_models"]["builder"];
     assert_eq!(builder["rule"]["kind"], "provider_default");
 
     // Subsequent `yunta run smoke` commits `events` + `runs` + `run_starters` atomically with zero orphans!

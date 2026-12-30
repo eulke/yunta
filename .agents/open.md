@@ -83,7 +83,7 @@ Paths: `crates/domain/src/workflow.rs`
 ### A fallback whose name sorts first takes the default seat
 Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 
-The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
+When the engine needs a seat for a node without a role, it uses the first configured agent profile by name. Adding a fallback with an earlier name through `rebind` changes that choice. Freezing the seat at the start keeps it stable across a rebind.
 
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`

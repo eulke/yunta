@@ -1059,10 +1059,10 @@ describe("the models", () => {
       return this;
     }
 
-    /** What the last question picks, as `step runner: model effort`. */
+    /** What the last question picks, as `step role: model effort`. */
     picks() {
-      return (this.asked?.params.models ?? []).map(({ step, runner, model, effort }) => {
-        const whose = [step, runner].filter(Boolean).join(" ");
+      return (this.asked?.params.models ?? []).map(({ step, role, model, effort }) => {
+        const whose = [step, role].filter(Boolean).join(" ");
         return [`${whose}: ${model}`, effort].filter(Boolean).join(" ");
       });
     }
@@ -1122,8 +1122,8 @@ describe("the models", () => {
     ["Claude Code default", "xhigh", "Claude Code default · Extra high"],
     ["Claude Code default", null, "Claude Code default"],
   ])("reads as its rule while nobody knows its version: %s, %s", (rule, effort, label) => {
-    const run = new OnWorkflow("tidy", ({ runners }) => {
-      runners[1] = { ...had(runners, 1), rule, effort, model: null };
+    const run = new OnWorkflow("tidy", ({ agent_profiles: profiles }) => {
+      profiles[1] = { ...had(profiles, 1), rule, effort, model: null };
     });
     expect(run.report().pill()).toEqual([label, "default"]);
   });
@@ -1179,7 +1179,7 @@ describe("the models", () => {
   });
 
   // Nothing is offered that a pick would not settle: no provider launches, or what stops a step is
-  // a fallback of its runner.
+  // a fallback of its profile.
   it.each([
     ["tidy", ["claude", "codex", "antigravity"]],
     ["acme/build", ["claude"]],
@@ -1189,22 +1189,25 @@ describe("the models", () => {
     expect(run.pill()?.[1]).toBe("problem");
   });
 
-  // When no runner launches, the first provider that can gives its default, or the next one the
+  // When no profile launches, the first provider that can gives its default, or the next one the
   // organization allows.
   it.each([
     [["fixer", "reviewer", "builder"], "", "Use GPT 6.2 Sol"],
     [["reviewer"], "", "Use GPT 6.3 Astra"],
     [["reviewer"], "gpt-6.3-astra", "Use GPT 6.2 Sol"],
-  ])("offer the one of a runner, else the first of a provider: %s", (names, refused, offered) => {
-    const lists = SCRIPT.lists.map((list, at) =>
-      at === 1 ? { ...list, refused: [refused] } : list,
-    );
-    const declared = (plan: Plan) => {
-      plan.runners = plan.runners.filter(({ name }) => names.includes(name));
-    };
-    const run = new OnWorkflow("tidy", declared, lists).report(verdict(["claude"], [NO_CLAUDE]));
-    expect(run.waysOut()).toEqual([offered, "Check again"]);
-  });
+  ])(
+    "offer the one of an agent profile, else the first of a provider: %s",
+    (names, refused, offered) => {
+      const lists = SCRIPT.lists.map((list, at) =>
+        at === 1 ? { ...list, refused: [refused] } : list,
+      );
+      const declared = (plan: Plan) => {
+        plan.agent_profiles = plan.agent_profiles.filter(({ name }) => names.includes(name));
+      };
+      const run = new OnWorkflow("tidy", declared, lists).report(verdict(["claude"], [NO_CLAUDE]));
+      expect(run.waysOut()).toEqual([offered, "Check again"]);
+    },
+  );
 
   it.each([
     ["provider_binary_not_found", "Not installed"],
@@ -1218,7 +1221,7 @@ describe("the models", () => {
     expect(run.rows()[1]).toEqual(["implement", `GPT 6.2 Sol · Medium: ${words}`]);
   });
 
-  // A picked model takes the place of the runner's and leaves its fallbacks, which the daemon still
+  // A picked model takes the place of the profile's and leaves its fallbacks, which the daemon still
   // has to launch.
   it("picked for a step do not settle its fallback", () => {
     const run = new OnWorkflow("deep").report(verdict(["codex"]));
@@ -1236,7 +1239,45 @@ describe("the models", () => {
     ]);
   });
 
-  // A runner can be the first reviewer of one step and the second of another.
+  it("keeps separate picks for roles assigned to the same profile", () => {
+    const run = new OnWorkflow("acme/build", ({ steps }) => {
+      for (const step of steps) {
+        for (const seat of step.seats) {
+          seat.binding = { role: seat.agent_profile, source: "project" };
+          seat.agent_profile = "builder";
+        }
+      }
+    });
+    expect(run.report().rows()).toEqual([
+      ["plan, review", "GPT 6.2 Sol · Medium"],
+      ["implement", "GPT 6.2 Sol · Medium"],
+      ["review, second reviewer", "GPT 6.2 Sol · Medium"],
+    ]);
+    run.pick("plan, review", "Sonnet 5.6");
+    expect(run.picks()).toEqual(["reviewer: claude-sonnet-5-6"]);
+    run.pick("review, second reviewer", "Haiku 5.5");
+    expect(run.picks()).toEqual(["reviewer: claude-sonnet-5-6", "reviewer-alt: claude-haiku-5-5"]);
+  });
+
+  it("picks a repeated reviewer by its own evidence key when a workflow sets the model", () => {
+    const run = new OnWorkflow("twins", ({ agent_profiles: profiles, steps }) => {
+      const name = "workflow-role-1";
+      profiles.push({ ...had(profiles, 1), name, workflow_role: "reviewer" });
+      for (const seat of had(steps, 1).seats) {
+        seat.binding = { role: "reviewer", source: "workflow" };
+        seat.agent_profile = name;
+      }
+    });
+    run.report().pick("review", "Sonnet 5.6");
+    expect(run.picks()).toEqual(["review review-1: claude-sonnet-5-6"]);
+    run.pick("review, second reviewer", "Haiku 5.5");
+    expect(run.picks()).toEqual([
+      "reviewer: claude-sonnet-5-6",
+      "review review-2: claude-haiku-5-5",
+    ]);
+  });
+
+  // An agent profile can be the first reviewer of one step and the second of another.
   it("say in their row which reviewer it is in each step", () => {
     const run = new OnWorkflow("acme/build", ({ steps }) => {
       const review = had(steps, 2);
@@ -1269,12 +1310,12 @@ describe("the models", () => {
     expect(had(sections, 1).rows.map((row) => row.forbidden)).toEqual([null, null]);
   });
 
-  // A model for all steps reaches the work of a runner that also reviews beside others that must
+  // A model for all steps reaches the work of an agent profile that also reviews beside others that must
   // differ, so that review has a row of its own. A pick for the rest leaves it as it was.
-  it("have a row for the review of a runner that works in other steps too", () => {
+  it("have a row for the review of an agent profile that works in other steps too", () => {
     const run = new OnWorkflow("deep", ({ steps }) => {
       const audit = had(steps, 3);
-      const seats = [{ role: "builder", runner: "builder" }, had(audit.seats, 1)];
+      const seats = [{ role: "builder", agent_profile: "builder" }, had(audit.seats, 1)];
       steps[3] = { ...audit, seats };
     });
     run.report().pick("All steps", "Sonnet 5.6");
@@ -1314,11 +1355,11 @@ describe("the models", () => {
     expect(run.picks()).toEqual(picked);
   });
 
-  // Each session is named by itself where a pick for the runner would reach the reviewer in
+  // Each session is named by itself where a pick for the role would reach the reviewer in
   // another row.
   it("leave the second reviewer of a step as it was when the first is picked", () => {
     const run = new OnWorkflow("twins", ({ steps }) => {
-      const seats = [{ role: "reviewer", runner: "reviewer" }];
+      const seats = [{ role: "reviewer", agent_profile: "reviewer" }];
       steps.push({ ...had(steps), path: "tidy", seats });
     });
     run.report().pick("review, tidy", "Sonnet 5.6");
@@ -1333,7 +1374,7 @@ describe("the models", () => {
     ]);
   });
 
-  // What takes over is the first of the list, a runner or a model, on another account that has
+  // What takes over is the first of the list, an agent profile or a model, on another account that has
   // quota.
   it.each([
     [[], ["claude"], "the run stops and asks you"],
@@ -1356,9 +1397,11 @@ describe("the models", () => {
       "a model": { ...listed, model },
       "a model nobody listed": listed,
     };
-    const run = new OnWorkflow("tidy", ({ runners }) => {
-      const fallback = names.map((name) => models[name] ?? ({ kind: "runner", name } as const));
-      runners[1] = { ...had(runners, 1), fallback };
+    const run = new OnWorkflow("tidy", ({ agent_profiles: profiles }) => {
+      const fallback = names.map(
+        (name) => models[name] ?? ({ kind: "agent_profile", name } as const),
+      );
+      profiles[1] = { ...had(profiles, 1), fallback };
     });
     run.report({ ran_out_ms_ago: Object.fromEntries(spent.map((id) => [id, 0])) });
     expect(run.model.warnings(SCRIPT.now)).toEqual([

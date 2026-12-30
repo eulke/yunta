@@ -26,7 +26,7 @@ pub const SECONDS_OF_A_DAY: i64 = 24 * 60 * 60;
 
 /// A plan, the node that builds it with room for three steps at once, and one node after it.
 pub const BUILT: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 3, prompt: Build one step. }
@@ -35,7 +35,7 @@ nodes:
 
 /// The same with a yes to the plan.
 const APPROVED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   go:
@@ -49,7 +49,7 @@ nodes:
 
 /// A plan that is built while somebody looks at it, who can send it back.
 pub const LOOKED_AT: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 3, prompt: Build one step. }
@@ -862,7 +862,7 @@ fn tomorrow_or_long(scene: &Scene<'_>) -> Vec<Act> {
 }
 
 const LONG: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   work: { kind: agent, permissions: edit, scope: ["src/**"], prompt: '### Current Task (`b`)' }
 "#;

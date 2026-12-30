@@ -358,7 +358,7 @@ impl ProviderRuntime for QuestionsTestDriver {
 
 fn setup_engine() -> (TempDir, Engine) {
     setup_engine_with_config(
-        "version: 1\nproviders:\n  claude:\n    cli: claude\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nproviders:\n  claude:\n    cli: claude\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
 }
 
@@ -400,7 +400,7 @@ fn save_ask_workflow(engine: &Engine, name: &str) {
     let yaml = r#"version: 1
 description: Ask clarifying questions then edit
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -435,7 +435,7 @@ async fn base_only_contests_keep_candidate_and_delivery_checks_mandatory() {
                 &WorkflowPlace::Project,
                 r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -900,7 +900,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
 #[tokio::test]
 async fn a_session_that_moved_to_another_model_resumes_natively_on_its_own() {
     let (_tmp, engine) = setup_engine_with_config(
-        "version: 1\nrunners:\n  builder: { provider: claude, model: claude-opus-5-6 }\n",
+        "version: 1\nagent_profiles:\n  builder: { provider: claude, model: claude-opus-5-6 }\n",
     );
     save_ask_workflow(&engine, "ask");
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
@@ -1033,7 +1033,7 @@ async fn parked_resume_degrades_cleanly_when_driver_open_fails_with_handle() {
 #[tokio::test]
 async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets_another() {
     let (_tmp, engine) = setup_engine_with_config(
-        "version: 1\nproviders:\n  codex:\n    cli: codex\nrunners:\n  builder:\n    provider: codex\n",
+        "version: 1\nproviders:\n  codex:\n    cli: codex\nagent_profiles:\n  builder:\n    provider: codex\n",
     );
     save_ask_workflow(&engine, "codex-conversations");
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
@@ -1108,7 +1108,7 @@ async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets
     );
 }
 
-/// A native resume keeps the runner's instructions in its history. A fresh conversation after
+/// A native resume keeps the agent profile's instructions in its history. A fresh conversation after
 /// a failed resume needs them again.
 ///
 /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`
@@ -1116,7 +1116,7 @@ async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets
 async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_fails() {
     let style = "Report risks first.";
     let (_tmp, engine) = setup_engine_with_config(&format!(
-        "version: 1\nrunners:\n  builder: {{ provider: claude, model: sonnet, personality: {style} }}\n"
+        "version: 1\nagent_profiles:\n  builder: {{ provider: claude, model: sonnet, personality: {style} }}\n"
     ));
     save_ask_workflow(&engine, "resume-turn1-fallback");
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
@@ -1439,7 +1439,7 @@ async fn native_resume_preserves_accepted_outputs_submitted_before_parking() {
     std::fs::write(repo.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nproviders:\n  claude:\n    cli: claude\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nproviders:\n  claude:\n    cli: claude\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&repo, &scratch);
@@ -1457,7 +1457,7 @@ async fn native_resume_preserves_accepted_outputs_submitted_before_parking() {
     let yaml = r#"version: 1
 description: Submit declared output then park on questions and finish on resume
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -1536,7 +1536,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_event_json() {
+async fn parked_resume_handles_capabilities_false_agent_profile_mismatch_and_minimal_event_json() {
     // 1. Persisted SessionClosed JSON omitting `resume_handle` deserializes cleanly.
     let minimal_json = json!({
         "kind": "session_closed",
@@ -1619,7 +1619,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
         EventBody::CapabilityDegraded { capability, .. } if capability == "resume"
     )));
 
-    // 3. Runner override (`run.resume` with different model/provider) skips native resume with HandoverDigest
+    // 3. Agent profile override (`run.resume` with different model/provider) skips native resume with HandoverDigest
     //    and records ZERO CapabilityDegraded events.
     let tmp2 = TempDir::new().unwrap();
     let repo2 = tmp2.path().join("repo");
@@ -1634,7 +1634,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
     std::fs::write(repo2.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
     std::fs::write(
         repo2.join(".yunta/config.yaml"),
-        "version: 1\nproviders:\n  claude:\n    cli: claude\n  codex:\n    cli: codex\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n  backup:\n    provider: codex\n    model: gpt-5\n",
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n  codex:\n    cli: codex\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n  backup:\n    provider: codex\n    model: gpt-5\n",
     )
     .unwrap();
     init_git_repo(&repo2, &scratch2);
@@ -1650,9 +1650,9 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
     )
     .unwrap();
     let wf2 = r#"version: 1
-description: Runner mismatch handover on parked resume
+description: Agent profile mismatch handover on parked resume
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -1665,7 +1665,7 @@ nodes:
     engine2
         .workflows()
         .save(
-            "runner-mismatch",
+            "agent-profile-mismatch",
             &WorkflowPlace::Project,
             wf2,
             &ExpectedRevision::Absent,
@@ -1690,7 +1690,7 @@ nodes:
     let waiting2 = engine2
         .start_run(
             &RunRequest {
-                workflow: "runner-mismatch".into(),
+                workflow: "agent-profile-mismatch".into(),
                 ..Default::default()
             },
             Actor::person("alice", Surface::Cli),
@@ -1706,7 +1706,7 @@ nodes:
         .resume_run(
             &yunta_protocol::methods::RunResumeParams {
                 run_id: waiting2.id.clone(),
-                runner_override: Some(yunta_domain::id::RunnerName::parse("backup").unwrap()),
+                agent_profile_override: Some(yunta_domain::id::AgentName::parse("backup").unwrap()),
                 model: None,
                 grant: None,
             },
@@ -1736,12 +1736,12 @@ nodes:
     assert_eq!(opens2.len(), 2);
     assert_eq!(
         opens2[1].resume_handle, None,
-        "different runner must NOT pass prior provider's resume_handle"
+        "different agent profile must NOT pass prior provider's resume_handle"
     );
     let prompt2 = opens2[1].prompts.first().unwrap();
     assert!(
         prompt2.contains("Handover Digest") && prompt2.contains("confirm: true"),
-        "runner switch must carry Handover Digest and structured answers:\n{prompt2}"
+        "agent profile switch must carry Handover Digest and structured answers:\n{prompt2}"
     );
     let evs2 = engine2.events_for_run(&waiting2.id).unwrap();
     assert!(
@@ -1749,6 +1749,6 @@ nodes:
             &e.body,
             EventBody::CapabilityDegraded { capability, .. } if capability == "resume"
         )),
-        "intentional runner switch must not record resume CapabilityDegraded"
+        "intentional agent profile switch must not record resume CapabilityDegraded"
     );
 }

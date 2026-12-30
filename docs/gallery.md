@@ -46,7 +46,7 @@ Add a read-only `plan` agent that hands in a [plan](guides/web.md#read-a-plan) (
 
 ### 3. Independent multi-model review
 
-Assign a separate `reviewer` runner—or multiple roles (`runners: [reviewer, reviewer-alt]`) with `independence: provider` or `independence: model`—to evaluate `context: [changes]` against `criteria: [{ expect: 'open("major") == 0' }]`.
+Use `role: reviewer` for one review or `roles: [reviewer, reviewer-alt]` for two. To require distinct providers or models, add `independence: provider` or `independence: model` to the two-reviewer step. Evaluate `context: [changes]` against `criteria: [{ expect: 'open("major") == 0', proves: No major finding remains open }]`.
 
 ## Preview a workflow graph before spending tokens
 
@@ -61,4 +61,4 @@ yunta graph yunta/fix --format mermaid
 > From a Yunta source checkout with the Rust toolchain, you can also simulate routing decisions offline with the domain walker:
 > `cargo run -q -p yunta-domain --example walk -- packs/fragua/workflows/fragua.yaml --config crates/domain/tests/fixtures/pack-config.yaml --gate kind=bug --gate depth=thorough --gate approve-plan=approve --gate ship=ship` (add `--major-finding` to inspect the repair loop).
 
-[Write a custom multi-phase workflow](guides/writing-workflows.md) · [Configure runners and models](guides/configure.md) · [Edit workflows visually in Studio](guides/web.md#edit-a-workflow-in-studio)
+[Write a custom multi-phase workflow](guides/writing-workflows.md) · [Configure agent profiles and roles](guides/configure.md) · [Edit workflows visually in Studio](guides/web.md#edit-a-workflow-in-studio)

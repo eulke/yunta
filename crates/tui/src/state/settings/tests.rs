@@ -31,7 +31,7 @@ fn fixture() -> TuiApp {
     app.connected_role = Some(Role::Admin);
     app.screen = ScreenId::Settings;
     app.settings_scope = SettingsScope::Project;
-    let source = "# layer\nversion: 1\nrunners:\n  build:\n    provider: team\n    model: sonnet\n    effort: high\n    fallback: [stale, rescue]\ncommands:\n  lint: cargo check\nlimits:\n  visits: 3\n";
+    let source = "# layer\nversion: 1\nagent_profiles:\n  build:\n    provider: team\n    model: sonnet\n    effort: high\n    fallback: [stale, rescue]\ncommands:\n  lint: cargo check\nlimits:\n  visits: 3\n";
     app.apply_news(News::ConfigLoaded {
         scope: Some(SettingsScope::Project),
         source: source.into(),
@@ -43,7 +43,7 @@ fn fixture() -> TuiApp {
         "providers":[{"id":"team","cli":"claude","efforts":["medium","high","adaptive"]},
                      {"id":"codex","cli":"codex","efforts":["low","high"]},
                      {"id":"custom","cli":null,"efforts":[]}],
-        "runners":[{"name":"build","provider":"team","model":"sonnet","effort":"high","fallback":["stale","rescue"]},
+        "agent_profiles":[{"name":"build","provider":"team","model":"sonnet","effort":"high","fallback":["stale","rescue"]},
                    {"name":"rescue","provider":"codex","model":"test-pin","effort":null,"fallback":[],
                     "icon":"owl","personality":"Read the failing test."},
                    {"name":"other","provider":"team","model":null,"effort":null,"fallback":[]}],
@@ -72,11 +72,11 @@ fn values(app: &TuiApp) -> &Value {
 }
 
 /// Editing identity keeps the model and fallback list, and sends only the checked layer on save.
-/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`, `crates/tui/src/state.rs`
+/// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/tui/src/views/agent_profiles.rs`, `crates/tui/src/state.rs`
 #[test]
-fn runner_identity_uses_the_settings_draft() {
+fn agent_profile_identity_uses_the_settings_draft() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    find(&mut app, "agent_profiles.build");
     let before = screen(&mut app);
     assert!(before.contains("f identity"), "{before}");
     type_text(&mut app, "f");
@@ -95,7 +95,7 @@ fn runner_identity_uses_the_settings_draft() {
     assert!(closed.contains("[Helmet] build"), "{closed}");
     assert!(!closed.contains("Check  every test."), "{closed}");
     assert_eq!(
-        values(&app)["runners"]["build"],
+        values(&app)["agent_profiles"]["build"],
         json!({
             "provider": "team", "model": "sonnet", "effort": "high",
             "fallback": ["stale", "rescue"], "icon": "helmet",
@@ -116,11 +116,11 @@ fn runner_identity_uses_the_settings_draft() {
 }
 
 /// A named fallback keeps its own identity. Only an edit copies it into the selected layer.
-/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn inherited_runner_identity_stays_private_until_edited() {
+fn inherited_agent_profile_identity_stays_private_until_edited() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    find(&mut app, "agent_profiles.build");
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     let fallbacks = screen(&mut app);
@@ -144,7 +144,7 @@ fn inherited_runner_identity_stays_private_until_edited() {
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     assert_eq!(
-        values(&app)["runners"]["rescue"],
+        values(&app)["agent_profiles"]["rescue"],
         json!({"provider":"codex","model":"test-pin","icon":"fox","personality":"Read the failing test."})
     );
     type_text(&mut app, "f");
@@ -156,17 +156,17 @@ fn inherited_runner_identity_stays_private_until_edited() {
     );
     key(&mut app, KeyCode::Enter);
     assert_eq!(
-        values(&app)["runners"]["rescue"],
+        values(&app)["agent_profiles"]["rescue"],
         json!({"provider":"codex","model":"test-pin"})
     );
 }
 
 /// Losing access closes an open personality, including the unsaved text.
-/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn runner_identity_closes_as_soon_as_edit_access_ends() {
+fn agent_profile_identity_closes_as_soon_as_edit_access_ends() {
     let mut app = fixture();
-    find(&mut app, "runners.rescue");
+    find(&mut app, "agent_profiles.rescue");
     type_text(&mut app, "f");
     let before = screen(&mut app);
     assert!(before.contains("Read the failing test."), "{before}");
@@ -180,24 +180,26 @@ fn runner_identity_closes_as_soon_as_edit_access_ends() {
 }
 
 /// A refused paste or an overlong personality leaves the editor open and the draft intact.
-/// Reached by: `crates/domain/src/config/runner.rs`, `crates/tui/src/intent.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/domain/src/config/agent_profile.rs`, `crates/tui/src/intent.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn runner_identity_recovers_from_bad_input() {
+fn agent_profile_identity_recovers_from_bad_input() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    find(&mut app, "agent_profiles.build");
     type_text(&mut app, "f");
     key(&mut app, KeyCode::Tab);
     app.handle_paste("unsafe\x1b[2J");
     assert!(screen(&mut app).contains("unsafe terminal controls"));
-    app.handle_paste(&"é".repeat(yunta_domain::config::RunnerPersonality::MAX_CHARS + 1));
+    app.handle_paste(&"é".repeat(yunta_domain::config::AgentProfilePersonality::MAX_CHARS + 1));
     assert!(!screen(&mut app).contains("unsafe terminal controls"));
     key(&mut app, KeyCode::Enter);
     let refused = screen(&mut app);
-    assert!(refused.contains("2000 characters"), "{refused}");
+    // At 60 columns a border can separate the count from its unit.
+    let words: Vec<_> = refused.split('│').flat_map(str::split_whitespace).collect();
+    assert!(words.join(" ").contains("2000 characters"), "{refused}");
     assert!(!app.project_config.dirty);
     key(&mut app, KeyCode::Backspace);
     key(&mut app, KeyCode::Enter);
-    let text = values(&app)["runners"]["build"]["personality"]
+    let text = values(&app)["agent_profiles"]["build"]["personality"]
         .as_str()
         .unwrap();
     assert_eq!(text.chars().count(), 2000);
@@ -390,4 +392,50 @@ fn a_person_prices_a_model_by_its_input_and_its_output() {
     assert!(screen(&mut app).contains("Remove prices.models.org/coder?"));
     key(&mut app, KeyCode::Enter);
     assert_eq!(price(&app), Some(Value::Null));
+}
+
+/// The role editor can override a personal choice and return to it without copying its profile.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/tui/src/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn workflow_roles_edit_only_the_assignment_in_this_layer() {
+    let mut app = fixture();
+    let profiles = values(&app)["agent_profiles"].clone();
+    let fields = &mut app.project_config.fields;
+    let catalog = fields.form.as_mut().unwrap().catalog.as_mut().unwrap();
+    catalog.assignments = serde_json::from_value(json!({
+        "reader": {"agent_profile":"rescue", "source":"person"}
+    }))
+    .unwrap();
+    fields.place_agent_profiles();
+    find(&mut app, "assignments.reader");
+    let inherited = screen(&mut app);
+    assert!(inherited.contains("rescue"), "{inherited}");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(!app.project_config.dirty);
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "other");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["assignments"]["reader"], "other");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(values(&app)["assignments"]["reader"].is_null());
+    find(&mut app, "assign role");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "writer");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "rescue");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["assignments"]["writer"], "rescue");
+    assert_eq!(values(&app)["agent_profiles"], profiles);
+}
+
+#[test]
+fn a_bad_role_name_keeps_the_draft_intact() {
+    let mut app = fixture();
+    find(&mut app, "assign role");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "bad role");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editing_settings);
+    assert!(!app.project_config.dirty);
+    assert!(screen(&mut app).contains("Enter a workflow role"));
 }

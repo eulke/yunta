@@ -609,7 +609,7 @@ fn each_provider_issue_comes_from_its_real_case() {
     }
 }
 
-/// A runner can write the name of a CLI's program. The policy has the CLI by its ID.
+/// An agent profile can write the name of a CLI's program. The policy has the CLI by its ID.
 /// Reached by: `crates/domain/src/config.rs`
 #[test]
 fn a_provider_is_judged_by_the_name_it_is_listed_by() {
@@ -1400,7 +1400,7 @@ fn a_cli_that_keeps_every_conversation_gets_no_private_question() {
         );
         assert_eq!(
             refused[0].fix(true),
-            "set `side_chat.runner` to a runner of Claude Code or Codex"
+            "set `side_chat.agent_profile` to an agent profile of Claude Code or Codex"
         );
     }
 }

@@ -170,7 +170,7 @@ it("names the other model after its words, and nobody after the ones of the pers
   expect(other?.lastElementChild?.textContent).toBe("Opus 4.8");
 });
 
-it("keeps each runner with its own words when a fallback uses the same model", async () => {
+it("keeps each profile with its own words when a fallback uses the same model", async () => {
   onScreen();
   new Layout();
   const daemon = new CapDaemon("capping_on_sol");
@@ -316,6 +316,30 @@ it("moves nothing for who asked for less motion", async () => {
   }
 });
 
+it("names a workflow default without linking to a same-name profile's fallbacks", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new CapDaemon("capping_on_opus_4_8", "admin");
+  const step = daemon.at.run.route.nodes.find(({ path }) => path === "build");
+  if (!step) throw new Error("the run needs a build step");
+  step.seats = [
+    {
+      role: "builder",
+      agent_profile: "builder",
+      model: "Opus 5.6",
+      picked: false,
+      binding: { role: "builder", source: "workflow" },
+    },
+  ];
+  renderRunApp(daemon, RUN_ADDRESS);
+  await settle();
+  await daemon.tells(1, "The limit lives in one place.", FLAGGED);
+  expect(row().querySelector(".run-step-says")?.textContent).toContain("workflow default");
+  await userEvent.setup({ delay: null }).click(relay());
+  await settle();
+  expect(screen.queryByRole("link", { name: "Choose who takes over" })).toBeNull();
+});
+
 it("leads to who takes over the next time, and back to where the person was", async () => {
   const { daemon, router, user } = await opened("capping_on_opus_4_8", "admin");
   await daemon.tells(1, "The limit lives in one place.", FLAGGED);
@@ -333,8 +357,12 @@ it("leads to who takes over the next time, and back to where the person was", as
 
   await user.click(screen.getByRole("link", { name: "Choose who takes over" }));
   await settle();
-  const { pathname, search } = router.state.location;
-  expect([pathname, search]).toEqual(["/settings/project", { takes_over_from: "builder" }]);
+  const { pathname, search, hash } = router.state.location;
+  expect([pathname, search, hash]).toEqual([
+    "/settings/execution",
+    { layer: "project", takes_over_from: "builder" },
+    "profiles",
+  ]);
 
   await act(async () => router.history.back());
   await settle();

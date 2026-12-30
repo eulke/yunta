@@ -14,7 +14,7 @@ use yunta_domain::cluster::{
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
 use yunta_domain::event::{CapKind, Event, EventBody, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, NodePath, OptionId, RunId, RunnerName, SessionId,
+    AgentName, DecisionId, Digest, GateId, NodePath, OptionId, RunId, SessionId,
 };
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
@@ -55,19 +55,16 @@ use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::usage::{ProviderPricesView, ProviderQuotasView, StatsView, WorkflowUsageView};
 use crate::views::{
-    ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    GrantProposalView, LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView,
-    ProjectView, ProviderModelsView, ProviderStatusView, RunView, RunnerChangeView,
+    AgentProfileChangeView, ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView,
+    ExpectedRevision, GrantProposalView, LaunchIssueView, PackSummary, Page, PreflightReport,
+    ProjectInitView, ProjectView, ProviderModelsView, ProviderStatusView, RunView,
     SubscriptionEvent, VerifyReport, VoiceMessage, WorkflowCheckView, WorkflowGraphView,
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `10` because a version `9`
-/// peer expects a single required `fix` field on `ProtocolError` instead of a plain-English
-/// `problem` statement with optional `fix`, `fault_id`, and `retry_after_ms` fields; a breaking
-/// wire change increments it, so such a peer fails at `initialize`, not on the first error it
-/// cannot decode.
-pub const PROTOCOL_VERSION: u32 = 10;
+/// Version 11 separates workflow role selectors from configured agent profiles.
+/// Reject clients that can silently discard an override before they submit work.
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -880,6 +877,7 @@ pub struct SubscribeResult {
 /// [`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and
 /// started alike. Not the params of `run.start`: those add how the start answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -899,8 +897,8 @@ pub struct RunRequest {
     #[serde(default)]
     pub with_changes: bool,
     #[serde(default)]
-    pub runners: BTreeMap<String, RunnerName>,
-    /// The models a person picks for this run, instead of what its runners stand for.
+    pub agent_profiles: BTreeMap<String, AgentName>,
+    /// The models a person picks for this run, instead of what its agent profiles stand for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelPick>,
     /// What this run may use, as the person wrote it, instead of what its workflow and the
@@ -939,6 +937,7 @@ impl PreflightMode {
 /// Parameter struct for `run.preflight`, extending [`RunRequest`] with an optional
 /// [`PreflightMode`] (defaulting to [`PreflightMode::Launch`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunPreflightParams {
     /// The earlier run the start would follow, as [`RunStartParams::follows`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -951,6 +950,7 @@ pub struct RunPreflightParams {
 
 /// Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunStartParams {
     /// The run of this project, workspace and workflow the new run follows, stopped or finished.
     /// A base the request names wins. Without one, a run that finished with a change the
@@ -1124,15 +1124,16 @@ pub struct RunListParams {
 
 /// What a stopped run goes on with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunResumeParams {
     pub run_id: RunId,
     /// What the run's limit rises by before it goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantAmount>,
     #[serde(default)]
-    pub runner_override: Option<RunnerName>,
+    pub agent_profile_override: Option<AgentName>,
     /// The model the run goes on with, in the sessions it has yet to open. Refused beside
-    /// `runner_override`: both say what the next session runs with.
+    /// `agent_profile_override`: both say what the next session runs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
 }
@@ -1149,6 +1150,7 @@ pub struct GrantAmount {
 /// Parameters for `run.resume`, with whether the call waits for the run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "RunResumeParams")]
+#[serde(deny_unknown_fields)]
 pub struct ResumeSubmission {
     #[serde(flatten)]
     pub resume: RunResumeParams,
@@ -1164,11 +1166,11 @@ pub struct ResumeSubmission {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResumeResult {
     pub run: RunView,
-    /// The model the run goes on with: the one the person picked, or the one the runner they named
+    /// The model the run goes on with: the one the person picked, or the one the agent profile they named
     /// starts on. Absent when they gave neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ExactModel>,
-    /// What a launch report would warn about in the model or the runner the person gave.
+    /// What a launch report would warn about in the model or the agent profile the person gave.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1473,9 +1475,9 @@ impl DecisionSubmission {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionResolveResult {
     pub run: RunView,
-    /// The runner definitions `rebind` applied, each beside the one the run had.
+    /// The agent profile definitions `rebind` applied, each beside the one the run had.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rebound: Vec<RunnerChangeView>,
+    pub rebound: Vec<AgentProfileChangeView>,
     /// What `grant` raised, in the sentence `run.grant` answers with:
     /// `Granted sort 7m 30s more of wall time`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3601,6 +3603,56 @@ pub struct BlobPresignResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ignoring an unknown selector silently starts a run with a different model.
+    /// Reached by: `crates/domain/src/model.rs`
+    #[test]
+    fn a_profile_override_or_role_selector_cannot_be_silently_discarded() {
+        use serde_json::{from_value, json, to_value};
+        let input = json!({"workflow":"ship", "agent_profiles":{"default":"builder"}});
+        let request: RunStartParams = from_value(input.clone()).unwrap();
+        assert_eq!(
+            to_value(request).unwrap()["agent_profiles"],
+            input["agent_profiles"]
+        );
+        let preflight: RunPreflightParams = from_value(input).unwrap();
+        assert_eq!(
+            to_value(preflight).unwrap()["agent_profiles"]["default"],
+            "builder"
+        );
+        let invalid = json!({"workflow":"ship", "runners":{"default":"builder"}});
+        assert!(from_value::<RunRequest>(invalid.clone()).is_err());
+        assert!(from_value::<RunStartParams>(invalid.clone()).is_err());
+        assert!(from_value::<RunPreflightParams>(invalid).is_err());
+        let id = RunId::from_parts(1_767_225_600_000, 42);
+        let resume = json!({"run_id":id,"agent_profile_override":"builder"});
+        let params: RunResumeParams = from_value(resume).unwrap();
+        assert_eq!(
+            to_value(params).unwrap()["agent_profile_override"],
+            "builder"
+        );
+        assert!(
+            from_value::<RunResumeParams>(json!({"run_id":id,"runner_override":"builder"}))
+                .is_err()
+        );
+        assert!(
+            from_value::<ResumeSubmission>(json!({"run_id":id,"runner_override":"builder"}))
+                .is_err()
+        );
+        let submission: ResumeSubmission = from_value(
+            json!({"run_id":id,"return_after_commit":true, "agent_profile_override":"builder"}),
+        )
+        .unwrap();
+        assert!(submission.return_after_commit);
+        assert_eq!(
+            submission.resume.agent_profile_override.unwrap().as_str(),
+            "builder"
+        );
+        let pick: ModelPick = from_value(json!({"role":"reviewer","model":"sonnet"})).unwrap();
+        assert_eq!(to_value(pick).unwrap()["role"], "reviewer");
+        assert!(from_value::<ModelPick>(json!({"runner":"reviewer","model":"sonnet"})).is_err());
+        assert_eq!(from_value::<Role>(json!("runner")).unwrap(), Role::Runner);
+    }
 
     #[test]
     fn the_examples_offered_for_an_invalid_note_are_valid_addresses() {

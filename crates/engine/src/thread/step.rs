@@ -10,7 +10,7 @@ use yunta_domain::breakdown::counted;
 use yunta_domain::document::{DocumentKind, RecommendationDocument};
 use yunta_domain::event::{DecisionKind, Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
+use yunta_domain::id::{AgentName, Digest, FindingId, NodePath, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
 use yunta_domain::plan::PlanDocument;
 use yunta_domain::visits::{StepOutcome, StepVisit, VisitTarget, VisitsSign};
@@ -29,7 +29,7 @@ use crate::outside;
 pub(super) enum Share {
     Whole,
     /// One of several reviewers of the same change.
-    Reviewer(RunnerName),
+    Reviewer(AgentName),
     Task(TaskId),
 }
 

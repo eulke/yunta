@@ -8,9 +8,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  ConfigAgentProfileChoice,
   ConfigEdit,
   ConfigForm,
-  ConfigRunnerChoice,
   LaunchIssueView,
   Model,
   ModelPick,
@@ -108,7 +108,7 @@ export type ShownStep =
 /** A step on an open picker over the models of a run or of a rule. */
 export type PickerStep = PersonStep | ShownStep | ({ step: "models_show" } & ShownList);
 
-export interface ShownRunner {
+export interface ShownAgentProfile {
   name: string;
   model?: string;
   provider?: string;
@@ -131,29 +131,29 @@ export type Step =
   | PickerStep
   | ListsStep
   // What the person does.
-  | { step: "open_models"; runner?: string }
+  | { step: "open_models"; agent_profile?: string }
   | { step: "close_models" }
   | { step: "show_tab"; tab: string }
   | { step: "follow_latest" }
-  | { step: "open_fallbacks"; runner: string }
+  | { step: "open_fallbacks"; agent_profile: string }
   | { step: "close_fallbacks" }
-  | { step: "add_fallback"; runner: string }
+  | { step: "add_fallback"; agent_profile: string }
   | { step: "another_model" }
   | { step: "move_fallback_up"; entry: string }
   | { step: "move_fallback_down"; entry: string }
   | { step: "remove_fallback"; entry: string }
-  | { step: "remove_runner"; runner: string }
-  | { step: "add_runner" }
-  | { step: "name_runner"; name: string }
-  | { step: "create_runner" }
-  | { step: "cancel_runner" }
+  | { step: "remove_agent_profile"; agent_profile: string }
+  | { step: "add_agent_profile" }
+  | { step: "name_agent_profile"; name: string }
+  | { step: "create_agent_profile" }
+  | { step: "cancel_agent_profile" }
   // What the screen shows and sends.
   | { step: "models_open"; open: boolean }
   | { step: "goes_on_with"; provider?: string; model?: string }
   | { step: "pick_sent"; pick?: ModelPick | null }
   | { step: "lead_says"; words: string }
-  | { step: "runners_show"; runners: ShownRunner[] }
-  | ({ step: "runner_shows" } & ShownRunner)
+  | { step: "agent_profiles_show"; agent_profiles: ShownAgentProfile[] }
+  | ({ step: "agent_profile_shows" } & ShownAgentProfile)
   | { step: "rule_shows"; title: string; tab: string; yaml?: string; follow_latest?: string }
   | { step: "checked_says"; words: string }
   | {
@@ -181,8 +181,8 @@ export interface StoppedRunPlace {
 export interface SettingsPlace {
   /** The project of the layer. Absent for the layer of every project. */
   project?: string;
-  /** What this layer writes under `runners:`. */
-  runners?: Record<string, unknown>;
+  /** What this layer writes under `agent_profiles:`. */
+  agent_profiles?: Record<string, unknown>;
   /** What the layers below write there. */
   inherited?: Record<string, unknown>;
   stops?: Stops;
@@ -263,15 +263,12 @@ export function statusesOf(stops: Stops = {}): ProviderStatusView[] {
   });
 }
 
-/**
- * The form the daemon gives for a draft whose `runners:` says `written`, over the layers `place`
- * inherits.
- */
+/** The form for the agent profiles this layer writes and the profiles it inherits. */
 export function formOf(place: SettingsPlace, written: Record<string, unknown>): ConfigForm {
   const inForce = Object.entries({ ...place.inherited, ...written });
   return {
     source: "",
-    values: { version: 1, runners: written },
+    values: { version: 1, agent_profiles: written },
     fields: [],
     catalog: {
       commands: [],
@@ -282,8 +279,8 @@ export function formOf(place: SettingsPlace, written: Record<string, unknown>): 
         cli: cli ?? null,
         efforts: [],
       })),
-      runners: inForce.map(([name, value]) => {
-        const entry = value as Partial<ConfigRunnerChoice>;
+      agent_profiles: inForce.map(([name, value]) => {
+        const entry = value as Partial<ConfigAgentProfileChoice>;
         return {
           name,
           provider: entry.provider ?? "",
@@ -298,13 +295,16 @@ export function formOf(place: SettingsPlace, written: Record<string, unknown>): 
   };
 }
 
-/** `edits` applied to what a layer writes under `runners:`. */
-export function editedRunners(
+/** `edits` applied to what a layer writes under `agent_profiles:`. */
+export function editedAgentProfiles(
   written: Record<string, unknown>,
   edits: ReadonlyArray<ConfigEdit>,
 ): Record<string, unknown> {
   const after = structuredClone(written) as Record<string, unknown>;
   for (const edit of edits) {
+    if (edit.path[0] !== "agent_profiles") {
+      throw new Error(`Expected an agent profile edit, received ${edit.path.join(".")}`);
+    }
     const path = edit.path.slice(1);
     const key = path.at(-1) ?? "";
     let at = after;

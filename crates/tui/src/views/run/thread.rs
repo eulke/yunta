@@ -52,7 +52,7 @@ use crate::geometry::{display_width, keep_end};
 use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, StepColumns, Stop};
 use crate::state::run::plan::PlanEntry;
 use crate::state::run::{has_something_inside, Fold, RunScreen};
-use crate::theme::{with_runner, with_runner_icon};
+use crate::theme::{with_agent_profile, with_agent_profile_icon};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
 /// about, with the thread still in sight under it.
@@ -166,7 +166,7 @@ fn agents(screen: &RunScreen) -> BTreeMap<&SessionId, &SessionView> {
         .run()
         .into_iter()
         .flat_map(|run| &run.sessions)
-        .filter(|s| s.icon.is_some() && !s.runner.is_empty())
+        .filter(|s| s.icon.is_some() && !s.agent_profile.is_empty())
         .map(|s| (&s.id, s))
         .collect()
 }
@@ -456,7 +456,7 @@ impl Telling<'_> {
             return words.to_owned();
         };
         let role = self.screen.session_role(agent);
-        with_runner(words, Some(role), &agent.runner, agent.icon)
+        with_agent_profile(words, Some(role), &agent.agent_profile, agent.icon)
     }
 
     /// The one line of a step: how it goes, its name, what came of it, what it cost and how long
@@ -852,10 +852,10 @@ impl Telling<'_> {
         let open = self.screen.is_open(&Fold::Relay(at.clone()), false);
         let sign = Span::styled(self.fold_sign(open), theme.muted());
         let who = relay
-            .runner
+            .agent_profile
             .as_ref()
             .zip(relay.icon)
-            .map(|(name, icon)| pen.short(&with_runner_icon(name, Some(icon))));
+            .map(|(name, icon)| pen.short(&with_agent_profile_icon(name, Some(icon))));
         let figure = explained(&relay.figure, who, sign, pen.cells, Inks::of(theme), theme);
         let mut painted = rows(figure);
         if let Some(first) = painted.first_mut() {
@@ -863,8 +863,8 @@ impl Telling<'_> {
         }
         if open {
             painted.extend(rows(pen.muted(&relay.sentence)));
-            painted.extend(relay.list_of.clone().map(|runner| {
-                let stop = Stop::TakesOver { at, runner };
+            painted.extend(relay.list_of.clone().map(|agent_profile| {
+                let stop = Stop::TakesOver { at, agent_profile };
                 let link = theme.tone(Tone::Accent);
                 pen.end(pen.row().stop(stop, CHOOSE_WHO_TAKES_OVER, link))
             }));
@@ -1501,7 +1501,7 @@ fn signed(pen: Pen<'_>, text: &str, by: Option<&str>, agent: Option<&SessionView
     let theme = pen.theme;
     let prefix = agent
         .map(|s| {
-            let name = with_runner_icon(&s.runner, s.icon);
+            let name = with_agent_profile_icon(&s.agent_profile, s.icon);
             format!(
                 "{} {} ",
                 pen.narrower(pen.cells / 2).short(&name),

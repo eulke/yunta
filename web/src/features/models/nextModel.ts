@@ -5,8 +5,8 @@
 // the script that proves both.
 //
 // It is the way out of a run that cannot go on with the model it has. The run keeps what is done,
-// and the pick reaches every session its runner has yet to open. The screen says so with
-// `From this step on, in this run.` Only a reviewer that must differ from others of its runner is
+// and the pick reaches every session its role has yet to open. The screen says so with
+// `From this step on, in this run.` Only a reviewer that must differ from others of its role is
 // picked for alone.
 //
 // The window of a run, `../runs/runWindow`, makes one `NextModel` when the run or a decision says
@@ -24,12 +24,12 @@
 // provider refused in this run.
 
 import type {
+  AgentProfileIcon,
   KnownCli,
   ModelPick,
   ProviderModelsView,
   ProviderStatusView,
   Refresh,
-  RunnerIcon,
   RunView,
   StoppedSessionView,
 } from "../../protocol/generated";
@@ -49,10 +49,11 @@ import {
   type Taken,
   wordsOfStops,
 } from "./modelPicker";
+import type { AgentProfileLabel } from "./roleBinding";
 
 /** How far the pick reaches. */
 const FROM_HERE_ON = "From this step on, in this run.";
-/** The same, when the pick is for one of the reviewers its runner gives the step. */
+/** The same, when the pick is for one of the reviewers its role gives the step. */
 const FOR_THIS_REVIEWER = "For this reviewer, in this run.";
 /** The tag of the model the session stopped with. */
 const WAS_IN_USE = "Was in use";
@@ -73,9 +74,11 @@ export function sameModelButton(run: RunView): "Retry" | "Resume" {
 
 /** The control that opens the picker, as it reads while the picker is closed. */
 export interface ModelPill {
-  /** The runner the retry picks for, even when the last session ran a fallback. */
-  readonly runner: string;
-  readonly icon: RunnerIcon | null;
+  /** The requested name the retry picks for, even when the last session ran a fallback. */
+  readonly role: string;
+  readonly icon: AgentProfileIcon | null;
+  /** The role's original assignment. A retry can name one reviewer alone. */
+  readonly target: (AgentProfileLabel & { reviewer: string | null }) | null;
   /** `GPT 6.2 Sol · Medium`, or `CHOOSE_A_MODEL` while nothing says one that can run. */
   readonly label: string;
   /** The provider of that model, to read after the label where a screen draws no mark. */
@@ -221,10 +224,10 @@ export class NextModel {
     if (!choice || choice.model.id === null) {
       return null;
     }
-    const { role, runner, step } = this.stoppedOn;
+    const { role, review_role, step } = this.stoppedOn;
     return {
-      // A role is told from the others of its step, and a runner from here on is every step's.
-      ...(role == null ? { runner } : { step, runner: role }),
+      // A reviewer pick applies to this step alone. A role pick reaches later steps too.
+      ...(review_role == null ? { role } : { step, role: review_role }),
       provider: choice.model.provider,
       model: choice.model.id,
       ...(choice.effort === null ? {} : { effort: choice.effort }),
@@ -236,13 +239,21 @@ export class NextModel {
     return this.offer(0).providerName(choice);
   }
 
-  pill(): ModelPill {
-    const { runner, icon = null } = this.stoppedOn;
+  pill(run?: RunView | null): ModelPill {
+    const { step, role, review_role, icon = null } = this.stoppedOn;
+    const seats = run?.route.nodes.find(({ path }) => path === step)?.seats;
+    const seat = seats?.find(
+      (seat) => seat.binding?.role === role && (review_role == null || review_role === seat.role),
+    );
+    const target = seat
+      ? { name: seat.agent_profile, icon, binding: seat.binding, reviewer: review_role ?? null }
+      : null;
     const choice = this.goesOnWith();
     if (!choice) {
       return {
-        runner,
+        role,
         icon,
+        target,
         label: CHOOSE_A_MODEL,
         provider: null,
         cli: null,
@@ -251,8 +262,9 @@ export class NextModel {
     }
     const provider = this.providerName(choice);
     return {
-      runner,
+      role,
       icon,
+      target,
       label: modelWords(choice),
       provider,
       cli: choice.cli,
@@ -268,7 +280,7 @@ export class NextModel {
     }
     const offer = this.offer(now);
     const sections = picker.sections(offer);
-    const reach = this.stoppedOn.role == null ? FROM_HERE_ON : FOR_THIS_REVIEWER;
+    const reach = this.stoppedOn.review_role == null ? FROM_HERE_ON : FOR_THIS_REVIEWER;
     return {
       search: picker.searched,
       sections,

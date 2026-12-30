@@ -482,7 +482,7 @@ impl NewRunView {
             let label = if *way_out == setup && store.init_submitting {
                 "Initializing…".to_string()
             } else {
-                way_out.to_string()
+                way_out.label_in(&notice.ways_out)
             };
             let taken = way_out.clone();
             side_button(id, label, at == 0, t)

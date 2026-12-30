@@ -10,7 +10,7 @@
 //! is owed again, by the next visit of the review. Each reviewer of a step answers for all of them.
 
 use yunta_domain::event::{Event, EventBody};
-use yunta_domain::id::{FindingId, NodePath, RunnerName, SessionId};
+use yunta_domain::id::{AgentName, FindingId, NodePath, SessionId};
 use yunta_domain::plan::difference::ChangedTest;
 use yunta_domain::run_change::TestContent;
 
@@ -18,7 +18,7 @@ use yunta_domain::run_change::TestContent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reviewer {
     pub(crate) node: NodePath,
-    pub(crate) role: Option<RunnerName>,
+    pub(crate) role: Option<AgentName>,
 }
 
 /// One answer of a reviewer.
@@ -84,7 +84,7 @@ impl Reviewer {
     }
 }
 
-fn role_of(session: &SessionId, events: &[Event]) -> Option<RunnerName> {
+fn role_of(session: &SessionId, events: &[Event]) -> Option<AgentName> {
     events.iter().find_map(|event| match &event.body {
         EventBody::SessionOpened {
             session: opened,

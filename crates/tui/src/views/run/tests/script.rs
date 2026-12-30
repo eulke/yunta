@@ -293,7 +293,7 @@ impl<'a> Driver<'a> {
         app.now = script.now;
         app.connected_role = Some(case.role);
         app.connection.connected = true;
-        app.project_config.source = "runners:\n  builder:\n  reviewer:\n".to_string();
+        app.project_config.source = "agent_profiles:\n  builder:\n  reviewer:\n".to_string();
         app.on_resize(size.0, size.1);
         let _ = app.on_focus(true);
         Ok(Self {
@@ -2468,9 +2468,9 @@ impl<'a> Driver<'a> {
         row.ok_or_else(|| "no row has it".to_string())
     }
 
-    /// The line `at` opens on `sentence`, and on who takes over from `runner` where a person can
+    /// The line `at` opens on `sentence`, and on who takes over from `agent_profile` where a person can
     /// choose it.
-    fn relay_opens(&self, at: RelayAt, sentence: &str, runner: Option<&str>) -> Outcome {
+    fn relay_opens(&self, at: RelayAt, sentence: &str, agent_profile: Option<&str>) -> Outcome {
         let mut other = self.at.uncovered().taller();
         let line = Stop::Relay(at);
         for _ in 0..MOST_KEYS {
@@ -2484,10 +2484,10 @@ impl<'a> Driver<'a> {
         let seen = other.look();
         seen.says(&seen.thread(), sentence)?;
         let offers = seen.says(&seen.thread(), CHOOSE_WHO_TAKES_OVER).is_ok();
-        same(&offers, &runner.is_some())?;
+        same(&offers, &agent_profile.is_some())?;
         other.press(KeyCode::Char('f'));
         let went = other.app.screen == ScreenId::Settings;
-        same(&went, &runner.is_some())
+        same(&went, &agent_profile.is_some())
     }
 
     // The side chat.

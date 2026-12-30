@@ -29,14 +29,14 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use yunta_domain::config::{KnownCli, LoadsPolicy};
-use yunta_domain::id::{GateId, OptionId, ProviderId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, GateId, OptionId, ProviderId, Timestamp};
 use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_domain::spend::{Measure, SpendLimit, WrittenLimit};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, Refresh, RunRequest};
 use yunta_protocol::usage::{LimitOrigin, LowQuotaView, WorkflowUsageView};
 use yunta_protocol::views::{
-    ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionStep,
+    ExecutionAgentProfile, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionStep,
     LaunchIssueView, PreflightIssue, PreflightReport, ProjectView, ProviderModelsView, RunOutline,
     RunView, WorkflowSummaryView,
 };
@@ -64,8 +64,8 @@ pub struct NewRunScript {
     pub now: Timestamp,
     /// What `provider.models` answers, in the order the daemon gives the providers.
     pub lists: Vec<ProviderModelsView>,
-    /// The runners the project declares, all of which launch unless a [`Verdict`] says otherwise.
-    pub runners: Vec<ExecutionRunner>,
+    /// The agent profiles the project declares, all of which launch unless a [`Verdict`] says otherwise.
+    pub agent_profiles: Vec<ExecutionAgentProfile>,
     /// What `run.list` answers.
     pub recent_runs: Vec<RunView>,
     /// In the order `workflow.list` gives them; the first is the one a screen opens on.
@@ -360,11 +360,11 @@ pub struct Verdict {
     /// What stops it: none when it can start.
     pub issues: Vec<PreflightIssue>,
     /// The providers no session starts on, each with why under the `loads` of a step. It stops
-    /// the runners of the provider, and the ones that fall back to one of those.
+    /// the agent profiles of the provider, and the ones that fall back to one of those.
     pub cannot_launch: BTreeMap<String, BTreeMap<LoadsPolicy, LaunchIssueView>>,
-    /// The runners the configuration does not declare.
+    /// The agent profiles the configuration does not declare.
     pub not_declared: Vec<String>,
-    /// The version a runner stands for, where it is not the one of [`NewRunScript::runners`].
+    /// The version an agent profile stands for, where it is not the one of [`NewRunScript::agent_profiles`].
     /// None when the daemon does not know it yet.
     pub stands_for: BTreeMap<String, Option<ExactModel>>,
     /// How many milliseconds ago each provider ran out of quota.
@@ -546,7 +546,7 @@ impl NewRunScript {
             workflow: sent.workflow,
             request: sent.request,
             inputs: sent.inputs,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: sent.models,
             gates: sent.gates,
             ask_always: sent.ask_always,
@@ -582,10 +582,13 @@ impl NewRunScript {
     ) -> PreflightReport {
         let workflow = self.workflow(&run.workflow);
         let steps = workflow.map_or_else(Vec::new, |workflow| workflow.steps.clone());
-        let (runners, providers) = if steps.is_empty() {
+        let (agent_profiles, providers) = if steps.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            (self.reported_runners(&verdict), self.providers(&verdict))
+            (
+                self.reported_agent_profiles(&verdict),
+                self.providers(&verdict),
+            )
         };
         PreflightReport {
             outline: workflow
@@ -593,7 +596,7 @@ impl NewRunScript {
                 .unwrap_or_default(),
             execution: ExecutionPlan {
                 steps,
-                runners,
+                agent_profiles,
                 providers,
                 truncated: verdict.truncated,
                 limit: verdict.limit,
@@ -614,18 +617,21 @@ impl NewRunScript {
         }
     }
 
-    fn reported_runners(&self, verdict: &Verdict) -> Vec<ExecutionRunner> {
+    fn reported_agent_profiles(&self, verdict: &Verdict) -> Vec<ExecutionAgentProfile> {
         let blocked = |provider: &ProviderId| {
             let blocked = verdict.cannot_launch.get(provider.as_str());
             blocked.cloned().unwrap_or_default()
         };
-        let runner_of = |name: &RunnerName| self.runners.iter().find(|each| each.name == *name);
-        let mut runners = self.runners.clone();
-        for runner in &mut runners {
-            runner.blocked = blocked(&runner.provider);
-            for next in &runner.fallback {
+        let agent_profile_of =
+            |name: &AgentName| self.agent_profiles.iter().find(|each| each.name == *name);
+        let mut agent_profiles = self.agent_profiles.clone();
+        for agent_profile in &mut agent_profiles {
+            agent_profile.blocked = blocked(&agent_profile.provider);
+            for next in &agent_profile.fallback {
                 let provider = match next {
-                    ExecutionFallback::Runner { name } => runner_of(name).map(|it| &it.provider),
+                    ExecutionFallback::AgentProfile { name } => {
+                        agent_profile_of(name).map(|it| &it.provider)
+                    }
                     ExecutionFallback::Model { provider, .. } => Some(provider),
                 };
                 for (loads, issue) in provider.map(blocked).unwrap_or_default() {
@@ -634,19 +640,19 @@ impl NewRunScript {
                         message: format!("its fallback cannot launch: {}", issue.message),
                         fix: issue.fix,
                     };
-                    runner.blocked.entry(loads).or_insert(through);
+                    agent_profile.blocked.entry(loads).or_insert(through);
                 }
             }
-            if let Some(model) = verdict.stands_for.get(runner.name.as_str()) {
-                runner.model.clone_from(model);
+            if let Some(model) = verdict.stands_for.get(agent_profile.name.as_str()) {
+                agent_profile.model.clone_from(model);
             }
         }
-        let declared = |runner: &ExecutionRunner| {
+        let declared = |agent_profile: &ExecutionAgentProfile| {
             let mut missing = verdict.not_declared.iter();
-            !missing.any(|name| name == runner.name.as_str())
+            !missing.any(|name| name == agent_profile.name.as_str())
         };
-        runners.retain(declared);
-        runners
+        agent_profiles.retain(declared);
+        agent_profiles
     }
 
     fn providers(&self, verdict: &Verdict) -> Vec<ExecutionProvider> {
@@ -682,18 +688,23 @@ mod tests {
     fn the_script_names_only_what_it_declares() {
         let script = NewRunScript::load().expect("the New run script parses");
         assert!(!script.cases.is_empty());
-        let runner = |name: &str| script.runners.iter().any(|each| each.name.as_str() == name);
+        let agent_profile = |name: &str| {
+            script
+                .agent_profiles
+                .iter()
+                .any(|each| each.name.as_str() == name)
+        };
         let provider = |id: &String| script.lists.iter().any(|list| list.provider.as_str() == id);
         let known = |verdict: &Verdict| {
-            let mut runners = verdict.not_declared.iter().chain(verdict.stands_for.keys());
+            let mut agent_profiles = verdict.not_declared.iter().chain(verdict.stands_for.keys());
             let mut providers = (verdict.cannot_launch.keys()).chain(verdict.ran_out_ms_ago.keys());
-            runners.all(|name| runner(name)) && providers.all(provider)
+            agent_profiles.all(|name| agent_profile(name)) && providers.all(provider)
         };
-        for each in &script.runners {
+        for each in &script.agent_profiles {
             assert!(provider(&each.provider.to_string()), "{}", each.name);
             for next in &each.fallback {
                 let known = match next {
-                    ExecutionFallback::Runner { name } => runner(name.as_str()),
+                    ExecutionFallback::AgentProfile { name } => agent_profile(name.as_str()),
                     ExecutionFallback::Model { provider: id, .. } => provider(&id.to_string()),
                 };
                 assert!(known, "{}: nothing is `{next:?}`", each.name);
@@ -712,8 +723,11 @@ mod tests {
                 );
             }
             for seat in workflow.steps.iter().flat_map(|step| &step.seats) {
-                let asked = &seat.runner;
-                assert!(runner(asked.as_str()), "{name}: no runner `{asked}`");
+                let asked = &seat.agent_profile;
+                assert!(
+                    agent_profile(asked.as_str()),
+                    "{name}: no agent profile `{asked}`"
+                );
             }
         }
         for case in &script.cases {

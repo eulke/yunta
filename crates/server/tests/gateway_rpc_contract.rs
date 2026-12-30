@@ -129,7 +129,7 @@ providers:
     init_git_repo(
         &project,
         r#"version: 1
-runners:
+agent_profiles:
   dev:
     provider: claude-down
 commands:
@@ -147,7 +147,7 @@ nodes:
   work:
     kind: agent
     prompt: Test
-    runner: dev
+    role: dev
 ",
             ),
             (
@@ -235,7 +235,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 project: None,
                 base: None,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
@@ -298,7 +298,7 @@ nodes:
                 base_sha: "0000000000000000000000000000000000000000".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 ask_always: false,
                 work_item_fingerprint: None,
@@ -332,7 +332,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 launch: launch_through(
                     "https://secret-internal.corp:8443",
                     GatewaySource::Dynamic,
@@ -361,7 +361,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 launch: launch_through(
                     "http://127.0.0.1:41234",
                     GatewaySource::Builtin,
@@ -583,7 +583,7 @@ nodes:
                     inputs: BTreeMap::new(),
                     project: None,
                     base: None,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     gates: BTreeMap::new(),
                     ask_always: false,
@@ -709,12 +709,12 @@ providers:
     )
     .unwrap();
 
-    // Project runner references bare `provider: claude`, which resolves to canonical `claude-corp`.
+    // Project agent profile references bare `provider: claude`, which resolves to canonical `claude-corp`.
     init_git_repo(
         &project,
         r#"
 version: 1
-runners:
+agent_profiles:
   dev:
     provider: claude
   other:
@@ -751,7 +751,7 @@ nodes:
   work:
     kind: agent
     after: [approve]
-    runner: dev
+    role: dev
     permissions: read
     prompt: "hello"
     criteria:
@@ -812,7 +812,7 @@ nodes:
                     inputs: BTreeMap::new(),
                     project: None,
                     base: None,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     gates: BTreeMap::new(),
                     ask_always: false,
@@ -825,7 +825,7 @@ nodes:
         )
         .await
         .expect(
-            "server policy must not refuse canonical `claude-corp` when runner names bare `claude`",
+            "server policy must not refuse canonical `claude-corp` when agent profile names bare `claude`",
         ),
     )
     .unwrap();
@@ -853,7 +853,7 @@ nodes:
             inputs: BTreeMap::new(),
             project: None,
             base: None,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             gates: BTreeMap::new(),
             ask_always: false,
@@ -865,7 +865,7 @@ nodes:
     .await;
     assert!(
         started.is_ok(),
-        "run.start with runner `dev` (`claude` -> `claude-corp`) must pass providers_allow: {started:?}"
+        "run.start with agent profile `dev` (`claude` -> `claude-corp`) must pass providers_allow: {started:?}"
     );
 
     let denied_runner = rpc_call(
@@ -880,9 +880,9 @@ nodes:
             inputs: BTreeMap::new(),
             project: None,
             base: None,
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "work".to_string(),
-                yunta_domain::id::RunnerName::parse("other").unwrap(),
+                yunta_domain::id::AgentName::parse("other").unwrap(),
             )]),
             models: Vec::new(),
             gates: BTreeMap::new(),
@@ -893,14 +893,14 @@ nodes:
         }),
     )
     .await
-    .expect_err("excluded runner `other` (`codex`) must be refused by policy");
+    .expect_err("excluded agent profile `other` (`codex`) must be refused by policy");
     assert!(
         refused_by(&denied_runner, "policy_provider_denied"),
         "{denied_runner:?}"
     );
 
-    // Bare runner override `claude` resolves to canonical `claude-corp` in server policy (reaching
-    // `unknown_runner` rather than `policy_provider_denied`), whereas bare `codex` is refused by
+    // Bare agent profile override `claude` resolves to canonical `claude-corp` in server policy (reaching
+    // `unknown_agent_profile` rather than `policy_provider_denied`), whereas bare `codex` is refused by
     // server policy immediately.
     let bare_claude = rpc_call(
         &disp,
@@ -914,9 +914,9 @@ nodes:
             inputs: BTreeMap::new(),
             project: None,
             base: None,
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "work".to_string(),
-                yunta_domain::id::RunnerName::parse("claude").unwrap(),
+                yunta_domain::id::AgentName::parse("claude").unwrap(),
             )]),
             models: Vec::new(),
             gates: BTreeMap::new(),
@@ -927,9 +927,9 @@ nodes:
         }),
     )
     .await
-    .expect_err("undeclared runner override `claude` fails runner lookup after passing policy");
+    .expect_err("undeclared agent profile override `claude` fails agent profile lookup after passing policy");
     assert!(
-        refused_by(&bare_claude, "unknown_runner"),
+        refused_by(&bare_claude, "unknown_agent_profile"),
         "{bare_claude:?}"
     );
     assert!(
@@ -949,9 +949,9 @@ nodes:
             inputs: BTreeMap::new(),
             project: None,
             base: None,
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "work".to_string(),
-                yunta_domain::id::RunnerName::parse("codex").unwrap(),
+                yunta_domain::id::AgentName::parse("codex").unwrap(),
             )]),
             models: Vec::new(),
             gates: BTreeMap::new(),
@@ -1063,7 +1063,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
         cli: None,
         effort: None,
         review_role: None,
-        runner_name: None,
+        agent_profile_name: None,
         launch,
     };
     let dynamic = launch_through(
@@ -1124,7 +1124,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             base_sha: "0000000000000000000000000000000000000000".to_string(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             ask_always: false,
             work_item_fingerprint: None,
@@ -1419,7 +1419,7 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_proves_each_s
 
     init_git_repo(
         &project,
-        "version: 1\nrunners:\n  dev:\n    provider: probe-acp\n",
+        "version: 1\nagent_profiles:\n  dev:\n    provider: probe-acp\n",
         &[],
     );
 

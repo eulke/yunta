@@ -1350,7 +1350,7 @@ mod tests {
             self.log_by(
                 actor,
                 EventBody::RunResumed {
-                    runner_override: None,
+                    agent_profile_override: None,
                     step: None,
                     versions: BTreeMap::new(),
                 },
@@ -1388,7 +1388,7 @@ mod tests {
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 goes_on_from: None,
                 launch: SessionLaunch::example(),
             });

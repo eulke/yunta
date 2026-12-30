@@ -11,18 +11,22 @@ use surco_tokens::Tone;
 use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
-use crate::state::settings::runners::{runner_line, RunnerLine};
+use crate::state::settings::agent_profiles::{agent_profile_line, AgentProfileLine};
 use crate::state::settings::{line_at, local_value, value_text, Edit, Selection};
 use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::amount_lines::{self, Amount};
 use crate::views::popup::flow;
 use crate::views::text_box::wrapped;
-use crate::views::{cell_at, leeway, render_cockpit_header, render_status_bar, runners, usage};
+use crate::views::{
+    agent_profiles, cell_at, leeway, render_cockpit_header, render_status_bar, usage,
+};
 use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::Prices;
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
-use yunta_render::runner_settings::{RunnerRef, RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
+use yunta_render::agent_profile_settings::{
+    AgentProfileRef, AgentProfileRow, AgentProfileSettings, FROM_OTHER_LAYERS,
+};
 use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
@@ -339,13 +343,14 @@ pub(crate) fn render_settings(
                 adding: Some(_), ..
             } => "Type to filter  ↑↓ choose  Enter use  Esc back",
             Edit::Order { .. } | Edit::Remove { .. } => "Enter confirm  Esc cancel",
-            Edit::Name("runners") => "Enter choose its model  Esc cancel",
+            Edit::Name("agent_profiles") => "Enter choose its model  Esc cancel",
+            Edit::Name(yunta_render::role_assignments::KEY) => "Enter choose profile  Esc cancel",
             _ => "Enter keep · Esc cancel · Ctrl+U clear",
         }
     } else if structured && is_admin {
-        match cfg.fields.selected().and_then(runner_line) {
-            Some(RunnerLine::Runner(_)) => "Enter open  f identity  w save  ? keys",
-            Some(RunnerLine::Add) => "Enter add runner  w save  Tab scope  ? keys",
+        match cfg.fields.selected().and_then(agent_profile_line) {
+            Some(AgentProfileLine::AgentProfile(_)) => "Enter open  f identity  w save  ? keys",
+            Some(AgentProfileLine::Add) => "Enter add agent profile  w save  Tab scope  ? keys",
             None => "Enter edit  x reset  w save  Tab scope  ? keys",
         }
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
@@ -372,7 +377,7 @@ pub(crate) fn render_settings(
     if let Some(row) = selected {
         // The border of the list and the sign of the cursor go before a line.
         let anchor = cell_at(body_area, 3, row + 1);
-        runners::paint_open(frame, app, anchor, area, theme);
+        agent_profiles::paint_open(frame, app, anchor, area, theme);
         leeway::paint_open(frame, app, anchor, area, theme);
     }
 }
@@ -545,22 +550,27 @@ fn render_fields(
     let (Some(form), Some(field)) = (&fields.form, fields.selected()) else {
         return None;
     };
-    let runner_rows = fields.runners.settings.runners();
-    let columns = runners::Columns::of(&runner_rows, width);
-    let row_of = |field: &ConfigField| -> Option<&RunnerRow> {
-        let Some(RunnerLine::Runner(runner)) = runner_line(field) else {
+    let agent_profile_rows = fields.agent_profiles.settings.agent_profiles();
+    let columns = agent_profiles::Columns::of(&agent_profile_rows, width);
+    let row_of = |field: &ConfigField| -> Option<&AgentProfileRow> {
+        let Some(AgentProfileLine::AgentProfile(agent_profile)) = agent_profile_line(field) else {
             return None;
         };
-        runner_rows.iter().find(|row| row.runner == runner)
+        agent_profile_rows
+            .iter()
+            .find(|row| row.agent_profile == agent_profile)
     };
     let outside_plan = fields.leeway();
     let on_outside_plan = outside_plan.as_ref().filter(|_| field.leeway.is_some());
     let mut bottom = vec![Line::default()];
     let detail = match (row_of(field), on_outside_plan, &field.effective) {
-        (Some(row), ..) => runners::about(row, fields.runners.part_of(&row.runner)),
+        (Some(row), ..) => {
+            agent_profiles::about(row, fields.agent_profiles.part_of(&row.agent_profile))
+        }
         (None, Some(view), _) if !view.setting.status.is_empty() => {
             format!("{} · {}", view.path(), view.setting.status)
         }
+        (None, _, None) if field.kind == "add_assignment" => field.section.clone(),
         (None, _, None) | (None, Some(_), _) => field.path.join("."),
         (None, None, Some(v)) => format!(
             "{} · Effective: {}",
@@ -744,22 +754,23 @@ fn render_fields(
             }
         }
     } else {
-        if runner_line(field).is_some() {
+        if agent_profile_line(field).is_some() {
             if let Some(row) = row_of(field).filter(|_| app.is_admin()) {
-                let hint = match row.runner {
-                    RunnerRef::New => "←→ name or model   f icon and personality",
-                    RunnerRef::Named(_) => "←→ model or fallbacks   f icon and personality",
+                let hint = match row.agent_profile {
+                    AgentProfileRef::New => "←→ name or model   f icon and personality",
+                    AgentProfileRef::Named(_) => "←→ model or fallbacks   f icon and personality",
                 };
                 bottom.push(Line::styled(with_keys(hint, theme), theme.muted()));
             }
             if row_of(field).is_some_and(|row| row.inherited) {
                 bottom.push(Line::styled(FROM_OTHER_LAYERS, theme.muted()));
             }
-            // A project with no name yet has nothing to say the runners are for.
+            // A project with no name yet has nothing to say the agent profiles are for.
             let project = app.new_runs.opened_name().map(str::to_owned);
             if project.is_some() || app.settings_scope == SettingsScope::Person {
                 let project = project.filter(|_| app.settings_scope == SettingsScope::Project);
-                for words in wrapped(&RunnerSettings::new(project).lead(), width) {
+                let lead = theme.words(&AgentProfileSettings::new(project).lead());
+                for words in wrapped(&lead, width) {
                     bottom.push(Line::styled(words, theme.muted()));
                 }
             }
@@ -770,7 +781,9 @@ fn render_fields(
                 &field.description
             };
             // What a limit does takes more than one line to say.
-            let help = wrapped(help, width).into_iter().take(HELP_ROWS);
+            let help = wrapped(&theme.words(help), width)
+                .into_iter()
+                .take(HELP_ROWS);
             bottom.extend(help.map(|row| Line::styled(row, theme.muted())));
         }
         if let Some(warning) = reference_warning(form, field) {
@@ -778,14 +791,14 @@ fn render_fields(
         }
         if app.is_admin() {
             let keys = match row_of(field) {
-                Some(row) if row.runner == RunnerRef::New => {
-                    "/ find   x cancel runner   Tab scope   y YAML"
+                Some(row) if row.agent_profile == AgentProfileRef::New => {
+                    "/ find   x cancel profile   Tab scope   y YAML"
                 }
-                Some(row) if !row.inherited => "/ find   + runner   x remove   Tab scope   y YAML",
+                Some(row) if !row.inherited => "/ find   + profile   x remove   Tab scope   y YAML",
                 _ if app.settings_scope == SettingsScope::Person => {
-                    "/ find   + runner   c command   p price   a field   y YAML"
+                    "/ find   + profile   c command   p price   a field   y YAML"
                 }
-                _ => "/ find   + runner   c command   a field   y YAML",
+                _ => "/ find   + profile   c command   a field   y YAML",
             };
             bottom.push(Line::styled(
                 truncate_to_width(keys, width, theme.ellipsis()),
@@ -808,7 +821,7 @@ fn render_fields(
     let mut selected = 0..1;
     let says = |field: &ConfigField| amount_of(form, field, theme);
     for (index, item) in form.fields.iter().enumerate() {
-        let is_runner = runner_line(item).is_some();
+        let is_agent_profile = agent_profile_line(item).is_some();
         let line = line_at(&form.fields, index);
         // The first of the amounts paints the line of all of them.
         if index > line.start {
@@ -816,8 +829,8 @@ fn render_fields(
         }
         if item.section != section {
             section = &item.section;
-            rows.push(if is_runner {
-                columns.heading(section, theme)
+            rows.push(if is_agent_profile {
+                columns.heading(theme)
             } else {
                 Line::styled(
                     truncate_to_width(section, width, theme.ellipsis()),
@@ -840,8 +853,8 @@ fn render_fields(
             continue;
         }
         if let Some(row) = row_of(item) {
-            let on = active.then(|| fields.runners.part_of(&row.runner));
-            let lines = runners::lines(row, on, &columns, theme);
+            let on = active.then(|| fields.agent_profiles.part_of(&row.agent_profile));
+            let lines = agent_profiles::lines(row, on, &columns, theme);
             if active {
                 selected = rows.len()..rows.len() + lines.len();
             }
@@ -860,7 +873,7 @@ fn render_fields(
         if active {
             selected = rows.len()..rows.len() + 1;
         }
-        if is_runner {
+        if is_agent_profile || item.kind == "add_assignment" {
             let words = format!(
                 "{} + {}",
                 if active { theme.cursor_glyph() } else { " " },

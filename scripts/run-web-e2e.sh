@@ -64,7 +64,7 @@ project:
   base: main
 limits:
   visits: 3
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'

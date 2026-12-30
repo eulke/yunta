@@ -537,14 +537,14 @@ nodes:
     page,
   }, testInfo) => {
     test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires a seeded daemon");
-    // Only the settings can give this workflow the runner it names.
+    // Only the settings can give this workflow the profile its role requires.
     const workflow = `settle-${testInfo.project.name}`;
-    const runner = `writer-${testInfo.project.name}`;
+    const profile = `writer-${testInfo.project.name}`;
     commitToRepo(
       `.yunta/workflows/${workflow}.yaml`,
       `version: 1
 defaults:
-  runner: ${runner}
+  role: ${profile}
   on_failure: { "*": ask }
 nodes:
   write:
@@ -559,7 +559,7 @@ nodes:
       waitUntil: "networkidle",
     });
     await newRunOf(page, workflow);
-    const stops = page.getByRole("alert").filter({ hasText: runner });
+    const stops = page.getByRole("alert").filter({ hasText: profile });
     await expect(stops).toBeVisible();
     await page.getByRole("button", { name: "Add a note for the agents" }).click();
     const note = page.getByRole("textbox", { name: "Note for the agents" });
@@ -569,20 +569,21 @@ nodes:
     // The first way out is another model for this run while the machine has one to give.
     await expect(stops.getByRole("button").first()).toBeFocused();
     expect(await runsOf(workflow)).toEqual([]);
-    await page.getByRole("button", { name: "Open Project Settings" }).click();
+    await page.getByRole("button", { name: "Open agent settings" }).click();
+    await expect(page).toHaveURL(/\/settings\/execution\?layer=project#profiles$/);
 
     await expect(page.getByText(`Setup paused · ${workflow}`)).toBeVisible();
     const back = page.getByRole("button", { name: "Recheck and continue" });
     await expect(back).toBeInViewport();
     await page.getByLabel("Search settings", { exact: true }).fill("builder");
-    await page.getByRole("button", { name: "Add runner", exact: true }).click();
-    await page.getByRole("textbox", { name: "Runner name" }).fill(runner);
+    await page.getByRole("button", { name: "Add agent profile", exact: true }).click();
+    await page.getByRole("textbox", { name: "Profile name" }).fill(profile);
     await page.keyboard.press("Enter");
     await capture(page, "settings-add");
     await page.getByRole("radiogroup", { name: "Model" }).getByRole("radio").first().click();
     await page.keyboard.press("Escape");
     await expect(back).toBeDisabled();
-    await capture(page, "settings-runners");
+    await capture(page, "settings-profiles");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
     await expect(back).toBeInViewport();

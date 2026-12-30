@@ -4,7 +4,7 @@ commands:
 providers:
   claude: { cli: claude }
   google: { cli: antigravity }
-runners:
+agent_profiles:
   triage: { provider: claude, model: haiku, effort: low }
   fixer: { provider: claude, model: sonnet, effort: medium }
   builder: { provider: claude, model: opus, effort: high }

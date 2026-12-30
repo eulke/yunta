@@ -4,7 +4,7 @@
 
 use gpui::{point, px, Bounds, Modifiers, MouseButton, Pixels, Point};
 use serde_json::json;
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_protocol::methods::Role;
@@ -341,7 +341,7 @@ fn who_wrote_an_answer_stands_after_its_words() -> Outcome {
         let session = sessions
             .find(|session| session.id == cap())
             .expect("it caps");
-        session.icon = Some(RunnerIcon::Owl);
+        session.icon = Some(AgentProfileIcon::Owl);
     })?;
     let other = opus_4_8();
     run.says("I read the policy first.", None)?;
@@ -362,8 +362,8 @@ fn who_wrote_an_answer_stands_after_its_words() -> Outcome {
     let (own, other_words) = (named("talk#0"), named("talk#1"));
     let name = run.bounds(&named("say:2:0/by"))?;
     assert_eq!(
-        run.desk.label(&named("say:2:0/by/runner")),
-        "Runner: builder"
+        run.desk.label(&named("say:2:0/by/agent-profile")),
+        "Agent profile: builder"
     );
     let words = run.bounds(&other_words)?;
     assert!(name.top() < words.bottom() && name.bottom() <= words.bottom() + px(1.));
@@ -545,7 +545,7 @@ fn a_relay_moves_and_is_told_as_it_comes_in() -> Outcome {
 ///
 /// Reached by: `crates/domain/src/relay.rs`
 #[test]
-fn a_relay_to_another_runner_comes_in_too() -> Outcome {
+fn a_relay_to_another_agent_profile_comes_in_too() -> Outcome {
     let mut run = Cap::at("building", Role::Approver)?;
     run.says("I read the policy first.", None)?;
     run.moves("capping_on_sol")?;
@@ -557,29 +557,32 @@ fn a_relay_to_another_runner_comes_in_too() -> Outcome {
     Ok(())
 }
 
-/// The incoming runner owns the relay, while the step and recipient keep their original role.
+/// The incoming agent profile owns the relay, while the step and recipient keep their original role.
 ///
 /// Reached by: `crates/render/src/relay.rs`, `crates/desktop/src/views/run_window/paint/relay.rs`
 #[test]
 fn a_named_fallback_takes_the_relay_and_the_recipient() -> Outcome {
     let mut run = Cap::after("capping_on_sol", Role::Approver, |daemon| {
         for session in &mut daemon.served().at.run.sessions {
-            session.icon = Some(if session.runner == "second" {
-                RunnerIcon::Fox
+            session.icon = Some(if session.agent_profile == "second" {
+                AgentProfileIcon::Fox
             } else {
-                RunnerIcon::Helmet
+                AgentProfileIcon::Helmet
             });
         }
     })?;
     let relay = run.relay()?;
     assert_eq!(
-        run.desk.label(&format!("{}/runner", relay.id)),
-        "Runner: second"
+        run.desk.label(&format!("{}/agent-profile", relay.id)),
+        "Agent profile: second"
     );
-    assert_eq!(run.desk.label(&format!("{STEP}/runner")), "Runner: second");
+    assert_eq!(
+        run.desk.label(&format!("{STEP}/agent-profile")),
+        "Agent profile: second"
+    );
     let recipient = run.desk.at("run-recipient")?;
     assert_eq!(recipient.value, "To cap · builder");
-    assert_eq!(recipient.description, "Runner: second");
+    assert_eq!(recipient.description, "Agent profile: second");
     Ok(())
 }
 
@@ -599,7 +602,7 @@ fn a_relay_stands_still_with_less_motion() -> Outcome {
 /// window of the run's own. Whoever comes back finds the window as it was, with the relay open
 /// where it stood.
 ///
-/// Reached by: `crates/render/src/runner_settings.rs`, `crates/desktop/src/connection/models.rs`
+/// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/desktop/src/connection/models.rs`
 #[test]
 fn who_takes_over_is_a_way_there_and_back() -> Outcome {
     for torn in [false, true] {
@@ -626,7 +629,7 @@ fn who_takes_over_is_a_way_there_and_back() -> Outcome {
         run.desk.click(&link.id)?;
 
         run.desk.look_at(main)?;
-        let list = run.desk.at("runner-fallbacks")?;
+        let list = run.desk.at("agent-profile-fallbacks")?;
         assert_eq!(list.label, "If builder can't run", "torn off: {torn}");
         if torn {
             continue;

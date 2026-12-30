@@ -98,18 +98,18 @@ const NOW_MS: i64 = 1_780_000_000_000;
 /// themselves.
 const DEADLINE_MS: i64 = NOW_MS + 60_000;
 
-/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, and `places` runs at a
+/// The repository's `.yunta/config.yaml`: the agent profile `builder` on `claude`, and `places` runs at a
 /// time.
 fn project_config(places: u32) -> String {
     format!(
-        "version: 1\nlimits:\n  parallel_runs: {places}\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n"
+        "version: 1\nlimits:\n  parallel_runs: {places}\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n"
     )
 }
 
 /// One agent node, `work`, over the run's required request.
 const HELD_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 inputs:
   request: { type: text, required: true }
@@ -124,7 +124,7 @@ nodes:
 /// The agent node `work`, then a call of the workflow `leaf`.
 const CALLS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -152,7 +152,7 @@ nodes:
 /// node that follows it.
 const SHIPS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -185,7 +185,7 @@ nodes:
 /// The observation and the answer must reach the same visit, even across concurrent writes.
 const WATCH_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -211,7 +211,7 @@ nodes:
 /// first closes itself after a minute.
 const REVIEWS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -246,7 +246,7 @@ nodes:
 /// A gate that answers itself after a minute, and the agent node that follows.
 const EXPIRES_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   copy:
@@ -280,7 +280,7 @@ commands:
 /// The agent node `look`, then the change that brings `ok.flag` back.
 const REPAIR_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   look:
@@ -950,7 +950,7 @@ async fn a_detached_resume_answers_while_its_agent_works() {
 }
 
 /// A resume of a run that is at work changes nothing: it answers with the run as it goes on, and
-/// one that asks for another runner, which no agent would use, is refused.
+/// one that asks for another agent profile, which no agent would use, is refused.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -969,9 +969,9 @@ async fn a_resume_of_a_run_at_work_changes_nothing() {
     let goes_on = resumes(json!({})).await.unwrap();
     let status = &goes_on["run"]["status"];
     assert_eq!(*status, json!(RunStatus::Running), "{goes_on:#}");
-    let refused = resumes(json!({"runner_override": "builder"}))
+    let refused = resumes(json!({"agent_profile_override": "builder"}))
         .await
-        .expect_err("another runner reaches no agent of a run at work");
+        .expect_err("another agent profile reaches no agent of a run at work");
     assert_eq!(
         refused.rule.as_deref(),
         Some("run_not_stopped"),
@@ -1163,7 +1163,7 @@ async fn an_answer_that_wakes_a_run_at_rest_needs_a_place() {
     let decision = DecisionId::from_parts(1_780_000_000_000, 1);
     let rests = vec![
         EventBody::RunResumed {
-            runner_override: None,
+            agent_profile_override: None,
             step: None,
             versions: BTreeMap::new(),
         },
@@ -1304,7 +1304,7 @@ async fn a_deadline_answers_its_gate_without_waiting_for_the_run() {
 /// Plans one step that somebody lets start a day after the plan is there, and builds it.
 const TOMORROW_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:

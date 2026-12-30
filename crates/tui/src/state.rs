@@ -319,7 +319,7 @@ pub struct TuiApp {
     pub zone: TimeZone,
 
     /// What a person came to Settings to choose from the window of a run.
-    choosing_takeover: Option<settings::runners::ChoosingTakeover>,
+    choosing_takeover: Option<settings::agent_profiles::ChoosingTakeover>,
     pub daemon_status: Option<DaemonStatusView>,
     pub connected_role: Option<Role>,
     /// What initializing each project writes, by the project a request names.
@@ -386,8 +386,8 @@ pub struct TuiApp {
     pub editing_settings: bool,
     pub(crate) editing_field: Option<settings::Edit>,
     pub settings_scroll: usize,
-    /// The layer whose runners are on display.
-    runners_shown: Option<SettingsScope>,
+    /// The layer whose agent profiles are on display.
+    agent_profiles_shown: Option<SettingsScope>,
 
     pub lifecycle_confirm: Option<LifecycleConfirm>,
     pub last_prune_preview: Option<RunPruneResult>,
@@ -499,7 +499,7 @@ impl TuiApp {
             editing_settings: false,
             editing_field: None,
             settings_scroll: 0,
-            runners_shown: None,
+            agent_profiles_shown: None,
             lifecycle_confirm: None,
             last_prune_preview: None,
             notice: None,
@@ -710,8 +710,8 @@ impl TuiApp {
             self.palette.selected = 0;
             return UpdateOutcome::handled(Vec::new());
         }
-        if self.chooses_for_a_runner() {
-            return self.paste_in_runner_view(raw);
+        if self.chooses_for_an_agent_profile() {
+            return self.paste_in_agent_profile_view(raw);
         }
         if self.screen == ScreenId::Run {
             return self.paste_in_run(raw);
@@ -749,7 +749,7 @@ impl TuiApp {
         let from = self.screen;
         let mut outcome = self.handle_key_on_screen(key, is_repeat);
         self.leave_screen(from);
-        outcome.effects.extend(self.follow_runners());
+        outcome.effects.extend(self.follow_agent_profiles());
         outcome
     }
 
@@ -946,8 +946,8 @@ impl TuiApp {
             };
         }
 
-        if self.chooses_for_a_runner() {
-            return self.handle_runner_view_key(key);
+        if self.chooses_for_an_agent_profile() {
+            return self.handle_agent_profile_view_key(key);
         }
 
         // Command palette (`:` / `Ctrl+K`), `?` keymap, and expanded error details intercept first.
@@ -1079,7 +1079,7 @@ impl TuiApp {
             || self.editing_settings
             || self.knowledge.searching
             || self.new_run_takes_keys()
-            || self.chooses_for_a_runner()
+            || self.chooses_for_an_agent_profile()
             || (self.screen == ScreenId::Migrations && self.migrations.confirm.is_some())
             || (self.screen == ScreenId::EditorDiagnostics
                 && self
@@ -1104,7 +1104,7 @@ impl TuiApp {
         if self.error_scroll.take().is_some() {
             return true;
         }
-        if self.lifecycle_confirm.take().is_some() || self.close_runner_view() {
+        if self.lifecycle_confirm.take().is_some() || self.close_agent_profile_view() {
             return true;
         }
         if self.migrations.confirm.take().is_some() {
@@ -1718,7 +1718,7 @@ impl TuiApp {
                     self.notice = Some(lacks);
                     return UpdateOutcome::handled(Vec::new());
                 }
-                let mut effects = match self.write_new_runner() {
+                let mut effects = match self.write_new_agent_profile() {
                     Ok(effects) => effects,
                     Err(lacks) => {
                         self.notice = Some(lacks);
@@ -1818,7 +1818,7 @@ impl TuiApp {
         let mut effects = self.take_news(news);
         self.leave_screen(from);
         effects.extend(self.tell_the_runs_the_link());
-        effects.extend(self.follow_runners());
+        effects.extend(self.follow_agent_profiles());
         effects
     }
 
@@ -1837,7 +1837,7 @@ impl TuiApp {
                     if matches!(self.editing_field, Some(settings::Edit::Identity(_))) {
                         self.close_setting();
                         self.notice =
-                            Some("Runner edit canceled. Admin access is required.".into());
+                            Some("Agent profile edit canceled. Admin access is required.".into());
                     }
                     if self
                         .lifecycle_confirm
@@ -2342,8 +2342,8 @@ impl TuiApp {
             News::ProvidersLoaded(providers) => {
                 self.providers = providers;
                 for cfg in [&mut self.person_config, &mut self.project_config] {
-                    let runners = &mut cfg.fields.runners.settings;
-                    runners.providers_read(&self.providers);
+                    let agent_profiles = &mut cfg.fields.agent_profiles.settings;
+                    agent_profiles.providers_read(&self.providers);
                 }
                 let last = self.provider_ids().len().saturating_sub(1);
                 self.selected_provider = self.selected_provider.min(last);

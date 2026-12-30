@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    ConfigCatalog, ConfigField, ConfigProviderChoice, ConfigQuantity, ConfigRunnerChoice,
+    ConfigAgentProfileChoice, ConfigCatalog, ConfigField, ConfigProviderChoice, ConfigQuantity,
     FieldRules,
 };
 use crate::config::{
@@ -51,7 +51,7 @@ pub(super) fn explain_limit(
 }
 
 impl ConfigCatalog {
-    /// The provider a runner that writes `name` runs on: the one of that ID, or the CLI whose
+    /// The provider an agent profile that writes `name` runs on: the one of that ID, or the CLI whose
     /// program has that name.
     #[must_use]
     pub fn provider(&self, name: &str) -> Option<&ConfigProviderChoice> {
@@ -82,22 +82,27 @@ impl ConfigCatalog {
                 })
             })
             .collect();
-        let runners = run
-            .runners
+        let agent_profiles = run
+            .agent_profiles
             .iter()
-            .map(|(name, runner)| ConfigRunnerChoice {
+            .map(|(name, agent_profile)| ConfigAgentProfileChoice {
                 name: name.to_string(),
-                provider: runner.provider.to_string(),
-                model: runner.model.clone(),
-                effort: runner.effort.clone(),
-                fallback: runner.fallback.iter().map(ToString::to_string).collect(),
-                icon: runner.icon,
-                personality: runner.personality.clone(),
+                provider: agent_profile.provider.to_string(),
+                model: agent_profile.model.clone(),
+                effort: agent_profile.effort.clone(),
+                fallback: agent_profile
+                    .fallback
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                icon: agent_profile.icon,
+                personality: agent_profile.personality.clone(),
             })
             .collect();
         Self {
             providers,
-            runners,
+            agent_profiles,
+            assignments: run.assignments.clone(),
             commands: run.commands.keys().map(ToString::to_string).collect(),
             environments: run
                 .workspace

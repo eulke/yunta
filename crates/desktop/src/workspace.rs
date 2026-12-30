@@ -37,7 +37,7 @@ use yunta_protocol::views::{
     WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::model_picker::ModelLists;
-use yunta_render::project_runners::ProjectRunners;
+use yunta_render::project_agent_profiles::ProjectAgentProfiles;
 use yunta_render::provider_probe::ProviderProbe;
 use yunta_render::views::{run_mark, run_word};
 
@@ -1322,9 +1322,9 @@ pub struct DesktopStore {
     /// The models the Providers page shows, and which question about them is on its way.
     pub provider_models: ModelLists,
     pub(crate) plans_and_prices: PlansAndPrices,
-    /// The runners of the project the app is on, as its configuration resolves. `None` until the
+    /// The agent profiles of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
-    pub(crate) project_runners: Option<ProjectRunners>,
+    pub(crate) project_agent_profiles: Option<ProjectAgentProfiles>,
     /// Where Settings opens, the next time it paints.
     pub(crate) settings_at: Option<SettingsAt>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
@@ -1336,8 +1336,8 @@ pub struct DesktopStore {
 /// A part of Settings that something outside it leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsAt {
-    Runners,
-    /// The list of who takes over from this runner, open.
+    AgentProfiles,
+    /// The list of who takes over from this agent profile, open.
     FallbacksOf(String),
 }
 
@@ -1457,7 +1457,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: ModelLists::default(),
             plans_and_prices: PlansAndPrices::default(),
-            project_runners: None,
+            project_agent_profiles: None,
             settings_at: None,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
@@ -2827,7 +2827,7 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models = ModelLists::default();
         self.plans_and_prices = PlansAndPrices::default();
-        self.project_runners = None;
+        self.project_agent_profiles = None;
         self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;

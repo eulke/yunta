@@ -1,14 +1,14 @@
 //! Who answers a question about a run: a provider the run already uses, on its cheapest choice,
-//! or the runner the configuration names. And what stops it from answering at all.
+//! or the agent profile the configuration names. And what stops it from answering at all.
 //!
 //! Every reason is found here before a question is taken, so a person reads why the chat is
 //! closed instead of a question that fails. A question is checked the same way again when it is
 //! asked, because the configuration, the policy and the login are read live.
 
-use yunta_domain::config::{Config, LoadsPolicy, ReadMode, RunnerConfig};
+use yunta_domain::config::{AgentProfile, Config, LoadsPolicy, ReadMode};
 use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName};
+use yunta_domain::id::{AgentName, NodeId, NodePath, ProviderId};
 use yunta_domain::launch::{LaunchIssue, SandboxBackend};
 use yunta_domain::model::{says_default, Candidate, Origin};
 use yunta_domain::policy::OrgPolicy;
@@ -19,19 +19,19 @@ use yunta_providers::launch::{check_provider, ProviderRequest, StateAccess};
 use yunta_sandbox::ca_bundle::CaBundle;
 
 use crate::engine::{Engine, HostConfigError};
-use crate::exec_loop::prompt::{resolve_single_runner, ResolvedRunner};
+use crate::exec_loop::prompt::{resolve_single_agent_profile, ResolvedAgentProfile};
 use crate::model_picks::Providers;
 use crate::model_views::{rule_in_words, UNSAID};
 use crate::reach::default_seat;
 
 pub(super) const NAME_ANOTHER: &str =
-    "Name a runner of Claude Code or Codex in `side_chat.runner`.";
+    "Name an agent profile of Claude Code or Codex in `side_chat.agent_profile`.";
 
 /// What an answer loads: the run's own things, never the person's.
 const LOADS: LoadsPolicy = LoadsPolicy::Run;
 
 pub(super) struct Answerer {
-    pub(super) runner: ResolvedRunner,
+    pub(super) agent_profile: ResolvedAgentProfile,
     pub(super) config: Config,
     pub(super) backend: SandboxBackend,
     pub(super) policy: Option<OrgPolicy>,
@@ -42,13 +42,13 @@ impl Answerer {
     /// What a person reads as the author of the answers: `Haiku 5.5`, or `Latest Haiku` while
     /// nothing says the version.
     pub(super) fn name(&self) -> String {
-        let runner = &self.runner;
-        runner.model_name.clone().unwrap_or_else(|| {
-            let rule = RunnerConfig {
-                model: runner.model.clone(),
-                ..RunnerConfig::new(runner.provider_id.clone())
+        let agent_profile = &self.agent_profile;
+        agent_profile.model_name.clone().unwrap_or_else(|| {
+            let rule = AgentProfile {
+                model: agent_profile.model.clone(),
+                ..AgentProfile::new(agent_profile.provider_id.clone())
             };
-            rule_in_words(&rule, runner.declaration.builtin)
+            rule_in_words(&rule, agent_profile.declaration.builtin)
         })
     }
 }
@@ -109,7 +109,8 @@ impl Engine {
         }
         config.host.read.mode = ReadMode::Allowlist;
         let policy = self.active_policy();
-        let runner = self.side_runner(&config, &state, run, events, policy.as_ref())?;
+        let agent_profile =
+            self.side_agent_profile(&config, &state, run, events, policy.as_ref())?;
         let ca_bundle = crate::trust::load_ca_bundle(
             &config.host,
             self.host_paths(),
@@ -118,7 +119,7 @@ impl Engine {
         )
         .map_err(|issue| launch_refusal(&issue.into(), remote))?;
         let answerer = Answerer {
-            runner,
+            agent_profile,
             config,
             backend,
             policy,
@@ -172,7 +173,7 @@ impl Engine {
         remote: bool,
     ) -> ProviderRequest<'a> {
         ProviderRequest {
-            provider: &answerer.runner.provider_id,
+            provider: &answerer.agent_profile.provider_id,
             config: &answerer.config,
             loads: LOADS,
             state_access: StateAccess::LoginOnly,
@@ -187,52 +188,52 @@ impl Engine {
         }
     }
 
-    fn side_runner(
+    fn side_agent_profile(
         &self,
         config: &Config,
         state: &RunState,
         run: &RunView,
         events: &[Event],
         policy: Option<&OrgPolicy>,
-    ) -> Result<ResolvedRunner, SideChatRefusal> {
-        let allowed = |runner: &ResolvedRunner| {
+    ) -> Result<ResolvedAgentProfile, SideChatRefusal> {
+        let allowed = |agent_profile: &ResolvedAgentProfile| {
             policy.map_or(Ok(()), |policy| {
                 policy.check_provider_and_model(
-                    runner.provider_id.as_str(),
-                    runner.declaration.builtin,
-                    runner.model.as_deref(),
+                    agent_profile.provider_id.as_str(),
+                    agent_profile.declaration.builtin,
+                    agent_profile.model.as_deref(),
                 )
             })
         };
         let refused = |(rule, message): (&str, String)| refusal(rule, message, NAME_ANOTHER);
         let providers = self.providers(config);
-        if let Some(name) = &config.host.side_chat.runner {
+        if let Some(name) = &config.host.side_chat.agent_profile {
             // Whoever named it writes the configuration of today, which a run froze a copy of.
             let live = self.load_config_report_scoped(!state.remote_caller);
             let named = live
                 .effective
                 .run
-                .runners
+                .agent_profiles
                 .get(name)
-                .or_else(|| config.run.runners.get(name));
-            let runner = match named {
+                .or_else(|| config.run.agent_profiles.get(name));
+            let agent_profile = match named {
                 Some(named) => as_of_today(name, named, config, &providers),
                 None => ProviderId::parse(name.as_str())
                     .ok()
                     .and_then(|provider| {
-                        as_of_today(name, &RunnerConfig::new(provider), config, &providers)
+                        as_of_today(name, &AgentProfile::new(provider), config, &providers)
                     })
-                    .map(|runner| light(runner, config, &providers)),
+                    .map(|agent_profile| light(agent_profile, config, &providers)),
             }
             .ok_or_else(|| {
                 refusal(
-                    "side_chat_runner_unknown",
-                    format!("`side_chat.runner` names `{name}`, and no runner has that name."),
-                    "Name one of `runners`, or `claude` or `codex`.",
+                    "side_chat_agent_profile_unknown",
+                    format!("`side_chat.agent_profile` names `{name}`, and no agent profile has that name."),
+                    "Name one of `agent_profiles`, or `claude` or `codex`.",
                 )
             })?;
-            return match allowed(&runner) {
-                Ok(()) => Ok(runner),
+            return match allowed(&agent_profile) {
+                Ok(()) => Ok(agent_profile),
                 Err(why) => Err(refused(why)),
             };
         }
@@ -248,7 +249,7 @@ impl Engine {
             return Ok(cheap);
         }
         let least = providers.least_effort(&own.provider_id, own.model.as_deref());
-        let own = ResolvedRunner {
+        let own = ResolvedAgentProfile {
             effort: least.map(str::to_owned).or(own.effort),
             ..own
         };
@@ -268,22 +269,22 @@ pub(super) fn project_of(state: &RunState) -> &str {
 
 /// `asks` at the version its provider lists today, or by its rule when no list says one.
 fn as_of_today(
-    name: &RunnerName,
-    asks: &RunnerConfig,
+    name: &AgentName,
+    asks: &AgentProfile,
     config: &Config,
     providers: &Providers<'_>,
-) -> Option<ResolvedRunner> {
+) -> Option<ResolvedAgentProfile> {
     let model = asks.model.clone().filter(|text| !says_default(text));
     // The list says which model is the default under what the run's sessions load.
     let is_listed = model.is_some() || config.run.default_loads == LOADS;
     let exact = providers.exact(asks).filter(|_| is_listed);
     let by_its_rule = Candidate {
-        runner: name.clone(),
+        agent_profile: name.clone(),
         provider: asks.provider.clone(),
         model,
         name: None,
         effort: asks.effort.clone(),
-        origin: Origin::Runner,
+        origin: Origin::AgentProfile,
     };
     let candidate = match exact {
         Some(exact) => Candidate {
@@ -294,59 +295,63 @@ fn as_of_today(
         },
         None => by_its_rule,
     };
-    resolve_single_runner(&candidate, config).ok()
+    resolve_single_agent_profile(&candidate, config).ok()
 }
 
-/// The provider of `runner` on the choice its CLI answers a short question with, or `runner` as
+/// The provider of `agent_profile` on the choice its CLI answers a short question with, or `agent_profile` as
 /// it is when no choice is known to be light.
-fn light(runner: ResolvedRunner, config: &Config, providers: &Providers<'_>) -> ResolvedRunner {
-    let choice = runner
+fn light(
+    agent_profile: ResolvedAgentProfile,
+    config: &Config,
+    providers: &Providers<'_>,
+) -> ResolvedAgentProfile {
+    let choice = agent_profile
         .declaration
         .builtin
         .and_then(|cli| cli.profile().light);
     let light = choice.and_then(|light| {
-        let asks = RunnerConfig {
+        let asks = AgentProfile {
             model: light.model.map(str::to_owned),
             effort: light.effort.map(str::to_owned),
-            ..RunnerConfig::new(runner.provider_id.clone())
+            ..AgentProfile::new(agent_profile.provider_id.clone())
         };
-        as_of_today(&runner.name, &asks, config, providers)
+        as_of_today(&agent_profile.name, &asks, config, providers)
     });
-    light.unwrap_or(runner)
+    light.unwrap_or(agent_profile)
 }
 
-/// The runner the run works with: the one of its last session, else of the agent to come, else
+/// The agent profile the run works with: the one of its last session, else of the agent to come, else
 /// the one of a step that names nobody.
 fn runs_own(
     config: &Config,
     state: &RunState,
     run: &RunView,
     events: &[Event],
-) -> Option<ResolvedRunner> {
+) -> Option<ResolvedAgentProfile> {
     let last = events.iter().rev().find_map(|event| match &event.body {
         EventBody::SessionOpened {
             provider,
             model,
             model_name,
             effort,
-            runner_name,
+            agent_profile_name,
             ..
         } => Some(Candidate {
-            runner: runner_name
+            agent_profile: agent_profile_name
                 .clone()
-                .or_else(|| RunnerName::parse(provider.as_str()).ok())?,
+                .or_else(|| AgentName::parse(provider.as_str()).ok())?,
             provider: provider.clone(),
             model: Some(model.clone()).filter(|model| model != UNSAID),
             name: model_name.clone(),
             effort: effort.clone(),
-            origin: Origin::Runner,
+            origin: Origin::AgentProfile,
         }),
         _ => None,
     });
-    let of_last = last.and_then(|ran| resolve_single_runner(&ran, config).ok());
+    let of_last = last.and_then(|ran| resolve_single_agent_profile(&ran, config).ok());
     of_last.or_else(|| {
         let to_come = run.route.next_agent();
-        let seat = to_come.and_then(|stop| stop.runners.first());
+        let seat = to_come.and_then(|stop| stop.roles.first());
         let seat = seat.cloned().map(Seat::alone);
         let seat = seat.or_else(|| default_seat(&config.run))?;
         // A model a person picked for a step is for its agent, and no step has this name.
@@ -354,6 +359,6 @@ fn runs_own(
         let step = to_come.and_then(|stop| stop.node.clone());
         let step = step.or_else(nowhere)?;
         let start = state.models.start(&config.run, LOADS, &step, &seat)?;
-        resolve_single_runner(&start, config).ok()
+        resolve_single_agent_profile(&start, config).ok()
     })
 }

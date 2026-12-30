@@ -2,8 +2,8 @@
 //! failed session, holds while a person picks one. No I/O, no clock and no painting.
 //!
 //! It is the way out of a run that cannot go on with the model it has. The run keeps what is
-//! done, and the pick reaches every session its runner has yet to open. The screen says so with
-//! `From this step on, in this run.` Only a reviewer that must differ from others of its runner
+//! done, and the pick reaches every session its role has yet to open. The screen says so with
+//! `From this step on, in this run.` Only a reviewer that must differ from others of its role
 //! is picked for alone.
 //!
 //! A screen makes one [`NextModel`] when a run or a decision says `stopped_on`, and calls it in
@@ -24,9 +24,9 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::{provider_name, KnownCli, RunnerIcon};
+use yunta_domain::config::{provider_name, AgentProfileIcon, KnownCli};
 use yunta_domain::event::StopReason;
-use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, ProviderId, Timestamp};
 use yunta_domain::model::ModelPick;
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, StoppedSessionView};
@@ -38,7 +38,7 @@ use crate::model_picker::{
 
 /// How far the pick reaches.
 const FROM_HERE_ON: &str = "From this step on, in this run.";
-/// The same, when the pick is for one of the reviewers its runner gives the step.
+/// The same, when the pick is for one of the reviewers its role gives the step.
 const FOR_THIS_REVIEWER: &str = "For this reviewer, in this run.";
 /// The tag of the model the session stopped with.
 const WAS_IN_USE: &str = "Was in use";
@@ -66,9 +66,9 @@ pub fn same_model_button(run: &RunView) -> &'static str {
 /// The control that opens the picker, as it reads while the picker is closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPill {
-    /// The runner the retry picks for, even when the last session ran a fallback.
-    pub runner: RunnerName,
-    pub icon: Option<RunnerIcon>,
+    /// The role the retry picks for, even when the last session ran a fallback.
+    pub role: AgentName,
+    pub icon: Option<AgentProfileIcon>,
     /// `GPT 6.2 Sol · Medium`, or [`CHOOSE_A_MODEL`] while nothing says one that can run.
     pub label: String,
     /// The provider of that model, to read after the label where a screen draws no mark.
@@ -224,16 +224,20 @@ impl NextModel {
     #[must_use]
     pub fn pick(&self) -> Option<ModelPick> {
         let choice = self.goes_on_with().filter(|_| !self.keeps_its_model())?;
-        // A role is told from the others of its step, and a runner from here on is every step's.
+        // A pick for a single reviewer is scoped to the stopped step.
         let step = self
             .stopped
-            .role
+            .review_role
             .as_ref()
             .map(|_| self.stopped.step.clone());
-        let runner = self.stopped.role.as_ref().unwrap_or(&self.stopped.runner);
+        let role = self
+            .stopped
+            .review_role
+            .as_ref()
+            .unwrap_or(&self.stopped.role);
         Some(ModelPick {
             step,
-            runner: Some(runner.clone()),
+            role: Some(role.clone()),
             provider: Some(choice.model.provider),
             model: choice.model.id?,
             effort: choice.effort,
@@ -248,11 +252,11 @@ impl NextModel {
 
     #[must_use]
     pub fn pill(&self) -> ModelPill {
-        let runner = self.stopped.runner.clone();
+        let role = self.stopped.role.clone();
         let icon = self.stopped.icon;
         let Some(choice) = self.goes_on_with() else {
             return ModelPill {
-                runner,
+                role,
                 icon,
                 label: CHOOSE_A_MODEL.to_owned(),
                 provider: None,
@@ -262,7 +266,7 @@ impl NextModel {
         };
         let provider = self.provider_name(&choice);
         ModelPill {
-            runner,
+            role,
             icon,
             label: choice.to_string(),
             spoken: format!("Model: {}", choice.spoken(&provider)),
@@ -277,7 +281,7 @@ impl NextModel {
         let picker = self.picker.as_ref()?;
         let offer = self.offer(now);
         let sections = picker.sections(&offer);
-        let reach = match self.stopped.role {
+        let reach = match self.stopped.review_role {
             Some(_) => FOR_THIS_REVIEWER,
             None => FROM_HERE_ON,
         };
@@ -412,9 +416,9 @@ mod tests {
     fn stopped() -> NextModel {
         NextModel::new(StoppedSessionView {
             step: "sort".parse().expect("a step"),
-            runner: "triage".parse().expect("a runner"),
+            role: "triage".parse().expect("a role"),
             icon: None,
-            role: None,
+            review_role: None,
             provider: "claude".parse().expect("a provider"),
             model: Some(ExactModel {
                 provider: "claude".parse().expect("a provider"),
@@ -440,7 +444,7 @@ mod tests {
             available: issue.is_none(),
             hosts: Vec::new(),
             loopback_ipc: false,
-            runner_models: BTreeMap::new(),
+            agent_profile_models: BTreeMap::new(),
             gateway: None,
             issues: issue.into_iter().collect(),
         }
@@ -514,17 +518,17 @@ mod tests {
     /// Reached by: `crates/protocol/src/views.rs`, `crates/testkit/data/model_picker_script.json`
     #[cfg(unix)]
     #[test]
-    fn the_pill_keeps_the_runner_when_a_reviewer_picks_another_provider() {
+    fn the_pill_keeps_the_role_when_a_reviewer_picks_another_provider() {
         let script = yunta_testkit::model_picker::ModelPickerScript::load().expect("picker lists");
         let mut model = NextModel::new(StoppedSessionView {
-            role: Some("reader".parse().expect("a role")),
-            icon: Some(RunnerIcon::Owl),
+            review_role: Some("reader".parse().expect("a review role")),
+            icon: Some(AgentProfileIcon::Owl),
             model: None,
             ..stopped().stopped
         });
         let before = model.pill();
-        assert_eq!(before.runner.as_str(), "triage");
-        assert_eq!(before.icon, Some(RunnerIcon::Owl));
+        assert_eq!(before.role.as_str(), "triage");
+        assert_eq!(before.icon, Some(AgentProfileIcon::Owl));
         assert_eq!(before.cli, None);
         let refresh = model.open().expect("the picker asks for models");
         let _ = model.models_listed(refresh, script.lists);
@@ -534,10 +538,10 @@ mod tests {
         }));
         model.close();
         let after = model.pill();
-        assert_eq!((after.runner, after.icon), (before.runner, before.icon));
+        assert_eq!((after.role, after.icon), (before.role, before.icon));
         assert_eq!(after.cli, Some(KnownCli::Codex));
         let pick = model.pick().expect("the model changes");
-        assert_eq!(pick.runner.expect("a role").as_str(), "reader");
+        assert_eq!(pick.role.expect("a role").as_str(), "reader");
         assert_eq!(pick.model, "gpt-6.2-sol");
     }
 

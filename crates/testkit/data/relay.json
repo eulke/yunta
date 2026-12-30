@@ -238,7 +238,7 @@
         {
           "id": 2,
           "goes_on_from": 1,
-          "runner": "reviewer",
+          "agent_profile": "reviewer",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "effort": "medium",
@@ -843,13 +843,13 @@
       ]
     },
     {
-      "case": "a list is of the runner that leads: the one of the step, until a person names another",
+      "case": "a list is of the agent profile that leads: the one of the step, until a person names another",
       "sessions": [
         { "id": 1, "model_name": "Opus 5.6", "is_over": true },
         {
           "id": 2,
           "goes_on_from": 1,
-          "runner": "spare",
+          "agent_profile": "spare",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "is_over": true,
@@ -858,7 +858,7 @@
         {
           "id": 3,
           "goes_on_from": 2,
-          "runner": "spare",
+          "agent_profile": "spare",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "is_over": true,
@@ -869,7 +869,7 @@
         {
           "id": 4,
           "goes_on_from": 3,
-          "runner": "fixer",
+          "agent_profile": "fixer",
           "model_name": "Opus 5.6",
           "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
         }
@@ -1325,9 +1325,9 @@
     {
       "case": "nobody opened it yet",
       "visits": 0,
-      "seats": [{ "role": "worker", "runner": "builder", "icon": "fox", "cli": "claude", "model": "Opus 5.6 · High", "picked": true }],
+      "seats": [{ "role": "worker", "agent_profile": "builder", "icon": "fox", "cli": "claude", "model": "Opus 5.6 · High", "picked": true }],
       "sessions": [],
-      "agents": [{ "runner": "builder", "icon": "fox", "figure": "Opus 5.6 · High" }]
+      "agents": [{ "agent_profile": "builder", "icon": "fox", "figure": "Opus 5.6 · High" }]
     },
     {
       "case": "the last conversation of this visit, whoever took over in it",
@@ -1338,14 +1338,14 @@
         {
           "id": 2,
           "goes_on_from": 1,
-          "runner": "reviewer",
+          "agent_profile": "reviewer",
           "icon": "owl",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "took_over": { "from": "Opus 5.6", "because": "flagged" }
         }
       ],
-      "agents": [{ "runner": "reviewer", "icon": "owl", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }]
+      "agents": [{ "agent_profile": "reviewer", "icon": "owl", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }]
     },
     {
       "case": "a conversation that began on the visit before",
@@ -1360,17 +1360,17 @@
         },
         { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
       ],
-      "agents": [{ "runner": "builder", "figure": "Opus 5.6 + Opus 4.8 (flagged request)" }]
+      "agents": [{ "agent_profile": "builder", "figure": "Opus 5.6 + Opus 4.8 (flagged request)" }]
     },
     {
       "case": "a person started it again, and nobody opened it yet",
       "visits": 2,
       "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
       "sessions": [{ "id": 1, "model_name": "Haiku 5.5", "is_over": true }],
-      "agents": [{ "runner": "builder", "figure": "Opus 5.6 · High" }]
+      "agents": [{ "agent_profile": "builder", "figure": "Opus 5.6 · High" }]
     },
     {
-      "case": "each reviewer on its own, by the role it has and not by the runner that took over",
+      "case": "each reviewer on its own, by the role it has and not by the agent profile that took over",
       "visits": 1,
       "seats": [
         { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
@@ -1378,22 +1378,22 @@
         { "role": "tester", "cli": null, "model": "Antigravity default" }
       ],
       "sessions": [
-        { "id": 1, "review_role": "critic", "runner": "critic", "model_name": "Opus 5.6", "is_over": true },
-        { "id": 2, "review_role": "reader", "runner": "reader", "provider": "codex", "model_name": "GPT 6.3 Astra" },
+        { "id": 1, "review_role": "critic", "agent_profile": "critic", "model_name": "Opus 5.6", "is_over": true },
+        { "id": 2, "review_role": "reader", "agent_profile": "reader", "provider": "codex", "model_name": "GPT 6.3 Astra" },
         {
           "id": 3,
           "goes_on_from": 1,
           "review_role": "critic",
-          "runner": "reader",
+          "agent_profile": "reader",
           "provider": "codex",
           "model_name": "GPT 6.2 Sol",
           "took_over": { "from": "Opus 5.6", "because": "down" }
         }
       ],
       "agents": [
-        { "role": "critic", "runner": "reader", "figure": "Opus 5.6 → GPT 6.2 Sol (no answer)" },
-        { "role": "reader", "runner": "reader", "figure": "GPT 6.3 Astra" },
-        { "role": "tester", "runner": "tester", "figure": "Antigravity default" }
+        { "role": "critic", "agent_profile": "reader", "figure": "Opus 5.6 → GPT 6.2 Sol (no answer)" },
+        { "role": "reader", "agent_profile": "reader", "figure": "GPT 6.3 Astra" },
+        { "role": "tester", "agent_profile": "tester", "figure": "Antigravity default" }
       ]
     },
     {
@@ -1404,32 +1404,32 @@
         { "id": 1, "task": "cap", "model_name": "Opus 5.6", "effort": "high" },
         { "id": 2, "task": "overflow", "model_name": "Opus 5.6", "effort": "high" }
       ],
-      "agents": [{ "runner": "builder", "figure": "Opus 5.6 · High" }]
+      "agents": [{ "agent_profile": "builder", "figure": "Opus 5.6 · High" }]
     },
     {
-      "case": "two runners share a model and an icon",
+      "case": "two agent profiles share a model and an icon",
       "visits": 1,
       "seats": [],
       "sessions": [
-        { "id": 1, "task": "cap", "runner": "builder", "icon": "owl" },
-        { "id": 2, "task": "overflow", "runner": "reserve", "icon": "owl" }
+        { "id": 1, "task": "cap", "agent_profile": "builder", "icon": "owl" },
+        { "id": 2, "task": "overflow", "agent_profile": "reserve", "icon": "owl" }
       ],
       "agents": [
-        { "role": "cap", "runner": "builder", "icon": "owl", "figure": "Opus 5.6" },
-        { "role": "overflow", "runner": "reserve", "icon": "owl", "figure": "Opus 5.6" }
+        { "role": "cap", "agent_profile": "builder", "icon": "owl", "figure": "Opus 5.6" },
+        { "role": "overflow", "agent_profile": "reserve", "icon": "owl", "figure": "Opus 5.6" }
       ]
     },
     {
-      "case": "each task keeps the runner icon it starts with across a rebind",
+      "case": "each task keeps the agent profile icon it starts with across a rebind",
       "visits": 1,
       "seats": [{ "role": "builder", "icon": "fox", "model": "Opus 5.6" }],
       "sessions": [
-        { "id": 1, "task": "cap", "runner": "builder" },
-        { "id": 2, "task": "overflow", "runner": "builder", "icon": "fox" }
+        { "id": 1, "task": "cap", "agent_profile": "builder" },
+        { "id": 2, "task": "overflow", "agent_profile": "builder", "icon": "fox" }
       ],
       "agents": [
-        { "role": "cap", "runner": "builder", "figure": "Opus 5.6" },
-        { "role": "overflow", "runner": "builder", "icon": "fox", "figure": "Opus 5.6" }
+        { "role": "cap", "agent_profile": "builder", "figure": "Opus 5.6" },
+        { "role": "overflow", "agent_profile": "builder", "icon": "fox", "figure": "Opus 5.6" }
       ]
     },
     {
@@ -1443,15 +1443,15 @@
           "id": 3,
           "goes_on_from": 2,
           "task": "overflow",
-          "runner": "reviewer",
+          "agent_profile": "reviewer",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "took_over": { "from": "Opus 5.6", "because": "flagged" }
         }
       ],
       "agents": [
-        { "role": "cap", "runner": "builder", "figure": "Opus 5.6 · High" },
-        { "role": "overflow", "runner": "reviewer", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }
+        { "role": "cap", "agent_profile": "builder", "figure": "Opus 5.6 · High" },
+        { "role": "overflow", "agent_profile": "reviewer", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }
       ]
     },
     {
@@ -1459,7 +1459,7 @@
       "visits": 1,
       "seats": [],
       "sessions": [{ "id": 1, "model_name": "Haiku 5.5" }],
-      "agents": [{ "runner": "builder", "figure": "Haiku 5.5" }]
+      "agents": [{ "agent_profile": "builder", "figure": "Haiku 5.5" }]
     },
     {
       "case": "a step with no seats that nobody opened",
@@ -1477,20 +1477,20 @@
       ],
       "review_roles": { "critic": 2, "reader": null },
       "sessions": [
-        { "id": 2, "review_role": "critic", "runner": "reserve", "icon": "owl", "is_over": true },
-        { "id": 1, "review_role": "critic", "runner": "first", "icon": "fox", "is_over": true }
+        { "id": 2, "review_role": "critic", "agent_profile": "reserve", "icon": "owl", "is_over": true },
+        { "id": 1, "review_role": "critic", "agent_profile": "first", "icon": "fox", "is_over": true }
       ],
       "agents": [
-        { "role": "critic", "runner": "reserve", "icon": "owl", "figure": "Opus 5.6" },
-        { "role": "reader", "runner": "reader", "figure": "Opus 5.6" }
+        { "role": "critic", "agent_profile": "reserve", "icon": "owl", "figure": "Opus 5.6" },
+        { "role": "reader", "agent_profile": "reader", "figure": "Opus 5.6" }
       ]
     },
     {
       "case": "an unnamed session keeps the model alone",
       "visits": 1,
       "seats": [],
-      "sessions": [{ "id": 1, "runner": "" }],
-      "agents": [{ "runner": null, "figure": "Opus 5.6" }]
+      "sessions": [{ "id": 1, "agent_profile": "" }],
+      "agents": [{ "agent_profile": null, "figure": "Opus 5.6" }]
     },
     {
       "case": "a reviewer whose review of the visit before stays",
@@ -1504,14 +1504,14 @@
         {
           "id": 1,
           "review_role": "critic",
-          "runner": "critic",
+          "agent_profile": "critic",
           "model_name": "Opus 5.6",
           "is_over": true
         },
         {
           "id": 2,
           "review_role": "reader",
-          "runner": "reader",
+          "agent_profile": "reader",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "is_over": true,
@@ -1520,14 +1520,14 @@
         {
           "id": 3,
           "review_role": "critic",
-          "runner": "critic",
+          "agent_profile": "critic",
           "visit": 2,
           "model_name": "Haiku 5.5"
         }
       ],
       "agents": [
-        { "role": "critic", "runner": "critic", "figure": "Haiku 5.5" },
-        { "role": "reader", "runner": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+        { "role": "critic", "agent_profile": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "agent_profile": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
       ]
     },
     {
@@ -1543,14 +1543,14 @@
         {
           "id": 1,
           "review_role": "critic",
-          "runner": "critic",
+          "agent_profile": "critic",
           "model_name": "Opus 5.6",
           "is_over": true
         },
         {
           "id": 2,
           "review_role": "reader",
-          "runner": "reader",
+          "agent_profile": "reader",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "is_over": true,
@@ -1559,14 +1559,14 @@
         {
           "id": 3,
           "review_role": "critic",
-          "runner": "critic",
+          "agent_profile": "critic",
           "visit": 2,
           "model_name": "Haiku 5.5"
         }
       ],
       "agents": [
-        { "role": "critic", "runner": "critic", "figure": "Haiku 5.5" },
-        { "role": "reader", "runner": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+        { "role": "critic", "agent_profile": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "agent_profile": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
       ]
     },
     {
@@ -1581,14 +1581,14 @@
         {
           "id": 1,
           "review_role": "critic",
-          "runner": "critic",
+          "agent_profile": "critic",
           "model_name": "Opus 5.6",
           "is_over": true
         },
         {
           "id": 2,
           "review_role": "reader",
-          "runner": "reader",
+          "agent_profile": "reader",
           "provider": "codex",
           "model_name": "GPT 6.3 Astra",
           "is_over": true,
@@ -1596,8 +1596,8 @@
         }
       ],
       "agents": [
-        { "role": "critic", "runner": "critic", "figure": "Opus 5.6 · High" },
-        { "role": "reader", "runner": "reader", "figure": "GPT 6.3 Astra · Medium" }
+        { "role": "critic", "agent_profile": "critic", "figure": "Opus 5.6 · High" },
+        { "role": "reader", "agent_profile": "reader", "figure": "GPT 6.3 Astra · Medium" }
       ]
     }
   ]

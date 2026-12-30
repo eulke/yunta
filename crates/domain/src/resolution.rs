@@ -1,11 +1,11 @@
 //! What the answer to a decision applied to its run, read back from the run's log.
 //!
-//! What an answer applies is not always what its decision showed: `rebind` applies the runner
+//! What an answer applies is not always what its decision showed: `rebind` applies the agent profile
 //! definitions the configuration gives when the answer is recorded, and `grant` applies the amount
 //! the person typed, as the engine read it. The engine records the answer and what it applies in
 //! one batch, in this order: `decision_resolved`, then the `grant_recorded` of a cap decision
-//! answered `grant`, then, for a failure decision, one `runner_rebound` per runner when it is
-//! answered `rebind` and one `model_picked` per runner a picked model covers when it is answered
+//! answered `grant`, then, for a failure decision, one `agent_profile_rebound` per agent profile when it is
+//! answered `rebind` and one `model_picked` per agent profile a picked model covers when it is answered
 //! `retry`.
 //! [`applied`] reads that run of events after the answer and stops at the first event of another
 //! kind, so every caller of `decision.resolve`, a replayed answer included, reads the same.
@@ -14,11 +14,11 @@
 //! an answer sent again no longer holds, and each client folding the log itself, which puts this
 //! reading in every client.
 
-use crate::config::RunnerConfig;
+use crate::config::AgentProfile;
 use crate::event::{DecisionKind, Event, EventBody};
 use crate::fold::{fold, RunState};
 use crate::grant::GrantScope;
-use crate::id::{DecisionId, RunnerName};
+use crate::id::{AgentName, DecisionId};
 use crate::model::{ModelPick, PickedModel};
 
 /// What the answer to one decision applied to its run, as the log records it. Empty when the
@@ -27,7 +27,7 @@ use crate::model::{ModelPick, PickedModel};
 pub struct Applied {
     /// The grant a cap decision's `grant` recorded.
     pub grant: Option<Grant>,
-    /// The runner definitions a failure decision's `rebind` recorded, in the order recorded.
+    /// The agent profile definitions a failure decision's `rebind` recorded, in the order recorded.
     pub rebound: Vec<Rebound>,
     /// The models a failure decision's `retry` goes on with, when the person picked one.
     pub picked: Vec<PickedModel>,
@@ -55,20 +55,20 @@ pub struct Grant {
     pub amount: u64,
 }
 
-/// One runner definition `rebind` applied, beside the definition the run had before the answer.
+/// One agent profile definition `rebind` applied, beside the definition the run had before the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rebound {
-    pub runner: RunnerName,
-    /// Absent when the run had no definition of the runner.
-    pub from: Option<RunnerConfig>,
-    pub to: RunnerConfig,
+    pub agent_profile: AgentName,
+    /// Absent when the run had no definition of the agent profile.
+    pub from: Option<AgentProfile>,
+    pub to: AgentProfile,
 }
 
 /// What the answer to `decision` applied, read from `events`, a run's log in order: the
-/// `grant_recorded`, `runner_rebound` and `model_picked` events right after its
-/// `decision_resolved`, up to the first event of another kind, each runner beside the definition
+/// `grant_recorded`, `agent_profile_rebound` and `model_picked` events right after its
+/// `decision_resolved`, up to the first event of another kind, each agent profile beside the definition
 /// the run had before the answer. A grant counts only after a cap decision's `grant`, and after a
-/// failure decision a runner counts only for its `rebind` and a model only for its `retry`: the
+/// failure decision an agent profile counts only for its `rebind` and a model only for its `retry`: the
 /// engine's conditions for writing them, so a grant `run.grant` appends right after another
 /// answer is not read as that answer's.
 #[must_use]
@@ -97,7 +97,7 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
         return Applied::default();
     };
     let records_grant = kind == Some(DecisionKind::Cap) && option == "grant";
-    let records_runners = kind == Some(DecisionKind::Failure) && option == "rebind";
+    let records_agent_profiles = kind == Some(DecisionKind::Failure) && option == "rebind";
     let records_models = kind == Some(DecisionKind::Failure) && option == "retry";
     let (before, after) = events.split_at(at);
     let mut had: Option<RunState> = None;
@@ -112,17 +112,17 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
                     amount: *amount,
                 });
             }
-            EventBody::RunnerRebound {
-                runner,
+            EventBody::AgentProfileRebound {
+                agent_profile,
                 config,
                 warnings,
                 ..
-            } if records_runners => {
+            } if records_agent_profiles => {
                 applied.told(warnings);
                 let had = had.get_or_insert_with(|| before.iter().fold(RunState::default(), fold));
                 applied.rebound.push(Rebound {
-                    runner: runner.clone(),
-                    from: had.config.runners.get(runner).cloned(),
+                    agent_profile: agent_profile.clone(),
+                    from: had.config.agent_profiles.get(agent_profile).cloned(),
                     to: config.clone(),
                 });
             }
@@ -152,15 +152,15 @@ mod tests {
         Digest, NodePath, OptionId, ProjectId, ProviderId, RunId, Seq, Timestamp, WorkflowName,
     };
 
-    fn runner(provider: &str, model: &str) -> RunnerConfig {
-        RunnerConfig {
+    fn agent_profile(provider: &str, model: &str) -> AgentProfile {
+        AgentProfile {
             model: Some(model.into()),
-            ..RunnerConfig::new(ProviderId::parse(provider).unwrap())
+            ..AgentProfile::new(ProviderId::parse(provider).unwrap())
         }
     }
 
-    fn name(raw: &str) -> RunnerName {
-        RunnerName::parse(raw).unwrap()
+    fn name(raw: &str) -> AgentName {
+        AgentName::parse(raw).unwrap()
     }
 
     fn decision(raw: &str) -> DecisionId {
@@ -171,12 +171,12 @@ mod tests {
     struct Log(Vec<Event>);
 
     impl Log {
-        /// A run whose `builder` runner is `claude / opus`.
+        /// A run whose `builder` agent profile is `claude / opus`.
         fn started() -> Self {
             let mut config = RunConfig::default();
             config
-                .runners
-                .insert(name("builder"), runner("claude", "opus"));
+                .agent_profiles
+                .insert(name("builder"), agent_profile("claude", "opus"));
             let mut log = Self(Vec::new());
             log.push(EventBody::RunCreated {
                 project: ProjectId::example(),
@@ -191,7 +191,7 @@ mod tests {
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -240,14 +240,14 @@ mod tests {
             })
         }
 
-        fn rebound(&mut self, runner_name: &str, config: RunnerConfig) -> &mut Self {
-            self.push(EventBody::RunnerRebound {
-                runner: name(runner_name),
+        fn rebound(&mut self, agent_profile_name: &str, config: AgentProfile) -> &mut Self {
+            self.push(EventBody::AgentProfileRebound {
+                agent_profile: name(agent_profile_name),
                 config,
                 versions: BTreeMap::new(),
                 warnings: vec![
                     "nobody lists it".to_owned(),
-                    format!("{runner_name} is new"),
+                    format!("{agent_profile_name} is new"),
                 ],
             })
         }
@@ -272,12 +272,12 @@ mod tests {
         }
     }
 
-    /// A `rebind` that applied two runners reads both, each beside the definition the run had
-    /// before the answer, which an earlier `rebind` set; a runner new to the run had none. What
-    /// the person was told of both reads once. What follows the batch, another runner's later
+    /// A `rebind` that applied two agent profiles reads both, each beside the definition the run had
+    /// before the answer, which an earlier `rebind` set; an agent profile new to the run had none. What
+    /// the person was told of both reads once. What follows the batch, another agent profile's later
     /// `rebind` included, is not read.
     #[test]
-    fn a_rebind_reads_each_runner_it_applied_beside_the_one_the_run_had() {
+    fn a_rebind_reads_each_agent_profile_it_applied_beside_the_one_the_run_had() {
         let (first, second, third) = (
             decision("01ARZ3NDEKTSV4RRFFQ69G5FD1"),
             decision("01ARZ3NDEKTSV4RRFFQ69G5FD2"),
@@ -286,30 +286,30 @@ mod tests {
         let mut log = Log::started();
         log.opened(&first, DecisionKind::Failure)
             .answered(&first, "rebind")
-            .rebound("builder", runner("codex", "gpt-5.3-codex"))
+            .rebound("builder", agent_profile("codex", "gpt-5.3-codex"))
             .ran_again()
             .opened(&second, DecisionKind::Failure)
             .answered(&second, "rebind")
-            .rebound("builder", runner("antigravity", "gemini-4-neon"))
-            .rebound("spare", runner("claude", "sonnet"))
+            .rebound("builder", agent_profile("antigravity", "gemini-4-neon"))
+            .rebound("spare", agent_profile("claude", "sonnet"))
             .ran_again()
             .opened(&third, DecisionKind::Failure)
             .answered(&third, "rebind")
-            .rebound("builder", runner("claude", "opus"));
+            .rebound("builder", agent_profile("claude", "opus"));
 
         assert_eq!(
             applied(&log.0, &second),
             Applied {
                 rebound: vec![
                     Rebound {
-                        runner: name("builder"),
-                        from: Some(runner("codex", "gpt-5.3-codex")),
-                        to: runner("antigravity", "gemini-4-neon"),
+                        agent_profile: name("builder"),
+                        from: Some(agent_profile("codex", "gpt-5.3-codex")),
+                        to: agent_profile("antigravity", "gemini-4-neon"),
                     },
                     Rebound {
-                        runner: name("spare"),
+                        agent_profile: name("spare"),
                         from: None,
-                        to: runner("claude", "sonnet"),
+                        to: agent_profile("claude", "sonnet"),
                     },
                 ],
                 warnings: vec![
@@ -323,9 +323,9 @@ mod tests {
         assert_eq!(
             applied(&log.0, &first).rebound,
             [Rebound {
-                runner: name("builder"),
-                from: Some(runner("claude", "opus")),
-                to: runner("codex", "gpt-5.3-codex"),
+                agent_profile: name("builder"),
+                from: Some(agent_profile("claude", "opus")),
+                to: agent_profile("codex", "gpt-5.3-codex"),
             }]
         );
     }
@@ -357,9 +357,9 @@ mod tests {
         }
     }
 
-    /// An answer that applies nothing reads nothing, even when a grant or a runner event follows
+    /// An answer that applies nothing reads nothing, even when a grant or an agent profile event follows
     /// it in the log: only a cap decision's `grant` records a grant and only a failure decision's
-    /// `rebind` records a runner. A decision not answered yet reads nothing either.
+    /// `rebind` records an agent profile. A decision not answered yet reads nothing either.
     #[test]
     fn an_answer_that_applies_nothing_and_an_open_decision_read_nothing() {
         let (retried, asked, gate, open) = (
@@ -377,7 +377,7 @@ mod tests {
             .granted(CapKind::WallTime, 450_000)
             .opened(&gate, DecisionKind::Gate)
             .answered(&gate, "rebind")
-            .rebound("builder", runner("codex", "gpt-5.3-codex"))
+            .rebound("builder", agent_profile("codex", "gpt-5.3-codex"))
             .opened(&open, DecisionKind::Failure);
         for id in [&retried, &asked, &gate, &open] {
             assert_eq!(applied(&log.0, id), Applied::default(), "{id}");

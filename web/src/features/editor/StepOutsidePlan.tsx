@@ -4,7 +4,7 @@ import type { WasmGraphNode } from "../../lib/domainWasm";
 import type { LeewaySetting } from "../../protocol/generated";
 import { Cases } from "../outside-plan/Cases";
 import { casesOf, textOf, valueFrom, type WrittenWay, wayOf } from "../outside-plan/written";
-import { hasRunner } from "./RunnerFields";
+import { hasRole } from "./RoleFields";
 import { type ApplyEdit, propertyName } from "./StudioProperties";
 
 export const OUTSIDE_PLAN = "outside_plan";
@@ -21,7 +21,7 @@ function saidBy(node: WasmGraphNode): unknown {
 
 /** Whether `ways` can show what the step says. What it cannot stays in a field of text. */
 export function showsOutsidePlan(node: WasmGraphNode, ways: LeewaySetting): boolean {
-  if (!hasRunner(node)) return false;
+  if (!hasRole(node)) return false;
   const said = saidBy(node);
   return said === undefined || wayOf(ways.options, said) !== undefined;
 }

@@ -1,5 +1,5 @@
 //! The model picker in text, for its three places: a row of New run, the model a stopped run goes
-//! on with, and the rule of a runner in Settings.
+//! on with, and the rule of an agent profile in Settings.
 //!
 //! [`popup`] turns an [`OpenModels`] and where its keys are into a [`Popup`]: the search over the
 //! list, the providers with their models, and under them the dock and the last line, which stay
@@ -29,7 +29,7 @@ use crate::theme::TuiTheme;
 const MODEL_CELLS: usize = 56;
 
 /// The rows of a list that stay in view beside what opened it: a provider with its models, and the
-/// start of the next one. Who takes over from a runner has as many, which hold what an empty list
+/// start of the next one. Who takes over from an agent profile has as many, which hold what an empty list
 /// says and what it can take.
 pub(super) const LIST_ROWS: usize = 8;
 

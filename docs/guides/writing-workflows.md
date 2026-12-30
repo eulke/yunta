@@ -37,7 +37,7 @@ Save `.yunta/workflows/backoff.yaml` (team workflows live under `.yunta/workflow
 version: 1
 description: Cap webhook retry backoff at 30 seconds before review.
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -68,7 +68,9 @@ nodes:
       - { id: revise, label: Revise change, to: fix, max: 2 }
 ```
 
-`runner: builder` names who does the work and never a model. Each project says in its settings what `builder` runs, so the workflow serves teams with other providers, and a new version changes no workflow. The person who starts a run can still [pick another model](cli.md#choose-the-models-of-one-run) for it.
+Both `plan` and `fix` inherit `defaults.role: builder`. Set `role` on a step to override the default. A read-only agent can ask for several reviewers with `roles: [reviewer, reviewer-alt]`.
+
+To share a tested model with the workflow, put it under [`defaults.roles.builder`](../reference/language.md#workflow-roles-and-agent-profiles). A project can assign `builder` to its own agent profile. The person who starts a run can [pick another model](cli.md#choose-the-models-of-one-run) for that run alone.
 
 ## 3. Understand how each node executes
 

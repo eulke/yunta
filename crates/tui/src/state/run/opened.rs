@@ -426,7 +426,9 @@ impl TuiApp {
                 self.run_screens.came_through.push(run.clone());
                 return self.open_started_run(&next, &warnings, StartsAt::Reading);
             }
-            Wants::WhoTakesOver { runner } => return self.choose_who_takes_over(runner),
+            Wants::WhoTakesOver { agent_profile } => {
+                return self.choose_who_takes_over(agent_profile)
+            }
             Wants::NewRun { request } => {
                 if let Some(read) = self.shown_run() {
                     return self.follow_in_new_run(&read, &request);

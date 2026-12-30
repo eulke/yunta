@@ -7,7 +7,7 @@ import { accessible, overflowOf, runWindow } from "./runWindow";
 
 const test = testOver({
   config: `project: { base: main }
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high }
 `,
   workflows: {

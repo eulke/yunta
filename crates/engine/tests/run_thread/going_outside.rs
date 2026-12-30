@@ -37,7 +37,7 @@ const WHY: &str = "The note says it too.";
 /// One agent that builds a whole plan, and a look at the work that can ask for it again with the
 /// same plan.
 const AGAIN: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   go:
@@ -60,21 +60,21 @@ nodes:
 
 /// A step that writes anywhere comes after the plan is built, or is all there is.
 const LAST_WORDS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Build one step. }
   fix: { kind: agent, permissions: edit, scope: tree, after: [work], prompt: Fix what is left. }
 "#;
 const NO_PLAN: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   fix: { kind: agent, permissions: edit, scope: tree, prompt: Fix what is left. }
 "#;
 
 /// One session that plans and builds.
 const ITS_OWN: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   fix: { kind: tasks, plan: self, prompt: Plan and fix it. }
 "#;

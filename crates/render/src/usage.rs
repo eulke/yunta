@@ -45,7 +45,7 @@ pub const UNCERTAIN: &str =
     "A provider did not say what one of its turns used, so the figures can be higher.";
 /// In place of the prices of the models, before Yunta knows any.
 pub const NO_PRICES: &str =
-    "The models of your runners show here once Yunta has listed them, and the ones your runs use.";
+    "The models of your agent profiles show here once Yunta has listed them, and the ones your runs use.";
 /// Beside prices the daemon took out.
 pub const PRICES_HIDDEN: &str = "Your organization hides prices.";
 

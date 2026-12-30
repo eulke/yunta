@@ -162,7 +162,7 @@ mod tests {
             label: label.to_string(),
             standing,
             sign: None,
-            runners: Vec::new(),
+            roles: Vec::new(),
             node: None,
         }
     }

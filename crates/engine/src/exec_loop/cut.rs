@@ -2,7 +2,7 @@
 //!
 //! A line is the models a session tries, in order. A visit that begins the work of a step starts
 //! at its top, whatever ran before: the first visit, a retry, a route back to the step, a resume
-//! by a person, a model or a runner a person picked, and, for a reviewer, the answer to what
+//! by a person, a model or an agent profile a person picked, and, for a reviewer, the answer to what
 //! another one of its step asked, which every review reads. Two kinds of visit go on with work
 //! that something cut instead: the answer to what its session asked, and a run that goes on by
 //! itself after a restart of the daemon. They go on with the last session of that work, with the
@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use yunta_domain::event::{
     ActorKind, DecisionKind, Event, EventBody, SessionFailureCause, PLAN_REPLACED,
 };
-use yunta_domain::id::{DecisionId, ProviderId, RunnerName, SessionId};
+use yunta_domain::id::{AgentName, DecisionId, ProviderId, SessionId};
 
-use crate::exec_loop::prompt::{events_of_this_call, ResolvedRunner};
+use crate::exec_loop::prompt::{events_of_this_call, ResolvedAgentProfile};
 use crate::model_views::UNSAID;
 use crate::session_links::Work;
 
@@ -30,7 +30,7 @@ use crate::session_links::Work;
 pub(crate) struct CutSession {
     pub(crate) session: SessionId,
     /// Who ran it, in the words the next one reads.
-    pub(crate) runner: String,
+    pub(crate) agent_profile: String,
     /// Whether a person answered what it asked, and not a restart cut it.
     pub(crate) answered: bool,
     /// The place in the line. After the last one when nobody is left.
@@ -43,7 +43,7 @@ pub(crate) struct CutSession {
 pub(crate) enum Next {
     /// The same one of the line, in the conversation that `handle` resumes when there is one.
     Same { handle: Option<String> },
-    /// The same runner with a new definition. Its old conversation still holds the old instructions.
+    /// The same agent profile with a new definition. Its old conversation still holds the old instructions.
     Rebound,
     /// The one after it, because `cause` ended the session. `detail` is how the log says it.
     After {
@@ -61,7 +61,7 @@ struct Open<'e> {
     provider: &'e ProviderId,
     model: &'e str,
     effort: Option<&'e str>,
-    runner: Option<&'e RunnerName>,
+    agent_profile: Option<&'e AgentName>,
     handle: Option<&'e str>,
     /// Whether its CLI was given what it has to do, so that its conversation holds it.
     was_told: bool,
@@ -69,29 +69,33 @@ struct Open<'e> {
     asks: BTreeMap<&'e DecisionId, DecisionKind>,
     answered: bool,
     lost: Option<(&'e SessionFailureCause, &'e str)>,
-    /// The runners whose model a person picked since it opened.
-    picked: BTreeSet<&'e RunnerName>,
-    /// The runners whose definitions a person replaced while this session waited.
-    rebound: BTreeSet<&'e RunnerName>,
-    /// Whether a person gave the seat of its step to a runner since it opened.
+    /// The agent profiles whose model a person picked since it opened.
+    picked: BTreeSet<&'e AgentName>,
+    /// The agent profiles whose definitions a person replaced while this session waited.
+    rebound: BTreeSet<&'e AgentName>,
+    /// Whether a person gave the seat of its step to an agent profile since it opened.
     seat_given: bool,
 }
 
 impl CutSession {
     /// The session that a visit for `work` goes on with, when its seat has `line` now. `None` when
     /// the visit begins the work.
-    pub(crate) fn find(events: &[Event], work: Work<'_>, line: &[ResolvedRunner]) -> Option<Self> {
+    pub(crate) fn find(
+        events: &[Event],
+        work: Work<'_>,
+        line: &[ResolvedAgentProfile],
+    ) -> Option<Self> {
         let open = last_open(events_of_this_call(events, work.step), work)?;
         let chosen_since = open.seat_given
             || line
                 .first()
                 .is_some_and(|first| open.picked.contains(&first.name));
         let mut candidates = line.iter().enumerate().filter(|(_, one)| {
-            open.runner.is_none_or(|name| name == &one.name)
+            open.agent_profile.is_none_or(|name| name == &one.name)
                 && one.provider_id == *open.provider
                 && one.model.as_deref().unwrap_or(UNSAID) == open.model
         });
-        // An adaptive runner gives each task its own level, so one with the exact level is first.
+        // An adaptive agent profile gives each task its own level, so one with the exact level is first.
         let exact = candidates
             .clone()
             .find(|(_, one)| one.effort.as_deref() == open.effort);
@@ -114,10 +118,16 @@ impl CutSession {
             }
             (None, None) => (0, Next::Other),
         };
-        let runner = open.runner.map(ToString::to_string);
+        let agent_profile = open.agent_profile.map(|name| {
+            let original = events.iter().find_map(|event| match &event.body {
+                EventBody::RunCreated { config, .. } => Some(config.agent_profile_label(name)),
+                _ => None,
+            });
+            original.unwrap_or(name).to_string()
+        });
         Some(Self {
             session: open.session.clone(),
-            runner: runner.unwrap_or_else(|| open.provider.to_string()),
+            agent_profile: agent_profile.unwrap_or_else(|| open.provider.to_string()),
             answered: open.answered,
             at,
             next,
@@ -155,7 +165,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
             provider,
             model,
             effort,
-            runner_name,
+            agent_profile_name,
             resume_handle,
             ..
         } = body
@@ -166,7 +176,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     provider,
                     model,
                     effort: effort.as_deref(),
-                    runner: runner_name.as_ref(),
+                    agent_profile: agent_profile_name.as_ref(),
                     handle: said(resume_handle),
                     was_told: false,
                     asks: BTreeMap::new(),
@@ -245,22 +255,22 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     }
                 }
             },
-            EventBody::RunnerRebound { runner, .. } => {
-                open.rebound.insert(runner);
+            EventBody::AgentProfileRebound { agent_profile, .. } => {
+                open.rebound.insert(agent_profile);
             }
             EventBody::ModelPicked { pick, .. } => {
                 let is_for_it = pick.step.as_ref().is_none_or(|step| step == work.step)
                     && (pick.role.as_ref()).is_none_or(|role| Some(role) == work.role);
-                open.picked.extend(is_for_it.then_some(&pick.runner));
+                open.picked.extend(is_for_it.then_some(&pick.agent_profile));
             }
             EventBody::RunResumed {
-                runner_override,
+                agent_profile_override,
                 step,
                 ..
             } if event.actor.kind != ActorKind::Engine => {
                 if open.asks.is_empty() && !open.answered {
                     last = None;
-                } else if runner_override.is_some() && step.as_ref() == Some(work.step) {
+                } else if agent_profile_override.is_some() && step.as_ref() == Some(work.step) {
                     open.seat_given = true;
                 }
             }
@@ -309,18 +319,18 @@ mod tests {
         SessionId::from_parts(1, number)
     }
 
-    fn runner(name: &str) -> RunnerName {
-        RunnerName::parse(name).unwrap()
+    fn agent_profile(name: &str) -> AgentName {
+        AgentName::parse(name).unwrap()
     }
 
     /// One of the line: `builder claude opus high`.
-    fn one(text: &str) -> ResolvedRunner {
+    fn one(text: &str) -> ResolvedAgentProfile {
         let [name, provider, model, effort] = text.split(' ').collect::<Vec<_>>()[..] else {
             panic!("{text}")
         };
         let declaration = ProviderDeclaration::resolve_checked(provider, None).unwrap();
-        ResolvedRunner {
-            name: runner(name),
+        ResolvedAgentProfile {
+            name: agent_profile(name),
             provider_id: ProviderId::parse(provider).unwrap(),
             kind: declaration.kind,
             declaration,
@@ -345,7 +355,7 @@ mod tests {
             cli: None,
             effort: one.effort,
             review_role: None,
-            runner_name: Some(one.name),
+            agent_profile_name: Some(one.name),
             goes_on_from: None,
             launch: SessionLaunch::example(),
         }
@@ -358,7 +368,7 @@ mod tests {
             task, review_role, ..
         } = &mut opened
         {
-            (*task, *review_role) = (None, Some(runner(role)));
+            (*task, *review_role) = (None, Some(agent_profile(role)));
         }
         opened
     }
@@ -413,7 +423,7 @@ mod tests {
 
     fn resumes(named: Option<&str>) -> EventBody {
         EventBody::RunResumed {
-            runner_override: named.map(runner),
+            agent_profile_override: named.map(agent_profile),
             step: named.map(|_| step()),
             versions: BTreeMap::new(),
         }
@@ -423,7 +433,7 @@ mod tests {
         EventBody::ModelPicked {
             pick: PickedModel {
                 step: None,
-                runner: runner(of),
+                agent_profile: agent_profile(of),
                 role: None,
                 model: ExactModel {
                     provider: ProviderId::parse("codex").unwrap(),
@@ -537,19 +547,22 @@ mod tests {
         let opus = |number| opens(number, "builder claude opus high");
         let astra = |number| opens(number, "spare codex astra low");
         let mut unnamed = astra(1);
-        if let EventBody::SessionOpened { runner_name, .. } = &mut unnamed {
-            *runner_name = None;
+        if let EventBody::SessionOpened {
+            agent_profile_name, ..
+        } = &mut unnamed
+        {
+            *agent_profile_name = None;
         }
         let fails = || EventBody::NodeFailed {
             node: step(),
             visit: 1,
             failure: Failure::Session { cause: FLAGGED },
         };
-        let rebind = |name| EventBody::RunnerRebound {
-            runner: runner(name),
-            config: yunta_domain::config::RunnerConfig {
+        let rebind = |name| EventBody::AgentProfileRebound {
+            agent_profile: agent_profile(name),
+            config: yunta_domain::config::AgentProfile {
                 personality: Some("Check the evidence.".parse().unwrap()),
-                ..yunta_domain::config::RunnerConfig::new(ProviderId::parse("claude").unwrap())
+                ..yunta_domain::config::AgentProfile::new(ProviderId::parse("claude").unwrap())
             },
             versions: BTreeMap::new(),
             warnings: Vec::new(),
@@ -570,7 +583,7 @@ mod tests {
                 "0 handle-1",
             ),
             (
-                "a restart with no runner name in the log",
+                "a restart with no agent profile name in the log",
                 daemon,
                 vec![unnamed, turn(1), resumes(None)],
                 "1 handle-1",
@@ -659,7 +672,7 @@ mod tests {
                 "0 handle-1, answered",
             ),
             (
-                "an answer after the waiting runner gets new instructions",
+                "an answer after the waiting agent profile gets new instructions",
                 person,
                 vec![
                     opus(1),
@@ -672,7 +685,7 @@ mod tests {
                 "0 fresh, answered",
             ),
             (
-                "an answer after a different runner gets new instructions",
+                "an answer after a different agent profile gets new instructions",
                 person,
                 vec![
                     opus(1),
@@ -745,7 +758,7 @@ mod tests {
                 "0 handle-1, answered",
             ),
             (
-                "a runner that a person names while the question waits",
+                "an agent profile that a person names while the question waits",
                 person,
                 vec![
                     astra(1),
@@ -805,7 +818,7 @@ mod tests {
     #[test]
     fn an_answer_to_one_reviewer_begins_the_review_of_another_again() {
         use DecisionKind::Questions;
-        let (step, first) = (step(), runner("first"));
+        let (step, first) = (step(), agent_profile("first"));
         let of_the_first = Work {
             step: &step,
             task: None,

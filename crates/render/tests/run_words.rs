@@ -653,13 +653,13 @@ fn usage() -> Value {
 
 fn steps() -> Value {
     let mut apart = recorded("ship").run;
-    // Two tasks of one step on two models, and a reviewer another runner stands in for.
+    // Two tasks of one step on two models, and a reviewer another agent profile stands in for.
     let models = [("implement", "Haiku 5.5"), ("review", "GPT 6.3 Astra")];
     for (step, model) in models {
         let of_it = |it: &&mut yunta_protocol::views::SessionView| it.node.as_str() == step;
         let session = apart.sessions.iter_mut().rev().find(of_it).unwrap();
         session.model_name = model.to_string();
-        session.runner = "stand-in".to_string();
+        session.agent_profile = "stand-in".to_string();
     }
     for session in &mut apart.sessions {
         let counts = session.accounting.as_mut();

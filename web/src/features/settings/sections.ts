@@ -9,9 +9,10 @@ export const settingsSections = [
   {
     group: "Configuration",
     links: [
-      ["person", "Person"],
       ["project", "Project"],
+      ["execution", "Agents"],
       ["delivery", "Delivery"],
+      ["person", "Personal defaults"],
       ["organization", "Organization"],
     ],
   },
@@ -31,5 +32,5 @@ export function settingsScope(value: string): SettingsScope {
   for (const { links } of settingsSections) {
     for (const [scope] of links) if (scope === value) return scope;
   }
-  return "person";
+  return "project";
 }

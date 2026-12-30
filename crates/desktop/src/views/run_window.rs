@@ -539,21 +539,27 @@ impl RunWindowView {
                 self.narrow = narrow.clone();
                 cx.notify();
             }
-            Does::ChooseWhoTakesOver { runner, from } => {
-                self.choose_who_takes_over(runner, from, cx)
-            }
+            Does::ChooseWhoTakesOver {
+                agent_profile,
+                from,
+            } => self.choose_who_takes_over(agent_profile, from, cx),
         }
     }
 
     /// Settings are in the main window, which comes forward when this is another one.
-    fn choose_who_takes_over(&mut self, runner: &str, from: &SharedString, cx: &mut Context<Self>) {
+    fn choose_who_takes_over(
+        &mut self,
+        agent_profile: &str,
+        from: &SharedString,
+        cx: &mut Context<Self>,
+    ) {
         if self.origin == WindowOrigin::Main {
             self.thread.list.pause_following_tail();
             self.left_by = Some(from.clone());
         }
-        let (run, runner) = (self.run.clone(), runner.to_owned());
+        let (run, agent_profile) = (self.run.clone(), agent_profile.to_owned());
         self.connection.update(cx, |connection, cx| {
-            connection.open_fallbacks(&run, runner, cx);
+            connection.open_fallbacks(&run, agent_profile, cx);
         });
         bring_main_window_forward(cx);
     }
@@ -1309,7 +1315,7 @@ impl RunWindowView {
         };
         let steps = every("All steps", steps).map(|(label, step)| Value {
             label,
-            runner: None,
+            agent_profile: None,
             picked: step == narrow.step,
             does: Does::Narrow(Narrowed {
                 step,
@@ -1318,7 +1324,7 @@ impl RunWindowView {
         });
         let kinds = every("All events", kinds).map(|(label, kind)| Value {
             label,
-            runner: None,
+            agent_profile: None,
             picked: kind == narrow.kind,
             does: Does::Narrow(Narrowed {
                 kind,

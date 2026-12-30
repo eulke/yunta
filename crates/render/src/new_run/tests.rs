@@ -1,6 +1,6 @@
 //! What the script every screen runs leaves out: the words of each pill at its limits, of each
 //! notice and of the pickers, a run that follows another, the recent runs, and answers that
-//! arrive out of step. The project, lists, runners and workflows are the script's, changed where a
+//! arrive out of step. The project, lists, agent profiles and workflows are the script's, changed where a
 //! test says so.
 
 use yunta_domain::config::LoadsPolicy;
@@ -186,16 +186,16 @@ impl Screen {
         }
     }
 
-    /// What the last question picks, as `step runner: model effort`.
+    /// What the last question picks, as `step role: model effort`.
     fn picks(&self) -> Vec<String> {
         let read = |pick: &ModelPick| {
             let step = pick.step.as_ref().map(|step| format!("{step} "));
-            let runner = pick.runner.as_ref().map(|runner| format!("{runner}"));
+            let role = pick.role.as_ref().map(|role| format!("{role}"));
             let effort = pick.effort.as_ref().map(|effort| format!(" {effort}"));
             format!(
                 "{}{}: {}{}",
                 step.unwrap_or_default(),
-                runner.unwrap_or_default(),
+                role.unwrap_or_default(),
                 pick.model,
                 effort.unwrap_or_default()
             )
@@ -225,7 +225,10 @@ impl Screen {
     fn notice(&self) -> (Vec<(String, String)>, Vec<String>) {
         let notice = self.model.notice().expect("a notice shows");
         let says = notice.says.into_iter().map(|said| (said.lead, said.text));
-        let ways_out = notice.ways_out.iter().map(ToString::to_string);
+        let ways_out = notice
+            .ways_out
+            .iter()
+            .map(|way| way.label_in(&notice.ways_out));
         (says.collect(), ways_out.collect())
     }
 
@@ -320,38 +323,113 @@ fn correction() -> Screen {
 
 // The pills.
 
-/// Picking one model for two runners keeps the owner of each row and its open picker.
+/// A shared target does not merge two roles, and the key a workflow uses inside the
+/// run never appears in a pick, a launch summary or a preflight.
+/// Reached by: `crates/render/src/views.rs`, `crates/protocol/src/views.rs`
+#[test]
+fn a_model_pick_names_the_role_and_the_report_says_who_fills_it() {
+    use yunta_domain::config::ConfigScope;
+    use yunta_domain::roles::{RoleBinding, RoleSource};
+    for (source, label) in [
+        (RoleSource::Workflow, "builder, workflow default"),
+        (
+            RoleSource::Assignment(ConfigScope::Person),
+            "builder → fixer, personal assignment",
+        ),
+    ] {
+        let mut screen = Screen::on("deep");
+        screen.answer(Verdict::default(), |report| {
+            let plan = &mut report.execution;
+            let builder = AgentName::parse("builder").unwrap();
+            let mut key = AgentName::parse("fixer").unwrap();
+            if source == RoleSource::Workflow {
+                let mut own = plan
+                    .agent_profiles
+                    .iter()
+                    .find(|agent_profile| agent_profile.name == builder)
+                    .unwrap()
+                    .clone();
+                key = AgentName::parse("workflow-role-1").unwrap();
+                own.name = key.clone();
+                own.workflow_role = Some(builder.clone());
+                plan.agent_profiles.push(own);
+            }
+            for seat in plan.steps.iter_mut().flat_map(|step| &mut step.seats) {
+                if seat.agent_profile == builder {
+                    seat.binding = Some(RoleBinding {
+                        source,
+                        role: builder.clone(),
+                    });
+                    seat.agent_profile = key.clone();
+                }
+            }
+            for doc in [
+                crate::views::render_launch_plan(report),
+                crate::views::render_preflight(report),
+            ] {
+                let page = surco_markdown::page(&doc);
+                assert!(page.contains(label), "{page}");
+                assert!(!page.contains("workflow-role-1"), "{page}");
+            }
+        });
+        let label = format!("plan, implement · {label}");
+        screen.open_row(Some(&label));
+        let models = screen.row_models();
+        let mut offered = models
+            .models
+            .sections
+            .iter()
+            .flat_map(|section| section.shown());
+        let tag = offered
+            .find(|row| row.picked)
+            .and_then(|row| row.tag.as_deref());
+        assert_eq!(
+            tag,
+            Some(match source {
+                RoleSource::Workflow => WORKFLOW_DEFAULT,
+                RoleSource::Assignment(_) => "Assigned model",
+            })
+        );
+        screen.models(ModelsAction::Close);
+        screen.pick_model(Some(&label), "Sonnet 5.6");
+        let asked = screen.asked();
+        assert_eq!(asked.models.len(), 1);
+        assert_eq!(asked.models[0].role.as_ref().unwrap().as_str(), "builder");
+    }
+}
+
+/// Picking one model for two agent profiles keeps the owner of each row and its open picker.
 ///
 /// Reached by: `crates/protocol/src/views.rs`
 #[test]
-fn picking_the_same_model_keeps_each_runners_identity() {
+fn picking_the_same_model_keeps_each_agent_profiles_identity() {
     let mut screen = Screen::with("deep", |script| {
-        for runner in &mut script.runners {
-            runner.icon = match runner.name.as_str() {
-                "builder" => Some(RunnerIcon::Helmet),
-                "fixer" => Some(RunnerIcon::Owl),
+        for agent_profile in &mut script.agent_profiles {
+            agent_profile.icon = match agent_profile.name.as_str() {
+                "builder" => Some(AgentProfileIcon::Helmet),
+                "fixer" => Some(AgentProfileIcon::Owl),
                 _ => None,
             };
         }
-        script.runners.reverse();
+        script.agent_profiles.reverse();
     });
     screen.report(vec![], &[]);
     screen.pick_model(Some("All steps"), "Sonnet 5.6");
     screen.models(ModelsAction::Open);
     let steps = screen.step_models();
     let all = steps.all.expect("a choice for every step");
-    assert_eq!((all.runner, all.icon), (None, None));
+    assert_eq!((all.role, all.icon), (None, None));
     for (label, name, icon) in [
-        ("plan, implement", "builder", RunnerIcon::Helmet),
-        ("fix", "fixer", RunnerIcon::Owl),
+        ("plan, implement", "builder", AgentProfileIcon::Helmet),
+        ("fix", "fixer", AgentProfileIcon::Owl),
     ] {
         let row = steps.rows.iter().find(|row| row.label == label).unwrap();
         assert_eq!(row.reads, "Sonnet 5.6 · Medium");
-        assert_eq!(row.runner.as_ref().map(RunnerName::as_str), Some(name));
+        assert_eq!(row.role.as_ref().map(AgentName::as_str), Some(name));
         assert_eq!(row.icon, Some(icon));
         screen.models(ModelsAction::Enter(row.sessions.clone()));
         let models = screen.row_models();
-        assert_eq!(models.runner, row.runner);
+        assert_eq!(models.role, row.role);
         assert_eq!(models.icon, row.icon);
         screen.models(ModelsAction::Back);
     }
@@ -371,8 +449,9 @@ fn a_model_whose_version_nobody_knows_reads_as_its_rule() {
         ("Claude Code default", None, "Claude Code default"),
     ] {
         let mut screen = Screen::on("tidy");
-        let mut runners = screen.script.runners.iter_mut();
-        let reviewer = runners.find(|runner| runner.name.as_str() == "reviewer");
+        let mut agent_profiles = screen.script.agent_profiles.iter_mut();
+        let reviewer =
+            agent_profiles.find(|agent_profile| agent_profile.name.as_str() == "reviewer");
         let reviewer = reviewer.expect("the script has a reviewer");
         reviewer.rule = rule.into();
         reviewer.model = None;
@@ -522,6 +601,53 @@ fn a_boolean_option_turned_on_is_changed_and_not_off() {
 
 // The notice.
 
+#[test]
+fn agent_settings_name_the_layer_only_when_both_layers_can_help() {
+    let missing = |scope: &str| {
+        let mut missing = issue(PreflightIssueKind::MissingAgentProfiles {
+            agent_profiles: vec!["builder".into()],
+        });
+        missing.remediation = Some(RemediationAction::EditExecution {
+            scope: scope.into(),
+        });
+        missing
+    };
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![missing("organization"), missing("person")], &[]);
+    assert_eq!(screen.notice().1, ["Open agent settings"]);
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![missing("project"), missing("person")], &[]);
+    assert_eq!(
+        screen.notice().1,
+        [
+            "Open project agent settings",
+            "Open personal agent settings"
+        ]
+    );
+}
+
+#[test]
+fn a_binding_error_without_a_preflight_report_opens_agent_settings_and_keeps_the_start() {
+    let mut screen = Screen::on("check");
+    screen.report(vec![], &[]);
+    screen.act(Action::Start);
+    let first = screen.start.take();
+    let error = ProtocolError::invalid("agent_profile_binding", "The role needs an agent profile.");
+    let failed = screen.model.start_failed(error);
+    screen.react(failed);
+    assert_eq!(screen.notice().1, ["Open agent settings", "Try again"]);
+    assert_eq!(
+        screen.focus,
+        Some(Focus::WayOut(WayOut::Elsewhere(
+            RemediationAction::EditExecution {
+                scope: "project".into()
+            }
+        )))
+    );
+    screen.act(Action::Take(Remedy::TryAgain));
+    assert_eq!(screen.start, first);
+}
+
 /// Every kind of issue that names no field says the engine's words as sentences and offers the
 /// place its remediation names, when a screen can take the person there.
 #[test]
@@ -547,8 +673,8 @@ fn an_issue_with_no_remedy_here_says_the_engines_words_and_where_to_settle_it() 
             workflow: "tidy".into(),
         })
     };
-    let runners = || Kind::MissingRunners {
-        runners: vec!["fixer".into()],
+    let agent_profiles = || Kind::MissingAgentProfiles {
+        agent_profiles: vec!["fixer".into()],
     };
     let cap = Kind::ParallelRunsCap {
         active: 4,
@@ -563,11 +689,11 @@ fn an_issue_with_no_remedy_here_says_the_engines_words_and_where_to_settle_it() 
         (config("person"), Some("Open Person Settings")),
         (config("organization"), None),
         (
-            (runners(), Some(Place::CheckProviders)),
+            (agent_profiles(), Some(Place::CheckProviders)),
             Some("Open Providers"),
         ),
         (
-            (runners(), Some(Place::RunMigrate)),
+            (agent_profiles(), Some(Place::RunMigrate)),
             Some("Open Migration panel"),
         ),
         (
@@ -661,7 +787,7 @@ fn a_gateway_that_does_not_answer_offers_another_model_and_to_check_again() {
 }
 
 /// Nothing is offered that a pick would not settle: no provider launches, or what stops a step is
-/// a fallback of its runner.
+/// a fallback of its agent profile.
 #[test]
 fn no_other_model_is_offered_when_none_starts_the_run() {
     let alone = pair(
@@ -682,18 +808,20 @@ fn no_other_model_is_offered_when_none_starts_the_run() {
     }
 }
 
-/// The first runner of the project that launches gives its model. When none does, the first
+/// The first agent profile of the project that launches gives its model. When none does, the first
 /// provider that can gives its default, or the next one the organization allows.
 #[test]
-fn the_model_offered_is_the_one_of_a_runner_else_the_first_of_a_provider() {
-    for (runners, refused, offered) in [
+fn the_model_offered_is_the_one_of_an_agent_profile_else_the_first_of_a_provider() {
+    for (agent_profiles, refused, offered) in [
         (vec!["fixer", "reviewer", "builder"], "", "Use GPT 6.2 Sol"),
         (vec!["reviewer"], "", "Use GPT 6.3 Astra"),
         (vec!["reviewer"], "gpt-6.3-astra", "Use GPT 6.2 Sol"),
     ] {
         let mut screen = Screen::with("tidy", |script| {
-            let declared = |name: &RunnerName| runners.contains(&name.as_str());
-            script.runners.retain(|runner| declared(&runner.name));
+            let declared = |name: &AgentName| agent_profiles.contains(&name.as_str());
+            script
+                .agent_profiles
+                .retain(|agent_profile| declared(&agent_profile.name));
             script.lists[1].refused = vec![refused.into()];
         });
         screen.report(vec![no_claude()], &["claude"]);
@@ -1103,7 +1231,7 @@ fn a_step_that_cannot_start_says_why_in_a_few_words() {
     }
 }
 
-/// A picked model takes the place of the runner's and leaves its fallbacks, which the daemon
+/// A picked model takes the place of the agent profile's and leaves its fallbacks, which the daemon
 /// still has to launch.
 #[test]
 fn a_model_picked_for_a_step_does_not_settle_its_fallback() {
@@ -1120,7 +1248,7 @@ fn a_model_picked_for_a_step_does_not_settle_its_fallback() {
     assert_eq!(rows[1], pair("fix", &stopped));
 }
 
-/// A runner can be the first reviewer of one step and the second of another.
+/// An agent profile can be the first reviewer of one step and the second of another.
 #[test]
 fn a_row_says_which_reviewer_it_is_in_each_step() {
     let mut screen = Screen::changed("acme/build", |workflow| {
@@ -1167,12 +1295,12 @@ fn reviewers_that_must_differ_in_provider_say_so() {
     assert!(sections[1].rows.iter().all(|row| row.forbidden.is_none()));
 }
 
-/// A model for all steps reaches the work of a runner that also reviews beside others that must
+/// A model for all steps reaches the work of an agent profile that also reviews beside others that must
 /// differ, so that review has a row of its own. A pick for the rest leaves it as it was.
 #[test]
-fn a_runner_that_works_and_reviews_has_a_row_for_the_review() {
+fn an_agent_profile_that_works_and_reviews_has_a_row_for_the_review() {
     let mut screen = Screen::changed("deep", |workflow| {
-        workflow.steps[3].seats[0].runner = "builder".parse().expect("a runner");
+        workflow.steps[3].seats[0].agent_profile = "builder".parse().expect("an agent profile");
         workflow.steps[3].seats[0].role = "builder".parse().expect("a role");
     });
     screen.report(vec![], &[]);
@@ -1222,14 +1350,14 @@ fn the_models_of_a_workflow_come_back_with_it() {
     assert_eq!(screen.picks(), picked);
 }
 
-/// Each session is named by itself where a pick for the runner would reach the reviewer in
+/// Each session is named by itself where a pick for the agent profile would reach the reviewer in
 /// another row.
 #[test]
 fn a_pick_leaves_the_second_reviewer_of_a_step_apart_as_it_was() {
     let mut screen = Screen::changed("twins", |workflow| {
         let mut tidy = workflow.steps[0].clone();
         tidy.path = "tidy".parse().expect("a path");
-        tidy.seats[0].runner = "reviewer".parse().expect("a runner");
+        tidy.seats[0].agent_profile = "reviewer".parse().expect("an agent profile");
         tidy.seats[0].role = "reviewer".parse().expect("a role");
         workflow.steps.push(tidy);
     });
@@ -1252,7 +1380,7 @@ fn a_pick_leaves_the_second_reviewer_of_a_step_apart_as_it_was() {
     );
 }
 
-/// What takes over is the first of the list, a runner or a model, on another account that has
+/// What takes over is the first of the list, an agent profile or a model, on another account that has
 /// quota.
 #[test]
 fn a_spent_quota_names_the_fallback_that_still_has_some() {
@@ -1273,8 +1401,8 @@ fn a_spent_quota_names_the_fallback_that_still_has_some() {
     let entry = |each: &&str| match *each {
         "a model" => gpt(Some(exact.clone())),
         "a model nobody listed" => gpt(None),
-        name => ExecutionFallback::Runner {
-            name: name.parse().expect("a runner"),
+        name => ExecutionFallback::AgentProfile {
+            name: name.parse().expect("an agent profile"),
         },
     };
     let after = |next: &str| {
@@ -1308,7 +1436,7 @@ fn a_spent_quota_names_the_fallback_that_still_has_some() {
         ),
         (vec!["a model"], vec!["claude", "codex"], stops),
     ] {
-        screen.script.runners[1].fallback = names.iter().map(entry).collect();
+        screen.script.agent_profiles[1].fallback = names.iter().map(entry).collect();
         let ran_out_ms_ago = spent.iter().map(|id| (id.to_string(), 0)).collect();
         let verdict = Verdict {
             ran_out_ms_ago,

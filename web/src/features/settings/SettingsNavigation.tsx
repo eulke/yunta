@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import {
+  Bot,
   Building2,
   ChevronDown,
   FolderGit2,
@@ -19,6 +20,7 @@ const icons = {
   appearance: Palette,
   person: UserRound,
   project: FolderGit2,
+  execution: Bot,
   delivery: GitPullRequest,
   organization: Building2,
   connectors: Plug,
@@ -29,11 +31,13 @@ export function SettingsNavigation({
   scope,
   canLink,
   canManageOrganization,
+  personal,
   blocked,
 }: {
   scope: SettingsScope;
   canLink: boolean;
   canManageOrganization: boolean;
+  personal: boolean;
   blocked: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -53,6 +57,7 @@ export function SettingsNavigation({
         <section key={group}>
           <h2 className="mb-1.5 px-2.5 text-caption font-medium text-ink-muted">{group}</h2>
           {links.map(([key, label]) => {
+            if (key === "person" && !personal) return null;
             if (key === "organization" && !canManageOrganization) return null;
             if (key === "accounts" && !canLink) return null;
             const Icon = icons[key];

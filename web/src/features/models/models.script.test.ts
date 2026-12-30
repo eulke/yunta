@@ -8,6 +8,17 @@
 
 import { describe, expect, it } from "vitest";
 import type { ConfigEdit, Refresh } from "../../protocol/generated";
+import {
+  AgentProfileSettings,
+  type AgentProfilesAction,
+  FALLBACKS_IN_ORDER,
+  type FallbackRow,
+  NEW_PROFILE,
+  profileNamed,
+  RULE_TABS,
+  type RuleTab,
+  sameAgentProfile,
+} from "./agentProfileSettings";
 import { modelWords } from "./model";
 import type { Dock, Section } from "./modelPicker";
 import { NextModel } from "./nextModel";
@@ -15,7 +26,7 @@ import {
   actionOf,
   bare,
   changedLists,
-  editedRunners,
+  editedAgentProfiles,
   formOf,
   type ListChange,
   type PersonStep,
@@ -30,21 +41,10 @@ import {
   shownSection,
   statusesOf,
 } from "./pickerScript";
-import {
-  FALLBACKS_IN_ORDER,
-  type FallbackRow,
-  NEW_RUNNER,
-  RULE_TABS,
-  type RuleTab,
-  RunnerSettings,
-  type RunnersAction,
-  runnerNamed,
-  sameRunner,
-} from "./runnerSettings";
 
 const { now, lists, cases } = PICKER_SCRIPT;
 
-type Asks = NextModel | RunnerSettings;
+type Asks = NextModel | AgentProfileSettings;
 
 /** A place, with what it asked the daemon as a screen keeps it. */
 abstract class Screen<M extends Asks> {
@@ -182,11 +182,11 @@ class StoppedRun extends Screen<NextModel> {
   }
 }
 
-/** The runners of a layer, with its draft as a screen keeps it. */
+/** The profiles of a layer, with its draft as a screen keeps it. */
 /** The models a list can take have nothing under them. */
 const NO_DOCK: Dock = { about: { kind: "words", text: "" }, effort: { kind: "unsaid" } };
 
-class Settings extends Screen<RunnerSettings> {
+class Settings extends Screen<AgentProfileSettings> {
   private written: Record<string, unknown>;
   /** The edits no `edits_made` step took yet, oldest first. */
   private edits: ConfigEdit[] = [];
@@ -197,17 +197,17 @@ class Settings extends Screen<RunnerSettings> {
     /** Whether the daemon answers each edit with the form of the draft. */
     private readonly answers: boolean,
   ) {
-    super(new RunnerSettings(place.project ?? null), scriptCase);
-    this.written = place.runners ?? {};
+    super(new AgentProfileSettings(place.project ?? null), scriptCase);
+    this.written = place.agent_profiles ?? {};
     this.model.formRead(formOf(place, this.written));
     this.model.providersRead(statusesOf(place.stops));
   }
 
-  private act(action: RunnersAction) {
+  private act(action: AgentProfilesAction) {
     const { edits, ask } = this.model.act(action);
     if (edits.length > 0) {
       this.edits.push(...edits);
-      this.written = editedRunners(this.written, edits);
+      this.written = editedAgentProfiles(this.written, edits);
       if (this.answers) {
         this.model.formRead(formOf(this.place, this.written));
       }
@@ -242,7 +242,9 @@ class Settings extends Screen<RunnerSettings> {
   }
 
   private row(name: string) {
-    const row = this.model.runners().find((each) => sameRunner(each.runner, runnerNamed(name)));
+    const row = this.model
+      .profiles()
+      .find((each) => sameAgentProfile(each.profile, profileNamed(name)));
     if (!row) {
       throw new Error(`the table has no ${name}`);
     }
@@ -256,17 +258,17 @@ class Settings extends Screen<RunnerSettings> {
   }
 
   private isAdding(): boolean {
-    return this.model.runners().some(({ runner }) => runner.kind === "new");
+    return this.model.profiles().some(({ profile }) => profile.kind === "new");
   }
 
   protected step(step: Step) {
     switch (step.step) {
       case "open_models":
-        if (step.runner === undefined) {
-          expect(this.isAdding(), "a runner is being added").toBe(true);
-          return this.act({ kind: "open_model", runner: NEW_RUNNER });
+        if (step.agent_profile === undefined) {
+          expect(this.isAdding(), "an agent profile is being added").toBe(true);
+          return this.act({ kind: "open_model", profile: NEW_PROFILE });
         }
-        return this.act({ kind: "open_model", runner: this.row(step.runner).runner });
+        return this.act({ kind: "open_model", profile: this.row(step.agent_profile).profile });
       case "close_models":
         this.rule();
         return this.act({ kind: "close" });
@@ -282,13 +284,13 @@ class Settings extends Screen<RunnerSettings> {
         expect(this.rule().followLatest, "it is offered").not.toBeNull();
         return this.act({ kind: "follow_latest" });
       case "open_fallbacks":
-        return this.act({ kind: "open_fallbacks", runner: this.row(step.runner).name });
+        return this.act({ kind: "open_fallbacks", profile: this.row(step.agent_profile).name });
       case "close_fallbacks":
         this.fallbacks();
         return this.act({ kind: "close" });
       case "add_fallback":
-        expect(this.fallbacks().others.map(({ name }) => name)).toContain(step.runner);
-        return this.act({ kind: "add_fallback", runner: step.runner });
+        expect(this.fallbacks().others.map(({ name }) => name)).toContain(step.agent_profile);
+        return this.act({ kind: "add_fallback", profile: step.agent_profile });
       case "another_model":
         this.fallbacks();
         return this.act({ kind: "another_model" });
@@ -296,26 +298,28 @@ class Settings extends Screen<RunnerSettings> {
       case "move_fallback_down":
       case "remove_fallback":
         return this.act({ kind: step.step, at: this.placeOf(step.entry) });
-      case "remove_runner":
-        expect(this.row(step.runner).inherited, "another layer writes it").toBe(false);
-        return this.act({ kind: "remove_runner", runner: step.runner });
-      case "name_runner":
-        expect(this.isAdding(), "a runner is being added").toBe(true);
-        return this.act({ kind: "name_runner", name: step.name });
-      case "add_runner":
-      case "create_runner":
-      case "cancel_runner":
+      case "remove_agent_profile":
+        expect(this.row(step.agent_profile).inherited, "another layer writes it").toBe(false);
+        return this.act({ kind: "remove_agent_profile", profile: step.agent_profile });
+      case "name_agent_profile":
+        expect(this.isAdding(), "an agent profile is being added").toBe(true);
+        return this.act({ kind: "name_agent_profile", name: step.name });
+      case "add_agent_profile":
+      case "create_agent_profile":
+      case "cancel_agent_profile":
         return this.act({ kind: step.step });
       case "models_open":
         return expect(this.isPicking()).toBe(step.open);
       case "lead_says":
         return expect(this.model.lead()).toBe(step.words);
-      case "runners_show":
-        return expect(this.model.runners().map(shownRunner)).toEqual(step.runners.map(bare));
-      case "runner_shows": {
+      case "agent_profiles_show":
+        return expect(this.model.profiles().map(shownAgentProfile)).toEqual(
+          step.agent_profiles.map(bare),
+        );
+      case "agent_profile_shows": {
         const { step: _step, ...stated } = step;
-        const row = this.model.runners().find(({ name }) => name === stated.name);
-        return expect(row && shownRunner(row)).toEqual(bare(stated));
+        const row = this.model.profiles().find(({ name }) => name === stated.name);
+        return expect(row && shownAgentProfile(row)).toEqual(bare(stated));
       }
       case "rule_shows": {
         const { step: _step, ...stated } = step;
@@ -380,7 +384,7 @@ class Settings extends Screen<RunnerSettings> {
   }
 }
 
-function shownRunner(row: ReturnType<RunnerSettings["runners"]>[number]) {
+function shownAgentProfile(row: ReturnType<AgentProfileSettings["profiles"]>[number]) {
   const { name, model, fallbacks, inherited, namedBy, problem } = row;
   const state = model?.state;
   return bare({
@@ -397,7 +401,7 @@ function shownRunner(row: ReturnType<RunnerSettings["runners"]>[number]) {
 }
 
 function shownFallback({ kind, name, model, problem }: FallbackRow) {
-  return { name: kind === "runner" && name, model: model?.label, problem };
+  return { name: kind === "agent_profile" && name, model: model?.label, problem };
 }
 
 describe("the model a stopped run goes on with runs the script", () => {
@@ -414,7 +418,7 @@ describe("the model a stopped run goes on with runs the script", () => {
 describe.each([
   ["before", false],
   ["after", true],
-])("the runners of Settings run the script %s the form of the draft comes", (_when, answers) => {
+])("the profiles of Settings run the script %s the form of the draft comes", (_when, answers) => {
   it.each(
     cases.flatMap((scriptCase) =>
       "settings" in scriptCase.place

@@ -12,14 +12,14 @@ use serde_json::Value;
 use wasm_bindgen::prelude::wasm_bindgen;
 use yunta_domain::check::{check_local_workflow, CheckDiagnostic, CheckProfile};
 use yunta_domain::config::{
-    AskPolicy, CommandReportFormat, CommandSpec, Config, HookFailPolicy, HookStep, KnownCli,
-    McpServerConfig, ProviderConfig, RunnerConfig, SecretSource,
+    AgentProfile, AskPolicy, CliGatewayResolution, CommandReportFormat, CommandSpec, Config,
+    ConfigScope, HookFailPolicy, HookStep, KnownCli, McpServerConfig, ProviderConfig, SecretSource,
 };
 use yunta_domain::edit::{apply_edits, WorkflowEdit};
 use yunta_domain::environment::{EnvResetStrategy, EnvironmentSpec};
 use yunta_domain::graph::{workflow_edges, EdgeKind};
 use yunta_domain::id::{
-    CommandName, DurationSpec, EnvName, McpServerName, ProviderId, RunnerName, SecretName,
+    AgentName, CommandName, DurationSpec, EnvName, McpServerName, ProviderId, SecretName,
     SkillName, SourceId,
 };
 use yunta_domain::naming::{
@@ -27,6 +27,7 @@ use yunta_domain::naming::{
 };
 #[cfg(test)]
 use yunta_domain::pull_request::PullRequestSignal;
+use yunta_domain::roles::{PortableAgentProfile, RoleAssignment, RoleChoice};
 use yunta_domain::workflow::{
     node_properties, parse_workflow_node, FailureRoute, NodeKind, PromptSource, ReadKind,
     TaskPlanSource, Workflow,
@@ -68,12 +69,65 @@ fn join2(a: &str, b: &str) -> String {
     s
 }
 
+fn config_scope(value: &str) -> Option<ConfigScope> {
+    ConfigScope::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value),
+    )
+    .ok()
+}
+
 fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     let val: Value = serde_json::from_str(raw).map_err(|err| err.to_string())?;
     let Some(obj) = val.as_object() else {
         return Err("expected a JSON object".to_string());
     };
     let mut cfg = Config::default();
+
+    if let Some(entries) = obj.get("assignments") {
+        let bad = "invalid agent profile assignment";
+        for (name, assignment) in entries.as_object().ok_or(bad)? {
+            let entry = assignment.as_object().ok_or(bad)?;
+            let role = AgentName::parse(name).map_err(|_| bad)?;
+            let agent_profile =
+                AgentName::parse(json_str(entry, "agent_profile").ok_or(bad)?).map_err(|_| bad)?;
+            let source = json_str(entry, "source")
+                .and_then(config_scope)
+                .ok_or(bad)?;
+            cfg.run.assignments.insert(
+                role,
+                RoleAssignment {
+                    agent_profile,
+                    source,
+                    problem: json_str(entry, "problem").map(str::to_owned),
+                },
+            );
+        }
+    }
+    if let Some(entries) = obj.get("cli_gateway_bindings") {
+        let bad = "invalid CLI binding";
+        for (name, binding) in entries.as_object().ok_or(bad)? {
+            let cli = KnownCli::from_id(name).ok_or(bad)?;
+            let entry = binding.as_object().ok_or(bad)?;
+            let binding = match json_str(entry, "kind") {
+                Some("unique") => CliGatewayResolution::Unique {
+                    provider: ProviderId::parse(json_str(entry, "provider").ok_or(bad)?)
+                        .map_err(|_| bad)?,
+                    source_scope: None,
+                },
+                Some("ambiguous") => CliGatewayResolution::Ambiguous {
+                    profiles: json_arr(entry, "profiles")
+                        .ok_or(bad)?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|name| ProviderId::parse(name).ok())
+                        .collect(),
+                    source_scope: None,
+                },
+                _ => return Err(bad.to_owned()),
+            };
+            cfg.host.cli_gateway_bindings.insert(cli, binding);
+        }
+    }
 
     if let Some(commands) = json_obj(obj, "commands") {
         for (key, cv) in commands {
@@ -97,8 +151,8 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
             }
         }
     }
-    if let Some(runners) = json_obj(obj, "runners") {
-        for (key, rv) in runners {
+    if let Some(agent_profiles) = json_obj(obj, "agent_profiles") {
+        for (key, rv) in agent_profiles {
             let Some(robj) = rv.as_object() else {
                 continue;
             };
@@ -106,7 +160,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                 continue;
             };
             if let (Ok(name), Ok(provider)) =
-                (RunnerName::parse(key), ProviderId::parse(provider_str))
+                (AgentName::parse(key), ProviderId::parse(provider_str))
             {
                 let model = json_str(robj, "model").map(ToString::to_string);
                 let effort = json_str(robj, "effort").map(ToString::to_string);
@@ -118,9 +172,9 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                             .collect()
                     })
                     .unwrap_or_default();
-                cfg.run.runners.insert(
+                cfg.run.agent_profiles.insert(
                     name,
-                    RunnerConfig {
+                    AgentProfile {
                         provider,
                         model,
                         effort,
@@ -138,22 +192,26 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     if let Some(providers) = json_obj(obj, "providers") {
         for (key, pv) in providers {
             if let Ok(id) = ProviderId::parse(key) {
-                let cli = pv
-                    .as_object()
-                    .and_then(|o| json_str(o, "cli"))
-                    .and_then(KnownCli::from_id);
+                let entry = pv.as_object().ok_or("invalid provider")?;
+                let cli = json_str(entry, "cli").and_then(KnownCli::from_id);
+                let command = json_arr(entry, "command")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
                 cfg.host.providers.insert(
                     id,
                     ProviderConfig {
                         cli,
                         acp: Vec::new(),
-                        command: Vec::new(),
+                        command,
                         hosts: Vec::new(),
                         env: BTreeMap::new(),
                         secrets: BTreeMap::new(),
                         gateway: None,
                         loads: None,
-                        source_scope: None,
+                        source_scope: json_str(entry, "source_scope").and_then(config_scope),
                     },
                 );
             }
@@ -297,7 +355,7 @@ pub struct WasmGraphNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<String>,
+    pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default)]
@@ -329,10 +387,22 @@ pub struct WasmGraphEdge {
 /// Graph topology extracted from a parsed workflow document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmWorkflowGraph {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<AgentName, PortableAgentProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_bindings: Vec<RoleChoice>,
+    pub role_clis: Vec<RoleCli>,
     pub properties: Vec<(String, Option<String>)>,
     pub description: String,
     pub nodes: Vec<WasmGraphNode>,
     pub edges: Vec<WasmGraphEdge>,
+}
+
+/// A portable CLI and the levels its agent profile can request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleCli {
+    pub cli: KnownCli,
+    pub efforts: Vec<String>,
 }
 
 /// Result returned by [`parse_and_check_workflow`].
@@ -458,7 +528,7 @@ pub fn parse_and_check_workflow_with_config_impl(
                 };
             }
         };
-    let graph = extract_workflow_graph(&wf, &source);
+    let mut graph = extract_workflow_graph(&wf, &source);
     let cfg = match config_json
         .map(str::trim)
         .filter(|raw| !raw.is_empty() && *raw != "null")
@@ -482,6 +552,14 @@ pub fn parse_and_check_workflow_with_config_impl(
         },
         None => Config::default(),
     };
+    let named = wf.nodes.values().flat_map(|node| node.seats(&wf.defaults));
+    let mut roles: BTreeSet<_> = named.map(|seat| seat.agent_profile).collect();
+    roles.extend(wf.defaults.roles.keys().cloned());
+    roles.extend(cfg.run.assignments.keys().cloned());
+    graph.role_bindings = roles
+        .iter()
+        .map(|role| RoleChoice::of(role, &wf.defaults, &cfg.run, Some(&cfg.host)))
+        .collect();
     match check_local_workflow(wf, &cfg, CheckProfile::Standard) {
         Ok(_) => WasmWorkflowCheckResult {
             ok: true,
@@ -548,9 +626,10 @@ impl EditFields {
                 "max" => json_u32(obj, key).is_some(),
                 "index" => usize::try_from(value.as_u64()?).is_ok(),
                 "route" => value.is_object(),
+                "agent_profile" if json_str(obj, "op") == Some("set_role") => value.is_object(),
                 "op" | "id" | "kind" | "detail" | "node" | "gate" | "from" | "to" | "key"
                 | "value" | "label" | "fits" | "requires" | "pattern" | "option_or_failure"
-                | "runner" => value.is_string(),
+                | "role" => value.is_string(),
                 _ => true,
             };
             if !valid {
@@ -600,8 +679,30 @@ impl EditFields {
                 node: text("node"),
                 key: text("key")?,
             },
-            "set_default_runner" => WorkflowEdit::SetDefaultRunner {
-                runner: text("runner"),
+            "set_default_role" => WorkflowEdit::SetDefaultRole {
+                role: match obj.get("role")? {
+                    Value::Null => None,
+                    value => Some(value.as_str()?.to_owned()),
+                },
+            },
+            "set_role" => WorkflowEdit::SetRole {
+                role: text("role")?,
+                agent_profile: match obj.get("agent_profile")? {
+                    Value::Null => None,
+                    Value::Object(entry) => {
+                        if !entry.iter().all(|(key, value)| {
+                            matches!(key.as_str(), "cli" | "model" | "effort") && value.is_string()
+                        }) {
+                            return None;
+                        }
+                        Some(PortableAgentProfile {
+                            cli: KnownCli::from_id(json_str(entry, "cli")?)?,
+                            model: json_str(entry, "model")?.to_owned(),
+                            effort: json_str(entry, "effort").map(str::to_owned),
+                        })
+                    }
+                    _ => return None,
+                },
             },
             "connect" => WorkflowEdit::Connect {
                 from: text("from")?,
@@ -818,17 +919,17 @@ fn extract_workflow_graph(wf: &Workflow, source: &YamlNode) -> WasmWorkflowGraph
         .and_then(|(_, n)| n.as_mapping("nodes").ok());
     let mut nodes = Vec::with_capacity(wf.nodes.len());
     for (id, node) in &wf.nodes {
-        let (kind, runner, detail, options, read_specs) = match &node.kind {
+        let (kind, role, detail, options, read_specs) = match &node.kind {
             NodeKind::Agent(a) => (
                 "agent",
-                a.runner.as_ref().map(|r| r.as_str().to_string()),
+                a.role.as_ref().map(|r| r.as_str().to_string()),
                 extract_prompt(a.prompt.as_ref()),
                 Vec::new(),
                 Some(a.context.as_slice()),
             ),
             NodeKind::Tasks(t) => (
                 "tasks",
-                t.runner.as_ref().map(|r| r.as_str().to_string()),
+                t.role.as_ref().map(|r| r.as_str().to_string()),
                 extract_prompt(t.prompt.as_ref()),
                 Vec::new(),
                 Some(t.context.as_slice()),
@@ -947,7 +1048,7 @@ fn extract_workflow_graph(wf: &Workflow, source: &YamlNode) -> WasmWorkflowGraph
             start_line,
             end_line,
             description: node.common.description.clone(),
-            runner,
+            role,
             detail,
             properties: source_nodes
                 .and_then(|map| map.get(id.as_str()))
@@ -996,6 +1097,17 @@ fn extract_workflow_graph(wf: &Workflow, source: &YamlNode) -> WasmWorkflowGraph
         })
         .collect();
     WasmWorkflowGraph {
+        roles: wf.defaults.roles.clone(),
+        role_bindings: Vec::new(),
+        role_clis: KnownCli::ALL
+            .iter()
+            .map(|&cli| RoleCli {
+                cli,
+                efforts: yunta_domain::config::effort_choices(cli)
+                    .map(str::to_owned)
+                    .collect(),
+            })
+            .collect(),
         properties: node_properties("workflow", source),
         description: wf.description.clone().unwrap_or_default(),
         nodes,
@@ -1102,6 +1214,57 @@ nodes:
             .is_some_and(|e| e.contains("invalid WorkflowEdit JSON payload:")));
     }
 
+    /// Studio edits one role without rewriting other choices or the untouched CLI.
+    /// Reached by: `crates/domain/src/edit.rs`, `crates/domain/src/roles.rs`
+    #[test]
+    fn role_edits_round_trip_block_and_flow_defaults() {
+        let yaml = VALID_WF.replace("defaults:", "defaults:\n  roles:\n    reviewer:\n      cli: codex # built-in\n      model: gpt-5.1\n      effort: medium\n    builder: {cli: codex, model: gpt-5.1} # keep");
+        let change = r#"{"op":"set_role","role":"reviewer","agent_profile":{"cli":"codex","model":"gpt-5.3-codex"}}"#;
+        let remove = r#"{"op":"set_role","role":"reviewer","agent_profile":null}"#;
+        let valid = apply_workflow_edit_impl(&yaml, change).source.unwrap();
+        assert!(valid.contains("cli: codex # built-in"), "{valid}");
+        assert!(
+            valid.contains("builder: {cli: codex, model: gpt-5.1} # keep"),
+            "{valid}"
+        );
+        assert!(!valid.contains("effort:"));
+        for src in [valid.as_str(), VALID_WF] {
+            let edit = apply_workflow_edit_impl(src, change).source.unwrap();
+            let wf = parse_and_check_workflow_impl(&edit).graph.unwrap();
+            let role = AgentName::parse("reviewer").unwrap();
+            assert_eq!(wf.roles[&role].model, "gpt-5.3-codex");
+            assert!(wf.role_bindings.iter().any(|item| item.role == role));
+            let removed = apply_workflow_edit_impl(&edit, remove).source.unwrap();
+            assert!(!removed.contains("reviewer"), "{removed}");
+            assert!(parse_and_check_workflow_impl(&removed).ok, "{removed}");
+        }
+        let invalid = apply_workflow_edit_impl(&yaml, &change.replace("reviewer", "Reviewer"));
+        assert!(invalid.error.unwrap().contains("invalid role name"));
+    }
+
+    /// An assignment supplied by the server keeps its error in Studio even if a valid
+    /// workflow default or a similarly named project agent profile exists.
+    /// Reached by: `crates/domain/src/roles.rs`, `crates/domain/src/check.rs`
+    #[test]
+    fn role_bindings_keep_the_source_and_problem_of_every_assignment() {
+        let cfg = r#"{
+            "agent_profiles":{"auditor":{"provider":"claude"}},
+            "assignments":{
+                "reviewer":{"agent_profile":"auditor","source":"person","problem":"Project hides agent profile"},
+                "builder":{"agent_profile":"deleted","source":"machine"}
+            }
+        }"#;
+        let graph = parse_and_check_workflow_with_config_impl(VALID_WF, Some(cfg))
+            .graph
+            .unwrap();
+        let shown = serde_json::to_value(&graph.role_bindings).unwrap();
+        assert_eq!(shown[0]["source"], "machine");
+        assert!(shown[0]["problem"].as_str().unwrap().contains("deleted"));
+        assert_eq!(shown[1]["source"], "person");
+        assert_eq!(shown[1]["agent_profile"], "auditor");
+        assert_eq!(shown[1]["problem"], "Project hides agent profile");
+    }
+
     /// The page sends the edits of the domain, and this crate reads them field by field. One with
     /// no sample here does not compile.
     ///
@@ -1125,10 +1288,18 @@ nodes:
                     node: None,
                     key: of("description"),
                 },
-                WorkflowEdit::RemoveKey { .. } => WorkflowEdit::SetDefaultRunner {
-                    runner: Some(of("fixer")),
+                WorkflowEdit::RemoveKey { .. } => WorkflowEdit::SetDefaultRole {
+                    role: Some(of("fixer")),
                 },
-                WorkflowEdit::SetDefaultRunner { .. } => WorkflowEdit::Connect {
+                WorkflowEdit::SetDefaultRole { .. } => WorkflowEdit::SetRole {
+                    role: of("fixer"),
+                    agent_profile: Some(PortableAgentProfile {
+                        cli: KnownCli::Codex,
+                        model: of("gpt-5.3-codex"),
+                        effort: None,
+                    }),
+                },
+                WorkflowEdit::SetRole { .. } => WorkflowEdit::Connect {
                     from: of("plan"),
                     to: of("finish"),
                 },
@@ -1307,17 +1478,47 @@ nodes:
         assert!(g.nodes.iter().any(|n| n.id == "repair" && n.standby));
     }
 
-    /// The checker reads a runner as the project writes it, its model included.
+    /// Studio recognizes a trusted login and refuses an executable override like the engine.
+    /// Reached by: `crates/domain/src/roles.rs`, `crates/domain/src/config.rs`
     #[test]
-    fn a_checked_runner_keeps_the_model_its_configuration_says() {
-        let config = serde_json::json!({ "runners": {
+    fn a_portable_default_requires_the_trusted_unmodified_cli() {
+        let wf = r#"version: 1
+defaults:
+  role: reviewer
+  roles:
+    reviewer: {cli: codex, model: gpt-5.3-codex}
+  on_failure: {"*": ask}
+nodes:
+  read: {kind: agent, prompt: Review, permissions: edit, scope: tree}
+"#;
+        for (scope, command, valid) in [
+            ("person", vec![], true),
+            ("organization", vec![], true),
+            ("project", vec![], false),
+            ("person", vec!["other"], false),
+        ] {
+            let config = serde_json::json!({"providers": {"codex": {
+                "cli":"codex", "source_scope":scope, "command":command
+            }}});
+            let result = parse_and_check_workflow_with_config_impl(wf, Some(&config.to_string()));
+            assert_eq!(result.ok, valid, "{scope}: {:?}", result.diagnostics);
+        }
+    }
+
+    /// The checker reads an agent profile as the project writes it, its model included.
+    #[test]
+    fn a_checked_agent_profile_keeps_the_model_its_configuration_says() {
+        let config = serde_json::json!({ "agent_profiles": {
             "latest": { "provider": "claude", "model": "opus", "effort": "high" },
             "default": { "provider": "claude", "model": null },
         } });
         let config = parse_check_config_json(&config.to_string()).unwrap();
         let written = |name: &str| {
-            let runner = &config.run.runners[&RunnerName::parse(name).unwrap()];
-            (runner.model.as_deref(), runner.effort.as_deref())
+            let agent_profile = &config.run.agent_profiles[&AgentName::parse(name).unwrap()];
+            (
+                agent_profile.model.as_deref(),
+                agent_profile.effort.as_deref(),
+            )
         };
         assert_eq!(written("latest"), (Some("opus"), Some("high")));
         assert_eq!(written("default"), (None, None));
@@ -1418,7 +1619,7 @@ nodes:
     #[test]
     fn inspector_properties_round_trip_through_the_parser() {
         for (kind, body) in [
-            ("agent", "runners: [alpha, beta]"),
+            ("agent", "roles: [alpha, beta]"),
             ("command", "run: test"),
             ("tasks", "plan: nodes.plan.tasks"),
             ("gate", "options: [{id: ok, label: OK}]"),
@@ -1438,8 +1639,8 @@ nodes:
                 let value = match key {
                     "run" => "check",
                     "script" => "echo review",
-                    "runner" => "builder",
-                    "runners" => r#"["beta", "alpha"]"#,
+                    "role" => "builder",
+                    "roles" => r#"["beta", "alpha"]"#,
                     "independence" => "model",
                     "when" => "true",
                     "repeatable" | "standby" | "draft" | "invariant" => "true",
@@ -1639,7 +1840,10 @@ nodes:
     #[test]
     fn an_invalid_optional_field_never_clears_a_value_or_applies_part_of_a_batch() {
         for edit in [
-            r#"{"op":"set_default_runner","runner":false}"#,
+            r#"{"op":"set_default_role","role":false}"#,
+            r#"{"op":"set_default_role","runner":"builder"}"#,
+            r#"{"op":"set_default_role"}"#,
+            r#"{"op":"set_role","role":"reviewer","runner":null}"#,
             r#"{"op":"set_key","node":42,"key":"description","value":"change"}"#,
             r#"{"op":"set_option_signals","gate":"finish","id":"ship","on":[false]}"#,
             r#"{"op":"set_option_signals","gate":"finish","id":"ship","on":"approved"}"#,

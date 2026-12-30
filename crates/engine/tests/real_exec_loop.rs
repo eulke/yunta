@@ -26,7 +26,7 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{Actor, Event, EventBody, LimitStop, RunStatus, StopReason, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunId, RunnerName, Seq,
+    AgentName, DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunId, Seq,
     SessionId, TaskId, Timestamp,
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
@@ -1137,7 +1137,7 @@ done
     }
 
     let cfg_yaml = format!(
-        "version: 1\ncommands:\n  check-fixed:\n    cmd: \"grep -qx fixed src/value.txt\"\nproviders:\n  claude:\n    cli: claude\n    command: [\"{}\"]\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\ncommands:\n  check-fixed:\n    cmd: \"grep -qx fixed src/value.txt\"\nproviders:\n  claude:\n    cli: claude\n    command: [\"{}\"]\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
         fake_cli.display()
     );
     std::fs::write(proj.join(".yunta/config.yaml"), &cfg_yaml).unwrap();
@@ -1161,7 +1161,7 @@ done
 version: 1
 description: Real confined fix with closing criteria and delivery invariant
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   apply:
@@ -1311,7 +1311,7 @@ async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
     std::fs::write(proj.join("README.md"), "hello\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  judgment_timeout: 1s\nrunners:\n  builder:\n    provider: claude\n",
+        "version: 1\nlimits:\n  judgment_timeout: 1s\nagent_profiles:\n  builder:\n    provider: claude\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -1338,7 +1338,7 @@ async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
             r#"
 version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   draft:
@@ -1394,7 +1394,7 @@ nodes:
     )));
 }
 
-/// A spent quota hands the visit to the next runner of the chain; once the chain is spent the node
+/// A spent quota hands the visit to the next agent profile of the chain; once the chain is spent the node
 /// fails with the account's cause and asks the person, a `rebind` with nothing to apply is
 /// refused with the decision left open, and an edited workflow is named among what a live run
 /// keeps.
@@ -1409,7 +1409,7 @@ async fn quota_exhausted_hands_over_and_a_spent_chain_asks_the_person() {
     std::fs::write(
         proj.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   primary:
     provider: claude
     model: sonnet
@@ -1426,7 +1426,7 @@ runners:
 version: 1
 description: Fallback handover workflow
 defaults:
-  runner: primary
+  role: primary
   on_failure: { "*": ask }
 nodes:
   draft:
@@ -1480,7 +1480,7 @@ nodes:
     assert_eq!(prompts.len(), 2);
     assert!(
         prompts[1].contains("quota_exhausted") || prompts[1].contains("Handover"),
-        "expected HandoverDigest in backup runner prompt: {}",
+        "expected HandoverDigest in backup agent profile prompt: {}",
         prompts[1]
     );
     let ev1 = engine1.events_for_run(&run1.id).unwrap();
@@ -1588,7 +1588,7 @@ nodes:
         .unwrap()
         .config_drift
         .expect("the view names what changed");
-    assert!(drift.runners.is_empty());
+    assert!(drift.agent_profiles.is_empty());
     assert_eq!(
         drift.heading,
         "Your configuration changed since this run started:"
@@ -1637,7 +1637,7 @@ async fn live_steer_session_delivers_message_to_active_running_session() {
     std::fs::write(proj.join("README.md"), "hello\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -1671,7 +1671,7 @@ async fn live_steer_session_delivers_message_to_active_running_session() {
 version: 1
 description: Live steer workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -1758,7 +1758,7 @@ async fn decision_notes_validate_proof_files_and_diff_hunk_lines() {
     std::fs::write(proj.join("lib.txt"), &initial).unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -1779,7 +1779,7 @@ async fn decision_notes_validate_proof_files_and_diff_hunk_lines() {
 version: 1
 description: Gate showing plan, spec, and changes
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   approve:
@@ -1805,7 +1805,7 @@ nodes:
 version: 1
 description: Edit line 11 then open gate showing changes
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   edit:
@@ -2052,7 +2052,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
 
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -2397,7 +2397,7 @@ description: Planner plus parallel tasks wave with proof phase
 inputs:
   proofs: {type: spec, required: false}
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -2667,7 +2667,7 @@ nodes:
                         &RunResumeParams {
                             run_id: waiting.id.clone(),
                             grant: None,
-                            runner_override: None,
+                            agent_profile_override: None,
                             model: None,
                         },
                         Actor::person("alice", Surface::Web),
@@ -3022,7 +3022,7 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
     std::fs::write(proj.join("README.md"), "initial\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     let git = HermeticGit::new(
@@ -3053,7 +3053,7 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
 version: 1
 description: PR without edits
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   pr:
@@ -3108,7 +3108,7 @@ nodes:
 version: 1
 description: Edit and open PR
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   edit:
@@ -3171,7 +3171,7 @@ async fn on_failure_retry_stop_lease_upgrade_and_reopen_gate_auto_by_fit() {
     std::fs::write(proj.join("README.md"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -3193,7 +3193,7 @@ async fn on_failure_retry_stop_lease_upgrade_and_reopen_gate_auto_by_fit() {
 version: 1
 description: Failing command with retry cap
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   flaky:
@@ -3377,7 +3377,7 @@ async fn exercise_proof_revision(revise: bool) {
     .unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -3397,7 +3397,7 @@ async fn exercise_proof_revision(revise: bool) {
 version: 1
 description: Spec proof files + untracked silencer detection + accepted contest + loads person skills + findings gate
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -3961,7 +3961,7 @@ async fn parallel_wave_in_session_integration_repair_and_new_task_regression() {
     std::fs::write(proj.join("src/guard.txt"), "orig\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -3981,7 +3981,7 @@ async fn parallel_wave_in_session_integration_repair_and_new_task_regression() {
 version: 1
 description: Parallel wave integration repair and combined new-task regression check
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -4347,7 +4347,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
     std::fs::write(proj.join("src/untouched.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -4369,7 +4369,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
 version: 1
 description: Verify scope:run enforces run.changed
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   first:
@@ -4430,7 +4430,7 @@ nodes:
 version: 1
 description: Verify denied-then-approved go_outside_plan grants only approved path
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   edit-node:
@@ -4669,7 +4669,7 @@ async fn fits_reopen_counts_submitted_tasks_and_context_delivers_full_document()
     std::fs::write(proj.join("src/a.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -4689,7 +4689,7 @@ async fn fits_reopen_counts_submitted_tasks_and_context_delivers_full_document()
 version: 1
 description: Depth gate fits reopen and full plan document context delivery
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   depth:
@@ -4956,7 +4956,7 @@ async fn sync_run_routes_changes_requested_back_to_fix_node() {
     std::fs::write(proj.join("src/file.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -4977,7 +4977,7 @@ async fn sync_run_routes_changes_requested_back_to_fix_node() {
 version: 1
 description: External pull request review gate routes changes_requested back to fix
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:
@@ -5148,7 +5148,7 @@ async fn judge_change_deny_blocks_document_and_approve_allows_judge_edit() {
     std::fs::write(proj.join(".ci/workflows/ci.yml"), "name: ci\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\njudges:\n  - judge.sh\n  - '.ci/**'\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\njudges:\n  - judge.sh\n  - '.ci/**'\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -5168,7 +5168,7 @@ async fn judge_change_deny_blocks_document_and_approve_allows_judge_edit() {
 version: 1
 description: JudgeChange approval gates judge-file modification strictly to the approved task scope
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -5480,7 +5480,7 @@ async fn sync_run_refuses_non_external_human_gate_and_honors_strict_object_size(
     std::fs::write(proj.join("src/file.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  object_size: 256\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nlimits:\n  object_size: 256\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -5501,7 +5501,7 @@ async fn sync_run_refuses_non_external_human_gate_and_honors_strict_object_size(
 version: 1
 description: Human signoff gate after PR and strict object_size limit enforcement
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:
@@ -5718,7 +5718,7 @@ async fn daemon_restart_rehydrates_worktree_branch_pr_and_pack_prompt() {
     std::fs::write(proj.join("src/file.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     std::fs::write(
@@ -5736,7 +5736,7 @@ async fn daemon_restart_rehydrates_worktree_branch_pr_and_pack_prompt() {
         r#"version: 1
 description: Restart recovery workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:
@@ -5987,7 +5987,7 @@ nodes:
             .resume_run(
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: run_id.clone(),
-                    runner_override: None,
+                    agent_profile_override: None,
                     model: None,
                     grant: None,
                 },
@@ -6182,7 +6182,7 @@ async fn concurrent_review_findings_unique_and_task_files_loads_conditional_skil
     std::fs::write(
         proj.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     model: sonnet
@@ -6211,13 +6211,13 @@ runners:
     // `scope` uses a broad glob `src/**`, while `changes[].at` names `src/schema.sql`.
     // `matches(task.files, "**/*.sql")` must evaluate against `task.files()` (`changes[].at`),
     // NOT `task.scope`, so `sql-guide` materializes!
-    // Meanwhile `review` runs 2 concurrent runners (`rev-a`, `rev-b`) under a fixed clock,
+    // Meanwhile `review` runs 2 concurrent agent profiles (`rev-a`, `rev-b`) under a fixed clock,
     // Both supply the same ID. Each role must receive a distinct engine identity.
     let wf = r#"
 version: 1
-description: Conditional task.files skill loading and unique multi-runner finding IDs
+description: Conditional task.files skill loading and unique multi-agent-profile finding IDs
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -6237,12 +6237,12 @@ nodes:
   review:
     kind: agent
     after: [work]
-    runners: [rev-a, rev-b]
+    roles: [rev-a, rev-b]
     permissions: read
     criteria:
       - expect: open("major") == 0
         proves: No major findings open
-    prompt: Multi-runner review
+    prompt: Multi-agent-profile review
 "#;
     engine
         .workflows()
@@ -6364,7 +6364,7 @@ nodes:
                                 "CREATE TABLE items (id INT);\n",
                             )
                             .unwrap();
-                        } else if turn.prompt.contains("Multi-runner review") {
+                        } else if turn.prompt.contains("Multi-agent-profile review") {
                             let n = rev_idx.fetch_add(1, Ordering::SeqCst) + 1;
                             let sock = spec.mcp_socket.as_ref().unwrap();
                             let (mut reader, mut wr) = connect_mcp_socket(sock).await;
@@ -6455,7 +6455,7 @@ nodes:
     assert_eq!(
         posted_ids.len(),
         2,
-        "concurrent multi-runner review findings under a fixed clock must have distinct FindingIds: {evs:#?}"
+        "concurrent multi-agent-profile review findings under a fixed clock must have distinct FindingIds: {evs:#?}"
     );
     assert_eq!(
         done.findings.len(),
@@ -6479,7 +6479,7 @@ async fn turn_error_without_ended_fails_review_and_triggers_quota_handover() {
     std::fs::write(
         repo_a.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   rev:
     provider: claude
     model: claude-sonnet-4-6
@@ -6510,7 +6510,7 @@ nodes:
   review:
     kind: agent
     permissions: read
-    runner: rev
+    role: rev
     prompt: "Review changes"
     criteria:
       - expect: 'open("major") == 0'
@@ -6575,7 +6575,7 @@ nodes:
     std::fs::write(
         repo_b.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   primary:
     provider: codex
     model: gpt-5.3-codex
@@ -6610,7 +6610,7 @@ nodes:
   review:
     kind: agent
     permissions: read
-    runner: primary
+    role: primary
     prompt: "Review changes"
     criteria:
       - expect: 'open("major") == 0'
@@ -6674,7 +6674,7 @@ async fn task_context_prompt_loads_and_self_plan_task_closed_delivery_contract()
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   worker:
     provider: claude
     model: claude-sonnet-4-6
@@ -6708,14 +6708,14 @@ nodes:
   plan:
     kind: agent
     permissions: read
-    runner: worker
+    role: worker
     prompt: "Produce plan"
     outputs:
       tasks: tasks
   implement:
     kind: tasks
     plan: nodes.plan.tasks
-    runner: worker
+    role: worker
     loads: person
     context:
       - read: { file: docs/sql.txt }
@@ -6742,13 +6742,13 @@ nodes:
   fix:
     kind: tasks
     plan: self
-    runner: worker
+    role: worker
     prompt: "Fix lib.rs"
   replan:
     kind: agent
     after: [fix]
     permissions: read
-    runner: worker
+    role: worker
     prompt: "Submit a follow-up plan without closing its tasks"
     outputs:
       tasks: tasks
@@ -7121,12 +7121,12 @@ async fn token_caps_enforce_session_node_run_budgets_and_turn_end_usage() {
 limits:
   tokens_per_run: 5000
   tokens_per_session: 2000
-runners:
+agent_profiles:
   w: { provider: claude, model: sonnet }
 "#,
         r#"version: 1
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   first:
@@ -7163,12 +7163,12 @@ nodes:
 limits:
   tokens_per_run: 10000
   tokens_per_session: 500
-runners:
+agent_profiles:
   w: { provider: claude, model: sonnet }
 "#,
         r#"version: 1
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   step:
@@ -7206,12 +7206,12 @@ nodes:
 limits:
   tokens_per_run: 500
   tokens_per_session: 1000
-runners:
+agent_profiles:
   w: { provider: claude, model: sonnet }
 "#,
         r#"version: 1
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   step:
@@ -7260,7 +7260,7 @@ async fn a_session_token_grant_raises_the_ceiling_of_the_node_it_names() {
     std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
     )
     .unwrap();
     init_git_repo(&repo, tmp.path());
@@ -7281,7 +7281,7 @@ async fn a_session_token_grant_raises_the_ceiling_of_the_node_it_names() {
             &WorkflowPlace::Project,
             r#"version: 1
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   sort:
@@ -7453,7 +7453,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  session_memory: 2GiB\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  session_memory: 2GiB\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
     )
     .unwrap();
     init_git_repo(&repo, tmp.path());
@@ -7472,7 +7472,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         .save(
             "memory-cap",
             &WorkflowPlace::Project,
-            "version: 1\ndefaults:\n  runner: w\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs:\n      summary: text\n",
+            "version: 1\ndefaults:\n  role: w\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs:\n      summary: text\n",
             &ExpectedRevision::Absent,
         )
         .unwrap();
@@ -7593,7 +7593,7 @@ const OPENS_ITS_GATE_AGAIN: &str = r#"
 version: 1
 description: Shared to exclusive lease upgrade plus fits reopen after tree changes
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   mode:
@@ -7639,7 +7639,7 @@ nodes:
 /// Room to grant tokens, and for every run a test starts.
 const LIMITED: &str = "version: 1
 limits: { tokens_per_run: 100000, parallel_runs: 100 }
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 ";
 
@@ -7761,7 +7761,7 @@ fn called_workflows(node_yaml: &str) -> [(&'static str, String); 2] {
     [
         (
             "child",
-            format!("version: 1\ndefaults:\n  runner: w\n  on_failure: {{ \"*\": ask }}\nnodes:\n{node_yaml}"),
+            format!("version: 1\ndefaults:\n  role: w\n  on_failure: {{ \"*\": ask }}\nnodes:\n{node_yaml}"),
         ),
         (
             "outer",
@@ -7783,7 +7783,7 @@ async fn a_grant_from_a_cap_decision_inside_a_called_workflow_lets_its_node_run(
     let workflows = called_workflows("  x:\n    kind: command\n    script: \"true\"\n");
     let engine = engine_with(
         &tmp,
-        "version: 1\nlimits:\n  visits: 1\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  visits: 1\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
         &workflows
             .each_ref()
             .map(|(name, source)| (*name, source.as_str())),
@@ -7849,7 +7849,7 @@ async fn a_session_token_grant_raises_the_ceiling_of_a_node_inside_a_call() {
     );
     let engine = engine_with(
         &tmp,
-        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 10000\n  tokens_per_session: 500\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
         &workflows.each_ref().map(|(name, source)| (*name, source.as_str())),
     );
     // Every session spends 800 tokens.
@@ -7915,10 +7915,10 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     let tmp = TempDir::new().unwrap();
     let engine = engine_with(
         &tmp,
-        "version: 1\nlimits:\n  tokens_per_run: 80000\n  tokens_per_session: 1000000\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nlimits:\n  tokens_per_run: 80000\n  tokens_per_session: 1000000\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
         &[(
             "cap-test",
-            "version: 1\ndefaults:\n  runner: w\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    permissions: read\n    prompt: \"Exceed run cap\"\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: no major findings\n",
+            "version: 1\ndefaults:\n  role: w\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    permissions: read\n    prompt: \"Exceed run cap\"\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: no major findings\n",
         )],
     );
     // Every session spends 82,000 tokens.
@@ -8023,14 +8023,14 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     assert_eq!(refused.rule.as_deref(), Some("option_not_offered"));
 }
 
-/// A run whose account refused every runner, at a failure decision that lists `rebind`.
+/// A run whose account refused every agent profile, at a failure decision that lists `rebind`.
 async fn account_refused_run(tmp: &TempDir) -> (Engine, yunta_domain::id::RunId, DecisionId) {
     let engine = engine_with(
         tmp,
-        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  primary:\n    provider: claude\n    model: sonnet\n",
         &[(
             "handover",
-            "version: 1\ndefaults:\n  runner: primary\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft analysis.\n    outputs:\n      summary: text\n",
+            "version: 1\ndefaults:\n  role: primary\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft analysis.\n    outputs:\n      summary: text\n",
         )],
     );
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -8085,7 +8085,7 @@ async fn why_rebind_is_withheld_names_no_daemon_path_to_a_remote_reader() {
     let (engine, run, decision) = account_refused_run(&tmp).await;
     std::fs::write(
         tmp.path().join("repo/.yunta/config.yaml"),
-        "version: 1\nrunners: [\n",
+        "version: 1\nagent_profiles: [\n",
     )
     .unwrap();
     let daemon_dir = tmp
@@ -8119,7 +8119,7 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
     let (engine, run, decision) = account_refused_run(&tmp).await;
     std::fs::write(
         tmp.path().join("repo/.yunta/config.yaml"),
-        "version: 1\nrunners:\n  primary:\n    provider: ghost\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  primary:\n    provider: ghost\n    model: sonnet\n",
     )
     .unwrap();
 
@@ -8143,7 +8143,7 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
 
 /// `rebind` to a definition that asks a CLI for a level it lacks is withheld with the reason, as a
 /// start with that configuration is refused. The profile that says which CLI it is can be of
-/// another layer than the runner, so only the merged configuration tells.
+/// another layer than the agent profile, so only the merged configuration tells.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
 #[tokio::test]
@@ -8162,7 +8162,7 @@ async fn rebind_to_a_level_its_cli_lacks_is_withheld() {
     ] {
         std::fs::write(
             tmp.path().join("repo/.yunta/config.yaml"),
-            format!("version: 1\nrunners:\n  primary: {definition}\n"),
+            format!("version: 1\nagent_profiles:\n  primary: {definition}\n"),
         )
         .unwrap();
         let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
@@ -8172,10 +8172,10 @@ async fn rebind_to_a_level_its_cli_lacks_is_withheld() {
     }
 }
 
-/// An answer is checked against the run as that answer leaves it. A waiting run whose runner's
+/// An answer is checked against the run as that answer leaves it. A waiting run whose agent profile's
 /// model the organization's policy forbids once it waits is repaired by `rebind` to an allowed
 /// model: `retry`, which keeps the forbidden model, is refused and records nothing, and `rebind`
-/// is accepted, records one `runner_rebound`, and the run goes on to finish on the new model.
+/// is accepted, records one `agent_profile_rebound`, and the run goes on to finish on the new model.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/fold.rs`
 #[tokio::test]
@@ -8188,7 +8188,7 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
     }));
     std::fs::write(
         tmp.path().join("repo/.yunta/config.yaml"),
-        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: claude-opus-5-6\n",
+        "version: 1\nagent_profiles:\n  primary:\n    provider: claude\n    model: claude-opus-5-6\n",
     )
     .unwrap();
     let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
@@ -8218,7 +8218,7 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
     let rebound: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { config, .. } => {
+            EventBody::AgentProfileRebound { config, .. } => {
                 Some((config.provider.as_str(), config.model.as_deref()))
             }
             _ => None,
@@ -8248,7 +8248,7 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
     std::fs::write(tmp.path().join("person/config.yaml"), "version: 1\n").unwrap();
     let engine = engine_with(
         &tmp,
-        "version: 1\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        "version: 1\nagent_profiles:\n  w: { provider: claude, model: sonnet }\n",
         &[(
             "gated",
             "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ask:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n  step:\n    kind: command\n    after: [ask]\n    script: \"true\"\n",
@@ -8389,10 +8389,10 @@ async fn grants_that_arrive_together_stay_under_the_ceiling() {
 }
 
 /// A resume counts once, however many people send it at the same time: the first sets the run
-/// going and the others find it going on. A plain one, or one with another runner or model, is
+/// going and the others find it going on. A plain one, or one with another agent profile or model, is
 /// answered all the same. One that would raise the tokens once more is refused.
 ///
-/// The run waits on a step that failed, so there is a step for the runner to take.
+/// The run waits on a step that failed, so there is a step for the agent profile to take.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
 #[tokio::test]
@@ -8402,7 +8402,7 @@ async fn resumes_that_arrive_together_count_once() {
     let works = r#"
 version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -8420,9 +8420,9 @@ nodes:
         workflow: "works".into(),
         ..Default::default()
     };
-    let builder = RunnerName::parse("builder").unwrap();
+    let builder = AgentName::parse("builder").unwrap();
     let opus = ModelPick {
-        runner: Some(builder.clone()),
+        role: Some(builder.clone()),
         provider: Some(ProviderId::parse("claude").unwrap()),
         model: "claude-opus-5-6".into(),
         ..ModelPick::default()
@@ -8431,7 +8431,7 @@ nodes:
         cap: Measure::Tokens,
         amount: "500".into(),
     };
-    for (grant, runner_override, model) in [
+    for (grant, agent_profile_override, model) in [
         (None, None, None),
         (Some(more), None, None),
         (None, Some(builder), None),
@@ -8440,7 +8440,7 @@ nodes:
         let run = engine.start_run(&works, actor.clone()).await.unwrap().id;
         let resume = RunResumeParams {
             run_id: run.clone(),
-            runner_override,
+            agent_profile_override,
             grant,
             model,
         };
@@ -8588,7 +8588,7 @@ permissions:
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   rev: { provider: claude, model: claude-sonnet-4-6 }
 permissions:
   outside_plan: { go_on_in: [src/lib.rs, "outside/**"] }
@@ -8614,7 +8614,7 @@ permissions:
             &WorkflowPlace::Project,
             r#"version: 1
 defaults:
-  runner: rev
+  role: rev
   on_failure: { "*": ask }
 nodes:
   review:
@@ -9023,15 +9023,15 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
 
     let on = |outline: &RunOutline| {
         let first = outline.stops.first().unwrap();
-        (first.label.clone(), first.runners.clone())
+        (first.label.clone(), first.roles.clone())
     };
-    let runner = |name: &str| RunnerName::parse(name).unwrap();
-    assert_eq!(on(&asked), ("fix".into(), vec![runner("builder")]));
+    let agent_profile = |name: &str| AgentName::parse(name).unwrap();
+    assert_eq!(on(&asked), ("fix".into(), vec![agent_profile("builder")]));
     let picked = outline(&RunRequest {
-        runners: BTreeMap::from([("fix".into(), runner("reviewer"))]),
+        agent_profiles: BTreeMap::from([("fix".into(), agent_profile("reviewer"))]),
         ..fix.clone()
     });
-    assert_eq!(on(&picked), ("fix".into(), vec![runner("reviewer")]));
+    assert_eq!(on(&picked), ("fix".into(), vec![agent_profile("reviewer")]));
 
     let every_gate = outline(&RunRequest {
         ask_always: true,
@@ -9356,7 +9356,7 @@ async fn fragua_routes_triage_before_delivery_and_discards_failed_batches() {
         let source = if workflow == "independent" {
             // Both nodes are ready together, independently of conditional routing.
             r#"version: 1
-defaults: {runner: triage, on_failure: {"*": ask}}
+defaults: {role: triage, on_failure: {"*": ask}}
 nodes:
   sort:
     kind: agent
@@ -9453,7 +9453,7 @@ async fn usage_cap_survives_ended_failed_cumulative_tasks_and_command_spec_secre
 limits:
   tokens_per_run: 500
   tokens_per_session: 500
-runners:
+agent_profiles:
   w: { provider: claude, model: sonnet }
 "#,
     )
@@ -9478,7 +9478,7 @@ runners:
 inputs:
   enabled: {type: bool, default: false}
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   scope:
@@ -9645,7 +9645,7 @@ nodes:
 limits:
   tokens_per_run: 1200
   tokens_per_session: 1000
-runners:
+agent_profiles:
   w: { provider: claude, model: sonnet }
 "#,
     )
@@ -9668,7 +9668,7 @@ runners:
             &WorkflowPlace::Project,
             r#"version: 1
 defaults:
-  runner: w
+  role: w
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -10367,7 +10367,7 @@ async fn a_check_writes_no_settings_of_a_tool_into_the_commit() {
         let tmp = TempDir::new().unwrap();
         let workflow = format!(
             r#"version: 1
-defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+defaults: {{role: builder, on_failure: {{"*": ask}}}}
 nodes:
   work:
     kind: agent
@@ -10582,7 +10582,7 @@ mod review_recovery {
         std::fs::write(
             project.join("config.yaml"),
             r#"version: 1
-runners:
+agent_profiles:
   builder: {provider: claude}
   substitute: {provider: codex}
   logic: {provider: claude, model: sonnet}
@@ -10592,7 +10592,7 @@ runners:
         .unwrap();
         let (build, after) = if implement {
             (
-                "  build: {kind: agent, permissions: edit, scope: tree, runner: builder, prompt: Implement}",
+                "  build: {kind: agent, permissions: edit, scope: tree, role: builder, prompt: Implement}",
                 "    after: [build]",
             )
         } else {
@@ -10609,7 +10609,7 @@ nodes:
     kind: agent
 {after}
     permissions: read
-    runners: [logic, compatibility]
+    roles: [logic, compatibility]
     prompt: Review the candidate
     outputs: {{summary: text}}
 "#
@@ -10675,12 +10675,13 @@ nodes:
             .unwrap()
     }
 
-    async fn resume(engine: &Engine, stopped: &RunView, runner: Option<&str>) -> RunView {
+    async fn resume(engine: &Engine, stopped: &RunView, agent_profile: Option<&str>) -> RunView {
         engine
             .resume_run(
                 &RunResumeParams {
                     run_id: stopped.id.clone(),
-                    runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
+                    agent_profile_override: agent_profile
+                        .map(|name| AgentName::parse(name).unwrap()),
                     model: None,
                     grant: None,
                 },
@@ -10949,7 +10950,7 @@ nodes:
             .clone();
         let shown = engine.get_decision(&run.id, &decision).unwrap();
         let stopped = shown.stopped_on.expect("a reviewer stopped");
-        assert_eq!(stopped.runner.as_str(), "compatibility");
+        assert_eq!(stopped.role.as_str(), "compatibility");
         let distinct = stopped.distinct.expect("its reviewers must differ");
         assert_eq!(distinct.by, Distinct::Model);
         let others: Vec<_> = distinct.others.iter().map(|each| &each.name).collect();
@@ -10986,7 +10987,7 @@ nodes:
         assert_eq!(done.status, RunStatus::Finished, "{done:#?}");
         assert_eq!(*trace.opened_providers.lock().unwrap(), ["claude"]);
         let last = done.sessions.last().unwrap();
-        assert_eq!(last.runner, "compatibility");
+        assert_eq!(last.agent_profile, "compatibility");
         assert_eq!(last.model_name, "Opus 5.5");
     }
 
@@ -11043,7 +11044,7 @@ nodes:
             let trace = reviewers(&engine, None);
             let blocked = start(&engine).await;
             assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
-            // A rate limit stops the run until its time; an account's refusal of the runner, a
+            // A rate limit stops the run until its time; an account's refusal of the agent profile, a
             // spent quota or a refused credential, waits on the person's failure decision.
             let refused_by_account = !message.starts_with("429");
             assert_eq!(
@@ -11265,7 +11266,7 @@ nodes:
         std::fs::write(
             project.join("config.yaml"),
             r#"version: 1
-runners:
+agent_profiles:
   planner: {provider: claude, model: reference-plan}
   builder: {provider: claude, model: reference-writer}
   logic: {provider: claude, model: reference-logic}
@@ -11276,13 +11277,13 @@ runners:
         std::fs::write(project.join("workflows/review.yaml"), r#"version: 1
 defaults: {on_failure: {"*": ask}}
 nodes:
-  plan: {kind: agent, runner: planner, prompt: Plan pages, outputs: {tasks: tasks}}
-  build: {kind: tasks, runner: builder, plan: nodes.plan.tasks, concurrency: 1, prompt: "Write ${task.id}."}
+  plan: {kind: agent, role: planner, prompt: Plan pages, outputs: {tasks: tasks}}
+  build: {kind: tasks, role: builder, plan: nodes.plan.tasks, concurrency: 1, prompt: "Write ${task.id}."}
   review:
     kind: agent
     after: [build]
     permissions: read
-    runners: [logic, compatibility]
+    roles: [logic, compatibility]
     prompt: Review the guide
     outputs: {summary: text}
 "#).unwrap();
@@ -11420,7 +11421,7 @@ nodes:
         assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
         let request = RunRequest {
             workflow: "review".into(),
-            runners: BTreeMap::from([("review".into(), RunnerName::parse("logic").unwrap())]),
+            agent_profiles: BTreeMap::from([("review".into(), AgentName::parse("logic").unwrap())]),
             ..Default::default()
         };
         assert!(!engine.preflight(&request).unwrap().ok());
@@ -11445,7 +11446,7 @@ nodes:
         let workflow = project.join("workflows/review.yaml");
         let source = std::fs::read_to_string(&workflow)
             .unwrap()
-            .replace("    runners:", "    independence: provider\n    runners:");
+            .replace("    roles:", "    independence: provider\n    roles:");
         std::fs::write(workflow, source).unwrap();
         let engine = open(&tmp);
         let trace = reviewers(&engine, None);
@@ -11477,7 +11478,7 @@ nodes:
         let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
         let source = std::fs::read_to_string(&workflow)
             .unwrap()
-            .replace("    runners:", "    independence: model\n    runners:");
+            .replace("    roles:", "    independence: model\n    roles:");
         std::fs::write(workflow, source).unwrap();
         let engine = open(&tmp);
         let initial = reviewers(&engine, Some(quota));
@@ -11489,7 +11490,7 @@ nodes:
         let first = stopped
             .sessions
             .iter()
-            .find(|s| s.runner == covered)
+            .find(|s| s.agent_profile == covered)
             .unwrap();
         let cut = engine.events_for_run(&stopped.id).unwrap();
         assert!(!cut
@@ -11530,9 +11531,9 @@ nodes:
                 .iter()
                 .find(|s| report["session"] == s.id.as_str())
                 .unwrap();
-            assert_eq!(report["role"], session.runner);
+            assert_eq!(report["role"], session.agent_profile);
             assert_eq!(session.accounting.as_ref().unwrap().tokens.total(), 100);
-            let expected = if session.runner == "logic" {
+            let expected = if session.agent_profile == "logic" {
                 "logic passes"
             } else {
                 "API changes"
@@ -11585,7 +11586,7 @@ nodes:
         let workflow = project.join("workflows/review.yaml");
         let source = std::fs::read_to_string(&workflow)
             .unwrap()
-            .replace("    runners:", "    skills: [review-guide]\n    runners:");
+            .replace("    roles:", "    skills: [review-guide]\n    roles:");
         std::fs::write(&workflow, source).unwrap();
         let directory = project.join("skills/review-guide");
         std::fs::create_dir_all(&directory).unwrap();
@@ -11669,13 +11670,13 @@ nodes:
             .sessions
             .iter()
             .filter(|s| s.node.as_str() == "review")
-            .map(|s| s.runner.as_str())
+            .map(|s| s.agent_profile.as_str())
             .collect::<Vec<_>>();
         reviewers.sort_unstable();
         assert!(done
             .sessions
             .iter()
-            .any(|s| s.node.as_str() == "build" && s.runner == "substitute"));
+            .any(|s| s.node.as_str() == "build" && s.agent_profile == "substitute"));
         assert_eq!(reviewers, ["compatibility", "logic"]);
     }
 }

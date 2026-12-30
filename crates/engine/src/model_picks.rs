@@ -1,12 +1,12 @@
 //! The models of one run: what people pick, read against the sessions the run opens and the
-//! models its providers offer, and what each runner stands for.
+//! models its providers offer, and what each agent profile stands for.
 //!
 //! A pick is short and can cover many sessions ([`ModelPick`]). [`read`] says which sessions,
 //! which version and which effort, once, so a preflight, a start, a resume and a retry agree. It
 //! asks no CLI and says every problem it finds, each with what to write instead: a person who
 //! changes three models does not fix them one refusal at a time.
 //!
-//! The closest pick wins a session. A pick that names no runner leaves alone a step whose
+//! The closest pick wins a session. A pick that names no agent profile leaves alone a step whose
 //! reviewers must differ, because one model for all of them is what that step refuses.
 //! [`Reviewers::alike`] is the one judge of that, for the checks before a run and for the launch.
 //! In a live run a reviewer whose review stays opens no session: no pick covers it, and it counts
@@ -16,12 +16,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{
-    provider_name, Config, HostConfig, KnownCli, ProviderLookupError, RunConfig, RunnerConfig,
+    provider_name, AgentProfile, Config, HostConfig, KnownCli, ProviderLookupError, RunConfig,
 };
-use yunta_domain::id::{NodePath, ProviderId, RunnerName};
+use yunta_domain::id::{AgentName, NodePath, ProviderId};
 use yunta_domain::model::{
-    effort_name, name_of, says_default, Candidate, ExactModel, FallbackModel, Model, ModelPick,
-    ModelRule, Origin, PickedModel, ProviderModels, RunModels, RunnerVersions, OWN_EFFORT,
+    effort_name, name_of, says_default, AgentProfileVersions, Candidate, ExactModel, FallbackModel,
+    Model, ModelPick, ModelRule, Origin, PickedModel, ProviderModels, RunModels, OWN_EFFORT,
 };
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Seat;
@@ -57,7 +57,7 @@ pub(crate) enum ProblemKind {
     /// reviewers with what they must not share.
     Request,
     Policy,
-    /// The provider's, which has not listed what a runner's rule needs, or lacks the level an
+    /// The provider's, which has not listed what an agent profile's rule needs, or lacks the level an
     /// entry of a list asks for.
     Provider(ProviderId),
 }
@@ -121,7 +121,7 @@ struct Provider {
 }
 
 impl Provider {
-    /// The version `text` stands for today, read as the `model:` of a runner is: an ID, a family
+    /// The version `text` stands for today, read as the `model:` of an agent profile is: an ID, a family
     /// or the word for what the provider runs by default.
     fn listed(&self, text: &str) -> Option<&Model> {
         let rule = ModelRule::read(Some(text), &self.offered);
@@ -177,21 +177,21 @@ impl<'a> Providers<'a> {
         self.all.iter().find(|provider| provider.id == id)
     }
 
-    /// What `runner` launches with today, when a list or the runner itself says the version.
-    pub(crate) fn exact(&self, runner: &RunnerConfig) -> Option<ExactModel> {
+    /// What `agent_profile` launches with today, when a list or the agent profile itself says the version.
+    pub(crate) fn exact(&self, agent_profile: &AgentProfile) -> Option<ExactModel> {
         let unlisted = || ProviderModels {
-            cli: self.host.cli_of(&runner.provider),
+            cli: self.host.cli_of(&agent_profile.provider),
             ..ProviderModels::default()
         };
-        let provider = self.get(&runner.provider);
+        let provider = self.get(&agent_profile.provider);
         let exact = match provider {
-            Some(provider) => provider.offered.exact(runner),
-            None => unlisted().exact(runner),
+            Some(provider) => provider.offered.exact(agent_profile),
+            None => unlisted().exact(agent_profile),
         }?;
         let listed = provider.and_then(|provider| provider.listed(&exact.id));
         let effort = exact
             .effort
-            .filter(|level| self.takes(&runner.provider, listed, level));
+            .filter(|level| self.takes(&agent_profile.provider, listed, level));
         Some(ExactModel { effort, ..exact })
     }
 
@@ -208,56 +208,59 @@ impl<'a> Providers<'a> {
         levels.find(|level| self.takes(provider, listed, level))
     }
 
-    /// What `runner` asks for, in words: `Latest Opus`, or `Codex default`.
-    pub(crate) fn rule_of(&self, runner: &RunnerConfig) -> String {
-        let cli = self.host.cli_of(&runner.provider);
+    /// What `agent_profile` asks for, in words: `Latest Opus`, or `Codex default`.
+    pub(crate) fn rule_of(&self, agent_profile: &AgentProfile) -> String {
+        let cli = self.host.cli_of(&agent_profile.provider);
         let unlisted = ProviderModels {
             cli,
             ..ProviderModels::default()
         };
-        let provider = self.get(&runner.provider);
+        let provider = self.get(&agent_profile.provider);
         let offered = provider.map_or(&unlisted, |provider| &provider.offered);
-        let rule = ModelRule::read(runner.model.as_deref(), offered);
+        let rule = ModelRule::read(agent_profile.model.as_deref(), offered);
         let name = provider.map(|provider| provider.name.clone());
-        rule.label(&name.unwrap_or_else(|| provider_name(&runner.provider, cli)))
+        rule.label(&name.unwrap_or_else(|| provider_name(&agent_profile.provider, cli)))
     }
 
-    /// What the lists say today of `runner` and of the models in its list.
-    pub(crate) fn versions(&self, runner: &RunnerConfig) -> RunnerVersions {
+    /// What the lists say today of `agent_profile` and of the models in its list.
+    pub(crate) fn versions(&self, agent_profile: &AgentProfile) -> AgentProfileVersions {
         let exact = |model: &FallbackModel| {
-            let exact = self.exact(&model.in_place_of(runner, self.host))?;
+            let exact = self.exact(&model.in_place_of(agent_profile, self.host))?;
             Some((model.clone(), exact))
         };
-        RunnerVersions {
-            own: self.exact(runner),
-            fallback: runner.fallback_models().filter_map(exact).collect(),
+        AgentProfileVersions {
+            own: self.exact(agent_profile),
+            fallback: agent_profile.fallback_models().filter_map(exact).collect(),
         }
     }
 
-    /// What the lists say of every runner of `config`, and what people picked.
+    /// What the lists say of every agent profile of `config`, and what people picked.
     pub(crate) fn fixed(&self, config: &Config, picks: Vec<PickedModel>) -> RunModels {
-        let runners = config.run.runners.iter();
+        let agent_profiles = config.run.agent_profiles.iter();
         RunModels {
-            runners: runners
-                .map(|(name, runner)| (name.clone(), self.versions(runner)))
+            agent_profiles: agent_profiles
+                .map(|(name, agent_profile)| (name.clone(), self.versions(agent_profile)))
                 .filter(|(_, versions)| !versions.is_empty())
                 .collect(),
             picks,
         }
     }
 
-    /// What the lists say today of `runner` and of everyone in its line, as `run` defines them.
+    /// What the lists say today of `agent_profile` and of everyone in its line, as `run` defines them.
     pub(crate) fn versions_of_a_line(
         &self,
         run: &RunConfig,
-        runner: &RunnerName,
-    ) -> BTreeMap<RunnerName, RunnerVersions> {
-        let line = run.runners_from([runner]).into_iter().map(|(name, _)| name);
-        let versions = |name: &RunnerName| {
+        agent_profile: &AgentName,
+    ) -> BTreeMap<AgentName, AgentProfileVersions> {
+        let line = run
+            .agent_profiles_from([agent_profile])
+            .into_iter()
+            .map(|(name, _)| name);
+        let versions = |name: &AgentName| {
             let definition = run.definition_of(name)?;
             Some((name.clone(), self.versions(&definition)))
         };
-        line.chain([runner]).filter_map(versions).collect()
+        line.chain([agent_profile]).filter_map(versions).collect()
     }
 
     /// Whether a model of `provider` takes `level`, where `listed` is what its list says of the
@@ -291,10 +294,10 @@ impl<'a> Providers<'a> {
 
     /// [`Self::no_such_level`] for `entry`, which the list of `holder` has. Of its provider and
     /// not of a request: the configuration is what to repair. A level that an entry cannot write
-    /// needs a runner of its own.
+    /// needs an agent profile of its own.
     fn no_such_level_in_a_list(
         &self,
-        holder: &RunnerName,
+        holder: &AgentName,
         entry: &FallbackModel,
     ) -> Option<Problem> {
         let provider = self.get(&entry.provider)?;
@@ -304,7 +307,7 @@ impl<'a> Providers<'a> {
             message: format!("{holder} falls back to `{entry}`, and {}", problem.message),
             fix: match problem.rule {
                 EFFORT_IN_THE_MODEL => {
-                    "Put a runner with that model and that effort in the list.".to_owned()
+                    "Put an agent profile with that model and that effort in the list.".to_owned()
                 }
                 _ => problem.fix,
             },
@@ -324,10 +327,14 @@ impl Engine {
     #[must_use]
     pub fn levels_written_wrong(&self, config: &Config) -> Vec<WorkflowDiagnosticView> {
         let providers = self.providers(config);
-        let entries = config.run.runners.iter().flat_map(|(holder, runner)| {
-            let models = runner.fallback_models();
-            models.map(move |entry| (holder, entry))
-        });
+        let entries = config
+            .run
+            .agent_profiles
+            .iter()
+            .flat_map(|(holder, agent_profile)| {
+                let models = agent_profile.fallback_models();
+                models.map(move |entry| (holder, entry))
+            });
         let wrong =
             entries.filter_map(|(holder, entry)| providers.no_such_level_in_a_list(holder, entry));
         wrong
@@ -411,7 +418,7 @@ pub(crate) fn read(asked: &Asked<'_>) -> ReadPicks {
     let mut read: Vec<(&ModelPick, Vec<Session<'_>>)> = Vec::new();
     for pick in asked.picks {
         let same =
-            |(other, _): &(&ModelPick, _)| other.step == pick.step && other.runner == pick.runner;
+            |(other, _): &(&ModelPick, _)| other.step == pick.step && other.role == pick.role;
         if read.iter().any(same) {
             out.problem(Problem::of_request(
                 "model_picked_twice",
@@ -447,15 +454,15 @@ pub(crate) fn read(asked: &Asked<'_>) -> ReadPicks {
                 ));
             }
         }
-        for runner in runners_of(sessions) {
-            let model = match asked.model(pick, runner, &mut out) {
+        for agent_profile in agent_profiles_of(sessions) {
+            let model = match asked.model(pick, agent_profile, &mut out) {
                 Ok(model) => model,
                 Err(problem) => {
                     out.problem(problem);
                     continue;
                 }
             };
-            for (entry, covers) in asked.entries(sessions, runner, &model) {
+            for (entry, covers) in asked.entries(sessions, agent_profile, &model) {
                 let wins =
                     |session: &Session<'_>| winner(session).is_some_and(|(of, _)| of == index);
                 if covers.iter().any(wins) {
@@ -477,28 +484,28 @@ pub(crate) fn read(asked: &Asked<'_>) -> ReadPicks {
 /// How a pick names a session of its step, the closest last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Named {
-    WithEveryRunner,
-    ByRunner,
-    /// One reviewer of the several its runner gives the step.
+    WithEveryAgentProfile,
+    ByAgentProfile,
+    /// One reviewer of the several its agent profile gives the step.
     Alone,
 }
 
 /// How closely `pick` names `session`: a step deeper in the calls is closer than the call.
 fn closeness(pick: &ModelPick, session: &Session<'_>) -> (usize, Named) {
     let depth = pick.step.as_ref().map_or(0, NodePath::depth);
-    let named = match &pick.runner {
-        None => Named::WithEveryRunner,
-        Some(name) if *name == session.seat.runner => Named::ByRunner,
+    let named = match &pick.role {
+        None => Named::WithEveryAgentProfile,
+        Some(name) if name == session.seat.requested() => Named::ByAgentProfile,
         Some(_) => Named::Alone,
     };
     (depth, named)
 }
 
 fn covered_by(pick: &ModelPick) -> String {
-    match (&pick.step, &pick.runner) {
-        (Some(step), Some(runner)) => format!("`{runner}` in `{step}`"),
+    match (&pick.step, &pick.role) {
+        (Some(step), Some(agent_profile)) => format!("`{agent_profile}` in `{step}`"),
         (Some(step), None) => format!("`{step}`"),
-        (None, Some(runner)) => format!("`{runner}`"),
+        (None, Some(agent_profile)) => format!("`{agent_profile}`"),
         (None, None) => "every step".to_owned(),
     }
 }
@@ -506,18 +513,20 @@ fn covered_by(pick: &ModelPick) -> String {
 /// What the reviewers of `place` must not share, when `pick` would give them all one model and so
 /// leaves the step alone.
 fn leaves_alone(pick: &ModelPick, place: &Place) -> Option<Distinct> {
-    let gives_them_all_one = pick.runner.is_none()
+    let gives_them_all_one = pick.role.is_none()
         && place.seats.len() > 1
         && pick.step.as_ref() != Some(&place.path)
         && names_step(pick, place);
     place.distinct.filter(|_| gives_them_all_one)
 }
 
-/// The runners `sessions` ask for, each once, in the order the run meets them.
-fn runners_of<'a>(sessions: &[Session<'a>]) -> Vec<&'a RunnerName> {
+/// The agent profiles `sessions` ask for, each once, in the order the run meets them.
+fn agent_profiles_of<'a>(sessions: &[Session<'a>]) -> Vec<&'a AgentName> {
     let mut seen = BTreeSet::new();
-    let runners = sessions.iter().map(|session| &session.seat.runner);
-    runners.filter(|runner| seen.insert(*runner)).collect()
+    let agent_profiles = sessions.iter().map(|session| &session.seat.agent_profile);
+    agent_profiles
+        .filter(|agent_profile| seen.insert(*agent_profile))
+        .collect()
 }
 
 impl Place {
@@ -560,57 +569,57 @@ impl<'a> Asked<'a> {
             ));
         }
         let sessions = || self.sessions().filter(|session| in_step(session.place));
-        let Some(name) = &pick.runner else {
+        let Some(name) = &pick.role else {
             return Ok(sessions()
                 .filter(|session| leaves_alone(pick, session.place).is_none())
                 .collect());
         };
-        let on_runner: Vec<_> = sessions()
-            .filter(|session| session.seat.runner == *name)
+        let on_agent_profile: Vec<_> = sessions()
+            .filter(|session| session.seat.requested() == name)
             .collect();
-        if !on_runner.is_empty() {
-            return Ok(on_runner);
+        if !on_agent_profile.is_empty() {
+            return Ok(on_agent_profile);
         }
         let Some(step) = &pick.step else {
-            let runners = sessions().map(|session| session.seat.runner.as_str());
+            let agent_profiles = sessions().map(|session| session.seat.requested().as_str());
             return Err(Problem::of_request(
-                "unknown_runner",
-                format!("No step uses the runner `{name}`."),
-                pick_one_of(runners),
+                "unknown_role",
+                format!("No step uses the workflow role `{name}`."),
+                pick_one_of(agent_profiles),
             ));
         };
         let one: Vec<_> = sessions()
             .filter(|session| session.seat.role == *name)
             .collect();
         if one.is_empty() {
-            let names = sessions().flat_map(|Session { seat, .. }| [&seat.runner, &seat.role]);
+            let names = sessions().flat_map(|Session { seat, .. }| [seat.requested(), &seat.role]);
             return Err(Problem::of_request(
-                "unknown_runner",
-                format!("Step `{step}` has no runner `{name}`."),
-                pick_one_of(names.map(RunnerName::as_str)),
+                "unknown_role",
+                format!("Step `{step}` has no agent profile `{name}`."),
+                pick_one_of(names.map(AgentName::as_str)),
             ));
         }
         Ok(one)
     }
 
-    /// What a run keeps of a pick of `model` that covers `sessions`, for those on `runner`: one
+    /// What a run keeps of a pick of `model` that covers `sessions`, for those on `agent_profile`: one
     /// entry when they are all the sessions the run gives it, else one for each step, or for each
     /// reviewer when a step gives it others. Each with the sessions it covers.
     fn entries(
         &self,
         sessions: &[Session<'a>],
-        runner: &RunnerName,
+        agent_profile: &AgentName,
         model: &ExactModel,
     ) -> Vec<(PickedModel, Vec<Session<'a>>)> {
-        let on_runner = |session: &Session<'_>| session.seat.runner == *runner;
-        let covered: Vec<_> = sessions.iter().copied().filter(on_runner).collect();
-        let entry = |step: Option<&NodePath>, role: Option<&RunnerName>| PickedModel {
+        let on_agent_profile = |session: &Session<'_>| session.seat.agent_profile == *agent_profile;
+        let covered: Vec<_> = sessions.iter().copied().filter(on_agent_profile).collect();
+        let entry = |step: Option<&NodePath>, role: Option<&AgentName>| PickedModel {
             step: step.cloned(),
-            runner: runner.clone(),
+            agent_profile: agent_profile.clone(),
             role: role.cloned(),
             model: model.clone(),
         };
-        let mut all = self.sessions().filter(on_runner);
+        let mut all = self.sessions().filter(on_agent_profile);
         if all.all(|session| covered.contains(&session)) {
             return vec![(entry(None, None), covered)];
         }
@@ -621,7 +630,7 @@ impl<'a> Asked<'a> {
             if own.is_empty() {
                 continue;
             }
-            if own.len() == place.sessions().filter(on_runner).count() {
+            if own.len() == place.sessions().filter(on_agent_profile).count() {
                 entries.push((entry(Some(&place.path), None), own));
                 continue;
             }
@@ -633,15 +642,15 @@ impl<'a> Asked<'a> {
         entries
     }
 
-    /// The version and the effort `pick` stands for in place of `runner`.
+    /// The version and the effort `pick` stands for in place of `agent_profile`.
     fn model(
         &self,
         pick: &ModelPick,
-        runner: &RunnerName,
+        agent_profile: &AgentName,
         out: &mut ReadPicks,
     ) -> Result<ExactModel, Problem> {
-        let definition = self.config.run.runners.get(runner);
-        let (provider, id, listed) = self.provider_and_id(pick, runner, definition)?;
+        let definition = self.config.run.agent_profiles.get(agent_profile);
+        let (provider, id, listed) = self.provider_and_id(pick, agent_profile, definition)?;
         if let (None, true) = (listed, provider.lists_models()) {
             out.warn(unlisted_warning(&provider.name, &id));
         }
@@ -660,8 +669,8 @@ impl<'a> Asked<'a> {
     fn provider_and_id(
         &self,
         pick: &ModelPick,
-        runner: &RunnerName,
-        definition: Option<&RunnerConfig>,
+        agent_profile: &AgentName,
+        definition: Option<&AgentProfile>,
     ) -> Result<(&Provider, String, Option<&Model>), Problem> {
         let text = pick.model.trim();
         if text.is_empty() || text.starts_with(':') {
@@ -673,7 +682,7 @@ impl<'a> Asked<'a> {
         }
         let own = match definition {
             Some(definition) => Some(definition.provider.clone()),
-            None => ProviderId::parse(runner.as_str()).ok(),
+            None => ProviderId::parse(agent_profile.as_str()).ok(),
         };
         let own = own.and_then(|own| self.providers.get(&own));
         // What a provider runs by default is no model of another one.
@@ -688,9 +697,9 @@ impl<'a> Asked<'a> {
         if let [(provider, model)] = listing[..] {
             return Ok((provider, model.id.clone(), Some(model)));
         }
-        let of_runner =
+        let of_agent_profile =
             |(provider, _): &&(&Provider, &Model)| own.is_some_and(|own| own.id == provider.id);
-        if let Some((provider, model)) = listing.iter().find(of_runner) {
+        if let Some((provider, model)) = listing.iter().find(of_agent_profile) {
             return Ok((provider, model.id.clone(), Some(model)));
         }
         if let [(first, _), ..] = listing[..] {
@@ -760,12 +769,17 @@ impl<'a> Asked<'a> {
         }
         let family = found.lacks_the_version_of(text);
         if let (Some(family), false) = (family, found.lists_models()) {
-            let known = self.config.run.runners.values().find_map(|runner| {
-                let id = runner.model.as_deref()?;
-                let own = self.providers.get(&runner.provider)?;
-                let of_family = yunta_domain::model::is_of_family(found.offered.cli, id, text);
-                (own.id == found.id && id != text && of_family).then_some(id)
-            });
+            let known = self
+                .config
+                .run
+                .agent_profiles
+                .values()
+                .find_map(|agent_profile| {
+                    let id = agent_profile.model.as_deref()?;
+                    let own = self.providers.get(&agent_profile.provider)?;
+                    let of_family = yunta_domain::model::is_of_family(found.offered.cli, id, text);
+                    (own.id == found.id && id != text && of_family).then_some(id)
+                });
             let example = known.map_or_else(String::new, |id| format!(", for example {id},"));
             return Err(Problem::of_request(
                 MODELS_NOT_LISTED,
@@ -779,7 +793,7 @@ impl<'a> Asked<'a> {
     fn effort(
         &self,
         pick: &ModelPick,
-        runner: Option<&RunnerConfig>,
+        agent_profile: Option<&AgentProfile>,
         provider: &Provider,
         name: &str,
         listed: Option<&Model>,
@@ -788,7 +802,7 @@ impl<'a> Asked<'a> {
         let own = || listed.and_then(|model| model.default_effort.clone());
         let asked = pick.effort.as_deref().map(str::trim).map(str::to_lowercase);
         let Some(level) = asked else {
-            let inherited = runner.and_then(|runner| runner.effort.clone());
+            let inherited = agent_profile.and_then(|agent_profile| agent_profile.effort.clone());
             return Ok(inherited.filter(takes).or_else(own));
         };
         if level == OWN_EFFORT {
@@ -868,30 +882,30 @@ fn listed_with(last: &str, words: &[&str]) -> String {
     }
 }
 
-/// The runners the steps in `places` ask for that `config` does not define and people picked a
+/// The agent profiles the steps in `places` ask for that `config` does not define and people picked a
 /// model for in every session: the run defines each one with that model.
-pub(crate) fn runners_picks_define(
+pub(crate) fn agent_profiles_picks_define(
     places: &[Place],
     config: &Config,
     models: &RunModels,
-) -> Vec<(RunnerName, RunnerConfig)> {
+) -> Vec<(AgentName, AgentProfile)> {
     let sessions = || places.iter().flat_map(Place::sessions);
-    let unknown: BTreeSet<&RunnerName> = sessions()
-        .map(|session| &session.seat.runner)
-        .filter(|runner| !config.run.runners.contains_key(*runner))
+    let unknown: BTreeSet<&AgentName> = sessions()
+        .map(|session| &session.seat.agent_profile)
+        .filter(|agent_profile| !config.run.agent_profiles.contains_key(*agent_profile))
         .collect();
-    let defined = |runner: &RunnerName| {
-        let own = sessions().filter(|session| session.seat.runner == *runner);
+    let defined = |agent_profile: &AgentName| {
+        let own = sessions().filter(|session| session.seat.agent_profile == *agent_profile);
         let picked: Option<Vec<&ExactModel>> = own
             .map(|Session { place, seat }| models.picked_for(&place.path, seat))
             .collect();
         let model = picked?.into_iter().next()?;
-        let definition = RunnerConfig {
+        let definition = AgentProfile {
             model: Some(model.id.clone()),
             effort: model.effort.clone(),
-            ..RunnerConfig::new(model.provider.clone())
+            ..AgentProfile::new(model.provider.clone())
         };
-        Some((runner.clone(), definition))
+        Some((agent_profile.clone(), definition))
     };
     unknown.into_iter().filter_map(defined).collect()
 }
@@ -932,7 +946,7 @@ pub(crate) fn unpriced_warnings<'c>(
 /// ([`read`]), and what stops a launch is no warning ([`what_stops`]). An effort is judged by the
 /// version that launches: a run that goes on keeps the one it fixed, whatever its provider lists
 /// since then, and nothing is said of a default that only the session will know.
-pub(crate) fn runner_warnings<'c>(
+pub(crate) fn agent_profile_warnings<'c>(
     line: impl IntoIterator<Item = &'c Candidate>,
     config: &Config,
     providers: &Providers<'_>,
@@ -944,27 +958,31 @@ pub(crate) fn runner_warnings<'c>(
         }
     };
     for candidate in line {
-        let Some(runner) = candidate.definition(config) else {
+        let Some(agent_profile) = candidate.definition(config) else {
             continue;
         };
         if level_written_wrong(candidate, providers).is_some() {
             continue;
         }
-        // A model takes the level of its runner only when it has it, so only a level the list
+        // A model takes the level of its agent profile only when it has it, so only a level the list
         // names can be one it lacks.
         let (whose, asked) = match &candidate.origin {
             Origin::Fallback(model) => (format!("`{model}`"), model.level()),
-            Origin::Pick | Origin::Runner => {
-                (candidate.runner.to_string(), runner.effort.as_deref())
-            }
+            Origin::Pick | Origin::AgentProfile => (
+                config
+                    .run
+                    .agent_profile_label(&candidate.agent_profile)
+                    .to_string(),
+                agent_profile.effort.as_deref(),
+            ),
         };
-        let Some(provider) = providers.get(&runner.provider) else {
+        let Some(provider) = providers.get(&agent_profile.provider) else {
             continue;
         };
         if !provider.lists_models() {
             continue;
         }
-        let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
+        let rule = ModelRule::read(agent_profile.model.as_deref(), &provider.offered);
         if provider.offered.today(&rule).is_none() {
             if let ModelRule::Fixed { id, .. } = &rule {
                 warn(unlisted_warning(&provider.name, id));
@@ -993,7 +1011,7 @@ fn level_written_wrong(candidate: &Candidate, providers: &Providers<'_>) -> Opti
     let Origin::Fallback(entry) = &candidate.origin else {
         return None;
     };
-    providers.no_such_level_in_a_list(&candidate.runner, entry)
+    providers.no_such_level_in_a_list(&candidate.agent_profile, entry)
 }
 
 /// Why `candidate` cannot launch as it is written.
@@ -1006,7 +1024,7 @@ fn stops_a_launch(
     wrong.or_else(|| unknown_version(candidate, providers, policy))
 }
 
-/// Why `candidate` cannot launch as its runner's rule is written: nothing says which version it
+/// Why `candidate` cannot launch as its agent profile's rule is written: nothing says which version it
 /// stands for, and either its CLI takes only versions, or its provider never listed its models
 /// while `policy` allows only some. The policy has nothing to say of that last one yet, so a
 /// start is told to get the list ([`launches_judged`]).
@@ -1066,7 +1084,7 @@ pub(crate) fn launches_judged(
 pub(crate) struct Reviewers<'a> {
     step: &'a NodePath,
     distinct: Distinct,
-    starts: Vec<(&'a RunnerName, Candidate)>,
+    starts: Vec<(&'a AgentName, Candidate)>,
 }
 
 impl<'a> Reviewers<'a> {
@@ -1103,7 +1121,7 @@ impl<'a> Reviewers<'a> {
             Distinct::Provider => ("different providers", "run on"),
             Distinct::Model => ("different models", "use"),
         };
-        let mut seen: Vec<(&RunnerName, Option<KnownCli>, String)> = Vec::new();
+        let mut seen: Vec<(&AgentName, Option<KnownCli>, String)> = Vec::new();
         for (role, candidate) in &self.starts {
             let Some((id, name)) = self.identity(candidate, host) else {
                 return Some(Problem::of_request(
@@ -1160,7 +1178,7 @@ impl<'a> Reviewers<'a> {
 
 /// What the start of one request goes with.
 pub(crate) struct StartModels {
-    /// The configuration the run freezes: the one in force, and the runners only picks define.
+    /// The configuration the run freezes: the one in force, and the agent profiles only picks define.
     pub(crate) config: Config,
     pub(crate) models: RunModels,
     pub(crate) warnings: Vec<String>,
@@ -1179,8 +1197,8 @@ pub(crate) fn of_a_start(asked: &Asked<'_>) -> StartModels {
         ..RunModels::default()
     };
     let mut config = asked.config.clone();
-    let definitions = runners_picks_define(asked.places, &config, &picked);
-    config.run.runners.extend(definitions);
+    let definitions = agent_profiles_picks_define(asked.places, &config, &picked);
+    config.run.agent_profiles.extend(definitions);
     StartModels {
         models: asked.providers.fixed(&config, picked.picks),
         config,
@@ -1224,7 +1242,7 @@ mod tests {
 
     const CONFIG: &str = r#"
 version: 1
-runners:
+agent_profiles:
   builder: {provider: claude, model: opus, effort: high, fallback: [backup]}
   backup: {provider: codex, model: gpt-6.3-astra}
   reviewer: {provider: claude, model: opus}
@@ -1277,28 +1295,30 @@ runners:
         }
     }
 
-    fn name(text: &str) -> RunnerName {
-        RunnerName::parse(text).unwrap()
+    fn name(text: &str) -> AgentName {
+        AgentName::parse(text).unwrap()
     }
 
     fn step(path: &str) -> NodePath {
         NodePath::parse(path).unwrap()
     }
 
-    fn place(path: &str, runners: &[&str], distinct: Option<Distinct>) -> Place {
-        let repeated = runners.len() > 1 && runners.iter().collect::<BTreeSet<_>>().len() == 1;
-        let seat = |(at, runner): (usize, &&str)| Seat {
+    fn place(path: &str, agent_profiles: &[&str], distinct: Option<Distinct>) -> Place {
+        let repeated =
+            agent_profiles.len() > 1 && agent_profiles.iter().collect::<BTreeSet<_>>().len() == 1;
+        let seat = |(at, agent_profile): (usize, &&str)| Seat {
+            binding: None,
             role: name(&if repeated {
                 format!("review-{}", at + 1)
             } else {
-                (*runner).to_owned()
+                (*agent_profile).to_owned()
             }),
-            runner: name(runner),
+            agent_profile: name(agent_profile),
         };
         Place {
             path: step(path),
             loads: LoadsPolicy::Run,
-            seats: runners.iter().enumerate().map(seat).collect(),
+            seats: agent_profiles.iter().enumerate().map(seat).collect(),
             distinct,
             reviewed: BTreeMap::new(),
         }
@@ -1338,7 +1358,7 @@ runners:
         })
     }
 
-    /// The entries a run keeps, as `runner/role@step: provider model`.
+    /// The entries a run keeps, as `agent profile/role@step: provider model`.
     fn kept(picks: &[&str]) -> Vec<String> {
         let read = reading(&config(CONFIG), picks, None);
         assert_eq!(read.problems, []);
@@ -1347,7 +1367,7 @@ runners:
             let step = pick.step.as_ref().map(|step| format!("@{step}"));
             format!(
                 "{}{}{}: {} {}",
-                pick.runner,
+                pick.agent_profile,
                 role.unwrap_or_default(),
                 step.unwrap_or_default(),
                 pick.model.provider,
@@ -1464,7 +1484,7 @@ runners:
     }
 
     #[test]
-    fn the_effort_of_a_pick_is_the_one_asked_for_or_the_runner_s_or_the_model_s() {
+    fn the_effort_of_a_pick_is_the_one_asked_for_or_the_agent_profile_s_or_the_model_s() {
         for (asked, model) in [
             ("@triage=opus", "triage: claude Opus 5.6 · Max"),
             ("@triage=haiku", "triage: claude Haiku 5.5 · High"),
@@ -1537,7 +1557,7 @@ runners:
             assert_eq!((said.0.as_str(), said.1.as_str()), (message, fix));
         }
         let local = config(
-            "version: 1\nproviders: {local: {acp: [local-agent]}}\nrunners: {builder: {provider: local}}\n",
+            "version: 1\nproviders: {local: {acp: [local-agent]}}\nagent_profiles: {builder: {provider: local}}\n",
         );
         let of_request = |model: &str, efforts: Option<Vec<String>>| {
             let agent = ListedModel {
@@ -1553,7 +1573,7 @@ runners:
                 _ => offered(provider),
             };
             let pick = ModelPick {
-                runner: Some(name("builder")),
+                role: Some(name("builder")),
                 model: model.to_owned(),
                 ..ModelPick::default()
             };
@@ -1593,11 +1613,11 @@ runners:
     }
 
     /// An entry of a list writes the levels a CLI of Yunta has, and no other: the level that only
-    /// an agent of the configuration knows goes in a runner.
+    /// an agent of the configuration knows goes in an agent profile.
     #[test]
-    fn a_level_an_entry_cannot_write_goes_in_a_runner() {
+    fn a_level_an_entry_cannot_write_goes_in_an_agent_profile() {
         let config = config(
-            "version: 1\nproviders: {local: {acp: [local-agent]}}\nrunners: {builder: {provider: claude, fallback: [\"local/llama3:turbo\", \"local/llama3:trubo\"]}}\n",
+            "version: 1\nproviders: {local: {acp: [local-agent]}}\nagent_profiles: {builder: {provider: claude, fallback: [\"local/llama3:turbo\", \"local/llama3:trubo\"]}}\n",
         );
         let agent = ListedModel {
             id: "llama3".to_owned(),
@@ -1609,7 +1629,7 @@ runners:
             ..ProviderModels::default()
         });
         let holder = name("builder");
-        let entries = config.run.runners[&holder].fallback_models();
+        let entries = config.run.agent_profiles[&holder].fallback_models();
         let wrong = entries.filter_map(|entry| providers.no_such_level_in_a_list(&holder, entry));
         let said: Vec<_> = wrong
             .map(|problem| (problem.message, problem.fix))
@@ -1624,7 +1644,7 @@ runners:
                 (
                     "builder falls back to `local/llama3:turbo`, and `llama3:turbo` is not a \
                      model: `turbo` is an effort of llama3.",
-                    "Put a runner with that model and that effort in the list."
+                    "Put an agent profile with that model and that effort in the list."
                 ),
                 (
                     "builder falls back to `local/llama3:trubo`, and llama3 has no Trubo.",
@@ -1644,12 +1664,12 @@ runners:
             ),
             (
                 &["second-look@x=opus"],
-                "Step `second-look` has no runner `x`.",
+                "Step `second-look` has no agent profile `x`.",
                 "Pick one of: reviewer, review-1, review-2.",
             ),
             (
                 &["@x=opus"],
-                "No step uses the runner `x`.",
+                "No step uses the workflow role `x`.",
                 "Pick one of: triage, reviewer, reviewer-alt, builder.",
             ),
             (
@@ -1682,7 +1702,7 @@ runners:
             assert_eq!((said.0.as_str(), said.1.as_str()), (message, fix));
         }
         let several = config(
-            "version: 1\nrunners: {triage: {provider: codex}, builder: {provider: claude}, reviewer: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {triage: {provider: codex}, builder: {provider: claude}, reviewer: {provider: claude}}\n",
         );
         let read = reading(&several, &["claude-opus-5-5"], None);
         let said: Vec<_> = (read.problems.iter())
@@ -1694,7 +1714,7 @@ runners:
                 "Claude Code and Antigravity both have `claude-opus-5-5`.",
                 "Write the provider: `claude/claude-opus-5-5`."
             )],
-            "the runners that run on one of them keep it"
+            "the agent profiles that run on one of them keep it"
         );
         let unlisted = reading(&several, &["@triage=gpt-nova"], None);
         let said = unlisted.problems.iter().map(|problem| &problem.message);
@@ -1763,20 +1783,20 @@ runners:
     }
 
     #[test]
-    fn a_runner_nobody_defines_gets_the_model_picked_for_all_its_sessions() {
-        let bare = config("version: 1\nrunners: {builder: {provider: claude}}\n");
+    fn an_agent_profile_nobody_defines_gets_the_model_picked_for_all_its_sessions() {
+        let bare = config("version: 1\nagent_profiles: {builder: {provider: claude}}\n");
         let defined = |picks: &[&str]| -> Vec<String> {
             let read = reading(&bare, picks, None);
             assert_eq!(read.problems, []);
             let providers = Providers::new(&bare.host, offered);
             let models = providers.fixed(&bare, read.picks);
-            let definitions = runners_picks_define(&places(), &bare, &models);
-            let say = |(name, runner): &(RunnerName, RunnerConfig)| {
-                let effort = runner.effort.as_deref().unwrap_or("none");
+            let definitions = agent_profiles_picks_define(&places(), &bare, &models);
+            let say = |(name, agent_profile): &(AgentName, AgentProfile)| {
+                let effort = agent_profile.effort.as_deref().unwrap_or("none");
                 format!(
                     "{name}: {} {} {effort}",
-                    runner.provider,
-                    runner.model.as_deref().unwrap()
+                    agent_profile.provider,
+                    agent_profile.model.as_deref().unwrap()
                 )
             };
             definitions.iter().map(say).collect()
@@ -1784,7 +1804,7 @@ runners:
         assert_eq!(
             defined(&["@triage=haiku", "review@reviewer=opus"]),
             ["triage: claude claude-haiku-5-5 high"],
-            "one of the reviewer's sessions still asks for a runner nobody defines"
+            "one of the reviewer's sessions still asks for an agent profile nobody defines"
         );
         assert_eq!(
             defined(&["@reviewer=opus:max"]),
@@ -1793,13 +1813,17 @@ runners:
     }
 
     #[test]
-    fn a_runner_whose_model_lacks_its_effort_or_its_list_is_a_warning() {
-        let warnings = |yaml: &str, runner: &str| {
+    fn an_agent_profile_whose_model_lacks_its_effort_or_its_list_is_a_warning() {
+        let warnings = |yaml: &str, agent_profile: &str| {
             let config = config(yaml);
             let providers = Providers::new(&config.host, offered);
             let models = providers.fixed(&config, Vec::new());
-            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
-            runner_warnings(&line, &config, &providers)
+            let line = models.line_of_an_agent_profile(
+                &config,
+                config.run.default_loads,
+                &name(agent_profile),
+            );
+            agent_profile_warnings(&line, &config, &providers)
         };
         assert_eq!(
             warnings(CONFIG, "triage"),
@@ -1808,7 +1832,7 @@ runners:
         assert_eq!(warnings(CONFIG, "builder"), [""; 0]);
         let odd = r#"
 version: 1
-runners:
+agent_profiles:
   small: {provider: claude, model: claude-haiku-4-5, effort: low, fallback: [own]}
   own: {provider: claude, model: claude-opus-7-0, effort: low}
 "#;
@@ -1821,7 +1845,7 @@ runners:
         );
         let models = r#"
 version: 1
-runners:
+agent_profiles:
   small:
     provider: claude
     model: opus
@@ -1839,7 +1863,7 @@ runners:
                 "`claude/haiku:max` asks for Max, which Haiku 5.5 does not have. It runs at High.",
                 "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
             ],
-            "a level it takes from its runner and its own are no mistake of the list, and one \
+            "a level it takes from its agent profile and its own are no mistake of the list, and one \
              written wrong is refused"
         );
     }
@@ -1849,11 +1873,11 @@ runners:
     #[test]
     fn a_warning_is_of_the_version_that_launches() {
         let config = config(
-            "version: 1\nrunners: {builder: {provider: claude, model: opus, effort: high}}\n",
+            "version: 1\nagent_profiles: {builder: {provider: claude, model: opus, effort: high}}\n",
         );
         let models_then = Providers::new(&config.host, offered).fixed(&config, Vec::new());
         let loads = config.run.default_loads;
-        let line = models_then.line_of_a_runner(&config, loads, &name("builder"));
+        let line = models_then.line_of_an_agent_profile(&config, loads, &name("builder"));
         let cli = Some(KnownCli::Claude);
         for since in ["claude-opus-5-7", "claude-opus-5-6"] {
             let now = |_: &ProviderId| ProviderModels {
@@ -1862,7 +1886,7 @@ runners:
                 models: models(cli, vec![listed(since, &["low", "medium"], None)]),
             };
             let providers = Providers::new(&config.host, now);
-            let said = runner_warnings(&line, &config, &providers);
+            let said = agent_profile_warnings(&line, &config, &providers);
             assert_eq!(said, [""; 0], "{since}");
         }
     }
@@ -1871,7 +1895,8 @@ runners:
     /// it before that session opens.
     #[test]
     fn nothing_is_said_of_a_default_that_only_the_session_will_know() {
-        let config = config("version: 1\nrunners: {builder: {provider: claude, effort: max}}\n");
+        let config =
+            config("version: 1\nagent_profiles: {builder: {provider: claude, effort: max}}\n");
         let cli = Some(KnownCli::Claude);
         let lists = |_: &ProviderId| ProviderModels {
             cli,
@@ -1884,8 +1909,8 @@ runners:
         let providers = Providers::new(&config.host, lists);
         let fixed = providers.fixed(&config, Vec::new());
         let warnings = |loads| {
-            let line = fixed.line_of_a_runner(&config, loads, &name("builder"));
-            runner_warnings(&line, &config, &providers)
+            let line = fixed.line_of_an_agent_profile(&config, loads, &name("builder"));
+            agent_profile_warnings(&line, &config, &providers)
         };
         assert_eq!(config.run.default_loads, LoadsPolicy::Run);
         assert_eq!(
@@ -1895,19 +1920,20 @@ runners:
         assert_eq!(warnings(LoadsPolicy::Person), [""; 0]);
     }
 
-    /// Two runners can ask for the same model, and the sentence about it names neither.
+    /// Two agent profiles can ask for the same model, and the sentence about it names neither.
     #[test]
     fn a_warning_is_said_once() {
         let config = config(
-            "version: 1\nrunners:\n  builder: {provider: claude, model: claude-opus-7-0}\n  reviewer: {provider: claude, model: claude-opus-7-0}\n",
+            "version: 1\nagent_profiles:\n  builder: {provider: claude, model: claude-opus-7-0}\n  reviewer: {provider: claude, model: claude-opus-7-0}\n",
         );
         let providers = Providers::new(&config.host, offered);
         let models = providers.fixed(&config, Vec::new());
         let loads = config.run.default_loads;
-        let line = |runner| models.line_of_a_runner(&config, loads, &name(runner));
+        let line =
+            |agent_profile| models.line_of_an_agent_profile(&config, loads, &name(agent_profile));
         let launches = [line("builder"), line("reviewer")].concat();
         assert_eq!(
-            runner_warnings(&launches, &config, &providers),
+            agent_profile_warnings(&launches, &config, &providers),
             ["Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it."]
         );
     }
@@ -1915,9 +1941,9 @@ runners:
     #[test]
     fn a_family_nothing_lists_launches_only_on_a_cli_that_takes_families() {
         let config = config(
-            "version: 1\nrunners:\n  a: {provider: codex, model: gpt-astra}\n  b: {provider: antigravity, model: gemini-flash}\n  c: {provider: claude, model: opus}\n",
+            "version: 1\nagent_profiles:\n  a: {provider: codex, model: gpt-astra}\n  b: {provider: antigravity, model: gemini-flash}\n  c: {provider: claude, model: opus}\n",
         );
-        let said = |runner: &str, lists: bool| {
+        let said = |agent_profile: &str, lists: bool| {
             let nothing = |_: &ProviderId| ProviderModels::default();
             let providers = if lists {
                 Providers::new(&config.host, offered)
@@ -1925,7 +1951,11 @@ runners:
                 Providers::new(&config.host, nothing)
             };
             let models = providers.fixed(&config, Vec::new());
-            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
+            let line = models.line_of_an_agent_profile(
+                &config,
+                config.run.default_loads,
+                &name(agent_profile),
+            );
             unknown_version(&line[0], &providers, None).map(|problem| problem.message)
         };
         assert_eq!(
@@ -1947,9 +1977,9 @@ runners:
     #[test]
     fn a_limited_rule_waits_for_the_list_that_says_its_version() {
         let config = config(
-            "version: 1\nrunners:\n  latest: {provider: claude, model: opus}\n  own: {provider: claude}\n  fixed: {provider: claude, model: claude-opus-5-6}\n",
+            "version: 1\nagent_profiles:\n  latest: {provider: claude, model: opus}\n  own: {provider: claude}\n  fixed: {provider: claude, model: claude-opus-5-6}\n",
         );
-        for (allowed, runner, listed, waits) in [
+        for (allowed, agent_profile, listed, waits) in [
             ("claude-opus-5-5", "latest", false, true),
             ("claude-opus-5-5", "own", false, true),
             ("claude-opus-5-5", "latest", true, false),
@@ -1971,13 +2001,20 @@ runners:
             };
             let providers = Providers::new(&config.host, list);
             let models = providers.fixed(&config, Vec::new());
-            let line = models.line_of_a_runner(&config, config.run.default_loads, &name(runner));
+            let line = models.line_of_an_agent_profile(
+                &config,
+                config.run.default_loads,
+                &name(agent_profile),
+            );
             let problem = unknown_version(&line[0], &providers, Some(&policy));
             let rule = problem.map(|problem| problem.rule);
             let expected = waits.then_some("models_not_listed");
-            assert_eq!(rule, expected, "{allowed} for {runner}, listed {listed}");
+            assert_eq!(
+                rule, expected,
+                "{allowed} for {agent_profile}, listed {listed}"
+            );
             let judged = launches_judged(line, &providers, &policy);
-            assert_eq!(judged.is_empty(), waits, "{allowed} for {runner}");
+            assert_eq!(judged.is_empty(), waits, "{allowed} for {agent_profile}");
         }
     }
 

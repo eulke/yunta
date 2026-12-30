@@ -45,7 +45,7 @@ fn session(id: u8, model_name: &str, more: Value) -> SessionView {
         "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
         "node": "sort",
         "visit": 1,
-        "runner": "builder",
+        "agent_profile": "builder",
         "provider": "codex",
         "cli": "codex",
         "model": "the-id-1",
@@ -75,7 +75,7 @@ fn session(id: u8, model_name: &str, more: Value) -> SessionView {
 }
 
 #[test]
-fn a_preflight_names_the_model_of_each_session_and_what_each_runner_stands_for() {
+fn a_preflight_names_the_model_of_each_session_and_what_each_agent_profile_stands_for() {
     let script = NewRunScript::load().expect("the New run script parses");
     let run = RunRequest {
         workflow: "deep".into(),
@@ -100,7 +100,7 @@ fn a_preflight_names_the_model_of_each_session_and_what_each_runner_stands_for()
         "- **fix**: fixer is not declared",
         "- **audit**: Opus 5.6 · High (reviewer) + Antigravity default (reviewer-alt) · must not \
          share a model",
-        "## Runners",
+        "## Agent profiles",
         "- **builder**: Latest GPT Sol · Medium on Codex, version not reported",
         "- **reviewer**: Latest Opus on Claude Code (Opus 5.6 · High) · Claude Code ran out of \
          quota lately",
@@ -113,16 +113,16 @@ fn a_preflight_names_the_model_of_each_session_and_what_each_runner_stands_for()
 }
 
 #[test]
-fn a_launch_leaves_out_the_runners_it_does_not_use() {
+fn a_launch_leaves_out_the_agent_profiles_it_does_not_use() {
     let script = NewRunScript::load().expect("the New run script parses");
     let run = RunRequest {
         workflow: "tidy".into(),
         ..RunRequest::default()
     };
     let mut report = script.report(&run, PreflightMode::Readiness, Verdict::default());
-    let picked = script.runners.iter().find_map(|runner| {
-        let is_fixer = runner.name.as_str() == "fixer";
-        runner.model.clone().filter(|_| is_fixer)
+    let picked = script.agent_profiles.iter().find_map(|agent_profile| {
+        let is_fixer = agent_profile.name.as_str() == "fixer";
+        agent_profile.model.clone().filter(|_| is_fixer)
     });
     let seats = report.execution.steps.iter_mut();
     for seat in seats.flat_map(|step| &mut step.seats) {
@@ -181,7 +181,7 @@ fn a_provider_lists_its_models_by_family_with_what_a_person_writes_to_pick_one()
 }
 
 #[test]
-fn a_provider_says_the_rule_of_each_runner_and_what_it_is_today() {
+fn a_provider_says_the_rule_of_each_agent_profile_and_what_it_is_today() {
     let opus = json!({ "id": "opus", "name": "Opus" });
     let model = |id: &str, name: &str| json!({ "provider": "claude", "cli": "claude", "id": id, "name": name, "effort": "high" });
     let status = json!([{
@@ -190,7 +190,7 @@ fn a_provider_says_the_rule_of_each_runner_and_what_it_is_today() {
         "available": true,
         "hosts": [],
         "loopback_ipc": false,
-        "runner_models": {
+        "agent_profile_models": {
             "builder": {
                 "rule": { "kind": "latest", "family": opus },
                 "label": "Latest Opus",
@@ -223,14 +223,14 @@ fn a_provider_says_the_rule_of_each_runner_and_what_it_is_today() {
 }
 
 #[test]
-fn a_configuration_says_the_rule_of_each_runner() {
-    let runners = json!({
+fn a_configuration_says_the_rule_of_each_agent_profile() {
+    let agent_profiles = json!({
         "builder": { "provider": "claude", "model": "opus", "effort": "xhigh" },
         "docs": { "provider": "codex" },
         "fixer": { "provider": "claude", "model": "claude-opus-5-5" },
     });
     let mut config = Config::default();
-    config.run.runners = serde_json::from_value(runners).expect("runners");
+    config.run.agent_profiles = serde_json::from_value(agent_profiles).expect("agent_profiles");
     let config = serde_json::to_value(&config).expect("a configuration");
     let page = surco_markdown::page(&render_config_value(&config));
     for row in [
@@ -280,7 +280,7 @@ fn a_run_says_who_answers_in_each_conversation_and_why() {
         "standing": { "kind": "done" },
         "visits": 1,
         "seats": [
-            { "role": "builder", "runner": "builder", "model": "Haiku 5.5 · Low", "picked": true },
+            { "role": "builder", "agent_profile": "builder", "model": "Haiku 5.5 · Low", "picked": true },
         ],
     }))
     .expect("a step");

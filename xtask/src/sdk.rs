@@ -1,7 +1,7 @@
 //! Deterministic TypeScript 7 protocol SDK generator (`cargo xtask sdk [--check]`).
 //!
 //! Reads `crates/protocol/schemas/methods.json`, [`yunta_protocol::error::ErrorCode`],
-//! [`RunnerIcon`], [`RunnerPersonality`], [`CapKind`], the [`Mark`] of every state that travels ([`marked`]) and
+//! [`AgentProfileIcon`], [`AgentProfilePersonality`], [`CapKind`], the [`Mark`] of every state that travels ([`marked`]) and
 //! [`PreflightReport::REFUSAL_RULE`] to emit `web/src/protocol/generated.ts` strictly compatible
 //! with TypeScript 7 (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
 
@@ -12,7 +12,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use yunta_domain::breakdown::counted;
 use yunta_domain::cluster::DeploymentOutcome;
-use yunta_domain::config::{RunnerIcon, RunnerPersonality};
+use yunta_domain::config::{AgentProfileIcon, AgentProfilePersonality};
 use yunta_domain::event::{
     CapKind, CriterionVerdict, DecisionKind, HookResult, KnowledgeStatus, RunOutcome, RunStatus,
 };
@@ -219,14 +219,14 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
 
     out.push_str("export const SUBSCRIPTION_EVENT_METHOD = \"subscription.event\" as const;\n\n");
 
-    out.push_str("export const RUNNER_ICONS = [\n");
-    for icon in RunnerIcon::ALL {
+    out.push_str("export const AGENT_PROFILE_ICONS = [\n");
+    for icon in AgentProfileIcon::ALL {
         out.push_str(&format!("  \"{}\",\n", icon.as_str()));
     }
-    out.push_str("] as const satisfies readonly RunnerIcon[];\n\n");
+    out.push_str("] as const satisfies readonly AgentProfileIcon[];\n\n");
     out.push_str(&format!(
-        "export const RUNNER_PERSONALITY_MAX_CHARS = {};\n\n",
-        RunnerPersonality::MAX_CHARS
+        "export const AGENT_PROFILE_PERSONALITY_MAX_CHARS = {};\n\n",
+        AgentProfilePersonality::MAX_CHARS
     ));
 
     // Emit every cap and the caps that are the run's alone from `CapKind`, so a screen that

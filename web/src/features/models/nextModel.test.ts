@@ -10,7 +10,7 @@ const { now } = PICKER_SCRIPT;
 
 const STOPPED: StoppedSessionView = {
   step: "sort",
-  runner: "triage",
+  role: "triage",
   provider: "claude",
   model: {
     provider: "claude",
@@ -21,15 +21,15 @@ const STOPPED: StoppedSessionView = {
   },
 };
 
-it("keeps the stopped runner while its reviewer picks a model on another provider", () => {
-  const model = new NextModel({ ...STOPPED, role: "reader", icon: "owl", model: undefined });
-  expect(model.pill()).toMatchObject({ runner: "triage", icon: "owl", cli: null });
+it("keeps the stopped role while its reviewer picks a model on another provider", () => {
+  const model = new NextModel({ ...STOPPED, review_role: "reader", icon: "owl", model: undefined });
+  expect(model.pill()).toMatchObject({ role: "triage", icon: "owl", cli: null });
   model.open();
   model.modelsListed("never", PICKER_SCRIPT.lists);
   model.act({ kind: "pick", picks: { provider: "codex", id: "gpt-6.2-sol" } });
   model.close();
-  expect(model.pill()).toMatchObject({ runner: "triage", icon: "owl", cli: "codex" });
-  expect(model.pick()).toMatchObject({ runner: "reader", step: "sort", model: "gpt-6.2-sol" });
+  expect(model.pill()).toMatchObject({ role: "triage", icon: "owl", cli: "codex" });
+  expect(model.pick()).toMatchObject({ role: "reader", step: "sort", model: "gpt-6.2-sol" });
 });
 
 it("says that a failed step is tried again and one that was cut goes on", () => {

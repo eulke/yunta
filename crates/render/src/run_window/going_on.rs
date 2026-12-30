@@ -49,7 +49,7 @@ impl NextPick {
     /// How far it reaches, as a person reads it before they sign.
     pub(super) fn reaches(&self) -> String {
         let name = &self.name;
-        match &self.stopped_on.role {
+        match &self.stopped_on.review_role {
             Some(role) => format!("Only the reviewer {role} uses {name}, in this run."),
             None => format!("This run uses {name} from this step on."),
         }

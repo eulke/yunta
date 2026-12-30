@@ -10,17 +10,17 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{KnownCli, RunConfig, RunnerConfig};
+use crate::config::{AgentProfile, KnownCli, RunConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
     Receipt, RejudgmentReceipt, SpecDocument,
 };
 use crate::id::{
-    DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
-    OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, SourceId, StepId, TaskId,
+    AgentName, DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath,
+    OptionId, OutputName, ProjectId, ProviderId, RunId, Seq, SessionId, SourceId, StepId, TaskId,
     Timestamp, WorkerId, WorkflowName,
 };
-use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
+use crate::model::{AgentProfileVersions, ModelPick, PickedModel, RunModels};
 use crate::outside_plan::{AnsweredBy, OutsideAnswer, OutsideFile, PickedForPlan};
 use crate::project_limit::ProjectLimit;
 use crate::session_model::{ModelSaid, RelayCause, StandInView};
@@ -810,7 +810,7 @@ pub enum InfraCause {
     BudgetUnavailable {
         detail: String,
     },
-    RunnerMissing,
+    AgentProfileMissing,
     /// Fallback for historical event-log records lacking a typed `cause`.
     Other {
         detail: String,
@@ -837,7 +837,7 @@ impl InfraCause {
                 }
             }
             Self::BudgetUnavailable { detail } => detail.clone(),
-            Self::RunnerMissing => "The step has no runner to launch.".to_string(),
+            Self::AgentProfileMissing => "The step has no agent profile to launch.".to_string(),
             Self::Other { detail } => detail.clone(),
         }
     }
@@ -859,8 +859,8 @@ impl InfraCause {
             Self::BudgetUnavailable { .. } => {
                 Some("Check active run limits and turn status, then retry.".to_string())
             }
-            Self::RunnerMissing => {
-                Some("Configure a runner for this step, then retry.".to_string())
+            Self::AgentProfileMissing => {
+                Some("Configure an agent profile for this step, then retry.".to_string())
             }
             Self::CheckUnavailable { .. } | Self::Other { .. } => None,
         }
@@ -883,7 +883,7 @@ impl InfraCause {
             Self::BudgetUnavailable { detail } => {
                 format!("Could not confirm turn budget on {node}: {detail}")
             }
-            Self::RunnerMissing => format!("{node} has no runner to launch."),
+            Self::AgentProfileMissing => format!("{node} has no agent profile to launch."),
             Self::Other { detail } => format!("Infrastructure failure on {node}. {detail}"),
         }
     }
@@ -973,7 +973,7 @@ pub enum Failure {
     /// the trust store, a secret or the provider stopped it. The same for every launch kind (a
     /// session, a command, a check, a proof, an environment seed), and not something the step
     /// did, so a route for `session` or `command` never takes it. A person repairs each issue
-    /// and retries; the fallback runners are not tried, because the cause is this machine's.
+    /// and retries; the fallback agent profiles are not tried, because the cause is this machine's.
     LaunchRefused {
         issues: Vec<crate::launch::LaunchIssue>,
     },
@@ -1041,7 +1041,7 @@ impl Failure {
     /// kind, then `*`. A session lost to a cause that [`SessionFailureCause::hands_over`], once
     /// nobody was left in its line, never takes a route or an automatic retry: the cause is the
     /// account's, the organization's or the model's, not the step's, and a retry meets it again. Its
-    /// failure decision opens, where a person can pick another model or apply another runner.
+    /// failure decision opens, where a person can pick another model or apply another agent profile.
     ///
     /// Reviews that share a model take only a route written for that. No work is at fault, so `*`
     /// would send good work back, or make the same review again on the same model.
@@ -1406,7 +1406,7 @@ pub struct TurnAllocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<RunnerName>,
+    pub role: Option<AgentName>,
     /// Includes a writer planning its own work before individual tasks exist.
     pub implementation: bool,
     /// What the turn sets aside of the run's limit until it says what it used. Nothing in a
@@ -1496,10 +1496,10 @@ pub enum EventBody {
         /// Whether the run was started with `--ask-always` (`RunRequest.ask_always`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ask_always: bool,
-        /// Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.
+        /// Per-node (`node_id -> agent profile`) or default (`*`) agent profile overrides applied at start.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        runner_overrides: BTreeMap<String, RunnerName>,
-        /// The version each runner's model stood for when the run started, and the models the
+        agent_profile_overrides: BTreeMap<String, AgentName>,
+        /// The version each agent profile's model stood for when the run started, and the models the
         /// person picked. `config` keeps the rules as they were written.
         #[serde(default, skip_serializing_if = "RunModels::is_empty")]
         models: RunModels,
@@ -1542,16 +1542,16 @@ pub enum EventBody {
     /// The run goes on: a person started it again, or the engine did after a restart of its
     /// daemon, which goes on with what that person left.
     RunResumed {
-        /// The runner a person named to go on with.
+        /// The agent profile a person named to go on with.
         #[serde(default)]
-        runner_override: Option<RunnerName>,
-        /// The step whose seat that runner takes, which is the one the run goes back to. Absent
-        /// without a runner, and for a run that goes back to no session.
+        agent_profile_override: Option<AgentName>,
+        /// The step whose seat that agent profile takes, which is the one the run goes back to. Absent
+        /// without an agent profile, and for a run that goes back to no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<NodePath>,
-        /// The versions the run lacked of that runner and of everyone in its line.
+        /// The versions the run lacked of that agent profile and of everyone in its line.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        versions: BTreeMap<RunnerName, RunnerVersions>,
+        versions: BTreeMap<AgentName, AgentProfileVersions>,
     },
     RunFinished {
         outcome: RunOutcome,
@@ -1566,21 +1566,21 @@ pub enum EventBody {
         node: Option<NodePath>,
     },
     /// A person applied, from a failure decision, the definition their configuration now gives
-    /// a runner. Later sessions of that runner launch with `config`. Not a refresh of the run's
+    /// an agent profile. Later sessions of that agent profile launch with `config`. Not a refresh of the run's
     /// configuration: nothing else of the run changes.
-    RunnerRebound {
-        runner: RunnerName,
-        config: RunnerConfig,
+    AgentProfileRebound {
+        agent_profile: AgentName,
+        config: AgentProfile,
         /// What `config` and the models in its list stood for, and the versions the run lacked of
         /// everyone else in its line.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        versions: BTreeMap<RunnerName, RunnerVersions>,
+        versions: BTreeMap<AgentName, AgentProfileVersions>,
         /// What the person was told of `config` when they applied it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<String>,
     },
     /// A person picked a model for the sessions a started run has yet to open. Not a rebind: the
-    /// runner keeps its definition and its fallbacks.
+    /// agent profile keeps its definition and its fallbacks.
     ModelPicked {
         pick: PickedModel,
         /// What the person asked for, as the request wrote it: `opus`, where `pick` has the
@@ -1666,12 +1666,12 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         /// A review seat owns instructions even before the first turn starts.
-        /// Its fallback runner can differ from this role.
+        /// Its fallback agent profile can differ from this role.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        review_role: Option<crate::id::RunnerName>,
-        /// Runner name that opened this session when known.
+        review_role: Option<crate::id::AgentName>,
+        /// Agent profile name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        runner_name: Option<crate::id::RunnerName>,
+        agent_profile_name: Option<crate::id::AgentName>,
         /// The session whose work this one goes on with, without a person starting it again: the
         /// one it took over from, or the one that a question, a restart of the daemon or a failed
         /// native resume cut. Absent for one that begins the work.
@@ -1716,7 +1716,7 @@ pub enum EventBody {
     ReviewCompleted {
         node: NodePath,
         visit: u32,
-        role: RunnerName,
+        role: AgentName,
         session: SessionId,
         candidate: String,
         contract: Digest,
@@ -1734,7 +1734,7 @@ pub enum EventBody {
         session: SessionId,
         cause: String,
         /// Why the provider's account refused the session, when that is what handed its work to
-        /// the next runner.
+        /// the next agent profile.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refusal: Option<SessionFailureCause>,
     },
@@ -2163,7 +2163,7 @@ impl EventBody {
             Self::RunFinished { .. } => "run_finished",
             Self::RunClosed => "run_closed",
             Self::GrantRecorded { .. } => "grant_recorded",
-            Self::RunnerRebound { .. } => "runner_rebound",
+            Self::AgentProfileRebound { .. } => "agent_profile_rebound",
             Self::ModelPicked { .. } => "model_picked",
             Self::NodeStarted { .. } => "node_started",
             Self::NodeFinished { .. } => "node_finished",
@@ -2370,14 +2370,14 @@ impl EventBody {
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
     /// session diagnostics that name a private gateway, a provider path or a local policy, and
     /// unredacted repository URLs or unsafe remote names in historical `run_created` config.
-    /// A runner keeps its icon but leaves its instructions in the local record.
+    /// An agent profile keeps its icon but leaves its instructions in the local record.
     /// An issue keeps the code, message and fix written for a remote reader.
     pub fn redact_launch_for_remote(&mut self) {
         match self {
             Self::RunCreated { config, .. } => {
                 **config = config.redacted_for_remote_wire();
             }
-            Self::RunnerRebound { config, .. } => config.personality = None,
+            Self::AgentProfileRebound { config, .. } => config.personality = None,
             Self::SessionOpened { launch, .. } => *launch = launch.redacted_for_remote(),
             Self::NodeFailed {
                 failure: Failure::LaunchRefused { issues },
@@ -2730,26 +2730,26 @@ mod tests {
         }
     }
 
-    /// Rebinding a runner cannot disclose instructions from a local layer to remote readers.
+    /// Rebinding an agent profile cannot disclose instructions from a local layer to remote readers.
     /// Reached by: `crates/domain/src/config.rs`
     #[test]
-    fn a_remote_reader_sees_the_runner_icon_but_not_the_personality_on_rebind() {
-        let config = RunnerConfig {
+    fn a_remote_reader_sees_the_agent_profile_icon_but_not_the_personality_on_rebind() {
+        let config = AgentProfile {
             personality: Some("Keep it short.".parse().unwrap()),
-            icon: Some(crate::config::RunnerIcon::Owl),
-            ..RunnerConfig::new(crate::id::ProviderId::parse("codex").unwrap())
+            icon: Some(crate::config::AgentProfileIcon::Owl),
+            ..AgentProfile::new(crate::id::ProviderId::parse("codex").unwrap())
         };
-        let mut body = EventBody::RunnerRebound {
-            runner: RunnerName::parse("check").unwrap(),
+        let mut body = EventBody::AgentProfileRebound {
+            agent_profile: AgentName::parse("check").unwrap(),
             config,
             versions: BTreeMap::new(),
             warnings: Vec::new(),
         };
         body.redact_launch_for_remote();
-        let EventBody::RunnerRebound { config, .. } = body else {
+        let EventBody::AgentProfileRebound { config, .. } = body else {
             panic!("the event keeps its kind");
         };
-        assert_eq!(config.icon, Some(crate::config::RunnerIcon::Owl));
+        assert_eq!(config.icon, Some(crate::config::AgentProfileIcon::Owl));
         assert!(config.personality.is_none());
     }
 
@@ -2780,7 +2780,7 @@ mod tests {
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -2943,7 +2943,7 @@ mod tests {
                 paths: vec!["tests/checkout.rs".into()],
             },
             Failure::Infra {
-                cause: InfraCause::RunnerMissing,
+                cause: InfraCause::AgentProfileMissing,
                 retries: 2,
             },
         ] {

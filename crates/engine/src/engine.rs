@@ -14,10 +14,12 @@ use serde_json::Value;
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
-use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
+use yunta_domain::check::{
+    check_recorded_workflow, check_workflow, CheckContext, CheckProfile, CheckedWorkflow,
+};
 use yunta_domain::config::{
-    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, ForgeConfig, HostConfig,
-    KnownCli, LoadsPolicy, RunConfig, RunnerConfig,
+    parse_config, resolve_layers, AgentProfile, Config, ConfigLayer, ConfigScope, ForgeConfig,
+    HostConfig, KnownCli, LoadsPolicy, RunConfig,
 };
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
@@ -27,8 +29,8 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, ActiveCallFrame, OpenDecision, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
-    BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName,
-    ProjectId, ProviderId, RunId, RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp,
+    AgentName, BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId,
+    OutputName, ProjectId, ProviderId, RunId, RunRef, RunRefMatch, Seq, SessionId, Timestamp,
     WorkflowName,
 };
 use yunta_domain::ingestion::{
@@ -77,10 +79,10 @@ use yunta_protocol::methods::{
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::usage::{LimitOrigin, PlanFitView};
 use yunta_protocol::views::{
-    DecisionView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind, PreflightReport,
-    ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView, RemediationAction,
-    RunOutline, RunView, RunnerChangeView, RunnerModelView, VerifyReport, VoiceMessage,
-    WorkflowInputView,
+    AgentProfileChangeView, AgentProfileModelView, DecisionView, LaunchIssueView, Page,
+    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView, ProjectView,
+    ProviderGatewayStatusView, ProviderStatusView, RemediationAction, RunOutline, RunView,
+    VerifyReport, VoiceMessage, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_sandbox::env::SecretRedactor;
@@ -95,7 +97,7 @@ use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorktreeManager;
 
 use crate::exec_loop::budget::{run_limit, LiveSpends, NO_EXACT_LIMIT};
-use crate::exec_loop::prompt::{plan_shown_at, ResolvedRunner};
+use crate::exec_loop::prompt::{plan_shown_at, ResolvedAgentProfile};
 use crate::exec_loop::steps::{IT_IS_DONE, LEAVE_OUT};
 use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
@@ -111,8 +113,8 @@ use crate::left_out::steps_nobody_does;
 use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
-    launches_judged, runner_warnings, unpriced_warnings, what_stops, Asked, Problem, Providers,
-    StartModels, MODELS_NOT_LISTED,
+    agent_profile_warnings, launches_judged, unpriced_warnings, what_stops, Asked, Problem,
+    Providers, StartModels, MODELS_NOT_LISTED,
 };
 use crate::model_views::rule_in_words;
 use crate::notes::AnswerDraft;
@@ -135,8 +137,8 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 /// What an answer to a decision applied to its run, in the words of a screen.
 #[derive(Debug, Clone, Default)]
 pub struct AppliedAnswer {
-    /// Each runner `rebind` applied beside the definition the run had.
-    pub rebound: Vec<RunnerChangeView>,
+    /// Each agent profile `rebind` applied beside the definition the run had.
+    pub rebound: Vec<AgentProfileChangeView>,
     /// The sentence of the grant `grant` recorded.
     pub granted: Option<String>,
     /// The model `retry` goes on with, when the person picked one.
@@ -244,8 +246,8 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
 
 /// Shared project advisory for preflight and migration previews.
 #[must_use]
-pub fn starter_pin_warning(runners: &str) -> String {
-    format!("Fixed pins in .yunta/config.yaml match a starter template: {runners}. Keep intentional pins. A family such as opus follows its newest version. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
+pub fn starter_pin_warning(agent_profiles: &str) -> String {
+    format!("Fixed pins in .yunta/config.yaml match a starter template: {agent_profiles}. Keep intentional pins. A family such as opus follows its newest version. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
 }
 
 /// Load outcome for one configuration layer (`machine`, `person`, or `project`).
@@ -293,16 +295,16 @@ struct StartConfig {
 /// decision. Computed each time it is read and never stored: the person usually edits the file
 /// after the node fails.
 pub(crate) struct LiveDrift {
-    /// The runner definitions `rebind` applies, each with the name the run knows it by.
-    pub(crate) change: BTreeMap<RunnerName, RunnerConfig>,
-    /// The events `rebind` writes, one for each of those runners, or why it applies nothing now:
+    /// The agent profile definitions `rebind` applies, each with the name the run knows it by.
+    pub(crate) change: BTreeMap<AgentName, AgentProfile>,
+    /// The events `rebind` writes, one for each of those agent profiles, or why it applies nothing now:
     /// no change, or a change the checks refuse.
     pub(crate) rebound: Result<Vec<EventBody>, ProtocolError>,
-    /// The configuration gives the node the runners it has.
+    /// The configuration gives the node the agent profiles it has.
     pub(crate) unchanged: bool,
     /// Keys of the frozen configuration, and `workflow`, that a start now freezes differently.
     pub(crate) frozen: Vec<String>,
-    /// The layer whose file defines the changed runners now, when one layer does.
+    /// The layer whose file defines the changed agent profiles now, when one layer does.
     pub(crate) defined_in: Option<ConfigScope>,
 }
 
@@ -500,12 +502,12 @@ impl LoadedConfigReport {
         out
     }
 
-    /// Returns `true` when `.yunta/config.yaml` exists on disk or at least one runner is configured
+    /// Returns `true` when `.yunta/config.yaml` exists on disk or at least one agent profile is configured
     /// across effective layers.
     #[must_use]
     pub fn is_project_initialized(&self) -> bool {
         !matches!(self.project, ConfigLayerLoadState::Absent)
-            || !self.effective.run.runners.is_empty()
+            || !self.effective.run.agent_profiles.is_empty()
     }
 
     /// Refuses a start fail-closed on any invalid layer (`config_invalid`) or uninitialized
@@ -521,9 +523,11 @@ impl LoadedConfigReport {
         if !self.is_project_initialized() {
             return Err(ProtocolError::refused(
                 "project_not_initialized",
-                "repository has no `.yunta/config.yaml` and no configured runners",
+                "repository has no `.yunta/config.yaml` and no configured agent profiles",
             )
-            .with_fix("Run `yunta init` to configure runners and commands for this repository."));
+            .with_fix(
+                "Run `yunta init` to configure agent profiles and commands for this repository.",
+            ));
         }
         if let Some(violation) = self
             .effective
@@ -698,10 +702,10 @@ fn parse_config_layer_raw(
             let starter_pins = layer
                 .config
                 .run
-                .runners
+                .agent_profiles
                 .iter()
-                .filter_map(|(name, runner)| {
-                    runner
+                .filter_map(|(name, agent_profile)| {
+                    agent_profile
                         .model
                         .as_deref()
                         .filter(|model| yunta_domain::edit::starter_inherited_pin(model))
@@ -1201,11 +1205,12 @@ fn resolve_org_config_path(data_dir: &Path) -> PathBuf {
     PathBuf::from("/etc/yunta/org-config.yaml")
 }
 
-fn apply_run_request_overrides(
+pub(crate) fn apply_run_request_overrides(
     wf: &mut Workflow,
     effective_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
     req: &RunRequest,
     cfg: &Config,
+    check: &CheckContext,
 ) -> Result<(), ProtocolError> {
     // Check explicit answers on new requests only. Replaying frozen workflows
     // must preserve the gate choices that the run originally accepted.
@@ -1230,7 +1235,7 @@ fn apply_run_request_overrides(
     }
     // Stored overrides replay the choices accepted when the run started.
     for key in req
-        .runners
+        .agent_profiles
         .keys()
         .filter(|k| !matches!(k.as_str(), "*" | "default"))
     {
@@ -1240,17 +1245,29 @@ fn apply_run_request_overrides(
         if wf
             .nodes
             .get(&nid)
-            .is_some_and(|node| matches!(&node.kind, NodeKind::Agent(a) if a.runners.len() > 1))
+            .is_some_and(|node| matches!(&node.kind, NodeKind::Agent(a) if a.roles.len() > 1))
         {
             return Err(ProtocolError::invalid(
                 "review_roles_required",
                 format!(
-                    "Node {nid} requires multiple reviewers. A single runner cannot replace them."
+                    "Node {nid} requires multiple reviewers. A single agent profile cannot replace them."
                 ),
             ));
         }
     }
-    apply_run_request_overrides_raw(wf, effective_gates, req.ask_always, &req.runners, &cfg.run)
+    apply_run_request_overrides_raw(
+        wf,
+        effective_gates,
+        req.ask_always,
+        &req.agent_profiles,
+        &cfg.run,
+    )?;
+    validate_hierarchical_agent_profile_overrides(
+        wf,
+        &req.agent_profiles,
+        check,
+        cfg.run.limits.call_depth,
+    )
 }
 
 fn apply_ask_always_and_approver_gates(
@@ -1284,22 +1301,32 @@ fn apply_ask_always_and_approver_gates(
     }
 }
 
-fn validate_hierarchical_runner_overrides(
+fn validate_hierarchical_agent_profile_overrides(
     root_wf: &Workflow,
-    runners: &BTreeMap<String, RunnerName>,
-    workflows: &WorkflowStore,
-    allow_person: bool,
+    agent_profiles: &BTreeMap<String, AgentName>,
+    context: &CheckContext,
     max_call_depth: u32,
 ) -> Result<(), ProtocolError> {
-    for node_key in runners.keys() {
+    let mut seen = BTreeMap::new();
+    for (node_key, agent_profile) in agent_profiles {
         let trimmed = node_key.trim();
+        let key = if trimmed == "default" { "*" } else { trimmed };
+        if seen
+            .insert(key, agent_profile)
+            .is_some_and(|other| other != agent_profile)
+        {
+            return Err(ProtocolError::invalid(
+                "invalid_agent_profile_override",
+                format!("More than one agent profile is selected for `{key}`. Keep one override."),
+            ));
+        }
         if trimmed == "*" || trimmed == "default" || !trimmed.contains('/') {
             continue;
         }
         let path = NodePath::parse(trimmed).map_err(|e| {
             ProtocolError::invalid(
                 "unknown_node",
-                format!("invalid node path `{node_key}` in `--runner` override: {e}"),
+                format!("invalid node path `{node_key}` in `--agent-profile` override: {e}"),
             )
         })?;
         let segments: Vec<&str> = path.as_str().split('/').collect();
@@ -1308,24 +1335,24 @@ fn validate_hierarchical_runner_overrides(
             return Err(ProtocolError::invalid(
                 "call_depth_exceeded",
                 format!(
-                    "`--runner` override `{node_key}` traverses {call_hops} `call` hops, exceeding `limits.call_depth` ({max_call_depth})"
+                    "`--agent-profile` override `{node_key}` traverses {call_hops} `call` hops, exceeding `limits.call_depth` ({max_call_depth})"
                 ),
             ));
         }
-        let mut cur_wf = root_wf.clone();
+        let mut cur_wf = root_wf;
         for (idx, seg) in segments.iter().enumerate() {
             let nid = NodeId::parse(seg).map_err(|e| {
                 ProtocolError::invalid(
                     "unknown_node",
                     format!(
-                        "invalid node segment `{seg}` in `--runner` override `{node_key}`: {e}"
+                        "invalid node segment `{seg}` in `--agent-profile` override `{node_key}`: {e}"
                     ),
                 )
             })?;
             let Some(node) = cur_wf.nodes.get(&nid) else {
                 return Err(ProtocolError::invalid(
                     "unknown_node",
-                    format!("node `{node_key}` in `--runner` override does not exist in workflow"),
+                    format!("node `{node_key}` in `--agent-profile` override does not exist in workflow"),
                 ));
             };
             if idx + 1 < segments.len() {
@@ -1340,33 +1367,33 @@ fn validate_hierarchical_runner_overrides(
                 }
                 let NodeKind::Call(c) = &node.kind else {
                     return Err(ProtocolError::invalid(
-                        "invalid_runner_override",
+                        "invalid_agent_profile_override",
                         format!(
-                            "segment `{seg}` in `--runner` override `{node_key}` is not a `call` node"
+                            "segment `{seg}` in `--agent-profile` override `{node_key}` is not a `call` node"
                         ),
                     ));
                 };
-                let (_, sub_wf) = workflows
-                    .get_scoped(c.workflow.as_str(), None, allow_person)
-                    .map_err(|_| {
+                let sub_wf = context.called_workflows
+                    .get(c.workflow.as_str())
+                    .ok_or_else(|| {
                         ProtocolError::invalid(
                             "unknown_node",
                             format!(
-                                "called workflow `{}` in `--runner` override `{node_key}` was not found",
+                                "called workflow `{}` in `--agent-profile` override `{node_key}` was not found",
                                 c.workflow
                             ),
                         )
                     })?;
                 cur_wf = sub_wf;
-            } else if matches!(&node.kind, NodeKind::Agent(a) if a.runners.len() > 1) {
+            } else if matches!(&node.kind, NodeKind::Agent(a) if a.roles.len() > 1) {
                 return Err(ProtocolError::invalid("review_roles_required", format!(
-                    "Node {node_key} requires multiple reviewers. A single runner cannot replace them."
+                    "Node {node_key} requires multiple reviewers. A single agent profile cannot replace them."
                 )));
             } else if !matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 return Err(ProtocolError::invalid(
-                    "invalid_runner_override",
+                    "invalid_agent_profile_override",
                     format!(
-                        "node `{node_key}` does not run a provider session and cannot take a runner override"
+                        "node `{node_key}` does not run a provider session and cannot take an agent profile override"
                     ),
                 ));
             }
@@ -1379,29 +1406,30 @@ pub(crate) fn apply_run_request_overrides_raw(
     wf: &mut Workflow,
     effective_gates: &mut BTreeMap<GateId, OptionId>,
     ask_always: bool,
-    runners: &BTreeMap<String, RunnerName>,
+    agent_profiles: &BTreeMap<String, AgentName>,
     cfg: &RunConfig,
 ) -> Result<(), ProtocolError> {
     apply_ask_always_and_approver_gates(wf, effective_gates, ask_always);
-    for (node_key, runner_name) in runners {
-        if !cfg.runners.contains_key(runner_name) {
+    for (node_key, agent_profile_name) in agent_profiles {
+        if !cfg.configured_agent_profile(agent_profile_name) {
             return Err(ProtocolError::invalid(
-                "unknown_runner",
+                "unknown_agent_profile",
                 format!(
-                    "runner override `{runner_name}` is not declared under `runners:` in config"
+                    "agent profile override `{agent_profile_name}` is not declared under `agent_profiles:` in config"
                 ),
             ));
         }
         let trimmed = node_key.trim();
         if trimmed == "*" || trimmed == "default" {
-            wf.defaults.runner = Some(runner_name.clone());
+            wf.defaults.role = Some(agent_profile_name.clone());
+            wf.defaults.agent_profile_override = true;
             continue;
         }
         if trimmed.contains('/') {
             let path = NodePath::parse(trimmed).map_err(|e| {
                 ProtocolError::invalid(
                     "unknown_node",
-                    format!("invalid node path `{node_key}` in `--runner` override: {e}"),
+                    format!("invalid node path `{node_key}` in `--agent-profile` override: {e}"),
                 )
             })?;
             let first = path.as_str().split('/').next().unwrap_or_default();
@@ -1413,7 +1441,7 @@ pub(crate) fn apply_run_request_overrides_raw(
                 return Err(ProtocolError::invalid(
                     "unknown_node",
                     format!(
-                        "hierarchical `--runner` override `{node_key}` must start with a `call` node in this workflow"
+                        "hierarchical `--agent-profile` override `{node_key}` must start with a `call` node in this workflow"
                     ),
                 ));
             }
@@ -1422,27 +1450,28 @@ pub(crate) fn apply_run_request_overrides_raw(
         let nid = NodeId::parse(trimmed).map_err(|e| {
             ProtocolError::invalid(
                 "unknown_node",
-                format!("invalid node id `{node_key}` in `--runner` override: {e}"),
+                format!("invalid node id `{node_key}` in `--agent-profile` override: {e}"),
             )
         })?;
         let Some(node) = wf.nodes.get_mut(&nid) else {
             return Err(ProtocolError::invalid(
                 "unknown_node",
-                format!("node `{nid}` in `--runner` override does not exist in workflow"),
+                format!("node `{nid}` in `--agent-profile` override does not exist in workflow"),
             ));
         };
+        node.common.agent_profile_override = true;
         match &mut node.kind {
             NodeKind::Agent(a) => {
-                a.runner = Some(runner_name.clone());
-                a.runners.clear();
+                a.role = Some(agent_profile_name.clone());
+                a.roles.clear();
             }
             NodeKind::Tasks(t) => {
-                t.runner = Some(runner_name.clone());
+                t.role = Some(agent_profile_name.clone());
             }
             _ => {
                 return Err(ProtocolError::invalid(
-                    "invalid_runner_override",
-                    format!("node `{nid}` does not run a provider session and cannot take a runner override"),
+                    "invalid_agent_profile_override",
+                    format!("node `{nid}` does not run a provider session and cannot take an agent profile override"),
                 ));
             }
         }
@@ -1455,23 +1484,24 @@ pub(crate) fn apply_call_overrides_raw(
     given_gates: &mut BTreeMap<GateId, OptionId>,
     call_path: &NodePath,
     ask_always: bool,
-    runner_overrides: &BTreeMap<String, RunnerName>,
+    agent_profile_overrides: &BTreeMap<String, AgentName>,
     cfg: &RunConfig,
 ) -> Result<(), ProtocolError> {
     apply_ask_always_and_approver_gates(wf, given_gates, ask_always);
     let prefix = format!("{}/", call_path.as_str());
-    for (node_key, runner_name) in runner_overrides {
-        if !cfg.runners.contains_key(runner_name) {
+    for (node_key, agent_profile_name) in agent_profile_overrides {
+        if !cfg.configured_agent_profile(agent_profile_name) {
             return Err(ProtocolError::invalid(
-                "unknown_runner",
+                "unknown_agent_profile",
                 format!(
-                    "runner override `{runner_name}` is not declared under `runners:` in config"
+                    "agent profile override `{agent_profile_name}` is not declared under `agent_profiles:` in config"
                 ),
             ));
         }
         let trimmed = node_key.trim();
         if trimmed == "*" || trimmed == "default" {
-            wf.defaults.runner = Some(runner_name.clone());
+            wf.defaults.role = Some(agent_profile_name.clone());
+            wf.defaults.agent_profile_override = true;
             continue;
         }
         let Some(child_key) = trimmed.strip_prefix(&prefix) else {
@@ -1486,13 +1516,14 @@ pub(crate) fn apply_call_overrides_raw(
         let Some(node) = wf.nodes.get_mut(&nid) else {
             continue;
         };
+        node.common.agent_profile_override = true;
         match &mut node.kind {
             NodeKind::Agent(a) => {
-                a.runner = Some(runner_name.clone());
-                a.runners.clear();
+                a.role = Some(agent_profile_name.clone());
+                a.roles.clear();
             }
             NodeKind::Tasks(t) => {
-                t.runner = Some(runner_name.clone());
+                t.role = Some(agent_profile_name.clone());
             }
             _ => {}
         }
@@ -2866,6 +2897,20 @@ impl Engine {
         }
     }
 
+    /// A run that excludes personal definitions at admission still excludes them after restart.
+    fn run_reads_personal_workflows(&self, events: &[Event]) -> bool {
+        !self.is_remote_mode()
+            && events.iter().any(|event| {
+                matches!(
+                    &event.body,
+                    EventBody::RunCreated {
+                        remote_caller: false,
+                        ..
+                    }
+                )
+            })
+    }
+
     /// Returns the workflow source file path on disk for `run_id`, rehydrating from
     /// `RunCreated.workflow` across daemon restarts so pack prompts continue loading verbatim.
     pub(crate) fn run_workflow_path(&self, run_id: &RunId) -> Option<PathBuf> {
@@ -2884,7 +2929,11 @@ impl Engine {
         })?;
         let (_, path) = self
             .workflows
-            .resolve_path_scoped(wf_name.as_str(), None, !self.is_remote_mode())
+            .resolve_path_scoped(
+                wf_name.as_str(),
+                None,
+                self.run_reads_personal_workflows(&events),
+            )
             .ok()?;
         if let Ok(mut m) = self.run_workflow_paths.lock() {
             m.insert(run_id.clone(), path.clone());
@@ -2916,7 +2965,11 @@ impl Engine {
         })?;
         let (_, path) = self
             .workflows
-            .resolve_path_scoped(wf_name.as_str(), None, !self.is_remote_mode())
+            .resolve_path_scoped(
+                wf_name.as_str(),
+                None,
+                self.run_reads_personal_workflows(&events),
+            )
             .ok()?;
         if let Ok(mut m) = self.run_call_workflow_paths.lock() {
             m.insert((run_id.clone(), call_path.clone()), path.clone());
@@ -5558,19 +5611,43 @@ impl Engine {
         let mut cfg = self.run_config_with_policy(&raw_cfg_arc, effective_policy.as_ref());
         freeze_limit(&mut cfg, &wf, &ChosenLimit::default());
         let no_overrides = BTreeMap::new();
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(wf_name_raw),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.run.limits.call_depth,
+        );
         let reach = Reach {
             workflows: &self.workflows,
+            check: Some(&check_ctx),
             allow_person,
             config: &cfg.run,
             ask_always: false,
-            runners: &no_overrides,
+            agent_profiles: &no_overrides,
             picked_steps: Vec::new(),
             taken_seats: None,
             recorded: None,
         };
         let reachable = reach.from(wf.clone(), Some(wf_name_raw), None);
-        let providers = self.providers(&cfg);
-        let models = providers.fixed(&cfg, Vec::new());
+        let prepared = reachable.prepared(&cfg, &check_ctx)?;
+        let providers = self.providers(&prepared);
+        let StartModels {
+            config: cfg,
+            models,
+            problems,
+            ..
+        } = crate::model_picks::of_a_start(&Asked {
+            picks: &[],
+            places: &reachable.places(&prepared.run).0,
+            config: &prepared,
+            providers: &providers,
+            policy: effective_policy.as_ref(),
+        });
+        if let Some(problem) = problems.first() {
+            return Err(problem.refusal());
+        }
         let sessions = reachable.sessions(&cfg, &models);
         validate_start_gateways(&sessions, &cfg, &models, &no_overrides)
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
@@ -5604,8 +5681,6 @@ impl Engine {
             let launches = crate::launches::launches(&sessions, &no_overrides, &cfg, &models);
             let judged = launches_judged(launches, &providers, org);
             validate_launches_against_policy(&judged, &cfg, org, !allow_person)?;
-            let mut no_gates = BTreeMap::new();
-            enforce_ask_floor(&mut wf, &mut no_gates, org);
         }
         let max_artifact_bytes = cfg.run.limits.artifact_size.0;
         if max_artifact_bytes > 0 {
@@ -5622,24 +5697,6 @@ impl Engine {
                     }
                 }
             }
-        }
-        {
-            let mut no_gates = BTreeMap::new();
-            let adoption_ctx = self.workflows.build_check_context_for_workflow(
-                &wf,
-                Some(wf_name_raw),
-                Some(&wf_path),
-                CheckProfile::Standard,
-                allow_person,
-                cfg.run.limits.call_depth,
-            );
-            enforce_adoption_level_on_workflow(
-                &mut wf,
-                &mut no_gates,
-                &cfg.run,
-                adoption.effective_level,
-                &adoption_ctx,
-            )?;
         }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
@@ -5667,18 +5724,16 @@ impl Engine {
                             ));
                         }
                     }
-                    let check = self.workflows.check_source_with_context_scoped(
-                        &src_view.source,
-                        &cfg,
-                        Some(&wf_path),
-                        CheckProfile::UntrustedSafe,
-                        allow_person,
-                    );
-                    if !check.ok {
-                        let msg = check
-                            .diagnostics
+                    // Apply the trust check to the source that selected the roles, before
+                    // policy or adoption can raise the workflow's own approval requirements.
+                    let safe = CheckContext {
+                        profile: CheckProfile::UntrustedSafe,
+                        ..check_ctx.clone()
+                    };
+                    if let Err(diags) = check_workflow(wf.clone(), &cfg, &safe) {
+                        let msg = diags
                             .iter()
-                            .map(|d| format!("[{}] {}", d.rule, d.message))
+                            .map(|d| format!("[{}] {}", d.rule.as_str(), d.message))
                             .collect::<Vec<_>>()
                             .join("; ");
                         return Err(ProtocolError::new(
@@ -5691,6 +5746,19 @@ impl Engine {
             }
         }
 
+        {
+            let mut no_gates = BTreeMap::new();
+            if let Some(org) = effective_policy.as_ref() {
+                enforce_ask_floor(&mut wf, &mut no_gates, org);
+            }
+            enforce_adoption_level_on_workflow(
+                &mut wf,
+                &mut no_gates,
+                &cfg.run,
+                adoption.effective_level,
+                &check_ctx,
+            )?;
+        }
         // Validate workflow, resolve base SHA, and persist workflow blob before claiming an
         // incident slot so invalid workflows cannot leave phantom incident records.
         let cache_key = if effective_policy.is_none() {
@@ -5729,14 +5797,6 @@ impl Engine {
                 }
             }
             None => {
-                let check_ctx = self.workflows.build_check_context_for_workflow(
-                    &wf,
-                    Some(wf_name_raw),
-                    Some(&wf_path),
-                    CheckProfile::Standard,
-                    allow_person,
-                    cfg.run.limits.call_depth,
-                );
                 let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
                     let msg = diags
                         .iter()
@@ -5829,7 +5889,7 @@ impl Engine {
                 effective_level: Some(adoption.effective_level.as_u8()),
                 spend_project: Some(project_id.clone()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models,
                 merge_repair_item_id: None,
                 workflow_pack,
@@ -6435,25 +6495,25 @@ impl Engine {
         );
     }
 
-    /// What people call the model `runner` asks for: the name the run fixed, its provider's list,
+    /// What people call the model `agent_profile` asks for: the name the run fixed, its provider's list,
     /// or its ID. `None` when it leaves the model to its CLI.
     pub(crate) fn name_of_asked_model(
         &self,
         config: &Config,
-        runner: &ResolvedRunner,
+        agent_profile: &ResolvedAgentProfile,
     ) -> Option<String> {
-        let model = runner.model.as_deref()?;
-        let cli = runner.declaration.builtin;
+        let model = agent_profile.model.as_deref()?;
+        let cli = agent_profile.declaration.builtin;
         let listed = || {
             let offered = self.offered_models(config);
-            let offered = offered.of(&config.host, &runner.provider_id);
+            let offered = offered.of(&config.host, &agent_profile.provider_id);
             offered.known_as(model).map(|listed| listed.name.clone())
         };
-        let name = runner.model_name.clone().or_else(listed);
+        let name = agent_profile.model_name.clone().or_else(listed);
         Some(name.unwrap_or_else(|| name_of(cli, model)))
     }
 
-    /// Use the caller's scoped configuration so remote status omits personal runners.
+    /// Use the caller's scoped configuration so remote status omits personal agent profiles.
     pub fn provider_statuses_for(&self, config: &Config) -> Vec<ProviderStatusView> {
         self.provider_statuses_for_caller(config, self.is_remote_mode())
     }
@@ -6518,7 +6578,7 @@ impl Engine {
                         })
                         .collect(),
                     loopback_ipc: decl.loopback_ipc,
-                    runner_models: BTreeMap::new(),
+                    agent_profile_models: BTreeMap::new(),
                     gateway,
                     issues: issues
                         .iter()
@@ -6530,24 +6590,25 @@ impl Engine {
             })
             .collect();
         let offered = self.offered_models(config);
-        for (name, runner) in &config.run.runners {
-            let id = config.host.launches_as(&runner.provider);
+        for (name, agent_profile) in &config.run.agent_profiles {
+            let id = config.host.launches_as(&agent_profile.provider);
             let Some(status) = providers.iter_mut().find(|p| p.id == id.as_str()) else {
                 continue;
             };
-            let offered = offered.of(&config.host, &runner.provider);
-            let rule = ModelRule::read(runner.model.as_deref(), &offered);
-            let provider = yunta_domain::config::provider_name(&id, runner.known_cli(config));
-            let model = RunnerModelView {
-                icon: runner.icon,
+            let offered = offered.of(&config.host, &agent_profile.provider);
+            let rule = ModelRule::read(agent_profile.model.as_deref(), &offered);
+            let provider =
+                yunta_domain::config::provider_name(&id, agent_profile.known_cli(config));
+            let model = AgentProfileModelView {
+                icon: agent_profile.icon,
                 label: rule.label(&provider),
-                today: offered.exact(runner),
+                today: offered.exact(agent_profile),
                 newer: offered.newer_than(&rule).map(|model| model.name.clone()),
-                from_starter: (runner.model.as_deref())
+                from_starter: (agent_profile.model.as_deref())
                     .is_some_and(yunta_domain::edit::starter_inherited_pin),
                 rule,
             };
-            status.runner_models.insert(name.to_string(), model);
+            status.agent_profile_models.insert(name.to_string(), model);
         }
         providers
     }
@@ -6740,9 +6801,10 @@ impl Engine {
         }
 
         if !project_initialized {
-            let msg = "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string();
-            let fix = "run `yunta init` to configure runners and commands for this repository"
-                .to_string();
+            let msg = "repository is not initialized (missing `.yunta/config.yaml` and no configured agent profiles)".to_string();
+            let fix =
+                "run `yunta init` to configure agent profiles and commands for this repository"
+                    .to_string();
             issues.push(PreflightIssue {
                 kind: PreflightIssueKind::ProjectNotInitialized,
                 message: msg,
@@ -6753,6 +6815,7 @@ impl Engine {
 
         let active_policy = self.active_policy();
         let cfg = self.run_config_with_policy(&cfg_report.effective, active_policy.as_ref());
+        let mut checked_config = None;
 
         let mut target = None;
         if let Err(reserved) = refuse_reserved_names(req) {
@@ -6817,7 +6880,7 @@ impl Engine {
                     }),
                 });
             }
-            Ok(Ok((_src_view, mut wf, wf_path))) => {
+            Ok(Ok((_src_view, mut wf, wf_path))) => 'workflow: {
                 declared_inputs = WorkflowInputView::declared(&wf);
                 // Asked at every gate, a run has nothing to settle early. A person who turns that
                 // off reads in the outline what they could settle then.
@@ -6829,19 +6892,15 @@ impl Engine {
                     (request, wf.clone())
                 });
 
+                let check_ctx = self.start_context(&wf, req, &wf_path, &cfg.run, allow_person);
                 let mut preflight_gates = req.gates.clone();
-                let overrides_apply =
-                    apply_run_request_overrides(&mut wf, &mut preflight_gates, req, &cfg).and_then(
-                        |()| {
-                            validate_hierarchical_runner_overrides(
-                                &wf,
-                                &req.runners,
-                                &self.workflows,
-                                allow_person,
-                                cfg.run.limits.call_depth,
-                            )
-                        },
-                    );
+                let overrides_apply = apply_run_request_overrides(
+                    &mut wf,
+                    &mut preflight_gates,
+                    req,
+                    &cfg,
+                    &check_ctx,
+                );
                 if let Err(err) = &overrides_apply {
                     let rule = err
                         .rule
@@ -6852,7 +6911,7 @@ impl Engine {
                         kind: PreflightIssueKind::OverrideInvalid { rule },
                         message: err.problem.clone(),
                         fix: err.fix.clone().unwrap_or_else(|| {
-                            "check the workflow gates, options, overrides and configured runners"
+                            "check the workflow gates, options, overrides and configured agent profiles"
                                 .to_string()
                         }),
                         remediation: Some(RemediationAction::InspectWorkflow {
@@ -6860,9 +6919,30 @@ impl Engine {
                         }),
                     });
                 }
-                let providers = self.providers(&cfg);
-                let reach = self.reach_of_a_request(req, &cfg.run, allow_person);
+                let reach = self.reach_of_a_request(req, &cfg.run, allow_person, &check_ctx);
                 let reachable_graph = reach.from(wf.clone(), Some(&req.workflow), None);
+                if !config_loads && reachable_graph.has_roles(&cfg.run) {
+                    break 'workflow;
+                }
+                let prepared = match reachable_graph.prepared(&cfg, &check_ctx) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        let err = err.into_inner();
+                        issues.push(PreflightIssue {
+                            kind: PreflightIssueKind::WorkflowInvalid {
+                                rule: "agent_profile_binding".to_owned(),
+                            },
+                            message: err.problem,
+                            fix: err.fix.unwrap_or_default(),
+                            remediation: Some(RemediationAction::EditExecution {
+                                scope: "project".to_owned(),
+                            }),
+                        });
+                        break 'workflow;
+                    }
+                };
+                let cfg = prepared.as_ref();
+                let providers = self.providers(cfg);
                 let StartModels {
                     config: run_cfg,
                     models,
@@ -6871,7 +6951,7 @@ impl Engine {
                 } = crate::model_picks::of_a_start(&Asked {
                     picks: &req.models,
                     places: &reachable_graph.places(&cfg.run).0,
-                    config: &cfg,
+                    config: cfg,
                     providers: &providers,
                     policy: active_policy.as_ref(),
                 });
@@ -6937,18 +7017,16 @@ impl Engine {
                 let level = self.adoption_level_in_force(
                     &req.workflow,
                     Some(spend_project),
-                    &cfg,
+                    cfg,
                     active_policy.as_ref(),
                 )?;
-                let as_started = self.workflow_as_started(
+                let as_started = Self::workflow_as_started(
                     wf.clone(),
                     &mut preflight_gates,
-                    req,
-                    &wf_path,
+                    &check_ctx,
                     &run_cfg,
                     active_policy.as_ref(),
                     level,
-                    allow_person,
                 );
                 if let Ok(plan) = &as_started {
                     let mut request = RunState {
@@ -6965,21 +7043,21 @@ impl Engine {
                         yunta_domain::outline::outline(&request, plan, project_base.as_deref());
                     if let Some((req, mut wf)) = asked_when_needed {
                         let mut gates = req.gates.clone();
-                        let plan = apply_run_request_overrides(&mut wf, &mut gates, &req, &run_cfg)
+                        let plan = apply_run_request_overrides(
+                            &mut wf, &mut gates, &req, &run_cfg, &check_ctx,
+                        )
+                        .ok()
+                        .and_then(|()| {
+                            Self::workflow_as_started(
+                                wf,
+                                &mut gates,
+                                &check_ctx,
+                                &run_cfg,
+                                active_policy.as_ref(),
+                                level,
+                            )
                             .ok()
-                            .and_then(|()| {
-                                self.workflow_as_started(
-                                    wf,
-                                    &mut gates,
-                                    &req,
-                                    &wf_path,
-                                    &run_cfg,
-                                    active_policy.as_ref(),
-                                    level,
-                                    allow_person,
-                                )
-                                .ok()
-                            });
+                        });
                         request.ask_always = false;
                         outline.decisions = plan.map_or_else(Vec::new, |plan| {
                             yunta_domain::outline::early_decisions(&request, &plan)
@@ -6993,7 +7071,7 @@ impl Engine {
 
                 let reachable_wfs = &reachable_graph.workflows;
                 target = Some(self.run_target(
-                    &cfg,
+                    cfg,
                     spend_project,
                     req.workspace.as_deref(),
                     req.work_item.as_deref(),
@@ -7013,7 +7091,7 @@ impl Engine {
                 let policy = active_policy.as_ref();
                 let judged = |sessions: &[ReachedSession]| {
                     let launches =
-                        crate::launches::launches(sessions, &req.runners, &run_cfg, &models);
+                        crate::launches::launches(sessions, &req.agent_profiles, &run_cfg, &models);
                     match policy {
                         Some(policy) => launches_judged(launches, &providers, policy),
                         None => launches,
@@ -7028,7 +7106,7 @@ impl Engine {
                     issues.extend(stopped.iter().map(Problem::issue));
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
-                warnings.extend(runner_warnings(launched(), &cfg, &providers));
+                warnings.extend(agent_profile_warnings(launched(), cfg, &providers));
                 let person = req.limit.read().unwrap_or_else(|refusals| {
                     issues.extend(refusals.into_iter().map(PreflightIssue::from));
                     ChosenLimit::default()
@@ -7044,9 +7122,9 @@ impl Engine {
                 if limit.tighter(of_sessions).cost.is_some() {
                     warnings.extend(unpriced_warnings(launched(), &providers, &self.pricing()));
                 }
-                let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
+                let check = crate::launch_check::LaunchCheck::new(self, cfg, is_remote);
                 let request = crate::execution::Request {
-                    config: &cfg,
+                    config: cfg,
                     providers: &providers,
                     models: &models,
                     policy,
@@ -7085,7 +7163,7 @@ impl Engine {
                 }
                 // What stops each session the run would start, from the launch value a session
                 // builds: the same issues a launch started anyway is refused with, the trust
-                // store's among them. `--runner` overrides are applied to the workflows already.
+                // store's among them. `--agent-profile` overrides are applied to the workflows already.
                 launches = crate::launch_check::session_launches(&sessions, &run_cfg);
                 for (provider, loads) in &launches {
                     for issue in check.issues(provider, *loads) {
@@ -7098,14 +7176,9 @@ impl Engine {
                 }
                 // A run that starts no session still runs commands whose network trusts the
                 // same CA bundle, and each launch the workflows name resolves its secrets.
-                let host_key_issues =
-                    check
-                        .trust_store_issue()
-                        .into_iter()
-                        .chain(check.secret_issues(crate::launch_check::workflow_secrets(
-                            launchable_wfs,
-                            &cfg,
-                        )));
+                let host_key_issues = check.trust_store_issue().into_iter().chain(
+                    check.secret_issues(crate::launch_check::workflow_secrets(launchable_wfs, cfg)),
+                );
                 for issue in host_key_issues {
                     if reported.contains(&issue) {
                         continue;
@@ -7161,27 +7234,19 @@ impl Engine {
                     }
                 }
 
-                // Collect missing runners and commands across the root and all reachable
+                // Collect missing agent profiles and commands across the root and all reachable
                 // sub-workflows so preflight matches what `check_workflow` and execution require.
-                let mut missing_runners: BTreeSet<String> = BTreeSet::new();
+                let mut missing_agent_profiles: BTreeSet<String> = BTreeSet::new();
                 let mut missing_commands: BTreeSet<String> = BTreeSet::new();
                 for cur_wf in reachable_wfs {
                     for node in cur_wf.nodes.values() {
+                        for seat in run_cfg.run.declared_seats(node, &cur_wf.defaults) {
+                            if !run_cfg.run.agent_profiles.contains_key(&seat.agent_profile) {
+                                missing_agent_profiles.insert(seat.requested().to_string());
+                            }
+                        }
                         match &node.kind {
                             NodeKind::Agent(a) => {
-                                if !a.runners.is_empty() {
-                                    for r in &a.runners {
-                                        if !run_cfg.run.runners.contains_key(r) {
-                                            missing_runners.insert(r.to_string());
-                                        }
-                                    }
-                                } else if let Some(rn) =
-                                    a.runner.as_ref().or(cur_wf.defaults.runner.as_ref())
-                                {
-                                    if !run_cfg.run.runners.contains_key(rn) {
-                                        missing_runners.insert(rn.to_string());
-                                    }
-                                }
                                 for crit in &a.criteria {
                                     if let yunta_domain::workflow::NodeCriterion::Run {
                                         run, ..
@@ -7193,15 +7258,7 @@ impl Engine {
                                     }
                                 }
                             }
-                            NodeKind::Tasks(t) => {
-                                if let Some(rn) =
-                                    t.runner.as_ref().or(cur_wf.defaults.runner.as_ref())
-                                {
-                                    if !run_cfg.run.runners.contains_key(rn) {
-                                        missing_runners.insert(rn.to_string());
-                                    }
-                                }
-                            }
+                            NodeKind::Tasks(_) => {}
                             NodeKind::Command(c) => {
                                 if let Some((_, cmd_name)) = &c.run {
                                     if !cfg.run.commands.contains_key(cmd_name)
@@ -7215,30 +7272,32 @@ impl Engine {
                         }
                     }
                 }
-                if !missing_runners.is_empty() {
-                    let list: Vec<String> = missing_runners.into_iter().collect();
-                    let noun = if list.len() == 1 { "runner" } else { "runners" };
+                if !missing_agent_profiles.is_empty() {
+                    let list: Vec<String> = missing_agent_profiles.into_iter().collect();
+                    let noun = if list.len() == 1 { "role" } else { "roles" };
                     let msg = format!(
-                        "workflow `{}` requires undeclared {noun}: {}",
+                        "workflow `{}` needs an agent profile for {noun} `{}`",
                         req.workflow,
                         list.join(", ")
                     );
                     let fix = if project_initialized {
-                        "add the missing runners under `runners:` in `.yunta/config.yaml`"
+                        "assign a profile in Workflow roles or set `assignments` in `.yunta/config.yaml`"
                             .to_string()
                     } else {
-                        "run `yunta init` to generate starter runners in `.yunta/config.yaml`"
+                        "run `yunta init` to generate starter agent profiles in `.yunta/config.yaml`"
                             .to_string()
                     };
                     let remediation = Some(if project_initialized {
-                        RemediationAction::EditConfig {
+                        RemediationAction::EditExecution {
                             scope: "project".to_string(),
                         }
                     } else {
                         RemediationAction::InitProject
                     });
                     issues.push(PreflightIssue {
-                        kind: PreflightIssueKind::MissingRunners { runners: list },
+                        kind: PreflightIssueKind::MissingAgentProfiles {
+                            agent_profiles: list,
+                        },
                         message: msg,
                         fix,
                         remediation,
@@ -7279,11 +7338,11 @@ impl Engine {
                 }
                 // The start's gateway check, which a start makes once the request's overrides
                 // apply. Of what it refuses, the issues above say a provider a session may
-                // start, in the launch's own code, and a runner a node names that nothing
+                // start, in the launch's own code, and an agent profile a node names that nothing
                 // declares. What is left is said here under the check's rule: as the request's
-                // when the runners the nodes use pass the check and one only its overrides name
-                // does not, as `*` may on a workflow whose nodes each name their runner, and as
-                // the configuration's otherwise, a runner that only a node the inputs rule out
+                // when the agent profiles the nodes use pass the check and one only its overrides name
+                // does not, as `*` may on a workflow whose nodes each name their agent profile, and as
+                // the configuration's otherwise, an agent profile that only a node the inputs rule out
                 // names included.
                 if overrides_apply.is_ok() {
                     if let Err(StartGatewayRefusal {
@@ -7293,15 +7352,17 @@ impl Engine {
                         &reachable_graph.sessions(&run_cfg, &models),
                         &run_cfg,
                         &models,
-                        &req.runners,
+                        &req.agent_profiles,
                     ) {
                         let said = issues.iter().any(|issue| match &issue.kind {
                             PreflightIssueKind::Provider { provider, .. } => {
-                                same_provider(&cfg, provider, &refusal.provider)
+                                same_provider(cfg, provider, &refusal.provider)
                             }
-                            PreflightIssueKind::MissingRunners { runners } => {
-                                refusal.runner.as_ref().is_some_and(|refused| {
-                                    runners.iter().any(|missing| missing == refused.as_str())
+                            PreflightIssueKind::MissingAgentProfiles { agent_profiles } => {
+                                refusal.agent_profile.as_ref().is_some_and(|refused| {
+                                    agent_profiles
+                                        .iter()
+                                        .any(|missing| missing == refused.as_str())
                                 })
                             }
                             _ => false,
@@ -7334,14 +7395,14 @@ impl Engine {
                     Err(WorkflowRefusal::Check(diags)) => {
                         for d in diags {
                             let rule = d.rule.as_str().to_string();
-                            // Avoid duplicating MissingRunners / MissingCommands issues and the
+                            // Avoid duplicating MissingAgentProfiles / MissingCommands issues and the
                             // launch's own words for a secret no trusted layer declares, all
-                            // emitted above, while preserving cross-layer runner effort diagnostics.
+                            // emitted above, while preserving cross-layer agent profile effort diagnostics.
                             let already_classified = rule == "known-names"
-                                && (d.message.starts_with("unknown runner `")
+                                && (d.message.starts_with("unknown agent profile `")
                                     || d.message.starts_with("unknown command `")
                                     || d.message.starts_with("unknown secret `")
-                                    || d.message.contains("unknown runner `")
+                                    || d.message.contains("unknown agent profile `")
                                     || d.message.contains("unknown command `"));
                             if !already_classified {
                                 issues.push(PreflightIssue {
@@ -7356,6 +7417,7 @@ impl Engine {
                         }
                     }
                 }
+                checked_config = Some(run_cfg);
             }
             Ok(Err(err)) if err.code == ErrorCode::NotFound => {
                 let msg = format!("workflow `{}` not found", req.workflow);
@@ -7453,7 +7515,7 @@ impl Engine {
         };
         let checked = config_loads.then_some(PreflightLaunches {
             layered: cfg_report.effective,
-            config: cfg,
+            config: checked_config.unwrap_or(cfg),
             launches,
             candidates,
         });
@@ -7633,19 +7695,44 @@ impl Engine {
         Ok(Some(status.effective_level))
     }
 
+    /// Capture the called workflows once for a request's check, model picks and launch checks.
+    pub(crate) fn start_context(
+        &self,
+        wf: &Workflow,
+        req: &RunRequest,
+        path: &Path,
+        cfg: &RunConfig,
+        allow_person: bool,
+    ) -> CheckContext {
+        let mut check = self.workflows.build_check_context_for_workflow(
+            wf,
+            Some(&req.workflow),
+            Some(path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.limits.call_depth,
+        );
+        check
+            .agent_profile_overrides
+            .clone_from(&req.agent_profiles);
+        check
+    }
+
     /// The walk of the workflows a run of `req` reaches under `config`.
     pub(crate) fn reach_of_a_request<'a>(
         &'a self,
         req: &'a RunRequest,
         config: &'a RunConfig,
         allow_person: bool,
+        check: &'a CheckContext,
     ) -> Reach<'a> {
         Reach {
             workflows: &self.workflows,
+            check: Some(check),
             allow_person,
             config,
             ask_always: req.ask_always,
-            runners: &req.runners,
+            agent_profiles: &req.agent_profiles,
             picked_steps: (req.models.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
@@ -7656,37 +7743,24 @@ impl Engine {
 
     /// `wf` as a start of `req` runs it: the organization `policy`'s ask floor and the adoption
     /// `level` in force applied to it and to its given `gates`, then checked under `cfg` with
-    /// `req`'s runner overrides. The start and the launch preflight both call it, so the report
+    /// `req`'s agent profile overrides. The start and the launch preflight both call it, so the report
     /// checks the workflow the start would run.
-    #[allow(clippy::too_many_arguments)]
     fn workflow_as_started(
-        &self,
         mut wf: Workflow,
         gates: &mut BTreeMap<GateId, OptionId>,
-        req: &RunRequest,
-        wf_path: &Path,
+        check_ctx: &CheckContext,
         cfg: &Config,
         policy: Option<&OrgPolicy>,
         level: Option<AdoptionLevel>,
-        allow_person: bool,
     ) -> Result<CheckedWorkflow, WorkflowRefusal> {
         if let Some(policy) = policy {
             enforce_ask_floor(&mut wf, gates, policy);
         }
-        let mut check_ctx = self.workflows.build_check_context_for_workflow(
-            &wf,
-            Some(&req.workflow),
-            Some(wf_path),
-            CheckProfile::Standard,
-            allow_person,
-            cfg.run.limits.call_depth,
-        );
-        check_ctx.runner_overrides = req.runners.clone();
         if let Some(level) = level {
-            enforce_adoption_level_on_workflow(&mut wf, gates, &cfg.run, level, &check_ctx)
+            enforce_adoption_level_on_workflow(&mut wf, gates, &cfg.run, level, check_ctx)
                 .map_err(WorkflowRefusal::Adoption)?;
         }
-        let mut plan = check_workflow(wf, cfg, &check_ctx).map_err(WorkflowRefusal::Check)?;
+        let mut plan = check_workflow(wf, cfg, check_ctx).map_err(WorkflowRefusal::Check)?;
         plan.ignore_given_gates = policy.is_some_and(|policy| policy.no_self_approval);
         Ok(plan)
     }
@@ -7788,20 +7862,15 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(&req.workflow, None, allow_person)?;
+        let check_ctx = self.start_context(&wf, req, &wf_path, &cfg.run, allow_person);
         let mut effective_gates = req.gates.clone();
-        apply_run_request_overrides(&mut wf, &mut effective_gates, req, &cfg)?;
-        validate_hierarchical_runner_overrides(
-            &wf,
-            &req.runners,
-            &self.workflows,
-            allow_person,
-            cfg.run.limits.call_depth,
-        )?;
+        apply_run_request_overrides(&mut wf, &mut effective_gates, req, &cfg, &check_ctx)?;
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
-        let providers = self.providers(&cfg);
-        let reach = self.reach_of_a_request(req, &cfg.run, allow_person);
+        let reach = self.reach_of_a_request(req, &cfg.run, allow_person, &check_ctx);
         let reachable = reach.from(wf.clone(), Some(&req.workflow), None);
+        let cfg = reachable.prepared(&cfg, &check_ctx)?;
+        let providers = self.providers(&cfg);
         let StartModels {
             config: mut run_cfg,
             models,
@@ -7826,7 +7895,7 @@ impl Engine {
         })?;
         freeze_limit(&mut run_cfg, &wf, &limit);
         let sessions = reachable.sessions(&run_cfg, &models);
-        validate_start_gateways(&sessions, &run_cfg, &models, &req.runners)
+        validate_start_gateways(&sessions, &run_cfg, &models, &req.agent_profiles)
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
@@ -7848,7 +7917,8 @@ impl Engine {
                 pol,
                 CeilingCheck::Refuse,
             )?;
-            let launches = crate::launches::launches(&sessions, &req.runners, &run_cfg, &models);
+            let launches =
+                crate::launches::launches(&sessions, &req.agent_profiles, &run_cfg, &models);
             let judged = launches_judged(launches, &providers, pol);
             validate_launches_against_policy(&judged, &run_cfg, pol, !allow_person)?;
         }
@@ -7869,15 +7939,13 @@ impl Engine {
         if let Some(followed) = &followed {
             followed.check_repository(&target.repository_id)?;
         }
-        let checked = self.workflow_as_started(
+        let checked = Self::workflow_as_started(
             wf,
             &mut effective_gates,
-            req,
-            &wf_path,
+            &check_ctx,
             &run_cfg,
             active_pol.as_ref(),
             level,
-            allow_person,
         )?;
         refuse_what_stops(
             &reach,
@@ -7958,7 +8026,7 @@ impl Engine {
                 effective_level: frozen_effective_level,
                 spend_project: Some(spend_project.to_string()),
                 ask_always: req.ask_always,
-                runner_overrides: req.runners.clone(),
+                agent_profile_overrides: req.agent_profiles.clone(),
                 models,
                 merge_repair_item_id,
                 workflow_pack,
@@ -10390,7 +10458,12 @@ impl Engine {
             .rebound
             .iter()
             .map(|change| {
-                runner_change_view(&host, &change.runner, change.from.as_ref(), &change.to)
+                agent_profile_change_view(
+                    &host,
+                    &change.agent_profile,
+                    change.from.as_ref(),
+                    &change.to,
+                )
             })
             .collect();
         let granted = applied.grant.map(|grant| {
@@ -10763,21 +10836,24 @@ impl Engine {
         self.validate_run_continuation_policy_with_org(run_id, state, &org)
     }
 
-    /// Refuses to go on with the run of `state` as it is when the organization does not allow a
-    /// model it still has to launch. Not for a run a person changes, whose next step is judged by
-    /// what they chose and every other one at its launch.
+    /// Refuses an answer before it changes the log if a role would launch from a different
+    /// workflow or provider, or if the organization forbids a model the run still has to launch.
     fn validate_launches_to_come(
         &self,
         run_id: &RunId,
         state: &RunState,
     ) -> Result<(), ProtocolError> {
-        let Some(org) = self.active_policy() else {
+        let org = self.active_policy();
+        if org.is_none() && state.config.role_plan.is_empty() {
             return Ok(());
-        };
+        }
         let config = self.run_launch_config(state)?;
         let events = self.events_for_run(run_id)?;
         let launches = self.launches_to_come(run_id, &events, state, &config)?;
-        validate_launches_against_policy(&launches, &config, &org, self.is_remote_mode())
+        if let Some(org) = org {
+            validate_launches_against_policy(&launches, &config, &org, self.is_remote_mode())?;
+        }
+        Ok(())
     }
 
     /// Validates continuation policy against `org` and, when a `Running` run fails due to
@@ -10827,7 +10903,7 @@ impl Engine {
         org: &OrgPolicy,
     ) -> Result<(), ProtocolError> {
         self.enforce_packs_require_signature(Some(org))?;
-        let allow_person = !self.is_remote_mode();
+        let allow_person = !state.remote_caller && !self.is_remote_mode();
         let launch_config = self.run_launch_config(state)?;
         let events = self.events_for_run(run_id)?;
         let (recorded_pack_origin, recorded_pack_digest) = events
@@ -11017,7 +11093,7 @@ impl Engine {
                 &mut dummy_gates,
                 call_path,
                 state.ask_always,
-                &state.runner_overrides,
+                &state.agent_profile_overrides,
                 &state.config,
             )?;
             if frame.workflow_pack.is_none() && frame.workflow.as_str().contains('/') {
@@ -11072,7 +11148,7 @@ impl Engine {
         parse_workflow(&source).map_err(yaml_error_to_protocol)
     }
 
-    /// The workflow `run_id` started with, with the runners its request put in place.
+    /// The workflow `run_id` started with, with the agent profiles its request put in place.
     pub(crate) fn recorded_root(
         &self,
         run_id: &RunId,
@@ -11099,7 +11175,7 @@ impl Engine {
             &mut root,
             &mut BTreeMap::new(),
             state.ask_always,
-            &state.runner_overrides,
+            &state.agent_profile_overrides,
             &state.config,
         )?;
         Ok(root)
@@ -11114,10 +11190,11 @@ impl Engine {
     ) -> Reach<'a> {
         Reach {
             workflows: &self.workflows,
+            check: None,
             allow_person,
             config: &state.config,
             ask_always: state.ask_always,
-            runners: &state.runner_overrides,
+            agent_profiles: &state.agent_profile_overrides,
             picked_steps: (state.models.picks.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
@@ -11211,9 +11288,13 @@ impl Engine {
     /// The whole config a run's next launch reads: its frozen run config and its live host
     /// config.
     pub(crate) fn run_launch_config(&self, state: &RunState) -> Result<Config, HostConfigError> {
+        let host = self.run_host_config(state)?;
+        state.config.role_plan.check_host(&host).map_err(|why| {
+            HostConfigError::Engine(ProtocolError::refused("role_provider_changed", why))
+        })?;
         Ok(Config {
             run: state.config.clone(),
-            host: self.run_host_config(state)?,
+            host,
         })
     }
 
@@ -11292,14 +11373,15 @@ impl Engine {
                 Some(seats(node, step, &workflow.defaults, &state.config, taken))
             })
             .unwrap_or_default();
-        let roots: Vec<_> = roots.into_iter().map(|seat| seat.runner).collect();
+        let roots: Vec<_> = roots.into_iter().map(|seat| seat.agent_profile).collect();
         let mut frozen = yunta_domain::drift::frozen_keys(&state.config, &now.config.run);
         if self.workflow_changed(state, allow_person) {
             frozen.push("workflow".to_string());
             frozen.sort();
         }
-        let found = yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots);
-        let unchanged = found == Err(yunta_domain::drift::NoRunnerChange::Unchanged);
+        let found =
+            yunta_domain::drift::agent_profile_change(&state.config, &now.config.run, &roots);
+        let unchanged = found == Err(yunta_domain::drift::NoAgentProfileChange::Unchanged);
         let (change, rebound) = match found {
             Ok(change) => {
                 let rebound = self.rebound_by(run_id, events, state, &now.config, &change);
@@ -11307,9 +11389,9 @@ impl Engine {
             }
             Err(none) => {
                 let rule = match none {
-                    yunta_domain::drift::NoRunnerChange::Unchanged => "rebind_unchanged",
-                    yunta_domain::drift::NoRunnerChange::Undefined { .. } => {
-                        "rebind_undefined_runner"
+                    yunta_domain::drift::NoAgentProfileChange::Unchanged => "rebind_unchanged",
+                    yunta_domain::drift::NoAgentProfileChange::Undefined { .. } => {
+                        "rebind_undefined_agent_profile"
                     }
                 };
                 (
@@ -11318,10 +11400,9 @@ impl Engine {
                 )
             }
         };
-        let defined_in = change
-            .keys()
-            .next()
-            .and_then(|runner| self.layer_defining_runner(runner, &now.report, allow_person));
+        let defined_in = change.keys().next().and_then(|agent_profile| {
+            self.layer_defining_agent_profile(agent_profile, &now.report, allow_person)
+        });
         LiveDrift {
             change,
             rebound,
@@ -11356,25 +11437,32 @@ impl Engine {
         events: &[Event],
         state: &RunState,
         now: &Config,
-        change: &BTreeMap<RunnerName, RunnerConfig>,
+        change: &BTreeMap<AgentName, AgentProfile>,
     ) -> Result<Vec<EventBody>, ProtocolError> {
+        state
+            .config
+            .check_role_rebind(&now.run, change)
+            .map_err(|why| ProtocolError::refused("agent_profile_binding", why))?;
         let mut rebound = state.clone();
-        rebound.config.runners.extend(change.clone());
+        rebound.config.agent_profiles.extend(change.clone());
         let candidate = self.run_launch_config(&rebound)?;
         let providers = self.providers(&candidate);
-        // One runner at a time, as the log is read again: the event of a later one forgets what
+        // One agent profile at a time, as the log is read again: the event of a later one forgets what
         // an earlier one fixed of it.
         let mut fixed = Vec::new();
-        for runner in change.keys() {
-            rebound.models.redefine(runner);
-            let line = providers.versions_of_a_line(&candidate.run, runner);
+        for agent_profile in change.keys() {
+            rebound.models.redefine(agent_profile);
+            let line = providers.versions_of_a_line(&candidate.run, agent_profile);
             fixed.push(rebound.models.fix(line));
         }
-        let changed = candidate.run.runners_from(change.keys());
+        let changed = candidate.run.agent_profiles_from(change.keys());
         // A name of nobody in a list is in no definition, and stops the run where it is reached.
-        let is_brought = |name: &RunnerName| {
-            changed.iter().any(|(runner, definition)| {
-                *runner == name || definition.fallback_runners().any(|next| next == name)
+        let is_brought = |name: &AgentName| {
+            changed.iter().any(|(agent_profile, definition)| {
+                *agent_profile == name
+                    || definition
+                        .fallback_agent_profiles()
+                        .any(|next| next == name)
             })
         };
         let reached = self.reached_by_a_run(run_id, events, &rebound, None)?;
@@ -11382,13 +11470,13 @@ impl Engine {
         let launches: Vec<Candidate> = launches
             .filter(|session| !crate::launches::is_done(&rebound, &session.step))
             .flat_map(|session| session.candidates)
-            .filter(|launch| is_brought(&launch.runner))
+            .filter(|launch| is_brought(&launch.agent_profile))
             .collect();
         let mut places = self.places_of_a_run(&reached, events, &rebound);
         places.retain(|place| {
             let mut seats = place.seats.iter();
             !crate::launches::is_done(&rebound, &place.path)
-                && seats.any(|seat| is_brought(&seat.runner))
+                && seats.any(|seat| is_brought(&seat.agent_profile))
         });
         for Candidate { provider, .. } in &launches {
             let unknown_to_run = matches!(
@@ -11406,28 +11494,35 @@ impl Engine {
                 ));
             }
         }
-        for (runner, config) in change {
+        for (agent_profile, config) in change {
             if let Some((message, fix)) = (config.level_mistakes(&candidate.host.providers)).next()
             {
                 return Err(ProtocolError::refused(
                     "rebind_invalid_effort",
-                    format!("runner `{runner}`: {message}; {fix}"),
+                    format!("agent profile `{agent_profile}`: {message}; {fix}"),
                 ));
             }
         }
         self.check_to_go_on(&candidate, &providers, &rebound.models, &launches, &places)?;
-        let event = |((runner, config), versions): ((&RunnerName, &RunnerConfig), _)| {
-            let had = state.config.runners_from([runner]);
-            let has = candidate.run.runners_from([runner]);
-            let is_in = |runners: &[(&RunnerName, _)], launch: &Candidate| {
-                runners.iter().any(|(name, _)| **name == launch.runner)
+        let event = |((agent_profile, config), versions): ((&AgentName, &AgentProfile), _)| {
+            let had = state.config.agent_profiles_from([agent_profile]);
+            let has = candidate.run.agent_profiles_from([agent_profile]);
+            let is_in = |agent_profiles: &[(&AgentName, _)], launch: &Candidate| {
+                agent_profiles
+                    .iter()
+                    .any(|(name, _)| **name == launch.agent_profile)
             };
             let told_of = |launch: &&Candidate| {
-                launch.runner == *runner || (is_in(&has, launch) && !is_in(&had, launch))
+                launch.agent_profile == *agent_profile
+                    || (is_in(&has, launch) && !is_in(&had, launch))
             };
-            EventBody::RunnerRebound {
-                warnings: runner_warnings(launches.iter().filter(told_of), &candidate, &providers),
-                runner: runner.clone(),
+            EventBody::AgentProfileRebound {
+                warnings: agent_profile_warnings(
+                    launches.iter().filter(told_of),
+                    &candidate,
+                    &providers,
+                ),
+                agent_profile: agent_profile.clone(),
                 config: config.clone(),
                 versions,
             }
@@ -11435,18 +11530,18 @@ impl Engine {
         Ok(change.iter().zip(fixed).map(event).collect())
     }
 
-    /// The layer whose file defines `runner` now, when the project file or the person's file
+    /// The layer whose file defines `agent_profile` now, when the project file or the person's file
     /// does; the project file wins, as it wins the merge.
-    fn layer_defining_runner(
+    fn layer_defining_agent_profile(
         &self,
-        runner: &RunnerName,
+        agent_profile: &AgentName,
         report: &LoadedConfigReport,
         allow_person: bool,
     ) -> Option<ConfigScope> {
         let defines = |raw: &ConfigLayerRawRead, path: PathBuf, scope: ConfigScope| {
             parse_config_layer_raw(raw, path, scope)
                 .1
-                .is_some_and(|layer| layer.config.run.runners.contains_key(runner))
+                .is_some_and(|layer| layer.config.run.agent_profiles.contains_key(agent_profile))
         };
         let project = ConfigLayerRawRead::Bytes(report.project_raw_bytes.to_vec());
         if defines(
@@ -11468,7 +11563,7 @@ impl Engine {
     }
 
     /// What `params` gives the run of `events` and `state` to go on with, once policy, pack
-    /// signatures, the runner override and the picked model allow it.
+    /// signatures, the agent profile override and the picked model allow it.
     pub(crate) fn checked_resume(
         &self,
         params: &RunResumeParams,
@@ -11478,7 +11573,10 @@ impl Engine {
         let run_id = &params.run_id;
         let given = self.picks_of_a_resume(params, events, state)?;
         let launch_config = self.run_launch_config(state)?;
-        if params.runner_override.is_none() {
+        if !state.config.role_plan.calls.is_empty() {
+            self.reached_by_a_run(run_id, events, state, None)?;
+        }
+        if params.agent_profile_override.is_none() {
             refuse_a_project_around_a_gateway(&launch_config)?;
         }
         if let Some(org) = self.active_policy() {
@@ -11516,7 +11614,7 @@ impl Engine {
             return Ok(true);
         }
         let raises_a_limit = granted.is_some();
-        let changes_who_works = params.runner_override.is_some() || params.model.is_some();
+        let changes_who_works = params.agent_profile_override.is_some() || params.model.is_some();
         let sets_going = !at_work
             && match state.status {
                 RunStatus::Waiting | RunStatus::Held => changes_who_works && !raises_a_limit,
@@ -11528,7 +11626,7 @@ impl Engine {
         let instead = if raises_a_limit {
             format!("grant it more with `yunta grant {run_id}`")
         } else {
-            "stop it first, and resume it with another runner or model".to_owned()
+            "stop it first, and resume it with another agent profile or model".to_owned()
         };
         Err(ProtocolError::refused(
             "run_not_stopped",
@@ -11864,7 +11962,7 @@ impl Engine {
         self.get_run(&params.run_id)
     }
 
-    /// Records that a stopped run goes on, with the tokens, the runner or the model a person
+    /// Records that a stopped run goes on, with the tokens, the agent profile or the model a person
     /// gives it for its next sessions. Records nothing for a run that goes on already, nor for the
     /// same resume sent again before the run did anything, and uses up the delivery that brings it
     /// all the same. The caller drives it.
@@ -12855,7 +12953,7 @@ impl Engine {
     /// amount of a grant. The view of a reader on another machine is projected from events redacted
     /// for them, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
     /// as they may read it. What an open decision offers that the configuration or the organization
-    /// decides is read now: the runner `rebind` applies, and the grant a cap decision proposes.
+    /// decides is read now: the agent profile `rebind` applies, and the grant a cap decision proposes.
     /// A plan comes with its card, as it stands in the thread of the run. Its sentences are worded
     /// for who sees prices as `reader` does.
     pub fn get_decision_for_reader(
@@ -13208,7 +13306,7 @@ impl Engine {
                     vec![(
                         actor.clone(),
                         EventBody::RunResumed {
-                            runner_override: None,
+                            agent_profile_override: None,
                             step: None,
                             versions: BTreeMap::new(),
                         },
@@ -15000,7 +15098,7 @@ impl Engine {
                 config,
                 effective_level,
                 ask_always,
-                runner_overrides,
+                agent_profile_overrides,
                 ..
             } = &ev.body
             {
@@ -15027,7 +15125,7 @@ impl Engine {
                     &mut wf,
                     &mut dummy_gates,
                     *ask_always,
-                    runner_overrides,
+                    agent_profile_overrides,
                     config,
                 )
                 .map_err(|e| format!("parent workflow overrides invalid: {}", e.problem))?;
@@ -15041,13 +15139,13 @@ impl Engine {
                     Some(workflow.as_str()),
                     wf_path.as_deref(),
                     CheckProfile::Standard,
-                    !self.is_remote_mode(),
+                    self.run_reads_personal_workflows(&events),
                     config.limits.call_depth,
                 );
                 // Rehydrate recorded call blobs over mutable disk files and ignore stale disk
                 // prompt metadata when the on-disk root workflow differs from the verified blob.
                 self.rehydrate_entered_calls(&events, config.limits.call_depth, &mut ctx)?;
-                ctx.runner_overrides = runner_overrides.clone();
+                ctx.agent_profile_overrides = agent_profile_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
                         &mut wf,
@@ -15841,7 +15939,7 @@ impl Engine {
                 inputs,
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 limit: WrittenLimit::default(),
                 base: Some(diff_base),
@@ -18550,7 +18648,7 @@ impl Engine {
                 config,
                 effective_level,
                 ask_always,
-                runner_overrides,
+                agent_profile_overrides,
                 ..
             } = &ev.body
             {
@@ -18562,7 +18660,7 @@ impl Engine {
                     &mut wf,
                     &mut dummy_gates,
                     *ask_always,
-                    runner_overrides,
+                    agent_profile_overrides,
                     config,
                 )
                 .ok()?;
@@ -18575,12 +18673,12 @@ impl Engine {
                     Some(workflow.as_str()),
                     wf_path.as_deref(),
                     CheckProfile::Standard,
-                    !self.is_remote_mode(),
+                    self.run_reads_personal_workflows(&events_copy),
                     config.limits.call_depth,
                 );
                 self.rehydrate_entered_calls(&events_copy, config.limits.call_depth, &mut ctx)
                     .ok()?;
-                ctx.runner_overrides = runner_overrides.clone();
+                ctx.agent_profile_overrides = agent_profile_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
                         &mut wf,
@@ -18706,7 +18804,7 @@ impl Engine {
             self.workflows.discover_called_workflows_into(
                 &seed_refs,
                 max_call_depth,
-                !self.is_remote_mode(),
+                self.run_reads_personal_workflows(events),
                 ctx,
             );
         }
@@ -18946,7 +19044,7 @@ impl Engine {
             &mut dummy_gates,
             call_path,
             root_state.ask_always,
-            &root_state.runner_overrides,
+            &root_state.agent_profile_overrides,
             &root_state.config,
         )
         .ok()?;
@@ -18959,7 +19057,7 @@ impl Engine {
             Some(frame.workflow.as_str()),
             wf_path.as_deref(),
             CheckProfile::Standard,
-            !self.is_remote_mode(),
+            !root_state.remote_caller && !self.is_remote_mode(),
             frame.call_depth,
             root_state.config.limits.call_depth,
         );
@@ -18967,7 +19065,7 @@ impl Engine {
             .ok()?;
         ctx.call_depth = frame.call_depth;
         ctx.call_path_prefix = Some(call_path.clone());
-        ctx.runner_overrides = root_state.runner_overrides.clone();
+        ctx.agent_profile_overrides = root_state.agent_profile_overrides.clone();
         if let Some(lvl) = root_state.effective_level {
             enforce_adoption_level_on_workflow(
                 &mut wf,
@@ -19081,11 +19179,17 @@ impl Engine {
             ));
         }
 
-        let allow_person = !self.is_remote_mode();
+        let allow_person = !root_state.remote_caller && !self.is_remote_mode();
         let launch_config = self.run_launch_config(root_state)?;
         let (callee_view, mut callee_wf, callee_path) =
             self.workflows
                 .get_with_path_scoped(call_node.workflow.as_str(), None, allow_person)?;
+        crate::reach::check_callee(
+            &root_state.config,
+            call_node.workflow.as_str(),
+            &callee_view.revision,
+            &callee_wf,
+        )?;
 
         let run_events = self.events_for_run(run_id)?;
         let active_nodes = yunta_domain::scheduler::active_walk_nodes(active_state, active_checked);
@@ -19297,7 +19401,7 @@ impl Engine {
             &mut callee_given_gates,
             &full_call_path,
             root_state.ask_always,
-            &root_state.runner_overrides,
+            &root_state.agent_profile_overrides,
             &root_state.config,
         )?;
 
@@ -19344,7 +19448,7 @@ impl Engine {
         callee_ctx.call_depth = next_depth;
         callee_ctx.call_stack = active_stack;
         callee_ctx.call_path_prefix = Some(full_call_path.clone());
-        callee_ctx.runner_overrides = root_state.runner_overrides.clone();
+        callee_ctx.agent_profile_overrides = root_state.agent_profile_overrides.clone();
         if let Some(lvl) = root_state.effective_level {
             enforce_adoption_level_on_workflow(
                 &mut callee_wf,
@@ -20294,26 +20398,29 @@ pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-/// What a person can do about a runner the organization's policy refuses.
+/// What a person can do about an agent profile the organization's policy refuses.
 pub(crate) const POLICY_REFUSAL_FIX: &str =
-    "update runner/provider configuration or contact an organization administrator";
+    "update agent profile/provider configuration or contact an organization administrator";
 
-/// What the runners of a request's `overrides` that no session starts with can launch with: a
+/// What the agent profiles of a request's `overrides` that no session starts with can launch with: a
 /// request is refused for one that could not run, though nothing would ask it to.
 pub(crate) fn launches_of_unused_overrides(
-    overrides: &BTreeMap<String, RunnerName>,
+    overrides: &BTreeMap<String, AgentName>,
     sessions: &[ReachedSession],
     cfg: &Config,
     models: &RunModels,
 ) -> Vec<Candidate> {
-    let takes = |runner: &RunnerName| {
+    let takes = |agent_profile: &AgentName| {
         let mut firsts = sessions
             .iter()
             .filter_map(|session| session.candidates.first());
-        firsts.any(|first| first.runner == *runner)
+        firsts.any(|first| first.agent_profile == *agent_profile)
     };
-    let unused = overrides.values().filter(|runner| !takes(runner));
-    let line = |runner| models.line_of_a_runner(cfg, cfg.run.default_loads, runner);
+    let unused = overrides
+        .values()
+        .filter(|agent_profile| !takes(agent_profile));
+    let line =
+        |agent_profile| models.line_of_an_agent_profile(cfg, cfg.run.default_loads, agent_profile);
     unused.flat_map(line).collect()
 }
 
@@ -20371,7 +20478,7 @@ fn enforce_provider_gateway_policy(
 
 /// Puts what the configuration says now into the view of a failure decision that lists
 /// `rebind`: whether `rebind` is offered and why not, the words of `retry` when it is, and the
-/// drift a screen paints. While the configuration gives the node the runners it has, `rebind`
+/// drift a screen paints. While the configuration gives the node the agent profiles it has, `rebind`
 /// is left out: nobody has anything to apply yet. A version nobody listed withholds nothing: the
 /// answer asks the CLIs for their lists before it is judged, and a view asks nobody.
 fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState, drift: LiveDrift) {
@@ -20398,11 +20505,16 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
     }
     view.config_drift = Some(yunta_protocol::views::ConfigDriftView {
         heading: yunta_domain::drift::heading(drift.defined_in),
-        runners: drift
+        agent_profiles: drift
             .change
             .iter()
-            .map(|(runner, to)| {
-                runner_change_view(host, runner, state.config.runners.get(runner), to)
+            .map(|(agent_profile, to)| {
+                agent_profile_change_view(
+                    host,
+                    agent_profile,
+                    state.config.agent_profiles.get(agent_profile),
+                    to,
+                )
             })
             .collect(),
         kept: yunta_domain::drift::kept(&drift.frozen, !drift.change.is_empty()),
@@ -20450,16 +20562,16 @@ fn show_offered_grant(
     }
 }
 
-/// One runner row a screen paints: the definition the run has, or had, beside the one `rebind`
+/// One agent profile row a screen paints: the definition the run has, or had, beside the one `rebind`
 /// applies, or applied. Each says its provider when the change is of provider, and what takes
 /// over from it when the change is of its list.
-fn runner_change_view(
+fn agent_profile_change_view(
     host: &HostConfig,
-    runner: &RunnerName,
-    from: Option<&RunnerConfig>,
-    to: &RunnerConfig,
-) -> RunnerChangeView {
-    let words = |config: &RunnerConfig| {
+    agent_profile: &AgentName,
+    from: Option<&AgentProfile>,
+    to: &AgentProfile,
+) -> AgentProfileChangeView {
+    let words = |config: &AgentProfile| {
         let cli = host.cli_of(&config.provider);
         let rule = rule_in_words(config, cli);
         let provider = yunta_domain::config::provider_name(&config.provider, cli);
@@ -20471,7 +20583,7 @@ fn runner_change_view(
         };
         if from.is_some_and(|from| from.fallback != to.fallback) {
             let next = config.fallback.iter().map(|each| match each {
-                Fallback::Runner(name) => name.to_string(),
+                Fallback::AgentProfile(name) => name.to_string(),
                 Fallback::Model(model) => {
                     let runs = model.in_place_of(config, host);
                     rule_in_words(&runs, host.cli_of(&runs.provider))
@@ -20496,8 +20608,8 @@ fn runner_change_view(
             });
         }
     }
-    RunnerChangeView {
-        runner: runner.clone(),
+    AgentProfileChangeView {
+        agent_profile: agent_profile.clone(),
         from: from.map(words),
         to: destination,
     }
@@ -20516,7 +20628,7 @@ pub(crate) fn gateway_issue_to_protocol_error(
 }
 
 /// Refuses a run that goes on under a project file that gets around a gateway. One that goes on
-/// with a runner a person names is judged by what that runner launches.
+/// with an agent profile a person names is judged by what that agent profile launches.
 fn refuse_a_project_around_a_gateway(cfg: &Config) -> Result<(), ProtocolError> {
     let mut violations = cfg.host.gateway_violations.iter();
     match violations.find(|violation| violation.project_scoped) {
@@ -20528,20 +20640,20 @@ fn refuse_a_project_around_a_gateway(cfg: &Config) -> Result<(), ProtocolError> 
 /// What the start's gateway check refuses a start with, and whose it is to repair.
 struct StartGatewayRefusal {
     issue: yunta_domain::config::ConfigGatewayIssue,
-    /// Whether the runners the nodes use pass the check, so the issue is of a runner only the
+    /// Whether the agent profiles the nodes use pass the check, so the issue is of an agent profile only the
     /// request's overrides name, one no node takes. Otherwise the configuration is what to
     /// repair.
     the_requests: bool,
 }
 
 /// The gateway check a start makes: the gateways of everything `sessions` can launch on, those of
-/// every step the run can reach whatever its inputs, then of the runners only `overrides` names.
+/// every step the run can reach whatever its inputs, then of the agent profiles only `overrides` names.
 /// The start is refused with the first issue, and the launch preflight reports that issue.
 fn validate_start_gateways(
     sessions: &[ReachedSession],
     cfg: &Config,
     models: &RunModels,
-    overrides: &BTreeMap<String, RunnerName>,
+    overrides: &BTreeMap<String, AgentName>,
 ) -> Result<(), StartGatewayRefusal> {
     let check = |launches: &[Candidate], the_requests| {
         yunta_domain::config::validate_effective_config_gateways(cfg, Some(launches)).map_err(
@@ -21678,7 +21790,7 @@ mod tests {
         std::fs::write(proj.join("README.md"), "base\n").unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
         let git = yunta_workspace::git::HermeticGit::new(
@@ -21712,7 +21824,7 @@ mod tests {
 version: 1
 description: Plan, review gate, edit, PR, and external approval gate
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -22498,7 +22610,7 @@ nodes:
         let (temp, engine, _) = open_test_engine();
         std::fs::write(
             engine.project_root.join(".yunta/config.yaml"),
-            "version: 1\nrunners: {builder: {provider: codex}}\n",
+            "version: 1\nagent_profiles: {builder: {provider: codex}}\n",
         )
         .unwrap();
         engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -22572,7 +22684,7 @@ nodes:
         for outputs in ["draft: tasks, tests: spec", "revised: tasks, checks: spec"] {
             let source = format!(
                 r#"version: 1
-defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+defaults: {{role: builder, on_failure: {{"*": ask}}}}
 nodes:
   plan: {{kind: agent, prompt: Plan, outputs: {{tasks: tasks}}}}
   revise: {{kind: agent, prompt: Revise, context: [nodes.plan.tasks], outputs: {{{outputs}}}}}
@@ -22636,7 +22748,7 @@ nodes:
   publish: {kind: pull_request, after: [sub], title: Publish}
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
@@ -22680,7 +22792,7 @@ nodes:
   sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
@@ -22740,7 +22852,7 @@ nodes:
   publish: {kind: pull_request, after: [edit], title: Publish}
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   work: {kind: tasks, plan: nodes.plan.tasks, prompt: Implement}
@@ -22758,7 +22870,7 @@ nodes:
     #[tokio::test]
     async fn a_preview_before_a_nested_edit_cannot_certify_the_final_candidate() {
         let root = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: 'echo seed > README.md'}
@@ -22800,7 +22912,7 @@ nodes:
     #[tokio::test]
     async fn an_omitted_optional_proof_export_does_not_block_the_parent_plan() {
         let root = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   child: {kind: call, workflow: inner, after: [plan]}
@@ -22812,7 +22924,7 @@ nodes:
     prompt: Implement
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 outputs: {checks: 'nodes.prove.checks?'}
 nodes:
   prepare: {kind: command, script: 'true'}
@@ -22827,7 +22939,7 @@ nodes:
     #[tokio::test]
     async fn a_child_diff_and_invariant_leave_the_enclosing_plan_for_its_writer() {
         let root = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
@@ -22865,7 +22977,7 @@ nodes:
     #[tokio::test]
     async fn a_gate_before_a_call_can_show_its_conditional_proposal() {
         let root = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 inputs: {consult: {type: bool, default: true}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
@@ -22874,7 +22986,7 @@ nodes:
   apply: {kind: tasks, plan: nodes.sub.tasks, prompt: Apply}
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 outputs: {tasks: nodes.author.tasks}
 nodes:
   author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
@@ -22889,7 +23001,7 @@ nodes:
     #[tokio::test]
     async fn a_skipped_call_has_absent_outputs_when_replaying_an_approval() {
         let root = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   sub: {kind: call, workflow: inner, when: 'false'}
   plan: {kind: agent, after: [sub], prompt: Plan, outputs: {tasks: tasks}}
@@ -22897,7 +23009,7 @@ nodes:
   edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
 "#;
         let child = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 outputs: {tasks: nodes.author.tasks}
 nodes:
   author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
@@ -22919,7 +23031,7 @@ nodes:
         use yunta_domain::document::TaskCriterion;
         use yunta_testkit::agent_double::ProtocolTestMode;
         let workflow = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
@@ -23008,7 +23120,7 @@ nodes:
     async fn multiple_visible_plans_keep_distinct_checks_at_delivery() {
         let (_temp, engine, run) = open_approval_case(
             r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 inputs: {also: {type: bool, default: true}}
 nodes:
   a: {kind: agent, prompt: A, outputs: {doc: tasks}}
@@ -23047,7 +23159,7 @@ nodes:
     #[tokio::test]
     async fn an_excluded_writer_cannot_downgrade_a_delivery_gate() {
         let (_tmp, engine, run) = open_approval_case(r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 inputs: {extra: {type: bool, default: false}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
@@ -23070,7 +23182,7 @@ nodes:
     #[tokio::test]
     async fn routed_approval_after_edit_keeps_the_plan_shown_to_the_person() {
         let source = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
   seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
@@ -23106,7 +23218,7 @@ nodes:
     #[tokio::test]
     async fn routed_delivery_preserves_approved_checks() {
         let start = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
@@ -23152,7 +23264,7 @@ nodes:
     #[tokio::test]
     async fn an_intermediate_diff_cannot_demand_or_certify_future_work() {
         let source = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
@@ -23195,7 +23307,7 @@ nodes:
         let (_temp, engine, _) = open_test_engine();
         std::fs::write(
             engine.project_root.join(".yunta/config.yaml"),
-            "version: 1\nrunners: {builder: {provider: codex}}\n",
+            "version: 1\nagent_profiles: {builder: {provider: codex}}\n",
         )
         .unwrap();
         engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -23208,7 +23320,7 @@ nodes:
                 "adjust-plan",
                 &WorkflowPlace::Project,
                 r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve:
@@ -23312,7 +23424,7 @@ nodes:
             let (_temp, engine, _) = open_test_engine();
             std::fs::write(
                 engine.project_root.join(".yunta/config.yaml"),
-                "version: 1\nrunners: {builder: {provider: codex}}\n",
+                "version: 1\nagent_profiles: {builder: {provider: codex}}\n",
             )
             .unwrap();
             engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -23327,7 +23439,7 @@ nodes:
                     "check-plan",
                     &WorkflowPlace::Project,
                     r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 inputs: {consult: {type: bool, default: false}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
@@ -23412,36 +23524,41 @@ nodes:
     }
 
     #[test]
-    fn frozen_runner_choices_replay_but_cannot_replace_new_review_groups() {
+    fn frozen_agent_profile_choices_replay_but_cannot_replace_new_review_groups() {
         let config = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners:\n  one: {provider: claude}\n  two: {provider: codex}\n",
+            "version: 1\nagent_profiles:\n  one: {provider: claude}\n  two: {provider: codex}\n",
         )
         .unwrap();
         let mut workflow = parse_workflow(
-            "version: 1\nnodes:\n  review: {kind: agent, runners: [one, two], permissions: read, prompt: Review}\n"
+            "version: 1\nnodes:\n  review: {kind: agent, roles: [one, two], permissions: read, prompt: Review}\n"
         ).unwrap();
         let request = RunRequest {
             workflow: "review".into(),
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "review".into(),
-                yunta_domain::id::RunnerName::parse("one").unwrap(),
+                yunta_domain::id::AgentName::parse("one").unwrap(),
             )]),
             ..Default::default()
         };
-        let err =
-            apply_run_request_overrides(&mut workflow, &mut BTreeMap::new(), &request, &config)
-                .unwrap_err();
+        let err = apply_run_request_overrides(
+            &mut workflow,
+            &mut BTreeMap::new(),
+            &request,
+            &config,
+            &CheckContext::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.rule.as_deref(), Some("review_roles_required"));
         apply_run_request_overrides_raw(
             &mut workflow,
             &mut BTreeMap::new(),
             false,
-            &request.runners,
+            &request.agent_profiles,
             &config.run,
         )
         .unwrap();
         assert!(
-            matches!(&workflow.nodes.values().next().unwrap().kind, NodeKind::Agent(a) if a.runners.is_empty() && a.runner.as_ref().is_some_and(|r| r.as_str() == "one"))
+            matches!(&workflow.nodes.values().next().unwrap().kind, NodeKind::Agent(a) if a.roles.is_empty() && a.role.as_ref().is_some_and(|r| r.as_str() == "one"))
         );
     }
 
@@ -23929,7 +24046,7 @@ nodes:
         // Workflows referencing prompt files also bypass `checked_wf_cache` at runtime.
         std::fs::write(
             &cfg_path,
-            "version: 1\nrunners:\n  coder:\n    provider: claude\n    model: sonnet\ncommands:\n  check-a:\n    cmd: \"true\"\n",
+            "version: 1\nagent_profiles:\n  coder:\n    provider: claude\n    model: sonnet\ncommands:\n  check-a:\n    cmd: \"true\"\n",
         )
         .unwrap();
         let prompt_dir = engine.project_root().join(".yunta/prompts");
@@ -23937,7 +24054,7 @@ nodes:
         std::fs::write(prompt_dir.join("ext.md"), "Do ${inputs.request}").unwrap();
         std::fs::write(
             &wf_path,
-            "version: 1\ndescription: prompt-file\ninputs:\n  request:\n    type: text\n    default: ok\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    ask: always\n    options:\n      - { id: ok, label: Ok }\n  a:\n    kind: agent\n    after: [g]\n    runner: coder\n    permissions: read\n    prompt: { file: prompts/ext.md }\n  settle:\n    kind: gate\n    after: [a]\n    ask: always\n    shows: [findings]\n    options:\n      - { id: ok, label: Ok }\n",
+            "version: 1\ndescription: prompt-file\ninputs:\n  request:\n    type: text\n    default: ok\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    ask: always\n    options:\n      - { id: ok, label: Ok }\n  a:\n    kind: agent\n    after: [g]\n    role: coder\n    permissions: read\n    prompt: { file: prompts/ext.md }\n  settle:\n    kind: gate\n    after: [a]\n    ask: always\n    shows: [findings]\n    options:\n      - { id: ok, label: Ok }\n",
         )
         .unwrap();
         let pf_wf = parse_workflow(&std::fs::read_to_string(&wf_path).unwrap()).unwrap();

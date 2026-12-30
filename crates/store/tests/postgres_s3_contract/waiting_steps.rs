@@ -193,7 +193,7 @@ fn rests(node: &str) -> EventBody {
 
 fn resumed() -> EventBody {
     EventBody::RunResumed {
-        runner_override: None,
+        agent_profile_override: None,
         step: None,
         versions: BTreeMap::new(),
     }

@@ -16,9 +16,9 @@
 //! host keys and re-recording them at each resume is rejected: it writes credentials and paths
 //! into the log and still leaves every launch between two resumes with stale values.
 
-mod runner;
+mod agent_profile;
 
-pub use runner::{RunnerIcon, RunnerPersonality};
+pub use agent_profile::{AgentProfileIcon, AgentProfilePersonality};
 pub use yunta_provider_catalog::KnownCli;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,8 +35,8 @@ use crate::environment::{
 };
 use crate::expr::LiteralSepGlob;
 use crate::id::{
-    BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName, ProjectId,
-    ProviderId, RunnerName, SecretName, SkillName, SourceId,
+    AgentName, BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName,
+    ProjectId, ProviderId, SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
     IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, MAX_ADOPTION_LEVEL,
@@ -48,6 +48,7 @@ use crate::merge_queue::{
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
 use crate::network::{parse_network_words, NetworkSpec};
 use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
+use crate::roles::{self, FrozenRoles, RoleAssignment};
 use crate::spend::{Rate, SpendLimit};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -131,6 +132,20 @@ pub enum ConfigScope {
     Person,
     Project,
     RunFlags,
+}
+
+impl ConfigScope {
+    /// Whose choice an inherited setting is, in words for the person reading it.
+    #[must_use]
+    pub const fn adjective(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Organization => "organization",
+            Self::Person => "personal",
+            Self::Project => "project",
+            Self::RunFlags => "run",
+        }
+    }
 }
 
 /// Gate asking dial (`when_needed` < `always`). Only rises across layers.
@@ -292,7 +307,7 @@ pub enum CliGatewayResolution {
         source_scope: Option<ConfigScope>,
     },
     /// Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;
-    /// runners must select an explicit profile id.
+    /// agent profiles must select an explicit profile id.
     Ambiguous {
         profiles: Vec<ProviderId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,9 +364,9 @@ pub struct ConfigGatewayIssue {
     pub fix: String,
     /// The provider the issue is about.
     pub provider: String,
-    /// The runner whose check gave the issue. `None` for an issue no runner's check gives: a
+    /// The agent profile whose check gave the issue. `None` for an issue no agent profile's check gives: a
     /// project entry that rebinds a gateway-bound provider, and a provider checked on its own.
-    pub runner: Option<RunnerName>,
+    pub agent_profile: Option<AgentName>,
 }
 
 /// A named ACP command takes precedence even if its name matches a built-in.
@@ -426,7 +441,7 @@ pub fn knows_effort(cli: KnownCli, level: &str) -> bool {
     effort_choices(cli).any(|known| known == level)
 }
 
-pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
+pub fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
     let levels = cli.profile().efforts;
     let adaptive = levels.contains(&"medium") && !levels.contains(&"adaptive");
     levels.iter().copied().chain(adaptive.then_some("adaptive"))
@@ -445,7 +460,7 @@ pub fn provider_name(provider: &ProviderId, cli: Option<KnownCli>) -> String {
 }
 
 /// Validate the effort against the effective binding, preserving custom ACP values.
-pub fn validate_runner_effort(
+pub fn validate_agent_profile_effort(
     provider: &str,
     configured: Option<&ProviderConfig>,
     raw_effort: &str,
@@ -453,7 +468,7 @@ pub fn validate_runner_effort(
     let trimmed = raw_effort.trim();
     if trimmed.is_empty() {
         return Err((
-            "runner `effort` cannot be empty".to_string(),
+            "agent profile `effort` cannot be empty".to_string(),
             "omit `effort` or set a valid reasoning effort level".to_string(),
         ));
     }
@@ -475,18 +490,19 @@ pub fn validate_runner_effort(
     }
 }
 
-/// [`validate_runner_effort`] for the level `model` asks for in the list of a runner. The level
-/// it takes from the runner is no mistake of the list, and is left out where the model lacks it.
+/// [`validate_agent_profile_effort`] for the level `model` asks for in the list of an agent profile. The level
+/// it takes from the agent profile is no mistake of the list, and is left out where the model lacks it.
 pub fn validate_fallback_effort(
     model: &FallbackModel,
     configured: Option<&ProviderConfig>,
 ) -> Result<(), (String, String)> {
     let provider = model.provider.as_str();
-    let valid = (model.level()).map(|level| validate_runner_effort(provider, configured, level));
+    let valid =
+        (model.level()).map(|level| validate_agent_profile_effort(provider, configured, level));
     valid.transpose().map(drop)
 }
 
-impl RunnerConfig {
+impl AgentProfile {
     /// The fields a layer may set or an editor may copy from a parent layer.
     pub const KEYS: &'static [&'static str] = &[
         "provider",
@@ -497,7 +513,7 @@ impl RunnerConfig {
         "personality",
     ];
 
-    /// A bare provider uses its own model and carries no runner instructions.
+    /// A bare provider uses its own model and carries no agent profile instructions.
     #[must_use]
     pub fn new(provider: ProviderId) -> Self {
         Self {
@@ -524,7 +540,7 @@ impl RunnerConfig {
     ) -> impl Iterator<Item = (String, String)> + 'a {
         let own = self.effort.as_deref().and_then(|level| {
             let configured = providers.get(&self.provider);
-            validate_runner_effort(self.provider.as_str(), configured, level).err()
+            validate_agent_profile_effort(self.provider.as_str(), configured, level).err()
         });
         let listed = self.fallback_models().filter_map(|model| {
             validate_fallback_effort(model, providers.get(&model.provider)).err()
@@ -536,7 +552,7 @@ impl RunnerConfig {
 /// Who a step can run with: a provider, the rule for its model, how much effort it asks for, and
 /// who takes over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunnerConfig {
+pub struct AgentProfile {
     pub provider: ProviderId,
     /// Absent or `auto` for the CLI's own default, a family such as `opus` for its newest
     /// version, or an ID such as `claude-opus-5-6` to stay on it.
@@ -548,12 +564,12 @@ pub struct RunnerConfig {
     /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
     pub fallback: Vec<Fallback>,
-    /// The face of this runner, independent of the provider and model.
+    /// The face of this agent profile, independent of the provider and model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
-    /// The working style applied to visits this runner starts.
+    pub icon: Option<AgentProfileIcon>,
+    /// The working style applied to visits this agent profile starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personality: Option<RunnerPersonality>,
+    pub personality: Option<AgentProfilePersonality>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -988,7 +1004,13 @@ pub struct RunConfig {
     #[serde(default)]
     pub silencers: Vec<String>,
     #[serde(default)]
-    pub runners: BTreeMap<RunnerName, RunnerConfig>,
+    pub agent_profiles: BTreeMap<AgentName, AgentProfile>,
+    /// The assignments in force. Targets name actual agent profiles and never resolve through this map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assignments: BTreeMap<AgentName, RoleAssignment>,
+    /// What the run fixes in addition to configured agent profiles when it uses a role binding.
+    #[serde(default, skip_serializing_if = "FrozenRoles::is_empty")]
+    pub role_plan: FrozenRoles,
     pub default_ask: AskPolicy,
     pub default_loads: LoadsPolicy,
     pub limits: LimitsConfig,
@@ -1021,44 +1043,44 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// The runners that a session which starts from any of `roots` can go through, each once:
+    /// The agent profiles that a session which starts from any of `roots` can go through, each once:
     /// those, then the ones in their lists, then the ones in the lists of these. A name of no
-    /// runner is left out.
+    /// agent profile is left out.
     #[must_use]
-    pub fn runners_from<'a>(
+    pub fn agent_profiles_from<'a>(
         &'a self,
-        roots: impl IntoIterator<Item = &'a RunnerName>,
-    ) -> Vec<(&'a RunnerName, &'a RunnerConfig)> {
-        let mut found: Vec<(&RunnerName, &RunnerConfig)> = Vec::new();
-        let mut names: VecDeque<&RunnerName> = roots.into_iter().collect();
+        roots: impl IntoIterator<Item = &'a AgentName>,
+    ) -> Vec<(&'a AgentName, &'a AgentProfile)> {
+        let mut found: Vec<(&AgentName, &AgentProfile)> = Vec::new();
+        let mut names: VecDeque<&AgentName> = roots.into_iter().collect();
         while let Some(name) = names.pop_front() {
             if found.iter().any(|(known, _)| *known == name) {
                 continue;
             }
-            if let Some(runner) = self.runners.get_key_value(name) {
-                names.extend(runner.1.fallback_runners());
-                found.push(runner);
+            if let Some(agent_profile) = self.agent_profiles.get_key_value(name) {
+                names.extend(agent_profile.1.fallback_agent_profiles());
+                found.push(agent_profile);
             }
         }
         found
     }
 
-    /// What `name` is of when a step, a resume or a list asks for it: the runner called so, or
+    /// What `name` is of when a step, a resume or a list asks for it: the agent profile called so, or
     /// the provider called so with its own model and level. `None` for a name no provider can
     /// have.
     #[must_use]
-    pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
-        self.runners
+    pub fn definition_of(&self, name: &AgentName) -> Option<AgentProfile> {
+        self.agent_profiles
             .get(name)
             .cloned()
-            .or_else(|| ProviderId::parse(name.as_str()).ok().map(RunnerConfig::new))
+            .or_else(|| ProviderId::parse(name.as_str()).ok().map(AgentProfile::new))
     }
 
-    /// Remote readers can identify the runner without receiving its prompt instructions.
+    /// Remote readers can identify the agent profile without receiving its prompt instructions.
     pub(crate) fn redacted_for_remote_wire(&self) -> Self {
         let mut out = self.redacted_for_wire();
-        for runner in out.runners.values_mut() {
-            runner.personality = None;
+        for agent_profile in out.agent_profiles.values_mut() {
+            agent_profile.personality = None;
         }
         out
     }
@@ -1081,10 +1103,10 @@ impl RunConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SideChatConfig {
     pub enabled: bool,
-    /// The runner that answers. Without it, the provider the run already uses, on its light
+    /// The agent profile that answers. Without it, the provider the run already uses, on its light
     /// choice, so what the run holds reaches no other provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<RunnerName>,
+    pub agent_profile: Option<AgentName>,
     /// What one person may use over the last 24 hours, in all runs: `cost_per_day`,
     /// `tokens_per_day`.
     #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
@@ -1095,7 +1117,7 @@ impl Default for SideChatConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            runner: None,
+            agent_profile: None,
             per_day: SpendLimit::NONE,
         }
     }
@@ -1181,7 +1203,7 @@ impl HostConfig {
         ids.find(|id| !self.providers.contains_key(id))
     }
 
-    /// The provider whose session a runner that writes `provider` opens, by the ID that lists,
+    /// The provider whose session an agent profile that writes `provider` opens, by the ID that lists,
     /// sessions and the organization's policy have it by: the profile of that name, the one that
     /// binds the CLI of that name, or the CLI by its [`Self::builtin_id`]. A name nothing
     /// answers to stands for itself.
@@ -1215,7 +1237,7 @@ impl HostConfig {
 
     /// The provider that has `name`, also when several profiles bind it and its launch has to
     /// say so. `None` when no provider has it.
-    fn provider_called(&self, name: &RunnerName) -> Option<ProviderId> {
+    fn provider_called(&self, name: &AgentName) -> Option<ProviderId> {
         let id = ProviderId::parse(name.as_str()).ok()?;
         let resolved = self.resolve_provider_config(&id);
         let is_one = !matches!(resolved, Err(ProviderLookupError::UnknownProvider(_)));
@@ -1364,7 +1386,9 @@ impl Default for RunConfig {
             guards: Vec::new(),
             judges: Vec::new(),
             silencers: Vec::new(),
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
+            assignments: BTreeMap::new(),
+            role_plan: FrozenRoles::default(),
             default_ask: AskPolicy::WhenNeeded,
             default_loads: LoadsPolicy::Run,
             limits: LimitsConfig::default(),
@@ -1424,7 +1448,8 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "judges",
         "silencers",
         "providers",
-        "runners",
+        "agent_profiles",
+        "assignments",
         "defaults",
         "limits",
         "network",
@@ -1572,13 +1597,30 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
-    if let Some((_, runners)) = map.get("runners") {
-        let rmap = runners.as_mapping("runners")?;
+    if let Some((_, agent_profiles)) = map.get("agent_profiles") {
+        let rmap = agent_profiles.as_mapping("agent_profiles")?;
         for (name, (kspan, node)) in rmap {
-            let id = RunnerName::parse(name)
+            let id = AgentName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
-            let runner = parse_runner_config(node, &layer.config.host.providers)?;
-            layer.config.run.runners.insert(id, runner);
+            let agent_profile = parse_agent_profile_config(node, &layer.config.host.providers)?;
+            layer.config.run.agent_profiles.insert(id, agent_profile);
+        }
+    }
+
+    if let Some((_, assignments)) = map.get("assignments") {
+        for (key, (span, value)) in assignments.as_mapping("assignments")? {
+            let role = AgentName::parse(key)
+                .map_err(|e| YamlError::at("invalid-id", *span, e.to_string(), None))?;
+            let agent_profile = AgentName::parse(value.as_str("assigned agent profile")?)
+                .map_err(|e| YamlError::at("invalid-id", value.span, e.to_string(), None))?;
+            layer.config.run.assignments.insert(
+                role,
+                RoleAssignment {
+                    agent_profile,
+                    source: scope,
+                    problem: None,
+                },
+            );
         }
     }
 
@@ -2466,27 +2508,32 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
     })
 }
 
-fn parse_runner_config(
+fn parse_agent_profile_config(
     node: &YamlNode,
     providers: &BTreeMap<ProviderId, ProviderConfig>,
-) -> Result<RunnerConfig, YamlError> {
-    let map = node.as_mapping("runner")?;
-    reject_unknown_keys(map, RunnerConfig::KEYS, "runner")?;
+) -> Result<AgentProfile, YamlError> {
+    let map = node.as_mapping("agent_profile")?;
+    reject_unknown_keys(map, AgentProfile::KEYS, "agent_profile")?;
     let provider_node = map.get("provider").ok_or_else(|| {
-        YamlError::at("missing-key", node.span, "runner requires `provider`", None)
+        YamlError::at(
+            "missing-key",
+            node.span,
+            "agent profile requires `provider`",
+            None,
+        )
     })?;
-    let provider = ProviderId::parse(provider_node.1.as_str("runner.provider")?)
+    let provider = ProviderId::parse(provider_node.1.as_str("agent_profile.provider")?)
         .map_err(|e| YamlError::at("invalid-id", provider_node.1.span, e.to_string(), None))?;
     let model = match map.get("model") {
         None => None,
         Some((_, m)) => {
-            let raw = m.as_str("runner.model")?;
+            let raw = m.as_str("agent_profile.model")?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err(YamlError::at(
                     "invalid-model",
                     m.span,
-                    "runner `model` cannot be empty; omit `model` or set `model: auto` to use the provider default",
+                    "agent profile `model` cannot be empty; omit `model` or set `model: auto` to use the provider default",
                     None,
                 ));
             }
@@ -2499,8 +2546,8 @@ fn parse_runner_config(
     };
     let effort = match map.get("effort") {
         Some((_, e)) => {
-            let raw = e.as_str("runner.effort")?;
-            match validate_runner_effort(provider.as_str(), providers.get(&provider), raw) {
+            let raw = e.as_str("agent_profile.effort")?;
+            match validate_agent_profile_effort(provider.as_str(), providers.get(&provider), raw) {
                 Ok(valid) => Some(valid),
                 Err((msg, fix)) => {
                     return Err(YamlError::at("invalid-effort", e.span, msg, Some(fix)));
@@ -2511,9 +2558,9 @@ fn parse_runner_config(
     };
     let mut fallback = Vec::new();
     if let Some((_, fb)) = map.get("fallback") {
-        for item in fb.as_seq("runner.fallback")? {
+        for item in fb.as_seq("agent_profile.fallback")? {
             let each: Fallback =
-                (item.as_str("runner.fallback")?.parse()).map_err(|e: NotAFallback| {
+                (item.as_str("agent_profile.fallback")?.parse()).map_err(|e: NotAFallback| {
                     YamlError::at("invalid-fallback", item.span, e.to_string(), None)
                 })?;
             if let Fallback::Model(model) = &each {
@@ -2528,27 +2575,27 @@ fn parse_runner_config(
         .get("icon")
         .map(|(_, value)| {
             value
-                .as_str("runner.icon")?
+                .as_str("agent_profile.icon")?
                 .parse()
                 .map_err(|error: String| {
-                    YamlError::at("invalid-runner-icon", value.span, error, None)
+                    YamlError::at("invalid-agent-profile-icon", value.span, error, None)
                 })
         })
         .transpose()?;
     let personality = match map.get("personality") {
         Some((_, value)) => {
-            let text = value.as_str("runner.personality")?;
+            let text = value.as_str("agent_profile.personality")?;
             if text.trim().is_empty() {
                 None
             } else {
                 Some(text.parse().map_err(|error: String| {
-                    YamlError::at("invalid-runner-personality", value.span, error, None)
+                    YamlError::at("invalid-agent-profile-personality", value.span, error, None)
                 })?)
             }
         }
         None => None,
     };
-    Ok(RunnerConfig {
+    Ok(AgentProfile {
         provider,
         model,
         effort,
@@ -3302,28 +3349,29 @@ fn parse_side_chat_config(
     refuse_renamed(Place::SideChat, map)?;
     reject_unknown_keys(
         map,
-        &["enabled", "runner", "cost_per_day", "tokens_per_day"],
+        &["enabled", "agent_profile", "cost_per_day", "tokens_per_day"],
         "side_chat",
     )?;
     let side_chat = &mut layer.config.host.side_chat;
     if let Some((_, enabled)) = map.get("enabled") {
         side_chat.enabled = enabled.as_bool("side_chat.enabled")?;
     }
-    if let Some((key_span, runner)) = map.get("runner") {
+    if let Some((key_span, agent_profile)) = map.get("agent_profile") {
         if scope == ConfigScope::Project {
             return Err(YamlError::at(
-                "config_project_side_chat_runner",
+                "config_project_side_chat_agent_profile",
                 *key_span,
-                "project configuration cannot set `side_chat.runner`",
+                "project configuration cannot set `side_chat.agent_profile`",
                 Some(
-                    "name the runner that answers in machine, organization, or person config instead"
+                    "name the agent profile that answers in machine, organization, or person config instead"
                         .to_string(),
                 ),
             ));
         }
-        side_chat.runner = Some(
-            RunnerName::parse(runner.as_str("side_chat.runner")?)
-                .map_err(|e| YamlError::at("invalid-id", runner.span, e.to_string(), None))?,
+        side_chat.agent_profile = Some(
+            AgentName::parse(agent_profile.as_str("side_chat.agent_profile")?).map_err(|e| {
+                YamlError::at("invalid-id", agent_profile.span, e.to_string(), None)
+            })?,
         );
     }
     side_chat.per_day = LimitKeys::SIDE_CHAT_DAY.read(map, "side_chat.")?;
@@ -4279,6 +4327,13 @@ pub fn provider_aliased_clis(id: &ProviderId, cfg: &ProviderConfig) -> Vec<Known
 /// enforcing shrinking ceilings, monotonically rising `ask`, and 4-tier provider gateway lock-in.
 /// A gateway's rank is the rank of the layer that declares its provider.
 pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
+    let mut config = resolve_settings(layers);
+    config.run.assignments = roles::assignments(layers, &config);
+    config
+}
+
+/// Resolve the catalog first. Assignments refer to the catalog of their own layer and above.
+pub(super) fn resolve_settings(layers: &[ConfigLayer]) -> Config {
     let mut out = Config::default();
     let mut had_limit_ceiling: BTreeSet<String> = BTreeSet::new();
     let mut had_network_ceiling = false;
@@ -4587,7 +4642,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
 
-        out.run.runners.extend(c.run.runners.clone());
+        out.run.agent_profiles.extend(c.run.agent_profiles.clone());
         out.run.mcp.extend(c.run.mcp.clone());
         out.run
             .knowledge_sources
@@ -5044,8 +5099,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
         // A layer says no for every layer under it, and none under it can say yes again.
         out.host.side_chat.enabled &= c.host.side_chat.enabled;
-        if !is_project_layer && c.host.side_chat.runner.is_some() {
-            out.host.side_chat.runner = c.host.side_chat.runner.clone();
+        if !is_project_layer && c.host.side_chat.agent_profile.is_some() {
+            out.host.side_chat.agent_profile = c.host.side_chat.agent_profile.clone();
         }
         out.host.side_chat.per_day = (out.host.side_chat.per_day).tighter(c.host.side_chat.per_day);
         if layer.explicit_merge_queue_fields.contains("mode") {
@@ -5091,20 +5146,22 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
     // A layer reads its levels without the profiles of the others, so it is known here which CLI
     // spells each one. One that CLI lacks stays as written for the check that refuses it.
-    for runner in out.run.runners.values_mut() {
-        let profile = out.host.providers.get(&runner.provider);
-        let spelled = (runner.effort.as_deref())
-            .map(|level| validate_runner_effort(runner.provider.as_str(), profile, level));
+    for agent_profile in out.run.agent_profiles.values_mut() {
+        let profile = out.host.providers.get(&agent_profile.provider);
+        let spelled = (agent_profile.effort.as_deref()).map(|level| {
+            validate_agent_profile_effort(agent_profile.provider.as_str(), profile, level)
+        });
         if let Some(Ok(level)) = spelled {
-            runner.effort = Some(level);
+            agent_profile.effort = Some(level);
         }
     }
 
-    // Any layer can define a runner, so it is known here which names of a list are of none.
-    let names: BTreeSet<RunnerName> = out.run.runners.keys().cloned().collect();
-    let lists = (out.run.runners.values_mut()).flat_map(|runner| &mut runner.fallback);
+    // Any layer can define an agent profile, so it is known here which names of a list are of none.
+    let names: BTreeSet<AgentName> = out.run.agent_profiles.keys().cloned().collect();
+    let lists =
+        (out.run.agent_profiles.values_mut()).flat_map(|agent_profile| &mut agent_profile.fallback);
     for each in lists {
-        let Fallback::Runner(name) = &*each else {
+        let Fallback::AgentProfile(name) = &*each else {
             continue;
         };
         let provider = out.host.provider_called(name);
@@ -5132,7 +5189,7 @@ pub fn validate_provider_gateway(
         message,
         fix: fix.to_string(),
         provider: pid.to_string(),
-        runner: None,
+        agent_profile: None,
     };
     if let Some(ref env_var) = gw.base_url_env {
         if !is_safe_provider_env_var(env_var) {
@@ -5186,7 +5243,7 @@ pub fn validate_provider_gateway(
 ///   `project_scoped == true` violations, and scopes `project_scoped == false` violations and
 ///   gateway checks strictly to the providers the sessions can launch on.
 /// - `launches: None` (`yunta check --config`): validates all layer violations, all configured
-///   runners (including fallback targets), and all providers.
+///   agent profiles (including fallback targets), and all providers.
 pub fn validate_effective_config_gateways(
     config: &Config,
     launches: Option<&[Candidate]>,
@@ -5203,7 +5260,7 @@ pub fn validate_effective_config_gateways(
             fix: "remove the conflicting provider entry from project `.yunta/config.yaml`"
                 .to_string(),
             provider: v.provider.to_string(),
-            runner: None,
+            agent_profile: None,
         });
     }
 
@@ -5215,20 +5272,23 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
-                runner: None,
+                agent_profile: None,
             });
         }
-        for (runner_name, runner_cfg) in &config.run.runners {
-            let listed = runner_cfg.fallback_models().map(|model| &model.provider);
-            for provider in std::iter::once(&runner_cfg.provider).chain(listed) {
+        for (agent_profile_name, agent_profile_cfg) in &config.run.agent_profiles {
+            let listed = agent_profile_cfg
+                .fallback_models()
+                .map(|model| &model.provider);
+            for provider in std::iter::once(&agent_profile_cfg.provider).chain(listed) {
                 if let Err(err) = config.host.resolve_provider_config(provider) {
-                    return Err(provider_lookup_error_to_issue(runner_name, err));
+                    return Err(provider_lookup_error_to_issue(agent_profile_name, err));
                 }
             }
-            let mut names = runner_cfg.fallback_runners();
-            if let Some(nobody) = names.find(|name| !config.run.runners.contains_key(*name)) {
+            let mut names = agent_profile_cfg.fallback_agent_profiles();
+            if let Some(nobody) = names.find(|name| !config.run.agent_profiles.contains_key(*name))
+            {
                 let unknown = ProviderLookupError::UnknownProvider(nobody.to_string());
-                return Err(provider_lookup_error_to_issue(runner_name, unknown));
+                return Err(provider_lookup_error_to_issue(agent_profile_name, unknown));
             }
         }
         for (pid, pcfg) in &config.host.providers {
@@ -5239,7 +5299,9 @@ pub fn validate_effective_config_gateways(
 
     let mut validated_providers: BTreeSet<ProviderId> = BTreeSet::new();
     for Candidate {
-        runner, provider, ..
+        agent_profile,
+        provider,
+        ..
     } in launches
     {
         if let Some(v) = config
@@ -5254,18 +5316,18 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
-                runner: Some(runner.clone()),
+                agent_profile: Some(agent_profile.clone()),
             });
         }
         let resolved = config
             .host
             .resolve_provider_config(provider)
-            .map_err(|err| provider_lookup_error_to_issue(runner, err))?;
+            .map_err(|err| provider_lookup_error_to_issue(agent_profile, err))?;
         if let Some((canonical_id, pcfg)) = resolved {
             if validated_providers.insert(canonical_id.clone()) {
                 validate_provider_gateway(config, canonical_id, pcfg).map_err(|issue| {
                     ConfigGatewayIssue {
-                        runner: Some(runner.clone()),
+                        agent_profile: Some(agent_profile.clone()),
                         ..issue
                     }
                 })?;
@@ -5275,13 +5337,13 @@ pub fn validate_effective_config_gateways(
     Ok(())
 }
 
-/// The issue of `runner_name` naming a provider that does not resolve.
+/// The issue of `agent_profile_name` naming a provider that does not resolve.
 fn provider_lookup_error_to_issue(
-    runner_name: &RunnerName,
+    agent_profile_name: &AgentName,
     err: ProviderLookupError,
 ) -> ConfigGatewayIssue {
-    let prefix = format!("runner `{runner_name}`: ");
-    let runner = Some(runner_name.clone());
+    let prefix = format!("agent profile `{agent_profile_name}`: ");
+    let agent_profile = Some(agent_profile_name.clone());
     match err {
         ProviderLookupError::UnknownProvider(p) => ConfigGatewayIssue {
             rule: "unknown_provider",
@@ -5290,7 +5352,7 @@ fn provider_lookup_error_to_issue(
             ),
             fix: "configure the provider under `providers:` or select a built-in CLI".to_string(),
             provider: p,
-            runner,
+            agent_profile,
         },
         ProviderLookupError::AmbiguousCliGateway { cli, profiles } => ConfigGatewayIssue {
             rule: "ambiguous_cli_gateway_binding",
@@ -5303,7 +5365,7 @@ fn provider_lookup_error_to_issue(
                 profiles.join(", ")
             ),
             provider: cli,
-            runner,
+            agent_profile,
         },
     }
 }
@@ -5713,22 +5775,22 @@ mod tests {
 
     #[test]
     fn the_project_file_cannot_name_what_answers_the_side_chat() {
-        let named = "version: 1\nside_chat: {runner: peer}\n";
+        let named = "version: 1\nside_chat: {agent_profile: peer}\n";
         let refused = parse_config(named, ConfigScope::Project).unwrap_err();
-        assert_eq!(refused.rule, "config_project_side_chat_runner");
+        assert_eq!(refused.rule, "config_project_side_chat_agent_profile");
         let fix = refused.fix.unwrap();
         assert!(fix.contains("person config"), "{fix}");
 
         let trusted = [ConfigScope::Organization, ConfigScope::Person]
             .into_iter()
             .zip(["shared", "mine"])
-            .map(|(scope, runner)| {
-                let keys = format!("version: 1\nside_chat: {{runner: {runner}}}\n");
+            .map(|(scope, agent_profile)| {
+                let keys = format!("version: 1\nside_chat: {{agent_profile: {agent_profile}}}\n");
                 parse_config(&keys, scope).unwrap()
             })
             .collect::<Vec<_>>();
-        let runner = resolve_layers(&trusted).host.side_chat.runner;
-        assert_eq!(runner, Some(RunnerName::parse("mine").unwrap()));
+        let agent_profile = resolve_layers(&trusted).host.side_chat.agent_profile;
+        assert_eq!(agent_profile, Some(AgentName::parse("mine").unwrap()));
     }
 
     #[test]
@@ -6067,7 +6129,7 @@ permissions:
     }
 
     #[test]
-    fn cli_profiles_round_trip_and_validate_named_runners() {
+    fn cli_profiles_round_trip_and_validate_named_agent_profiles() {
         let mut names = BTreeSet::new();
         for &cli in KnownCli::ALL {
             let profile = cli.profile();
@@ -6079,53 +6141,57 @@ permissions:
             assert_eq!(serde_json::to_value(cli).unwrap(), id);
             assert_eq!(serde_json::from_value::<KnownCli>(id.into()).unwrap(), cli);
             assert_eq!(KnownCli::lookup(profile.binary), Some(cli));
-            let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nrunners: {{dev: {{provider: team}}}}\n");
+            let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nagent_profiles: {{dev: {{provider: team}}}}\n");
             let config = parse_config(&yaml, ConfigScope::Project).unwrap().config;
-            let runner = config.run.runners.values().next().unwrap().clone();
-            assert_eq!(runner.known_cli(&config), Some(cli));
-            let configured = config.host.providers.get(&runner.provider);
+            let agent_profile = config.run.agent_profiles.values().next().unwrap().clone();
+            assert_eq!(agent_profile.known_cli(&config), Some(cli));
+            let configured = config.host.providers.get(&agent_profile.provider);
             for &level in profile.efforts {
                 assert_eq!(
-                    validate_runner_effort("team", configured, &level.to_uppercase()).unwrap(),
+                    validate_agent_profile_effort("team", configured, &level.to_uppercase())
+                        .unwrap(),
                     level
                 );
             }
-            assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
+            assert!(validate_agent_profile_effort("team", configured, "unknown-tier").is_err());
         }
     }
 
     #[test]
-    fn runner_identity_round_trips_and_only_the_local_record_keeps_instructions() {
-        let source = "runners:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
+    fn agent_profile_identity_round_trips_and_only_the_local_record_keeps_instructions() {
+        let source = "agent_profiles:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
         let config = parse_config(source, ConfigScope::Project).unwrap().config;
         let saved = serde_json::to_value(config.run.redacted_for_wire()).unwrap();
-        let runner = &saved["runners"]["check"];
-        assert_eq!(runner["icon"], "owl");
-        assert_eq!(runner["personality"], "Ask for evidence.\nState any gaps.");
+        let agent_profile = &saved["agent_profiles"]["check"];
+        assert_eq!(agent_profile["icon"], "owl");
+        assert_eq!(
+            agent_profile["personality"],
+            "Ask for evidence.\nState any gaps."
+        );
         assert_eq!(
             serde_json::from_value::<RunConfig>(saved).unwrap(),
             config.run
         );
         let remote = serde_json::to_value(config.redacted_for_remote_wire()).unwrap();
-        let public = &remote["runners"]["check"];
+        let public = &remote["agent_profiles"]["check"];
         assert_eq!(public["icon"], "owl");
         assert!(public.get("personality").is_none());
     }
 
     #[test]
-    fn absent_runner_identity_keeps_receipt_bytes() {
+    fn absent_agent_profile_identity_keeps_receipt_bytes() {
         let original = r#"{"provider":"codex","effort":null,"fallback":[]}"#;
-        let old: RunnerConfig = serde_json::from_str(original).unwrap();
+        let old: AgentProfile = serde_json::from_str(original).unwrap();
         assert_eq!(serde_json::to_string(&old).unwrap(), original);
-        let source = "runners:\n  check:\n    provider: codex\n    personality: '   '\n";
+        let source = "agent_profiles:\n  check:\n    provider: codex\n    personality: '   '\n";
         let config = parse_config(source, ConfigScope::Project).unwrap().config;
-        assert_eq!(config.run.runners.values().next(), Some(&old));
+        assert_eq!(config.run.agent_profiles.values().next(), Some(&old));
     }
 
     #[test]
-    fn runner_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
+    fn agent_profile_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
         let read = |field: &str| {
-            let source = format!("runners:\n  check:\n    provider: codex\n    {field}\n");
+            let source = format!("agent_profiles:\n  check:\n    provider: codex\n    {field}\n");
             parse_config(&source, ConfigScope::Project)
         };
         for field in [
@@ -6142,9 +6208,9 @@ permissions:
     }
 
     #[test]
-    fn runner_model_auto_and_per_provider_effort_validation_hold() {
+    fn agent_profile_model_auto_and_per_provider_effort_validation_hold() {
         let ok_yaml = r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     effort: xhigh
@@ -6168,8 +6234,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("builder").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("builder").unwrap())
                 .unwrap()
                 .model,
             None
@@ -6178,8 +6244,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("reviewer").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("reviewer").unwrap())
                 .unwrap()
                 .model,
             None
@@ -6188,8 +6254,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("pinned").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("pinned").unwrap())
                 .unwrap()
                 .model
                 .as_deref(),
@@ -6197,14 +6263,14 @@ runners:
         );
 
         let empty_model = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: claude\n    model: \"   \"\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: claude\n    model: \"   \"\n",
             ConfigScope::Project,
         )
         .unwrap_err();
         assert_eq!(empty_model.rule, "invalid-model");
 
         let bad_claude_effort = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: claude\n    effort: ultra\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: claude\n    effort: ultra\n",
             ConfigScope::Project,
         )
         .unwrap_err();
@@ -6216,7 +6282,7 @@ runners:
             .contains("xhigh"));
 
         let bad_agy_effort = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: antigravity\n    effort: max\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: antigravity\n    effort: max\n",
             ConfigScope::Project,
         )
         .unwrap_err();
@@ -6234,37 +6300,40 @@ runners:
     fn a_level_is_spelled_as_its_cli_does_whichever_layer_says_the_cli() {
         let person =
             "version: 1\nproviders:\n  team: { cli: claude }\n  mine: { acp: [\"mine\"] }\n";
-        let project = "version: 1\nrunners:\n  builder: { provider: team, effort: HIGH }\n  \
+        let project =
+            "version: 1\nagent_profiles:\n  builder: { provider: team, effort: HIGH }\n  \
                        other: { provider: mine, effort: HIGH }\n";
         let effective = resolve_layers(&[
             parse_config(person, ConfigScope::Person).unwrap(),
             parse_config(project, ConfigScope::Project).unwrap(),
         ]);
-        let effort = |runner: &str| {
-            let runner = RunnerName::parse(runner).unwrap();
-            effective.run.runners[&runner].effort.as_deref()
+        let effort = |agent_profile: &str| {
+            let agent_profile = AgentName::parse(agent_profile).unwrap();
+            effective.run.agent_profiles[&agent_profile]
+                .effort
+                .as_deref()
         };
         assert_eq!(effort("builder"), Some("high"));
         assert_eq!(effort("other"), Some("HIGH"));
     }
 
-    /// In a list, a name is of a runner that any layer defines. The name of a provider alone
+    /// In a list, a name is of an agent profile that any layer defines. The name of a provider alone
     /// stands for what that provider runs by default, as any model of a list. What nothing is
     /// called stays as it was written, for the refusal that names it.
     #[test]
-    fn a_list_tells_a_runner_from_a_provider_once_every_layer_is_in() {
-        let person = "version: 1\nproviders:\n  team: { cli: claude }\nrunners:\n  \
+    fn a_list_tells_an_agent_profile_from_a_provider_once_every_layer_is_in() {
+        let person = "version: 1\nproviders:\n  team: { cli: claude }\nagent_profiles:\n  \
                       codex: { provider: claude }\n";
-        let project = "version: 1\nrunners:\n  builder:\n    provider: claude\n    \
+        let project = "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    \
                        fallback: [codex, antigravity, agy, team, opsu]\n";
         let layers = [
             parse_config(person, ConfigScope::Person).unwrap(),
             parse_config(project, ConfigScope::Project).unwrap(),
         ];
         let list = |layers: &[ConfigLayer]| -> Vec<String> {
-            let builder = RunnerName::parse("builder").unwrap();
-            let runners = resolve_layers(layers).run.runners;
-            runners[&builder]
+            let builder = AgentName::parse("builder").unwrap();
+            let agent_profiles = resolve_layers(layers).run.agent_profiles;
+            agent_profiles[&builder]
                 .fallback
                 .iter()
                 .map(ToString::to_string)
@@ -6284,7 +6353,7 @@ runners:
         let unknown = validate_effective_config_gateways(&resolve_layers(&layers), None);
         assert_eq!(
             unknown.unwrap_err().message,
-            "runner `builder`: unknown provider `opsu`; configure it under `providers:` or use a \
+            "agent profile `builder`: unknown provider `opsu`; configure it under `providers:` or use a \
              built-in CLI"
         );
     }
@@ -7491,7 +7560,7 @@ providers:
   claude-eu:
     cli: claude
     gateway: "https://eu.gw.example.com"
-runners:
+agent_profiles:
   us-dev:
     provider: claude-us
   chain-bad:
@@ -7514,15 +7583,15 @@ providers:
 
         let resolved = resolve_layers(&[org, person]);
         // Explicit profile `us-dev` validates cleanly despite unrelated `stale-alias`.
-        let launches = |runner: &str| {
-            let runner = RunnerName::parse(runner).unwrap();
+        let launches = |agent_profile: &str| {
+            let agent_profile = AgentName::parse(agent_profile).unwrap();
             let loads = resolved.run.default_loads;
-            RunModels::default().line_of_a_runner(&resolved, loads, &runner)
+            RunModels::default().line_of_an_agent_profile(&resolved, loads, &agent_profile)
         };
         let us_only = launches("us-dev");
         assert!(validate_effective_config_gateways(&resolved, Some(&us_only)).is_ok());
 
-        // Bare `claude` runner fails closed as ambiguous.
+        // Bare `claude` agent profile fails closed as ambiguous.
         let bare_claude = launches("claude");
         assert_eq!(
             validate_effective_config_gateways(&resolved, Some(&bare_claude))
@@ -7688,7 +7757,7 @@ providers:
   claude-plain:
     cli: claude
     hosts: ["extra.example"]
-runners:
+agent_profiles:
   dev:
     provider: claude-us
     fallback: [claude]
@@ -7713,7 +7782,7 @@ runners:
             merged.host.gateway_violations
         );
 
-        // Unscoped `validate_effective_config_gateways(&cfg, None)` must also check runner
+        // Unscoped `validate_effective_config_gateways(&cfg, None)` must also check agent profile
         // fallbacks (`dev.fallback: [claude]` is ambiguous across `claude-us` and `claude-eu`).
         let err = validate_effective_config_gateways(&merged, None).unwrap_err();
         assert_eq!(err.rule, "ambiguous_cli_gateway_binding");

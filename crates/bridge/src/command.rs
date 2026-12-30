@@ -11,7 +11,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Parser, Subcommand};
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
-use yunta_domain::id::{DecisionId, NodePath, OptionId, RunnerName};
+use yunta_domain::id::{AgentName, DecisionId, NodePath, OptionId};
 use yunta_domain::ingestion::AskedWork;
 use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::ProtocolError;
@@ -50,11 +50,11 @@ pub enum BridgeCommand {
     Status,
     /// `/yunta stop`
     Stop,
-    /// `/yunta resume [--runner <name>] [--model <pick>]`
+    /// `/yunta resume [--agent-profile <name>] [--model <pick>]`
     ///
     /// The engine refuses both at once, as it does for every other client.
     Resume {
-        runner: Option<RunnerName>,
+        agent_profile: Option<AgentName>,
         model: Option<ModelPick>,
     },
     /// `/yunta close`
@@ -125,7 +125,7 @@ enum RawBridgeSubcommand {
     Stop,
     Resume {
         #[arg(long)]
-        runner: Option<String>,
+        agent_profile: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
@@ -223,13 +223,16 @@ pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), Proto
             BridgeCommand::Status
         }
         RawBridgeSubcommand::Stop => BridgeCommand::Stop,
-        RawBridgeSubcommand::Resume { runner, model } => {
-            let runner = runner.map(|raw| {
-                RunnerName::parse(&raw)
-                    .map_err(|why| not_a("invalid_runner", "runner name", &raw, why))
+        RawBridgeSubcommand::Resume {
+            agent_profile,
+            model,
+        } => {
+            let agent_profile = agent_profile.map(|raw| {
+                AgentName::parse(&raw)
+                    .map_err(|why| not_a("invalid_agent_profile", "agent profile name", &raw, why))
             });
             BridgeCommand::Resume {
-                runner: runner.transpose()?,
+                agent_profile: agent_profile.transpose()?,
                 model: picked_model(model)?,
             }
         }
@@ -395,8 +398,8 @@ fn subcommand_usage(subcommand: &str) -> Option<&'static str> {
              Example: /yunta stop"
         }
         "resume" => {
-            "Usage: /yunta resume [--runner <name>] [--model <pick>]\n\
-             Example: /yunta resume --runner builder"
+            "Usage: /yunta resume [--agent-profile <name>] [--model <pick>]\n\
+             Example: /yunta resume --agent-profile builder"
         }
         "close" => {
             "Usage: /yunta close [--run <id>]\n\
@@ -419,7 +422,7 @@ fn usage_summary() -> String {
         "  /yunta decide [--decision <id>] <option> [--model <pick>] [text...]",
         "  /yunta note [--decision <id>] <address> <text...>",
         "  /yunta stop",
-        "  /yunta resume [--runner <name>] [--model <pick>]",
+        "  /yunta resume [--agent-profile <name>] [--model <pick>]",
         "  /yunta close",
         "  /yunta grant <amount> [--cap <cap>] [--node <path>]",
         "Examples:",
@@ -549,17 +552,21 @@ mod tests {
             assert_eq!(parse(named).unwrap(), of_that_run, "{named}");
         }
         assert_eq!(command("/yunta stop").unwrap(), BridgeCommand::Stop);
+        for flag in ["--runner", "--agent_profile"] {
+            let refused = command(&format!("/yunta resume {flag} backup")).unwrap_err();
+            assert_eq!(refused.rule.as_deref(), Some("invalid_bridge_command"));
+        }
         assert_eq!(
-            command("/yunta resume --runner backup").unwrap(),
+            command("/yunta resume --agent-profile backup").unwrap(),
             BridgeCommand::Resume {
-                runner: Some(RunnerName::parse("backup").unwrap()),
+                agent_profile: Some(AgentName::parse("backup").unwrap()),
                 model: None,
             }
         );
         assert_eq!(
             command("/yunta resume --model codex/gpt-6.3-astra:high").unwrap(),
             BridgeCommand::Resume {
-                runner: None,
+                agent_profile: None,
                 model: Some("codex/gpt-6.3-astra:high".parse().unwrap()),
             }
         );

@@ -30,7 +30,7 @@ use crate::support::{
 };
 
 const CONFIG: &str = "version: 1
-runners:
+agent_profiles:
   builder: {provider: codex, model: gpt-5.3-codex}
 ";
 
@@ -39,7 +39,7 @@ runners:
 pub const REVIEW_WF: &str = r#"version: 1
 description: Plan gate for Slack bridge parity
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -61,7 +61,7 @@ const LIMITED_WF: &str = "version: 1
 description: Two steps with room for one
 max_tokens: 200
 defaults:
-  runner: builder
+  role: builder
   on_failure: { \"*\": ask }
 nodes:
   first: { kind: agent, prompt: Plan the change., outputs: { tasks: tasks } }

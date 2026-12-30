@@ -502,9 +502,9 @@ impl WorkflowCanvasView {
             .child(section_heading("PROPERTIES", theme));
         let node = node.map(|n| n.id.clone());
         let mut available = div().flex().flex_wrap().gap(theme.space(Space::Xs));
-        // The runners have controls of their own.
+        // The roles have controls of their own.
         let is_text =
-            |(key, _): &&(String, Option<String>)| !matches!(key.as_str(), "runner" | "runners");
+            |(key, _): &&(String, Option<String>)| !matches!(key.as_str(), "role" | "roles");
         for (key, value) in properties.iter().filter(is_text) {
             let target = Target::Property {
                 node: node.clone(),

@@ -97,12 +97,15 @@ impl Person {
             }
             BridgeCommand::Stop => self.send("run.stop", &RunIdParams { run_id }).await,
             BridgeCommand::Close => self.send("run.close", &RunIdParams { run_id }).await,
-            BridgeCommand::Resume { runner, model } => {
+            BridgeCommand::Resume {
+                agent_profile,
+                model,
+            } => {
                 let resume = ResumeSubmission {
                     resume: RunResumeParams {
                         run_id,
                         grant: None,
-                        runner_override: runner,
+                        agent_profile_override: agent_profile,
                         model,
                     },
                     return_after_commit: true,

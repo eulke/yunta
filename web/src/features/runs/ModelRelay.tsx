@@ -3,9 +3,10 @@ import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useContext, useId, useState } from "react";
 import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
+import { AgentName } from "../models/AgentName";
 import { ModelFigure } from "../models/ModelFigure";
-import { RunnerName } from "../models/RunnerName";
 import { type Along, type Relay, spokenFigure } from "../models/relay";
+import { sessionSeat, spokenAgentProfile } from "../models/roleBinding";
 import { OpenRows, useRunScreen } from "./runScreen";
 
 /**
@@ -14,7 +15,7 @@ import { OpenRows, useRunScreen } from "./runScreen";
  */
 export function ModelRelay({
   id,
-  relay: { figure, sentence, listOf, runner, icon },
+  relay: { figure, sentence, listOf, agent_profile: profile, icon, session },
   along,
   isNews,
 }: {
@@ -26,6 +27,10 @@ export function ModelRelay({
   isNews: boolean;
 }) {
   const { live, fold, leavesBy } = useRunScreen();
+  const { run } = live.model;
+  const author = run?.sessions.find(({ id }) => id === session);
+  const seat = author && sessionSeat(run, author);
+  const binding = profile && seat?.agent_profile === profile ? seat.binding : null;
   const open = useContext(OpenRows).get(id) ?? false;
   const [isFresh] = useState(() => isNews && !isMotionReduced());
   const why = useId();
@@ -42,14 +47,18 @@ export function ModelRelay({
           aria-expanded={open}
           aria-controls={why}
           aria-label={`${spokenFigure(figure)}, ${figure.label}`}
-          aria-description={runner ?? undefined}
+          aria-description={
+            profile && binding
+              ? spokenAgentProfile({ name: profile, binding })
+              : (profile ?? undefined)
+          }
           onClick={(event) => fold(id, event.currentTarget, !open)}
         >
           <span className="run-relay-node">
             <ArrowRightLeft aria-hidden />
           </span>
           <span className="run-relay-words">
-            {runner && <RunnerName name={runner} icon={icon} />}
+            {profile && <AgentName name={profile} icon={icon} binding={binding} />}
             <ModelFigure of={figure} />
             <span className="run-relay-label">
               {figure.label}
@@ -59,7 +68,7 @@ export function ModelRelay({
         </button>
         <p id={why} hidden={!open}>
           {sentence}
-          {listOf ? (
+          {listOf && seat?.binding?.source !== "workflow" ? (
             <>
               {" "}
               <WhoTakesOver
@@ -81,7 +90,7 @@ export function relayId(id: string): string {
   return `relay-${id}`;
 }
 
-/** The way to the list of the runner `of`, in the Settings of the project of the run. */
+/** The way to the list of the profile `of`, in the Settings of the project of the run. */
 function WhoTakesOver({
   of,
   project: ofTheRun,
@@ -98,8 +107,9 @@ function WhoTakesOver({
   return (
     <Link
       to="/settings/$scope"
-      params={{ scope: "project" }}
-      search={{ takes_over_from: of }}
+      params={{ scope: "execution" }}
+      search={{ layer: "project", takes_over_from: of }}
+      hash="profiles"
       onClick={() => {
         onLeave();
         // Settings writes the project in use, and a run can be of another one.

@@ -23,23 +23,24 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{grouped, Notation};
-use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::id::{AgentName, Digest, NodePath, ProviderId, RunId};
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::meter::Meter;
 use yunta_domain::model::{at_effort, name_of, same_model, ExactModel, Model, ModelFamily};
 use yunta_domain::plan::card::{PlanCard, PlanStepState};
 use yunta_domain::relay::{conversations, Conversation};
+use yunta_domain::roles::RoleSource;
 use yunta_domain::spend::{
     tokens_reading, Billing, CostSource, Measure, Spend, SpendLimit, Usd, Used,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::usage::{amount_alone, LimitOrigin, LimitRoom, StatsView, UsageView};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, DecisionSummaryView, DecisionView, Distinct,
-    ExecutionFallback, ExecutionPlan, ExecutionRunner, ExecutionStep, GraphNodeView,
-    LaunchIssueView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
-    MigrationSeverity, NodeFailureView, NodeRouteView, PackSummary, PreflightReport,
-    ProviderModelsView, ProviderStatusView, RunTargetView, RunView, RunnerModelView,
+    AgentProfileModelView, DaemonNoticeTone, DaemonStatusView, DecisionSummaryView, DecisionView,
+    Distinct, ExecutionAgentProfile, ExecutionFallback, ExecutionPlan, ExecutionSeat,
+    ExecutionStep, GraphNodeView, LaunchIssueView, MigrationApplyResult, MigrationDomain,
+    MigrationPlanView, MigrationRisk, MigrationSeverity, NodeFailureView, NodeRouteView,
+    PackSummary, PreflightReport, ProviderModelsView, ProviderStatusView, RunTargetView, RunView,
     SessionStanding, SessionView, StepStanding, VerifyReport, WorkflowCheckView, WorkflowGraphView,
     WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
@@ -1329,14 +1330,38 @@ fn preflight_header(report: &PreflightReport) -> Document {
     titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
 }
 
-/// Attach the resolved run plan. A launch summary only lists the runners the run uses, while a
+/// How the role gets its agent profile, for a launch report and for a pick of another model.
+pub(crate) fn bound_as(seat: &ExecutionSeat) -> Option<String> {
+    let binding = seat.binding.as_ref()?;
+    let role = if seat.role == binding.role {
+        binding.role.to_string()
+    } else {
+        format!("{} via {}", seat.role, binding.role)
+    };
+    match binding.source {
+        RoleSource::Workflow => Some(format!("{role}, workflow default")),
+        RoleSource::Assignment(scope) => {
+            let source = scope.adjective();
+            Some(format!(
+                "{role} → {}, {source} assignment",
+                seat.agent_profile
+            ))
+        }
+    }
+}
+
+/// Attach the resolved run plan. A launch summary only lists the agent profiles the run uses, while a
 /// deliberate preview also shows the project's others.
 fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) -> Document {
     let plan = &report.execution;
     if plan.steps.is_empty() && !plan.truncated {
         return doc;
     }
-    let runner = |name: &RunnerName| plan.runners.iter().find(|runner| runner.name == *name);
+    let agent_profile = |name: &AgentName| {
+        plan.agent_profiles
+            .iter()
+            .find(|agent_profile| agent_profile.name == *name)
+    };
     let steps: Vec<_> = plan
         .steps
         .iter()
@@ -1344,10 +1369,15 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             let seats: Vec<String> = step
                 .seats
                 .iter()
-                .map(|seat| match (&seat.picked, runner(&seat.runner)) {
-                    (Some(picked), _) => format!("{picked} (picked for {})", seat.role),
-                    (None, Some(runner)) => format!("{} ({})", starts_with(runner), seat.role),
-                    (None, None) => format!("{} is not declared", seat.runner),
+                .map(|seat| {
+                    let role = bound_as(seat).unwrap_or_else(|| seat.role.to_string());
+                    match (&seat.picked, agent_profile(&seat.agent_profile)) {
+                        (Some(picked), _) => format!("{picked} (picked for {role})"),
+                        (None, Some(agent_profile)) => {
+                            format!("{} ({role})", starts_with(agent_profile))
+                        }
+                        (None, None) => format!("{} is not declared", seat.requested()),
+                    }
                 })
                 .collect();
             let apart = step.distinct.map_or("", |distinct| match distinct {
@@ -1360,15 +1390,15 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     if !steps.is_empty() {
         doc = doc.with(section("Models for this run", vec![kv_block(steps)]));
     }
-    let used = |runner: &ExecutionRunner| {
+    let used = |agent_profile: &ExecutionAgentProfile| {
         let mut seats = plan.steps.iter().flat_map(|step| &step.seats);
-        seats.any(|seat| seat.runner == runner.name)
+        seats.any(|seat| seat.agent_profile == agent_profile.name)
     };
     let provider = |id: &ProviderId| plan.providers.iter().find(|provider| provider.id == *id);
-    let runners: Vec<_> = plan
-        .runners
+    let agent_profiles: Vec<_> = plan
+        .agent_profiles
         .iter()
-        .filter(|runner| preview || used(runner))
+        .filter(|agent_profile| preview || used(agent_profile))
         .map(|each| {
             let on = provider(&each.provider);
             let name = on.map_or(each.provider.as_str(), |on| on.name.as_str());
@@ -1386,8 +1416,10 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             if !each.fallback.is_empty() {
                 let next: Vec<String> = (each.fallback.iter())
                     .map(|next| match next {
-                        ExecutionFallback::Runner { name } => match runner(name) {
-                            Some(runner) => format!("{name} ({})", starts_with(runner)),
+                        ExecutionFallback::AgentProfile { name } => match agent_profile(name) {
+                            Some(agent_profile) => {
+                                format!("{name} ({})", starts_with(agent_profile))
+                            }
                             None => name.to_string(),
                         },
                         ExecutionFallback::Model {
@@ -1406,11 +1438,14 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             if on.is_some_and(|on| on.out_of_quota_at.is_some()) {
                 line.push_str(&format!(" · {name} ran out of quota lately"));
             }
-            kv(each.name.as_str(), line)
+            match &each.workflow_role {
+                Some(role) => kv(format!("{role} (workflow)"), line),
+                None => kv(each.name.as_str(), line),
+            }
         })
         .collect();
-    if !runners.is_empty() {
-        doc = doc.with(section("Runners", vec![kv_block(runners)]));
+    if !agent_profiles.is_empty() {
+        doc = doc.with(section("Agent profiles", vec![kv_block(agent_profiles)]));
     }
     if plan.truncated {
         doc = doc.with(note(
@@ -1459,11 +1494,11 @@ fn limit_line(plan: &ExecutionPlan) -> Option<String> {
     (!said.is_empty()).then(|| said.join(" · "))
 }
 
-fn starts_with(runner: &ExecutionRunner) -> String {
+fn starts_with(agent_profile: &ExecutionAgentProfile) -> String {
     runs(
-        runner.model.as_ref(),
-        &runner.rule,
-        runner.effort.as_deref(),
+        agent_profile.model.as_ref(),
+        &agent_profile.rule,
+        agent_profile.effort.as_deref(),
     )
 }
 
@@ -1476,21 +1511,21 @@ fn runs(model: Option<&ExactModel>, rule: &str, effort: Option<&str>) -> String 
     }
 }
 
-/// Why the run cannot launch `runner`: what stops it in a step that starts on it, or in all of
+/// Why the run cannot launch `agent_profile`: what stops it in a step that starts on it, or in all of
 /// `steps` when none does.
 fn what_stops<'a>(
-    runner: &'a ExecutionRunner,
+    agent_profile: &'a ExecutionAgentProfile,
     steps: &[ExecutionStep],
 ) -> Option<&'a LaunchIssueView> {
     let starts = |step: &&ExecutionStep| {
         let mut own = step.seats.iter().filter(|seat| seat.picked.is_none());
-        own.any(|seat| seat.runner == runner.name)
+        own.any(|seat| seat.agent_profile == agent_profile.name)
     };
     let mut starting = steps.iter().filter(starts).peekable();
     if starting.peek().is_some() {
-        starting.find_map(|step| runner.cannot_launch_in(step))
+        starting.find_map(|step| agent_profile.cannot_launch_in(step))
     } else {
-        runner.cannot_launch_in_any(steps)
+        agent_profile.cannot_launch_in_any(steps)
     }
 }
 
@@ -2441,9 +2476,12 @@ fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
                 Some(&issue.fix),
             ));
         }
-        for (runner, model) in &provider.runner_models {
-            let words = runner_model_words(model);
-            blocks.push(prose(format!("{runner} on {}: {words}", provider.id)));
+        for (agent_profile, model) in &provider.agent_profile_models {
+            let words = agent_profile_model_words(model);
+            blocks.push(prose(format!(
+                "{agent_profile} on {}: {words}",
+                provider.id
+            )));
         }
     }
     blocks
@@ -2480,9 +2518,9 @@ pub fn by_family(models: &[Model]) -> Vec<(&ModelFamily, Vec<&Model>)> {
     families
 }
 
-/// What a runner says about its model and what that is today: `Latest Opus (Opus 5.6 · High)`.
+/// What an agent profile says about its model and what that is today: `Latest Opus (Opus 5.6 · High)`.
 #[must_use]
-pub fn runner_model_words(model: &RunnerModelView) -> String {
+pub fn agent_profile_model_words(model: &AgentProfileModelView) -> String {
     let mut words = match &model.today {
         Some(today) if today.name == model.label => today.to_string(),
         Some(today) => format!("{} ({today})", model.label),

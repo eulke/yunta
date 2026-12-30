@@ -36,12 +36,12 @@ use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 const CONFIG: &str = "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 ";
 
 const WORKFLOW: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: Plan it, outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 3, prompt: Build one step }

@@ -78,7 +78,7 @@ nodes:
 version: 1
 description: Goes on once its pull request is approved
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -125,7 +125,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+            "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "live subscription test\n").unwrap();

@@ -18,13 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use yunta_domain::config::{Config, HostConfig};
 use yunta_domain::event::Event;
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::id::{AgentName, NodePath, ProviderId, RunId};
 use yunta_domain::model::{Candidate, RunModels};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{RunRequest, RunResumeParams};
 
 use crate::engine::{
-    apply_run_request_overrides_raw, launches_of_unused_overrides, provider_bindings, Engine,
+    apply_run_request_overrides, launches_of_unused_overrides, provider_bindings, Engine,
 };
 use crate::live_models::ToGoOn;
 use crate::model_picks::{launches_judged, of_a_start, Asked, StartModels};
@@ -54,23 +54,18 @@ impl Engine {
         config: &Config,
         allow_person: bool,
     ) -> Option<Vec<Candidate>> {
-        let (_, mut root) = self
+        let (_, mut root, path) = self
             .workflows()
-            .get_scoped(&req.workflow, None, allow_person)
+            .get_with_path_scoped(&req.workflow, None, allow_person)
             .ok()?;
+        let check = self.start_context(&root, req, &path, &config.run, allow_person);
         let mut gates = BTreeMap::new();
-        let runners = &req.runners;
-        apply_run_request_overrides_raw(
-            &mut root,
-            &mut gates,
-            req.ask_always,
-            runners,
-            &config.run,
-        )
-        .ok()?;
+        apply_run_request_overrides(&mut root, &mut gates, req, config, &check).ok()?;
         let reached = self
-            .reach_of_a_request(req, &config.run, allow_person)
+            .reach_of_a_request(req, &config.run, allow_person, &check)
             .from(root, Some(&req.workflow), None);
+        let prepared = reached.prepared(config, &check).ok()?;
+        let config = prepared.as_ref();
         let StartModels { config, models, .. } = of_a_start(&Asked {
             picks: &req.models,
             places: &reached.places(&config.run).0,
@@ -79,7 +74,7 @@ impl Engine {
             policy: None,
         });
         let sessions = reached.sessions(&config, &models);
-        Some(launches(&sessions, &req.runners, &config, &models))
+        Some(launches(&sessions, &req.agent_profiles, &config, &models))
     }
 
     /// The configuration the run of `params` launches with, and the models its resume is judged by.
@@ -94,7 +89,7 @@ impl Engine {
         Ok((config, launches))
     }
 
-    /// What a resume of the run of `state` launches: the runner or the picks the person has
+    /// What a resume of the run of `state` launches: the agent profile or the picks the person has
     /// `given` it to go on with, else what the run still has to open.
     pub(crate) fn launches_resumed(
         &self,
@@ -163,15 +158,15 @@ impl Engine {
     }
 
     /// [`Self::ask_for_models_of`] for what `params` gives a stopped run to go on with: a model,
-    /// or a runner and the ones that take over from it. A run at work takes neither, so it refuses
+    /// or an agent profile and the ones that take over from it. A run at work takes neither, so it refuses
     /// before anyone is asked.
     pub async fn ask_for_models_of_a_resume(
         &self,
         params: &RunResumeParams,
         is_remote: bool,
     ) -> Result<(), ProtocolError> {
-        let (model, runner) = (&params.model, &params.runner_override);
-        if model.is_none() && runner.is_none() {
+        let (model, agent_profile) = (&params.model, &params.agent_profile_override);
+        if model.is_none() && agent_profile.is_none() {
             return Ok(());
         }
         let (events, state) = self.run_to_resume(params)?;
@@ -179,9 +174,10 @@ impl Engine {
         let mut providers = BTreeSet::new();
         if let Some(pick) = model {
             providers = providers_of(pick.provider.as_ref(), &config.host);
-        } else if let Some(runner) = runner {
+        } else if let Some(agent_profile) = agent_profile {
             let (id, listed) = (&params.run_id, self.providers(&config));
-            let given = self.runner_to_go_on(id, &events, &state, runner, &config, &listed)?;
+            let given =
+                self.agent_profile_to_go_on(id, &events, &state, agent_profile, &config, &listed)?;
             providers.extend(given.launches.into_iter().map(|each| each.provider));
         }
         self.ask_for_missing_models(&config, &providers, is_remote)
@@ -211,10 +207,10 @@ fn providers_of(named: Option<&ProviderId>, host: &HostConfig) -> BTreeSet<Provi
     provider_bindings(host).map(|binding| binding.id).collect()
 }
 
-/// What `sessions` can launch with, and the runners of `overrides` no session starts with.
+/// What `sessions` can launch with, and the agent profiles of `overrides` no session starts with.
 pub(crate) fn launches(
     sessions: &[ReachedSession],
-    overrides: &BTreeMap<String, RunnerName>,
+    overrides: &BTreeMap<String, AgentName>,
     config: &Config,
     models: &RunModels,
 ) -> Vec<Candidate> {

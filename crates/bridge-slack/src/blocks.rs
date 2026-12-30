@@ -569,7 +569,7 @@ mod tests {
         let agent = |seq: u64| {
             json!({
                 "id": SessionId::from_parts(seq, 0), "node": "implement", "visit": 1,
-                "runner": "builder", "provider": "antigravity", "model": "gemini-4-neon",
+                "agent_profile": "builder", "provider": "antigravity", "model": "gemini-4-neon",
                 "model_name": "Gemini 4 Neon", "active": true, "standing": "running",
                 "backend": "seatbelt",
             })

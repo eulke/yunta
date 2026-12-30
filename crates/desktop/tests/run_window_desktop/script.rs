@@ -1861,14 +1861,15 @@ impl<'a> Driver<'a> {
         let choose = if self.desk.shows(&link) {
             same(&self.desk.at(&link)?.label.as_str(), &CHOOSE_WHO_TAKES_OVER)?;
             self.desk.click(&link)?;
-            let list = self.desk.at("runner-fallbacks")?.label;
-            let runner = list
+            let list = self.desk.at("agent-profile-fallbacks")?.label;
+            let agent_profile = list
                 .strip_prefix("If ")
                 .and_then(|list| list.strip_suffix(" can't run"));
-            let runner = runner.ok_or_else(|| format!("`{list}` is no list of a runner"))?;
+            let agent_profile =
+                agent_profile.ok_or_else(|| format!("`{list}` is no list of an agent profile"))?;
             self.desk.press("escape")?;
             self.desk.click(&format!("sidebar-run-{}", self.run))?;
-            Some(runner.to_string())
+            Some(agent_profile.to_string())
         } else {
             None
         };

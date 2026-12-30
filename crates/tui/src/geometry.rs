@@ -8,7 +8,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Neutralizes untrusted daemon, runner, or file-path text before terminal rendering
+/// Neutralizes untrusted daemon, agent profile, or file-path text before terminal rendering
 /// by stripping CSI, OSC, DCS/APC/PM/SOS, 8-bit C1 escape payloads, C0/C1 control
 /// bytes, and Unicode bidirectional override characters while expanding tabs to spaces.
 #[must_use]

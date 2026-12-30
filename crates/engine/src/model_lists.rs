@@ -36,7 +36,7 @@ use kept::{Due, ModelList};
 use why::NoNewList;
 
 /// The lists of every provider in one reading, so the checks, the plan and the start of one
-/// request agree on what each runner stands for.
+/// request agree on what each agent profile stands for.
 #[derive(Debug, Clone, Default)]
 pub struct OfferedModels(BTreeMap<ProviderId, ProviderModels>);
 
@@ -120,7 +120,7 @@ impl Engine {
 
     /// Asks the CLIs of `providers`, launched as `config` says, whose list this engine lacks or
     /// has had for a day, and waits for them: a start calls it before it fixes the version of
-    /// each runner. New versions come out every few weeks, so a start does not pay seconds for a
+    /// each agent profile. New versions come out every few weeks, so a start does not pay seconds for a
     /// list from this morning.
     pub async fn ask_for_missing_models(
         &self,
@@ -353,7 +353,7 @@ mod tests {
 
     /// A session says which model it runs and never which levels that model has.
     #[test]
-    fn a_runner_keeps_its_effort_on_a_model_only_a_session_reported() {
+    fn an_agent_profile_keeps_its_effort_on_a_model_only_a_session_reported() {
         for (cli, provider, seen, runs) in [
             (
                 Some(KnownCli::Claude),
@@ -365,10 +365,10 @@ mod tests {
         ] {
             let yaml = format!(
                 "version: 1\nproviders: {{corp-agent: {{acp: [corp]}}}}\n\
-                 runners: {{builder: {{provider: {provider}, effort: high}}}}\n"
+                 agent_profiles: {{builder: {{provider: {provider}, effort: high}}}}\n"
             );
             let config = parse_config(&yaml, ConfigScope::Machine).unwrap().config;
-            let builder = config.run.runners.values().next().unwrap();
+            let builder = config.run.agent_profiles.values().next().unwrap();
             let offered = observed_models(cli, (Some(seen.to_owned()), vec![seen.to_owned()]));
             assert_eq!(offered.exact(builder).unwrap().to_string(), runs);
         }

@@ -1,5 +1,7 @@
 import type {
   Config,
+  ConfigScope,
+  KnownCli,
   NamingContext,
   ResolvedWorkspaceNames,
   WorkspaceNamingConfig,
@@ -39,7 +41,7 @@ export interface WasmGraphNode {
   start_line: number;
   end_line: number;
   description?: string;
-  runner?: string;
+  role?: string;
   detail?: string;
   properties?: [string, string | null][];
   after: string[];
@@ -59,8 +61,26 @@ export interface WasmGraphEdge {
   label: string;
 }
 
+/** A role's portable default, independent of a machine's configured profiles. */
+export interface WasmRoleDefault {
+  cli: KnownCli;
+  model: string;
+  effort?: string;
+}
+
+/** How the workflow engine resolves a name at the destination Studio checks. */
+export interface WasmRoleBinding {
+  role: string;
+  agent_profile: string;
+  source: ConfigScope | "workflow" | "agent_profile";
+  problem?: string;
+}
+
 export interface WasmWorkflowGraph {
   properties?: [string, string | null][];
+  roles?: Record<string, WasmRoleDefault>;
+  role_bindings?: WasmRoleBinding[];
+  role_clis?: { cli: KnownCli; efforts: string[] }[];
   description: string;
   nodes: WasmGraphNode[];
   edges: WasmGraphEdge[];
@@ -101,7 +121,8 @@ export type WorkflowEditOp =
   | { op: "rename_node"; from: string; to: string }
   | { op: "set_key"; node: string | null; key: string; value: string }
   | { op: "remove_key"; node: string | null; key: string }
-  | { op: "set_default_runner"; runner: string | null }
+  | { op: "set_default_role"; role: string | null }
+  | { op: "set_role"; role: string; agent_profile: WasmRoleDefault | null }
   | { op: "connect"; from: string; to: string }
   | { op: "disconnect"; from: string; to: string }
   | {

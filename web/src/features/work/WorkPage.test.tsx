@@ -250,7 +250,7 @@ describe("the menu of a stopped run on the work page", () => {
   it("goes to the run when a session of it can go on with another model", async () => {
     const item = await itemsOf({
       ...STOPPED_RUN,
-      stopped_on: { step: "sort", runner: "triage", provider: "claude" },
+      stopped_on: { step: "sort", role: "triage", provider: "claude" },
     });
     expect(item?.getAttribute("href")).toBe(`/runs/${STOPPED_RUN.id}`);
   });

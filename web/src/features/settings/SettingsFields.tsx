@@ -10,33 +10,41 @@ import {
 } from "react";
 import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
-import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
+import { IF_IT_CANNOT_RUN } from "../models/agentProfileSettings";
+import { AgentProfiles, isFoundBy } from "./AgentProfiles";
 import { type Group as ExecutionGroup, ExecutionSettings, groups } from "./ExecutionSettings";
 import { OutsidePlanSetting } from "./OutsidePlanSetting";
-import { isFoundBy, Runners } from "./Runners";
+import { RoleAssignments } from "./RoleAssignments";
 import { linesOf, SettingRow } from "./SettingRow";
 import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
 import { displayValue } from "./settingsChoices";
-import type { RunnersOfLayer } from "./useRunnerSettings";
+import type { AgentProfilesOfLayer } from "./useAgentProfileSettings";
 import { at, type Change, record, samePath } from "./useSettingsForm";
 
 /** What the configuration names one by one, each in a section of its own. */
-type Group = "runners" | ExecutionGroup;
+type Group = "agent_profiles" | "assignments" | ExecutionGroup;
+export type SettingsSurface = "general" | "execution" | "delivery";
 
-export const named: Group[] = ["runners", ...(Object.keys(groups) as ExecutionGroup[])];
+export const named: Group[] = [
+  "agent_profiles",
+  "assignments",
+  ...(Object.keys(groups) as ExecutionGroup[]),
+];
 
 export function titleOf(group: Group) {
-  return group === "runners" ? "Runners" : groups[group].title;
+  if (group === "agent_profiles") return "Agent profiles";
+  return group === "assignments" ? "Workflow roles" : groups[group].title;
 }
 
 export const nestedLabels: Record<Group, Record<string, string>> = {
-  runners: {
+  assignments: {},
+  agent_profiles: {
     icon: "Icon",
     personality: "Personality",
     provider: "Provider",
     model: "Model",
     effort: "Reasoning effort",
-    fallback: "Fallback runners",
+    fallback: "Fallback profiles",
   },
   providers: {
     cli: "CLI",
@@ -129,22 +137,24 @@ export function otherSettings(values: unknown, fields: ConfigField[], hidden: st
 }
 
 export function SettingsFields({
-  deliveryOnly,
+  surface,
+  showPersonal,
   form,
   focusPath,
   values,
-  runners,
+  profiles,
   effective,
   personal,
   canEdit,
   change,
   workspacePreview,
 }: {
-  deliveryOnly: boolean;
+  surface: SettingsSurface;
+  showPersonal: boolean;
   form: ConfigForm;
   focusPath: string[] | undefined;
   values: unknown;
-  runners: RunnersOfLayer;
+  profiles: AgentProfilesOfLayer;
   effective: Config | null;
   personal: boolean;
   canEdit: boolean;
@@ -152,63 +162,75 @@ export function SettingsFields({
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
   const delivery = form.fields.filter((field) => field.section === "Delivery");
-  const fields = deliveryOnly
-    ? delivery
-    : form.fields.filter((field) => field.section !== "Delivery");
+  const execution = surface === "execution";
+  const fields =
+    surface === "delivery"
+      ? delivery
+      : form.fields.filter(
+          (field) => field.section !== "Delivery" && (field.section === "Prices") === execution,
+        );
+  const categories = named.filter((group) =>
+    execution ? group !== "commands" : group === "commands",
+  );
   const extra = otherSettings(values, form.fields, [
     ["forge", "connector"],
     ["forge", "remote"],
   ]);
   const sections = Array.from(
     new Set([
-      ...fields.slice(0, 1).map((f) => f.section),
-      ...named.map(titleOf),
+      ...(execution ? [] : fields.slice(0, 1).map((f) => f.section)),
+      ...categories.map(titleOf),
       ...fields.map((f) => f.section),
-      ...(Object.keys(extra).length ? ["Other settings"] : []),
+      ...(!execution && Object.keys(extra).length ? ["Other settings"] : []),
     ]),
   );
   const hash = useLocation({ select: (location) => location.hash });
-  const { takes_over_from: runner } = useSearch({ strict: false });
-  const leadsToRunners = !deliveryOnly && (hash === "runners" || runner !== undefined);
+  const { takes_over_from: profile, layer } = useSearch({ strict: false });
+  const leadsToAgentProfiles = execution && (hash === "profiles" || profile !== undefined);
   const sectionRef = useRef<HTMLDivElement>(null);
-  const [chosen, choose] = useState(leadsToRunners ? "Runners" : sections[0]);
+  const [chosen, choose] = useState(leadsToAgentProfiles ? titleOf("agent_profiles") : sections[0]);
   const [filter, setFilter] = useState("");
   const navigate = useNavigate();
-  // The form is read by the time an effect runs, so the list of a runner can open.
+  // The form is read by the time an effect runs, so the list of an agent profile can open.
   const openList = useEffectEvent((name: string) => {
-    if (canEdit) runners.act({ kind: "open_fallbacks", runner: name });
-    return runners.settings.model.openView(0) !== null;
+    if (canEdit) profiles.act({ kind: "open_fallbacks", profile: name });
+    return profiles.settings.model.openView(0) !== null;
   });
   // The list opens beside its control, which can be under the edge of the window. The address stops
   // naming it, or it would open again each time these fields come back on screen.
   const showList = useEffectEvent((name: string) => {
-    const path = JSON.stringify(["runners", name, "fallback"]);
+    const path = JSON.stringify(["agent_profiles", name, "fallback"]);
     [...(sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [])]
       .find((control) => control.dataset.settingPath === path)
       ?.scrollIntoView?.({ block: "center" });
-    void navigate({ to: ".", search: {}, replace: true, resetScroll: false });
+    void navigate({
+      to: ".",
+      search: { ...(layer && { layer }) },
+      replace: true,
+      resetScroll: false,
+    });
   });
   useEffect(() => {
-    if (!leadsToRunners) return;
-    choose("Runners");
+    if (!leadsToAgentProfiles) return;
+    choose(titleOf("agent_profiles"));
     setFilter("");
-    const opened = runner !== undefined && openList(runner) ? runner : undefined;
+    const opened = profile !== undefined && openList(profile) ? profile : undefined;
     // The rows are on screen by the next frame.
     const frame = requestAnimationFrame(() => {
       if (opened !== undefined) return showList(opened);
       sectionRef.current
-        ?.querySelector<HTMLElement>("[data-group-title=runners]")
+        ?.querySelector<HTMLElement>("[data-group-title=profiles]")
         ?.focus({ preventScroll: true });
       sectionRef.current?.scrollIntoView?.({ block: "start" });
     });
     return () => cancelAnimationFrame(frame);
-  }, [leadsToRunners, runner]);
+  }, [leadsToAgentProfiles, profile]);
   const query = filter.trim().toLowerCase();
   const searching = query !== "";
-  // A search finds a runner by what it runs today, which the lists say.
+  // A search finds an agent profile by what it runs today, which the lists say.
   useEffect(() => {
-    if (searching) runners.settings.ask((model) => model.shown());
-  }, [searching, runners.settings]);
+    if (execution && searching) profiles.settings.ask((model) => model.shown());
+  }, [execution, searching, profiles.settings]);
   const selected = chosen && sections.includes(chosen) ? chosen : sections[0];
   const pick = (section: string) => {
     choose(section);
@@ -235,8 +257,8 @@ export function SettingsFields({
     );
     const rowOf = (length: number) =>
       rows.find((el) => el.dataset.settingPath === JSON.stringify(path.slice(0, length)));
-    // One control writes the provider, the model and the effort of a runner.
-    const row = rowOf(path.length) ?? (path[0] === "runners" ? rowOf(2) : undefined);
+    // One control writes the provider, the model and the effort of an agent profile.
+    const row = rowOf(path.length) ?? (path[0] === "agent_profiles" ? rowOf(2) : undefined);
     const control =
       row?.querySelector<HTMLElement>("input[aria-invalid=true]:not(:disabled)") ??
       row?.querySelector<HTMLElement>("input:not(:disabled),select,textarea") ??
@@ -268,16 +290,44 @@ export function SettingsFields({
   const visible = linesOf(fields)
     .filter((line) => line.some(isFound))
     .flat();
+  const showAgentLink =
+    !execution &&
+    searching &&
+    (matches(
+      "Agent profiles",
+      "Workflow roles",
+      "Providers",
+      "Prices",
+      "Assignments",
+      ...Object.values(nestedLabels.agent_profiles),
+      ...executionTerms("providers", values),
+      ...Object.keys(form.catalog?.assignments ?? {}),
+    ) ||
+      (form.catalog?.agent_profiles ?? []).some((profile) =>
+        matches(profile.name, profile.provider, profile.model ?? ""),
+      ) ||
+      form.fields.some((field) => field.section === "Prices" && isFound(field)));
   const nested = (group: Group) =>
     Boolean(query) &&
-    (group === "runners"
-      ? matches("Identity", IF_IT_CANNOT_RUN, ...Object.values(nestedLabels.runners)) ||
-        runners.settings.model.runners().some(isFoundBy(query))
-      : matches(...executionTerms(group, values)));
+    (group === "assignments"
+      ? matches(
+          "assignments",
+          ...Object.entries(form.catalog?.assignments ?? {}).flatMap(([role, target]) => [
+            role,
+            target.agent_profile,
+          ]),
+        )
+      : group === "agent_profiles"
+        ? matches("Identity", IF_IT_CANNOT_RUN, ...Object.values(nestedLabels.agent_profiles)) ||
+          profiles.settings.model.profiles().some(isFoundBy(query))
+        : matches(...executionTerms(group, values)));
   const results = sections.filter((section) => {
     if (!query) return section === selected;
     const group = named.find((key) => titleOf(key) === section);
-    const intro = group === undefined || group === "runners" ? "" : groups[group].intro;
+    const intro =
+      group === undefined || group === "agent_profiles" || group === "assignments"
+        ? ""
+        : groups[group].intro;
     if (group && (matches(section, intro) || nested(group))) return true;
     return section === "Other settings"
       ? matches(section, ...Object.keys(extra))
@@ -310,7 +360,7 @@ export function SettingsFields({
         field={{ ...field, hints }}
         values={values}
         change={change}
-        concise={deliveryOnly}
+        concise={surface === "delivery"}
         inherit
       />
     );
@@ -337,7 +387,7 @@ export function SettingsFields({
     const value = at(values, field.path);
     return typeof value === "string" ? value : (field.effective ?? undefined);
   };
-  if (deliveryOnly) {
+  if (surface === "delivery") {
     return (
       <div ref={sectionRef}>
         <fieldset className="min-w-0 divide-y divide-border-subtle" disabled={!canEdit}>
@@ -405,8 +455,8 @@ export function SettingsFields({
             role="status"
           >
             <span>
-              {results.length || showDeliveryLink
-                ? `Matching categories · ${results.length + Number(showDeliveryLink)}`
+              {results.length || showDeliveryLink || showAgentLink
+                ? `Matching categories · ${results.length + Number(showDeliveryLink) + Number(showAgentLink)}`
                 : "No matching settings"}
             </span>
             <Button size="sm" variant="ghost" onClick={() => setFilter("")}>
@@ -414,6 +464,16 @@ export function SettingsFields({
             </Button>
           </div>
         ) : null}
+        {showAgentLink && (
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "execution" }}
+            search={{ layer: personal ? "person" : "project" }}
+            className="flex min-h-11 items-center text-body font-medium text-tone-accent-fg hover:underline"
+          >
+            Open agent settings
+          </Link>
+        )}
         {showDeliveryLink ? (
           <Link
             to="/settings/$scope"
@@ -432,9 +492,19 @@ export function SettingsFields({
               <fieldset className="min-w-0" disabled={!canEdit && !group}>
                 {group ? (
                   <>
-                    {group === "runners" ? (
-                      <Runners
-                        runners={runners}
+                    {group === "assignments" ? (
+                      <RoleAssignments
+                        catalog={form.catalog}
+                        values={values}
+                        personal={personal}
+                        canEdit={canEdit}
+                        change={change}
+                        openProfiles={() => pick(titleOf("agent_profiles"))}
+                        query={query}
+                      />
+                    ) : group === "agent_profiles" ? (
+                      <AgentProfiles
+                        profiles={profiles}
                         search={query}
                         canEdit={canEdit}
                         onAdd={() => pick(section)}
@@ -513,7 +583,7 @@ export function SettingsFields({
                   .
                 </p>
               ) : null}
-              {section === "Environment" && !personal ? (
+              {section === "Environment" && !personal && showPersonal ? (
                 <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
                   To set the proxy and CA bundle on this machine, open{" "}
                   <Link
@@ -521,7 +591,7 @@ export function SettingsFields({
                     to="/settings/$scope"
                     params={{ scope: "person" }}
                   >
-                    Person
+                    Personal defaults
                   </Link>
                   .
                 </p>

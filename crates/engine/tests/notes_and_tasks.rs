@@ -173,7 +173,7 @@ fn notes_cover_all_routing_passage_round_and_answer_rules() {
 version: 1
 description: Note routing matrix
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -370,7 +370,7 @@ async fn external_gate_refuses_notes_and_crash_at_every_seq_replays_cleanly() {
     std::fs::write(proj.join("README.md"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
     )
     .unwrap();
     let git = yunta_workspace::git::HermeticGit::new(
@@ -402,7 +402,7 @@ async fn external_gate_refuses_notes_and_crash_at_every_seq_replays_cleanly() {
 version: 1
 description: Plan, gate, edit, PR, external gate
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -764,7 +764,7 @@ async fn hostile_git_config_and_global_hooks_produce_identical_event_log() {
         std::fs::create_dir_all(dir.join(".yunta")).unwrap();
         std::fs::write(
             dir.join(".yunta/config.yaml"),
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
@@ -818,7 +818,7 @@ async fn hostile_git_config_and_global_hooks_produce_identical_event_log() {
 version: 1
 description: Deterministic one-node workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -903,12 +903,12 @@ async fn ten_node_noop_workflow_costs_each_node_under_200ms() {
     std::fs::create_dir_all(proj.join(".yunta")).unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
     )
     .unwrap();
 
     let mut wf = String::from(
-        "version: 1\ndescription: 10-node chain\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n",
+        "version: 1\ndescription: 10-node chain\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\nnodes:\n",
     );
     for i in 1..=10 {
         wf.push_str(&format!(
@@ -987,13 +987,13 @@ impl PlanAtItsGate {
         std::fs::write(repo.join("README.md"), "base\n").unwrap();
         std::fs::write(
             repo.join(".yunta/config.yaml"),
-            "version: 1\nrunners: {builder: {provider: codex}}\n",
+            "version: 1\nagent_profiles: {builder: {provider: codex}}\n",
         )
         .unwrap();
         std::fs::write(
             repo.join(".yunta/workflows/planned.yaml"),
             r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve:
@@ -1009,7 +1009,7 @@ nodes:
         std::fs::write(
             repo.join(".yunta/workflows/built.yaml"),
             r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   work: {kind: tasks, plan: nodes.plan.tasks, prompt: Do it}

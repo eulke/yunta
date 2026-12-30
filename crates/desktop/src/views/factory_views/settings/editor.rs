@@ -133,6 +133,9 @@ impl Editor {
                 .unwrap_or(spec);
             let input = self.fields.first().ok_or("Choose a field to edit.")?;
             let value = input.scalar(field, cx)?;
+            if field.section == role_assignments::SECTION {
+                role_assignments::check_target(form, input.text(cx))?;
+            }
             if Some(&value) != value_at(&form.values, &field.path) {
                 edits.push(ConfigEdit::Set {
                     path: field.path.clone(),
@@ -167,6 +170,7 @@ impl Editor {
         let (_, group, label) = record.id();
         let name = self.owner(cx);
         let valid = match record {
+            Record::Assignment => yunta_domain::id::AgentName::parse(name).is_ok(),
             Record::Provider => ProviderId::parse(name).is_ok(),
             Record::Mcp => McpServerName::parse(name).is_ok(),
             Record::Command => CommandName::parse(name).is_ok(),
@@ -180,6 +184,14 @@ impl Editor {
             return Err(format!("A {label} named {name} already exists."));
         }
         match record {
+            Record::Assignment => {
+                let target = self.text("agent_profile", cx);
+                role_assignments::check_target(form, target)?;
+                return Ok(vec![ConfigEdit::Set {
+                    path,
+                    value: Value::String(target.to_owned()),
+                }]);
+            }
             Record::Command if self.text("cmd", cx).trim().is_empty() => {
                 return Err("Enter a command before applying this change.".into());
             }

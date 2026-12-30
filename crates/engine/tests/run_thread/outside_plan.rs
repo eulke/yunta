@@ -20,7 +20,7 @@ use crate::project::{ana, reader, Project};
 /// A plan somebody says yes to, the step that builds it, and a last look that can send all of it
 /// back to the plan. `WORK` is the step.
 const PLANNED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan the limit. ${inputs.request}", outputs: { tasks: tasks } }
@@ -364,7 +364,7 @@ fn plans_with_a_stop(scene: &Scene<'_>) -> Vec<Act> {
 async fn a_plan_that_one_agent_builds_asks_nothing_in_the_middle() {
     let alone = PLANNED.replace("WORK", AGENT);
     let planning = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 outputs: { tasks: nodes.write.tasks }
 nodes:

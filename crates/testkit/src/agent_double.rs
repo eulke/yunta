@@ -69,7 +69,7 @@ pub enum ProtocolTestMode {
     /// then fulfill subsequent sessions cleanly (for testing cross-provider fallback handover).
     QuotaExhaustedFirst { fail_count: usize },
     /// Fail every session with [`SessionFailureCause::QuotaExhausted`], as an account whose quota
-    /// is spent on every runner of the chain.
+    /// is spent on every agent profile of the chain.
     AlwaysQuotaExhausted,
     /// Fail every session opened for `provider` with `cause`, as that provider's account
     /// refusing it, and fulfill every other provider's sessions like [`Self::AutoFulfill`].

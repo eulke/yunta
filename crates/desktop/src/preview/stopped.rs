@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, NodePath, OptionId, ProviderId, RunId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, DecisionId, NodePath, OptionId, ProviderId, RunId, Timestamp};
 use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, StepStanding};
 use yunta_domain::visits::RepeatVisits;
 use yunta_protocol::usage::UsageView;
@@ -19,21 +19,21 @@ const ASKS: &str = "01ARZ3NDEKTSV4RRFFQ69G5FR1";
 const STOPPED: &str = "01ARZ3NDEKTSV4RRFFQ69G5FR2";
 const QUESTION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FD5";
 
-/// A step that stopped, with the runner it asks for.
+/// A step that stopped, with the role it asks for.
 #[derive(Clone, Copy)]
 struct Step {
     path: &'static str,
-    runner: &'static str,
+    role: &'static str,
 }
 
 const SORT: Step = Step {
     path: "sort",
-    runner: "triage",
+    role: "triage",
 };
 
 const REVIEW: Step = Step {
     path: "review",
-    runner: "reviewer",
+    role: "reviewer",
 };
 
 /// The run that asks, then the one somebody stopped.
@@ -112,7 +112,7 @@ pub(crate) fn question() -> DecisionView {
         question: format!(
             "Claude Code ran out of quota\nThe {} step was using Haiku 5.5, and {} has \
              no fallback. Wait and retry, or go on with another model.",
-            SORT.path, SORT.runner
+            SORT.path, SORT.role
         ),
         detail: None,
         menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
@@ -141,15 +141,15 @@ pub(crate) fn question() -> DecisionView {
 }
 
 fn session(at: Step) -> StoppedSessionView {
-    let runner = RunnerName::parse(at.runner).unwrap_or_else(|_| RunnerName::example());
-    let asks_for = models::runners().remove(&runner);
+    let role = AgentName::parse(at.role).unwrap_or_else(|_| AgentName::example());
+    let asks_for = models::agent_profiles().remove(&role);
     StoppedSessionView {
         step: at.node(),
         provider: (asks_for.as_ref()).map_or_else(ProviderId::example, |it| it.provider.clone()),
         model: asks_for.as_ref().and_then(models::today),
-        runner,
-        icon: asks_for.and_then(|runner| runner.icon),
-        role: None,
+        role,
+        icon: asks_for.and_then(|agent_profile| agent_profile.icon),
+        review_role: None,
         refused: Vec::new(),
         distinct: None,
     }
@@ -159,7 +159,7 @@ fn session(at: Step) -> StoppedSessionView {
 fn run(id: &str, workflow: &str, request: &str, (at, stands): (Step, StepStanding)) -> RunView {
     let seats: &[&str] = &["reviewer", "reviewer-alt"];
     let steps = [
-        (at.path, "agent", &[at.runner][..], Kind::Agent, stands),
+        (at.path, "agent", &[at.role][..], Kind::Agent, stands),
         (
             "fix",
             "agent",
@@ -176,18 +176,18 @@ fn run(id: &str, workflow: &str, request: &str, (at, stands): (Step, StepStandin
             StepStanding::Ahead,
         ),
     ];
-    let runner = |name: &&str| RunnerName::parse(*name).unwrap_or_else(|_| RunnerName::example());
-    let stops = steps.map(|(path, _, runners, kind, standing)| RouteStop {
+    let role = |name: &&str| AgentName::parse(*name).unwrap_or_else(|_| AgentName::example());
+    let stops = steps.map(|(path, _, roles, kind, standing)| RouteStop {
         kind,
         node: Some(node_path(path)),
         label: path.to_owned(),
         standing,
         sign: None,
-        runners: runners.iter().map(runner).collect(),
+        roles: roles.iter().map(role).collect(),
     });
-    let nodes = steps.map(|(path, kind, runners, _, standing)| NodeRouteView {
+    let nodes = steps.map(|(path, kind, roles, _, standing)| NodeRouteView {
         review_roles: BTreeMap::new(),
-        seats: runners.iter().map(|runner| models::seat(runner)).collect(),
+        seats: roles.iter().map(|role| models::seat(role)).collect(),
         path: node_path(path),
         kind: kind.to_owned(),
         in_walk: true,

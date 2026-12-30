@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::{HostConfig, LoadsPolicy, RunnerConfig};
+use yunta_domain::config::{AgentProfile, HostConfig, LoadsPolicy};
 use yunta_domain::event::RunStatus;
-use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, NodePath, ProjectId, ProviderId, RunId, Timestamp};
 use yunta_domain::model::{ExactModel, Fallback, ModelPick};
 use yunta_domain::outline::{
     EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RunOutline, StepStanding,
@@ -18,9 +18,9 @@ use yunta_domain::spend::{ChosenLimit, LimitChoice, Measure, SpendLimit, Written
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::usage::{LimitOrigin, LowQuotaView, PastRunUsage, WorkflowUsageView};
 use yunta_protocol::views::{
-    Distinct, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
-    ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
-    WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+    Distinct, ExecutionAgentProfile, ExecutionFallback, ExecutionPlan, ExecutionProvider,
+    ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView,
+    RunTargetView, WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 
 use super::{models, usage as spending};
@@ -180,7 +180,7 @@ fn option(name: &str, description: &str) -> WorkflowInputView {
     }
 }
 
-/// The steps of each sample workflow, the runners an agent's step takes beside its name.
+/// The steps of each sample workflow, the agent profiles an agent's step takes beside its name.
 fn steps_of(workflow: &str) -> &'static [(Kind, &'static str, &'static [&'static str])] {
     match workflow {
         "yunta/fix" => &[
@@ -349,11 +349,11 @@ fn answer(run: &RunRequest, gate: &str) -> Option<String> {
 }
 
 fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
-    let runners = |label: &str| {
+    let roles = |label: &str| {
         let mut steps = execution.steps.iter();
         let step = steps.find(|step| step.path.as_str() == label).into_iter();
         step.flat_map(|step| &step.seats)
-            .map(|seat| seat.runner.clone())
+            .map(|seat| seat.requested().clone())
             .collect()
     };
     let decisions = decisions_of(&run.workflow);
@@ -380,7 +380,7 @@ fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
                     (Kind::Gate, None) if run.ask_always || !recommended => StepStanding::Asks,
                     _ => StepStanding::Ahead,
                 },
-                runners: runners(label),
+                roles: roles(label),
             }
         })
         .collect();
@@ -429,10 +429,10 @@ fn limit_with(written: &WrittenLimit) -> (SpendLimit, BTreeMap<Measure, LimitOri
 
 /// The windows of the sample plans that are nearly used and limit a model of a session of `steps`.
 fn low_quotas(steps: &[ExecutionStep], now: Timestamp) -> Vec<LowQuotaView> {
-    let configured = models::runners();
+    let configured = models::agent_profiles();
     let seats = steps.iter().flat_map(|step| &step.seats);
     let models = seats.filter_map(|seat| {
-        let configured = || models::today(configured.get(&seat.runner)?);
+        let configured = || models::today(configured.get(&seat.agent_profile)?);
         seat.picked.clone().or_else(configured)
     });
     let models: Vec<ExactModel> = models.collect();
@@ -456,20 +456,22 @@ fn low_quotas(steps: &[ExecutionStep], now: Timestamp) -> Vec<LowQuotaView> {
 }
 
 fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
-    let configured = models::runners();
+    let configured = models::agent_profiles();
     let steps: Vec<ExecutionStep> = steps_of(&run.workflow)
         .iter()
         .filter(|(kind, _, _)| *kind == Kind::Agent)
-        .filter_map(|(_, path, runners)| {
+        .filter_map(|(_, path, agent_profiles)| {
             let path = NodePath::parse(path).ok()?;
-            let runners = runners
+            let agent_profiles = agent_profiles
                 .iter()
-                .filter_map(|name| RunnerName::parse(name).ok());
-            let seats = runners.map(|runner| ExecutionSeat {
-                role: runner.clone(),
-                picked: (configured.get(&runner))
-                    .and_then(|config| models::picked(pick_for(run, &path, &runner)?, config)),
-                runner,
+                .filter_map(|name| AgentName::parse(name).ok());
+            let seats = agent_profiles.map(|agent_profile| ExecutionSeat {
+                binding: None,
+                role: agent_profile.clone(),
+                picked: (configured.get(&agent_profile)).and_then(|config| {
+                    models::picked(pick_for(run, &path, &agent_profile)?, config)
+                }),
+                agent_profile,
             });
             let seats: Vec<_> = seats.collect();
             Some(ExecutionStep {
@@ -489,11 +491,11 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
             .into_iter()
             .collect()
     };
-    let takes_over = |runner: &RunnerConfig| {
+    let takes_over = |agent_profile: &AgentProfile| {
         let next = |each: &Fallback| match each {
-            Fallback::Runner(name) => ExecutionFallback::Runner { name: name.clone() },
+            Fallback::AgentProfile(name) => ExecutionFallback::AgentProfile { name: name.clone() },
             Fallback::Model(model) => {
-                let runs = model.in_place_of(runner, &HostConfig::default());
+                let runs = model.in_place_of(agent_profile, &HostConfig::default());
                 ExecutionFallback::Model {
                     rule: models::rule_of(&runs),
                     model: models::today(&runs),
@@ -502,13 +504,14 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
                 }
             }
         };
-        runner.fallback.iter().map(next).collect()
+        agent_profile.fallback.iter().map(next).collect()
     };
     let providers = models::lists(now).into_iter();
     let (limit, limit_from) = limit_with(&run.limit);
-    let runners = configured
+    let agent_profiles = configured
         .into_iter()
-        .map(|(name, config)| ExecutionRunner {
+        .map(|(name, config)| ExecutionAgentProfile {
+            workflow_role: None,
             name,
             icon: config.icon,
             rule: models::rule_of(&config),
@@ -523,7 +526,7 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
         limit,
         limit_from,
         steps,
-        runners: runners.collect(),
+        agent_profiles: agent_profiles.collect(),
         providers: providers
             .map(|list| ExecutionProvider {
                 blocked: blocked(&list.provider),
@@ -537,17 +540,13 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
     }
 }
 
-/// The closest pick of `run` for the session of `runner` in `step`.
-fn pick_for<'a>(
-    run: &'a RunRequest,
-    step: &NodePath,
-    runner: &RunnerName,
-) -> Option<&'a ModelPick> {
+/// The closest pick of `run` for the session of `role` in `step`.
+fn pick_for<'a>(run: &'a RunRequest, step: &NodePath, role: &AgentName) -> Option<&'a ModelPick> {
     let names = |pick: &&ModelPick| {
         pick.step.as_ref().is_none_or(|at| at == step)
-            && pick.runner.as_ref().is_none_or(|of| of == runner)
+            && pick.role.as_ref().is_none_or(|of| of == role)
     };
-    let closeness = |pick: &&ModelPick| (pick.step.is_some(), pick.runner.is_some());
+    let closeness = |pick: &&ModelPick| (pick.step.is_some(), pick.role.is_some());
     run.models.iter().filter(names).max_by_key(closeness)
 }
 
@@ -557,17 +556,17 @@ fn issues(
     inputs: &[WorkflowInputView],
     execution: &ExecutionPlan,
 ) -> Vec<PreflightIssue> {
-    let absent = execution.runners.iter().find_map(|runner| {
+    let absent = execution.agent_profiles.iter().find_map(|agent_profile| {
         let starts = |step: &&ExecutionStep| {
             let mut seats = step.seats.iter();
-            seats.any(|seat| seat.runner == runner.name && seat.picked.is_none())
+            seats.any(|seat| seat.agent_profile == agent_profile.name && seat.picked.is_none())
         };
-        let why = runner.cannot_launch_in(execution.steps.iter().find(starts)?)?;
+        let why = agent_profile.cannot_launch_in(execution.steps.iter().find(starts)?)?;
         Some(PreflightIssue {
             kind: PreflightIssueKind::Provider {
-                provider: runner.provider.to_string(),
+                provider: agent_profile.provider.to_string(),
                 issue: why.code.clone(),
-                binary: Some(runner.provider.to_string()),
+                binary: Some(agent_profile.provider.to_string()),
             },
             message: why.message.clone(),
             fix: why.fix.clone(),

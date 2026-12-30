@@ -42,7 +42,7 @@ pub fn compile_visit_prompt(layers: &PromptLayers) -> String {
 /// could not go on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverDigest {
-    pub previous_runner: String,
+    pub previous_agent_profile: String,
     pub reason: String,
     pub diff_stat: String,
     pub touched_files: Vec<String>,
@@ -60,7 +60,7 @@ impl HandoverDigest {
         let mut out = String::from("## Handover Digest\n\n");
         out.push_str(&format!(
             "Continuing work on the existing worktree after `{}` ({}). Do not restart from scratch.\n\n",
-            self.previous_runner, self.reason
+            self.previous_agent_profile, self.reason
         ));
         if !self.diff_stat.trim().is_empty() {
             out.push_str("### Current diff stat\n```\n");

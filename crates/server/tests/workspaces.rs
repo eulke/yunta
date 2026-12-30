@@ -186,12 +186,12 @@ fn with_a_held_agent(tmp: &TempDir, d: Dispatcher, input: &str) -> (Arc<Dispatch
     let shop_root = tmp.path().join("shop");
     std::fs::write(
         shop_root.join(".yunta/config.yaml"),
-        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nlimits:\n  parallel_runs: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     let held = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 inputs:
   ticket: { type: text, required: true }

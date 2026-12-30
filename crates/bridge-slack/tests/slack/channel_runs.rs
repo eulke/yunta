@@ -35,7 +35,7 @@ const ALICE: At = At::channel("U_ALICE");
 const FIX_WF: &str = r#"version: 1
 description: Fix what the person says
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:
@@ -46,7 +46,7 @@ nodes:
 
 /// The config of each project.
 const CONFIG: &str = "version: 1
-runners:
+agent_profiles:
   builder: {provider: claude, model: sonnet}
   reader: {provider: claude, model: opus}
 ";
@@ -73,13 +73,13 @@ nodes:
 const PAIR_WF: &str = r#"version: 1
 description: Read the change twice
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   read:
     kind: agent
     permissions: read
-    runners: [builder, reader]
+    roles: [builder, reader]
     prompt: Read the change.
     criteria: [{ expect: 'open("major") == 0', proves: Nothing major is missing }]
 "#;

@@ -538,7 +538,7 @@ Published prices, updated 2026-12-27 12:00 UTC.
 <!-- yunta provider prices, before any model is known -->
 # Prices
 
-The models of your runners show here once Yunta has listed them, and the ones your runs use.
+The models of your agent profiles show here once Yunta has listed them, and the ones your runs use.
 
 Published prices, updated 2026-12-27 12:00 UTC.
 

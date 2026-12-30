@@ -30,14 +30,14 @@ const PROJECT: &str = "shop";
 
 /// Appends one line and keeps the change on the run's branch.
 const EDIT: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   edit: {kind: command, permissions: edit, scope: tree, script: \"echo line >> work.txt\"}
 ";
 
 /// Appends one line and opens a pull request with it.
 const SHIP: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   edit: {kind: command, permissions: edit, scope: tree, script: \"echo line >> work.txt\"}
   publish: {kind: pull_request, after: [edit], title: Ship}
@@ -45,21 +45,21 @@ nodes:
 
 /// Changes nothing.
 const LOOK: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   look: {kind: command, script: \"true\"}
 ";
 
 /// Adds a file, and changes nothing once it is there.
 const ONCE: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   edit: {kind: command, permissions: edit, scope: tree, script: \"test -f once.txt || echo line > once.txt\"}
 ";
 
 /// Adds a file named after how many there are, and shows it at a gate.
 const REVIEWED: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   edit: {kind: command, permissions: edit, scope: tree, script: \"echo line > work-$(ls | wc -l | tr -d ' ').txt\"}
   approve: {kind: gate, after: [edit], shows: [changes], ask: always, options: [{id: ok, label: Approve}]}
@@ -83,7 +83,7 @@ impl Shop {
         std::fs::write(repo.join("README.md"), "shop\n").unwrap();
         std::fs::write(
             repo.join(".yunta/config.yaml"),
-            "version: 1\nrunners: {builder: {provider: codex}}\n",
+            "version: 1\nagent_profiles: {builder: {provider: codex}}\n",
         )
         .unwrap();
         for (name, source) in [
@@ -698,7 +698,7 @@ async fn a_project_that_never_polls_its_forge_asks_nothing_when_a_run_is_read() 
     let shop = Shop::open();
     let finished = shop.run("ship").await;
     let config = shop.repo.join(".yunta/config.yaml");
-    let quiet = "version: 1\nrunners: {builder: {provider: codex}}\nforge: {poll: 0s}\n";
+    let quiet = "version: 1\nagent_profiles: {builder: {provider: codex}}\nforge: {poll: 0s}\n";
     std::fs::write(config, quiet).unwrap();
     assert_eq!(shop.read(&finished.id).await, (false, "open".to_string()));
 }

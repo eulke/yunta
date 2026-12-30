@@ -188,9 +188,9 @@ nodes:
 
     const REBIND_WF: &str = "\
 version: 1
-description: One agent node whose runner the person rebinds
+description: One agent step whose profile the person rebinds
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -202,21 +202,21 @@ nodes:
 ";
 
     const CLAUDE_BUILDER: &str =
-        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
+        "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: claude\n    model: opus\n";
 
-    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
 
-    /// A runner whose account refuses every session, for a spent quota or a refused credential,
+    /// An agent profile whose account refuses every session, for a spent quota or a refused credential,
     /// with no fallback left: a failure decision opens and the run waits. Rebind refuses an
     /// unchanged configuration and a definition the organization forbids, each with its words,
-    /// and leaves the decision open. Once the project's configuration gives the runner another
+    /// and leaves the decision open. Once the project's configuration gives the agent profile another
     /// provider, the decision shows the change, `yunta decide <run> rebind` applies it, the run
-    /// finishes on the new runner, its log holds the person's `runner_rebound`, and a replay of
+    /// finishes on the new agent profile, its log holds the person's `agent_profile_rebound`, and a replay of
     /// that log gives the engine's state with the configuration file changed again.
     ///
     /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/resolution.rs`, `crates/domain/src/scheduler.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/cli/src/commands/runs.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rebind_applies_the_configured_runner_after_an_account_refusal() {
+    async fn rebind_applies_the_configured_agent_profile_after_an_account_refusal() {
         use yunta_domain::config::KnownCli;
         use yunta_domain::event::{ActorKind, EventBody, RunStatus, SessionFailureCause};
         use yunta_domain::fold::{fold, RunState};
@@ -330,7 +330,7 @@ nodes:
             );
             assert_eq!(
                 unchanged,
-                yunta_domain::drift::NoRunnerChange::Unchanged.to_string(),
+                yunta_domain::drift::NoAgentProfileChange::Unchanged.to_string(),
                 "an unchanged configuration is refused with what to change"
             );
 
@@ -345,7 +345,7 @@ nodes:
             engine.set_active_policy(Some(policy));
             let plan = engine.preflight(&next_run).unwrap().execution;
             let builder = plan
-                .runners
+                .agent_profiles
                 .iter()
                 .find(|r| r.name.as_str() == "builder")
                 .unwrap();
@@ -370,7 +370,7 @@ nodes:
             assert!(
                 !events.iter().any(|e| matches!(
                     e.body,
-                    EventBody::DecisionResolved { .. } | EventBody::RunnerRebound { .. }
+                    EventBody::DecisionResolved { .. } | EventBody::AgentProfileRebound { .. }
                 )),
                 "a refused rebind leaves the decision open"
             );
@@ -380,9 +380,9 @@ nodes:
             let shown = String::from_utf8_lossy(&shown.stdout);
             for line in [
                 "Your .yunta/config.yaml changed since this run started:",
-                "runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex",
+                "agent_profiles.builder  Latest Opus on Claude Code -> GPT 5.3 Codex",
                 "1. Retry as it was (retry)",
-                "2. Apply the new runner from here (rebind)",
+                "2. Apply the new agent profile from here (rebind)",
                 "3. Stop run (stop)",
             ] {
                 assert!(shown.contains(line), "missing {line:?} in:\n{shown}");
@@ -398,7 +398,7 @@ nodes:
             let rebound = String::from_utf8_lossy(&rebound.stdout);
             assert!(
                 rebound.contains(
-                    "Applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
+                    "Applied agent_profiles.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
                 ),
                 "the answer names what it applied: {rebound}"
             );
@@ -407,26 +407,26 @@ nodes:
             assert_eq!(
                 *trace.opened_providers.lock().unwrap(),
                 ["claude", "codex"],
-                "the retry launches the rebound runner"
+                "the retry launches the rebound agent profile"
             );
             let events = engine.events_for_run(&run_id).unwrap();
             let rebound_by = events
                 .iter()
                 .find_map(|e| match &e.body {
-                    EventBody::RunnerRebound {
-                        runner,
+                    EventBody::AgentProfileRebound {
+                        agent_profile,
                         config,
                         versions,
                         ..
-                    } => Some((runner, config, versions, &e.actor)),
+                    } => Some((agent_profile, config, versions, &e.actor)),
                     _ => None,
                 })
-                .expect("the log records the rebound runner");
-            let (runner, config, versions, actor) = rebound_by;
-            assert_eq!(runner.as_str(), "builder");
+                .expect("the log records the rebound agent profile");
+            let (agent_profile, config, versions, actor) = rebound_by;
+            assert_eq!(agent_profile.as_str(), "builder");
             assert_eq!(config.provider.as_str(), "codex");
             assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
-            let own = versions[runner].own.as_ref();
+            let own = versions[agent_profile].own.as_ref();
             let model = own.expect("the version it stands for");
             assert_eq!(
                 (&*model.id, &*model.name),
@@ -441,10 +441,10 @@ nodes:
             assert_eq!(
                 replayed
                     .config
-                    .runners
-                    .get(&yunta_domain::id::RunnerName::parse("builder").unwrap()),
+                    .agent_profiles
+                    .get(&yunta_domain::id::AgentName::parse("builder").unwrap()),
                 Some(config),
-                "the replay takes the runner from the log, not the file"
+                "the replay takes the agent profile from the log, not the file"
             );
 
             daemon.stop().await;
@@ -814,7 +814,7 @@ nodes:
         plant_cli(&tmp.path().join("fake-bin"), KnownCli::Claude, &[opus]);
         let go = tmp.path().join("go");
         let workflow = format!(
-            "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  wait:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n  entry:\n    kind: gate\n    after: [wait]\n    options:\n      - id: go\n        label: Go\n  draft:\n    kind: agent\n    after: [entry]\n    prompt: Draft it\n    outputs:\n      summary: text\n",
+            "version: 1\ndefaults:\n  role: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  wait:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n  entry:\n    kind: gate\n    after: [wait]\n    options:\n      - id: go\n        label: Go\n  draft:\n    kind: agent\n    after: [entry]\n    prompt: Draft it\n    outputs:\n      summary: text\n",
             go.display()
         );
         std::fs::write(proj.join(".yunta/workflows/held.yaml"), workflow).unwrap();
@@ -1632,7 +1632,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -1887,7 +1887,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -2028,7 +2028,7 @@ nodes:
                         ask_always: false,
                         base: None,
                         with_changes: false,
-                        runners: Default::default(),
+                        agent_profiles: Default::default(),
                         limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,
@@ -2090,7 +2090,7 @@ nodes:
                         ask_always: false,
                         base: None,
                         with_changes: false,
-                        runners: Default::default(),
+                        agent_profiles: Default::default(),
                         limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,

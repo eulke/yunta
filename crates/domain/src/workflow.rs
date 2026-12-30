@@ -12,13 +12,14 @@ use crate::config::{
 use crate::document::DocumentKind;
 use crate::expr::{collect_refs, parse_expr, Expr};
 use crate::id::{
-    CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId, OutputName,
-    RunnerName, SecretName, SkillName, SourceId, WorkflowName,
+    AgentName, CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId,
+    OutputName, SecretName, SkillName, SourceId, WorkflowName,
 };
 use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
 use crate::network::NetworkSpec;
 use crate::outside_plan::OutsidePlan;
 use crate::pull_request::{PullRequestSettings, PullRequestSignal};
+use crate::roles::{PortableAgentProfile, RoleBinding};
 use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -52,7 +53,10 @@ impl Workflow {
 /// Workflow-level defaults inherited by nodes that do not override them.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowDefaults {
-    pub runner: Option<RunnerName>,
+    pub role: Option<AgentName>,
+    pub roles: std::collections::BTreeMap<AgentName, PortableAgentProfile>,
+    /// A request that replaces the default names an actual agent profile.
+    pub agent_profile_override: bool,
     pub ask: Option<AskPolicy>,
     pub loads: Option<LoadsPolicy>,
     pub outside_plan: Option<OutsidePlan>,
@@ -221,6 +225,8 @@ pub enum FailureRoute {
 #[derive(Debug, Clone)]
 pub struct NodeCommon {
     pub id: NodeId,
+    /// Whether the agent profile comes from a request for this step.
+    pub agent_profile_override: bool,
     pub span: SourceSpan,
     pub when: Option<(SourceSpan, Expr, String)>,
     pub after: Vec<(SourceSpan, NodeId)>,
@@ -319,27 +325,42 @@ impl Node {
                 && agent.context.iter().any(|read| read.kind == ReadKind::Changes))
     }
 
-    /// Whether a visit of this node runs a provider session, so its runner's definition decides
+    /// Whether a visit of this node runs a provider session, so its agent profile's definition decides
     /// how the visit launches.
     pub fn runs_session(&self) -> bool {
         matches!(self.kind, NodeKind::Agent(_) | NodeKind::Tasks(_))
     }
 
-    /// The sessions a visit of this node opens, by the runner the workflow asks each for: one for
-    /// each reviewer, or one. Empty for a node that runs no session or names no runner, which the
+    #[must_use]
+    pub fn inherits_role(&self) -> bool {
+        match &self.kind {
+            NodeKind::Agent(agent) => agent.role.is_none() && agent.roles.is_empty(),
+            NodeKind::Tasks(tasks) => tasks.role.is_none(),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn agent_profile_overridden(&self, defaults: &WorkflowDefaults) -> bool {
+        self.common.agent_profile_override
+            || defaults.agent_profile_override && self.inherits_role()
+    }
+
+    /// The sessions a visit of this node opens, by the role the workflow asks each for: one for
+    /// each reviewer, or one. Empty for a node that runs no session or names no role, which the
     /// check of a workflow refuses.
     pub fn seats(&self, defaults: &WorkflowDefaults) -> Vec<Seat> {
         let named = match &self.kind {
-            NodeKind::Agent(agent) if agent.runners.len() > 1 => return agent.review_seats(),
-            NodeKind::Agent(agent) => agent.runner.as_ref().or(agent.runners.first()),
-            NodeKind::Tasks(tasks) => tasks.runner.as_ref(),
+            NodeKind::Agent(agent) if agent.roles.len() > 1 => return agent.review_seats(),
+            NodeKind::Agent(agent) => agent.role.as_ref().or(agent.roles.first()),
+            NodeKind::Tasks(tasks) => tasks.role.as_ref(),
             NodeKind::Command(_)
             | NodeKind::Gate(_)
             | NodeKind::Call(_)
             | NodeKind::PullRequest(_) => return Vec::new(),
         };
-        let runner = named.or(defaults.runner.as_ref());
-        runner.cloned().map(Seat::alone).into_iter().collect()
+        let role = named.or(defaults.role.as_ref());
+        role.cloned().map(Seat::alone).into_iter().collect()
     }
 
     /// Returns whether this node is an invariant (`command` with `invariant: true`).
@@ -379,21 +400,32 @@ impl Node {
 /// The place of one session in a step: the step's only one, or that of one of its reviewers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seat {
-    /// What its evidence is filed under: its runner's name, or `review-2` for the second reviewer
-    /// of a step that names one runner twice.
-    pub role: RunnerName,
-    /// The runner the workflow asks for.
-    pub runner: RunnerName,
+    /// What its evidence is filed under: its role's name, or `review-2` for the second reviewer
+    /// of a step that names one role twice.
+    pub role: AgentName,
+    /// The agent profile that takes this seat, initially the name in the workflow.
+    pub agent_profile: AgentName,
+    /// How the name in the workflow selects this agent profile, when it has a binding.
+    pub binding: Option<RoleBinding>,
 }
 
 impl Seat {
     /// The only one of a step.
     #[must_use]
-    pub fn alone(runner: RunnerName) -> Self {
+    pub fn alone(agent_profile: AgentName) -> Self {
         Self {
-            role: runner.clone(),
-            runner,
+            role: agent_profile.clone(),
+            agent_profile,
+            binding: None,
         }
+    }
+
+    /// The name that a model pick can use across steps, including a repeated reviewer's name.
+    #[must_use]
+    pub fn requested(&self) -> &AgentName {
+        self.binding
+            .as_ref()
+            .map_or(&self.agent_profile, |binding| &binding.role)
     }
 }
 
@@ -408,8 +440,8 @@ pub enum Independence {
 /// Read-only or editing agent configuration.
 #[derive(Debug, Clone)]
 pub struct AgentNode {
-    pub runner: Option<RunnerName>,
-    pub runners: Vec<RunnerName>,
+    pub role: Option<AgentName>,
+    pub roles: Vec<AgentName>,
     pub independence: Independence,
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
@@ -438,20 +470,21 @@ impl AgentNode {
     /// seats so both sessions have independent evidence after replay.
     #[must_use]
     pub fn review_seats(&self) -> Vec<Seat> {
-        let names: std::collections::BTreeSet<_> = self.runners.iter().collect();
-        let repeats = names.len() < self.runners.len();
-        let role = |(at, runner): (usize, &RunnerName)| {
+        let names: std::collections::BTreeSet<_> = self.roles.iter().collect();
+        let repeats = names.len() < self.roles.len();
+        let role = |(at, requested): (usize, &AgentName)| {
             let role = if repeats {
-                RunnerName::parse(format!("review-{}", at + 1)).ok()?
+                AgentName::parse(format!("review-{}", at + 1)).ok()?
             } else {
-                runner.clone()
+                requested.clone()
             };
             Some(Seat {
                 role,
-                runner: runner.clone(),
+                agent_profile: requested.clone(),
+                binding: None,
             })
         };
-        self.runners.iter().enumerate().filter_map(role).collect()
+        self.roles.iter().enumerate().filter_map(role).collect()
     }
 }
 
@@ -478,7 +511,7 @@ pub struct TasksNode {
     pub plan: TaskPlanSource,
     pub plan_span: SourceSpan,
     pub spec: Option<(SourceSpan, ReadKind)>,
-    pub runner: Option<RunnerName>,
+    pub role: Option<AgentName>,
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
     pub context: Vec<ReadSpec>,
@@ -763,16 +796,31 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
     let map = node.as_mapping("defaults")?;
     reject_unknown_keys(
         map,
-        &["runner", "ask", "loads", "outside_plan", "on_failure"],
+        &[
+            "role",
+            "roles",
+            "ask",
+            "loads",
+            "outside_plan",
+            "on_failure",
+        ],
         "defaults",
     )?;
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("defaults.runner")?)
+            AgentName::parse(r.as_str("defaults.role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
     };
+    let mut roles = std::collections::BTreeMap::new();
+    if let Some((_, values)) = map.get("roles") {
+        for (name, (span, value)) in values.as_mapping("defaults.roles")? {
+            let name = AgentName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *span, e.to_string(), None))?;
+            roles.insert(name, PortableAgentProfile::parse(value)?);
+        }
+    }
     let ask = match map.get("ask") {
         Some((_, a)) => Some(parse_ask_policy(a)?),
         None => None,
@@ -786,7 +834,9 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
         None => IndexMap::new(),
     };
     Ok(WorkflowDefaults {
-        runner,
+        role,
+        roles,
+        agent_profile_override: false,
         ask,
         loads,
         outside_plan: parse_outside_plan(map)?,
@@ -877,8 +927,8 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "timeout",
             "repeatable",
             "description",
-            "runner",
-            "runners",
+            "role",
+            "roles",
             "independence",
             "prompt",
             "skills",
@@ -934,7 +984,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "description",
             "plan",
             "spec",
-            "runner",
+            "role",
             "prompt",
             "skills",
             "context",
@@ -1099,6 +1149,7 @@ fn parse_node(id: NodeId, node: &YamlNode) -> Result<Node, YamlError> {
 
     let common = NodeCommon {
         id: id.clone(),
+        agent_profile_override: false,
         span: node.span,
         when,
         after,
@@ -1136,18 +1187,18 @@ fn parse_agent_node(
 ) -> Result<AgentNode, YamlError> {
     refuse_renamed(Place::Step, map)?;
     reject_unknown_keys(map, node_keys("agent"), &format!("agent node `{id}`"))?;
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("runner")?)
+            AgentName::parse(r.as_str("role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
     };
-    let mut runners = Vec::new();
-    if let Some((_, rs)) = map.get("runners") {
-        for item in rs.as_seq("runners")? {
-            runners.push(
-                RunnerName::parse(item.as_str("runner name")?)
+    let mut roles = Vec::new();
+    if let Some((_, rs)) = map.get("roles") {
+        for item in rs.as_seq("roles")? {
+            roles.push(
+                AgentName::parse(item.as_str("role name")?)
                     .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
             );
         }
@@ -1159,26 +1210,26 @@ fn parse_agent_node(
     let independence = match map.get("independence") {
         None => Independence::Session,
         Some((_, val)) => match val.as_str("independence")? {
-            "session" if runners.len() > 1 => Independence::Session,
-            "provider" if runners.len() > 1 => Independence::Provider,
-            "model" if runners.len() > 1 => Independence::Model,
+            "session" if roles.len() > 1 => Independence::Session,
+            "provider" if roles.len() > 1 => Independence::Provider,
+            "model" if roles.len() > 1 => Independence::Model,
             _ => {
                 return Err(YamlError::at(
                     "review-independence",
                     val.span,
-                    "Choose session, provider or model independence for at least two runners"
+                    "Choose session, provider or model independence for at least two roles"
                         .to_string(),
                     None,
                 ))
             }
         },
     };
-    if !runners.is_empty() && permissions == PermissionsMode::Edit {
+    if !roles.is_empty() && permissions == PermissionsMode::Edit {
         return Err(YamlError::at(
-            "parallel-runners-read-only",
+            "parallel-roles-read-only",
             span,
-            format!("agent node `{id}` uses `runners` and must have `permissions: read`"),
-            Some("remove `permissions: edit` or use a single `runner`".to_string()),
+            format!("agent node `{id}` uses `roles` and must have `permissions: read`"),
+            Some("remove `permissions: edit` or use a single `role`".to_string()),
         ));
     }
     let prompt = match map.get("prompt") {
@@ -1265,8 +1316,8 @@ fn parse_agent_node(
     }
 
     Ok(AgentNode {
-        runner,
-        runners,
+        role,
+        roles,
         independence,
         prompt,
         skills,
@@ -1443,9 +1494,9 @@ fn parse_tasks_node(
             ));
         }
     }
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("runner")?)
+            AgentName::parse(r.as_str("role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
@@ -1491,7 +1542,7 @@ fn parse_tasks_node(
         plan,
         plan_span: plan_node.1.span,
         spec,
-        runner,
+        role,
         prompt,
         skills,
         context,
@@ -2166,7 +2217,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 check:\n\
@@ -2188,7 +2239,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 plan:\n\
@@ -2215,7 +2266,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 work:\n\
@@ -2289,7 +2340,7 @@ mod skeleton_tests {
     #[test]
     fn every_workflow_skeleton_parses_and_passes_static_check() {
         let cfg_layer = parse_config(
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: \"cargo test\"\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: \"cargo test\"\n",
             ConfigScope::Project,
         )
         .unwrap();

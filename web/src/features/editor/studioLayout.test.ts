@@ -116,6 +116,32 @@ describe("buildStudioFlowElements", () => {
     ],
   };
 
+  // Reached by: `crates/domain-wasm/src/lib.rs`, `web/src/features/editor/WorkflowCanvas.tsx`.
+  it("shows the assigned profile's icon on a role but leaves a workflow model without one", () => {
+    const { nodes } = buildStudioFlowElements({
+      graph: {
+        ...sampleGraph,
+        role_bindings: [
+          { role: "plan", source: "workflow", agent_profile: "plan" },
+          { role: "repair", source: "person", agent_profile: "fixer" },
+          { role: "implement", source: "agent_profile", agent_profile: "implement" },
+        ],
+        nodes: sampleGraph.nodes.map((node) => ({ ...node, role: node.id })),
+      },
+      profiles: {
+        plan: { provider: "codex", icon: "fox" },
+        fixer: { provider: "codex", icon: "owl" },
+        implement: { provider: "claude", icon: "fox" },
+      },
+      diagnostics: [],
+      selectedNodeId: null,
+    });
+    const data = (id: string) => nodes.find((node) => node.id === id)?.data;
+    expect(data("plan")).toMatchObject({ isRole: true, profileIcon: null });
+    expect(data("repair")).toMatchObject({ isRole: true, profileIcon: "owl" });
+    expect(data("implement")).toMatchObject({ isRole: false, profileIcon: "fox" });
+  });
+
   it("places standby nodes inside the secondary standby group and preserves all 4 edge styles", () => {
     const { nodes, edges } = buildStudioFlowElements({
       graph: sampleGraph,

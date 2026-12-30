@@ -18,7 +18,7 @@ use crate::expr::{
     collect_refs, eval_expr, eval_fits, expr_calls_open, extract_templates, gate_enum_type,
     type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
-use crate::id::{FactName, NodeId, NodePath, OptionId, OutputName, RunnerName};
+use crate::id::{AgentName, FactName, NodeId, NodePath, OptionId, OutputName};
 use crate::network::NetworkSpec;
 use crate::workflow::{
     FailureRoute, GateNode, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion,
@@ -280,14 +280,16 @@ pub struct CheckContext {
     pub call_stack: Vec<String>,
     /// Preloaded workflows reachable via `NodeKind::Call`, keyed by workflow name.
     pub called_workflows: BTreeMap<String, Workflow>,
+    /// The source revisions that supplied the preloaded definitions, when read from a store.
+    pub called_revisions: BTreeMap<String, String>,
     /// Prompt file validation metadata per called workflow name.
     pub called_workflow_prompts: BTreeMap<String, PromptFilesMetadata>,
     /// Parse errors for reachable called workflows that exist on disk but failed YAML parsing.
     pub called_workflow_errors: BTreeMap<String, String>,
     /// Current hierarchical call path prefix when statically checking a called sub-workflow.
     pub call_path_prefix: Option<NodePath>,
-    /// Run-level runner overrides (including hierarchical `call/node` keys) applied per invocation path.
-    pub runner_overrides: BTreeMap<String, RunnerName>,
+    /// Run-level agent profile overrides (including hierarchical `call/node` keys) applied per invocation path.
+    pub agent_profile_overrides: BTreeMap<String, AgentName>,
     /// Rehydrated called workflows pinned by exact invocation [`NodePath`] (takes precedence over
     /// `called_workflows` by name during replay when two calls resolved different digests).
     pub called_workflows_by_path: BTreeMap<NodePath, Workflow>,
@@ -314,7 +316,7 @@ pub fn check_recorded_workflow(
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
-    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(CheckedCallMemo::default());
     let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<true>(
         &workflow,
@@ -349,7 +351,7 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
-    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(CheckedCallMemo::default());
     let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<WITH_CALLEES>(
         &workflow,
@@ -505,7 +507,11 @@ struct CachedCallCheck {
     required_ancestors: BTreeSet<String>,
 }
 
-type CheckedCallMemo = MemoTable<CachedCallCheck>;
+#[derive(Default)]
+struct CheckedCallMemo {
+    calls: MemoTable<CachedCallCheck>,
+    roles: crate::roles::RoleChoices,
+}
 
 fn has_path_specific_called_workflow(
     child_path: &NodePath,
@@ -532,7 +538,7 @@ fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> 
     {
         return true;
     }
-    ctx.runner_overrides.keys().any(|k| {
+    ctx.agent_profile_overrides.keys().any(|k| {
         let trimmed = k.trim();
         trimmed != "*"
             && trimmed != "default"
@@ -1861,88 +1867,107 @@ fn check_known_names<const WITH_CALLEES: bool>(
     cycle_targets: &mut BTreeSet<String>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let check_runner =
-        |r: &crate::id::RunnerName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
-            if !config.runners.contains_key(r) {
+    let path = frame
+        .call_path_prefix
+        .map_or_else(|| NodePath::from_node(id), |prefix| prefix.join(id));
+    let mut call_default_agent_profile_override = None;
+    let mut call_node_agent_profile_override = None;
+    for (key, name) in &ctx.agent_profile_overrides {
+        match key.trim() {
+            "*" | "default" => call_default_agent_profile_override = Some(name),
+            target if target == path.as_str() => call_node_agent_profile_override = Some(name),
+            _ => {}
+        }
+    }
+    let effective_default_agent_profile =
+        call_default_agent_profile_override.or(workflow.defaults.role.as_ref());
+    let literal = node.agent_profile_overridden(&workflow.defaults)
+        || call_node_agent_profile_override.is_some()
+        || node.inherits_role() && call_default_agent_profile_override.is_some();
+    let check_agent_profile = |name: &AgentName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
+        let selected = if literal {
+            Ok(Some(name.clone()))
+        } else if !WITH_CALLEES {
+            crate::roles::RoleChoice::of(name, &workflow.defaults, config, host).selected()
+        } else {
+            checked_memo
+                .borrow_mut()
+                .roles
+                .observe(name, &workflow.defaults, &path, config, host)
+        };
+        let agent_profile = match selected {
+            Ok(Some(agent_profile)) => agent_profile,
+            Ok(None) => return,
+            Err(message) => {
                 d.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span,
                     node: Some(id.clone()),
-                    message: format!("unknown runner `{r}`"),
-                    fix: format!("define runner `{r}` under `runners:` in config"),
+                    message,
+                    fix: format!(
+                        "assign `{name}` to an available agent profile under `assignments:`"
+                    ),
                 });
                 return;
             }
-            let Some(host) = host else {
-                return;
-            };
-            for (name, runner) in config.runners_from([r]) {
-                for (message, fix) in runner.level_mistakes(&host.providers) {
-                    d.push(CheckDiagnostic {
-                        rule: CheckRule::KnownNames,
-                        span,
-                        node: Some(id.clone()),
-                        message: format!("runner `{name}`: {message}"),
-                        fix,
-                    });
-                }
-            }
         };
-
-    let (call_default_runner_override, call_node_runner_override) =
-        if let Some(prefix) = frame.call_path_prefix {
-            if !ctx.runner_overrides.is_empty() {
-                let target_path = format!("{}/{}", prefix.as_str(), id.as_str());
-                let mut def_ov = None;
-                let mut node_ov = None;
-                for (node_key, runner_name) in &ctx.runner_overrides {
-                    let trimmed = node_key.trim();
-                    if trimmed == "*" || trimmed == "default" {
-                        def_ov = Some(runner_name);
-                    } else if trimmed == target_path {
-                        node_ov = Some(runner_name);
-                    }
-                }
-                (def_ov, node_ov)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
+        let r = &agent_profile;
+        if !config.configured_agent_profile(r) {
+            d.push(CheckDiagnostic {
+                rule: CheckRule::KnownNames,
+                span,
+                node: Some(id.clone()),
+                message: format!("unknown agent profile `{r}`"),
+                fix: format!("define agent profile `{r}` under `agent_profiles:` in config"),
+            });
+            return;
+        }
+        let Some(host) = host else {
+            return;
         };
-    let effective_default_runner =
-        call_default_runner_override.or(workflow.defaults.runner.as_ref());
+        for (name, agent_profile) in config.agent_profiles_from([r]) {
+            for (message, fix) in agent_profile.level_mistakes(&host.providers) {
+                d.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span,
+                    node: Some(id.clone()),
+                    message: format!("agent profile `{name}`: {message}"),
+                    fix,
+                });
+            }
+        }
+    };
 
     match &node.kind {
         NodeKind::Agent(a) => {
-            if a.independence != Independence::Session && a.runners.len() < 2
-                || a.runners.len() > 1 && call_node_runner_override.is_some()
+            if a.independence != Independence::Session && a.roles.len() < 2
+                || a.roles.len() > 1 && call_node_agent_profile_override.is_some()
             {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
                     message: format!("agent node {id} needs at least two independent reviewers"),
-                    fix: "declare multiple runners to check their independence".into(),
+                    fix: "declare multiple agent profiles to check their independence".into(),
                 });
             }
-            if let Some(r) = call_node_runner_override {
-                check_runner(r, node.common.span, diags);
-            } else if !a.runners.is_empty() {
-                for r in &a.runners {
-                    check_runner(r, node.common.span, diags);
+            if let Some(r) = call_node_agent_profile_override {
+                check_agent_profile(r, node.common.span, diags);
+            } else if !a.roles.is_empty() {
+                for r in &a.roles {
+                    check_agent_profile(r, node.common.span, diags);
                 }
-            } else if let Some(r) = a.runner.as_ref().or(effective_default_runner) {
-                check_runner(r, node.common.span, diags);
+            } else if let Some(r) = a.role.as_ref().or(effective_default_agent_profile) {
+                check_agent_profile(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
                     message: format!(
-                        "agent node `{id}` has no `runner`, `runners`, or `defaults.runner`"
+                        "agent node `{id}` has no `role`, `roles`, or `defaults.role`"
                     ),
-                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                    fix: "set `role: <name>` on the node or under `defaults`".to_string(),
                 });
             }
             for s in &a.secrets {
@@ -2157,18 +2182,18 @@ fn check_known_names<const WITH_CALLEES: bool>(
             }
         }
         NodeKind::Tasks(t) => {
-            if let Some(r) = call_node_runner_override
-                .or(t.runner.as_ref())
-                .or(effective_default_runner)
+            if let Some(r) = call_node_agent_profile_override
+                .or(t.role.as_ref())
+                .or(effective_default_agent_profile)
             {
-                check_runner(r, node.common.span, diags);
+                check_agent_profile(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
-                    message: format!("tasks node `{id}` has no `runner` or `defaults.runner`"),
-                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                    message: format!("tasks node `{id}` has no `role` or `defaults.role`"),
+                    fix: "set `role: <name>` on the node or under `defaults`".to_string(),
                 });
             }
             for s in &t.secrets {
@@ -2524,21 +2549,25 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     None
                 };
                 let cache_key = call_memo_key(cache_path_key, target, next_depth);
-                let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|cached| {
-                            cached
-                                .required_ancestors
-                                .iter()
-                                .all(|req| active_stack.iter().any(|w| w == req))
-                                && active_stack.iter().all(|w| {
-                                    cached.required_ancestors.contains(w)
-                                        || !cached.reachable.contains(w)
-                                })
-                        })
-                        .cloned()
-                });
+                let cached_hit = checked_memo
+                    .borrow()
+                    .calls
+                    .get(&cache_key)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|cached| {
+                                cached
+                                    .required_ancestors
+                                    .iter()
+                                    .all(|req| active_stack.iter().any(|w| w == req))
+                                    && active_stack.iter().all(|w| {
+                                        cached.required_ancestors.contains(w)
+                                            || !cached.reachable.contains(w)
+                                    })
+                            })
+                            .cloned()
+                    });
                 if let Some(cached) = cached_hit {
                     checked.record_publication(id, cached.pull_request);
                     // Any diagnostics for `cache_key` under this equivalent ancestor context were
@@ -2671,7 +2700,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 }
                 {
                     let mut memo_guard = checked_memo.borrow_mut();
-                    let entries = memo_guard.bucket_mut(cache_key);
+                    let entries = memo_guard.calls.bucket_mut(cache_key);
                     if !entries.iter().any(|e| {
                         e.required_ancestors == required_ancestors && e.reachable == child_reachable
                     }) {
@@ -4333,12 +4362,12 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                 if a.permissions == PermissionsMode::Edit {
                     changed_tree = true;
                 }
-                if !a.runners.is_empty() {
+                if !a.roles.is_empty() {
                     note = format!(
                         "agent [{}]",
-                        a.runners
+                        a.roles
                             .iter()
-                            .map(crate::id::RunnerName::as_str)
+                            .map(crate::id::AgentName::as_str)
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
@@ -4406,9 +4435,9 @@ mod tests {
 
     fn pr_config() -> Config {
         let mut config = Config::default();
-        config.run.runners.insert(
-            RunnerName::parse("builder").unwrap(),
-            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        config.run.agent_profiles.insert(
+            AgentName::parse("builder").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         config
     }
@@ -4418,7 +4447,7 @@ mod tests {
     #[test]
     fn pull_request_signals_and_settings_follow_publication() {
         let workflow = pr_workflow(
-            r#"  write: {kind: agent, permissions: edit, scope: tree, runner: builder, prompt: Build}
+            r#"  write: {kind: agent, permissions: edit, scope: tree, role: builder, prompt: Build}
   verify: {kind: command, script: "true", invariant: true}
   open: {kind: pull_request, after: [write], draft: true}
   submit: {kind: pull_request, after: [open], set: {draft: false, wip: false}}
@@ -4610,8 +4639,8 @@ mod tests {
                 format!("  open: {{kind: pull_request}}\n  follow: {{after: [open], {step}}}");
             check_workflow(pr_workflow(&source), &config, &CheckContext::default())
         };
-        check("kind: agent, runner: builder, prompt: Inspect, outputs: {note: text}, context: [pull_request]").unwrap();
-        check("kind: tasks, runner: builder, plan: self, prompt: Inspect, context: [pull_request]")
+        check("kind: agent, role: builder, prompt: Inspect, outputs: {note: text}, context: [pull_request]").unwrap();
+        check("kind: tasks, role: builder, plan: self, prompt: Inspect, context: [pull_request]")
             .unwrap();
         for step in [
             "kind: command, script: test, context: [pull_request]",
@@ -4629,7 +4658,7 @@ mod tests {
     #[test]
     fn untrusted_standby_routes_require_approval_on_every_path() {
         let source = r#"version: 1
-defaults: {runner: inspect, on_failure: {"*": ask}}
+defaults: {role: inspect, on_failure: {"*": ask}}
 nodes:
   inspect:
     kind: agent
@@ -4644,9 +4673,9 @@ nodes:
     script: "true"
 "#;
         let mut config = Config::default();
-        config.run.runners.insert(
-            crate::id::RunnerName::parse("inspect").unwrap(),
-            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        config.run.agent_profiles.insert(
+            crate::id::AgentName::parse("inspect").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         let check = |yaml: &str, profile| {
             check_workflow(
@@ -4675,7 +4704,7 @@ nodes:
         accept(&reviewed);
         reject(&reviewed.replace(
             "    prompt: Inspect\n",
-            "    prompt: Inspect\n    runners: [inspect, inspect]\n    independence: model\n",
+            "    prompt: Inspect\n    roles: [inspect, inspect]\n    independence: model\n",
         ));
         let disabled_branch = source.replace(
             "  inspect:\n",
@@ -4985,7 +5014,7 @@ nodes:
             let _ = writeln!(leaf_wf_outs, "  o-{i}: nodes.w.o-{i}");
         }
         let leaf_yaml = format!(
-            "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\noutputs:\n{leaf_wf_outs}nodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n{leaf_outs}"
+            "version: 1\ndescription: Leaf\ndefaults:\n  role: r\n  on_failure: {{ \"*\": ask }}\noutputs:\n{leaf_wf_outs}nodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n{leaf_outs}"
         );
         let mk_fwd = |next_wf: &str| {
             let mut outs = String::new();
@@ -5016,11 +5045,11 @@ nodes:
 
         let root_wf = crate::workflow::parse_workflow(&mk_fwd("l1")).unwrap();
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        cfg.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 5;
@@ -5048,7 +5077,7 @@ nodes:
 
         // 4-level diamond DAG with 40 calls per level (40^4 = 2.56M distinct call paths if unmemoized).
         let width = 40usize;
-        let leaf_yaml = "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n";
+        let leaf_yaml = "version: 1\ndescription: Leaf\ndefaults:\n  role: r\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n";
         let mk_diamond = |next_wf: &str| {
             let mut nodes = String::new();
             for i in 0..width {
@@ -5077,11 +5106,11 @@ nodes:
         );
         let root_wf = crate::workflow::parse_workflow(&mk_diamond("d1")).unwrap();
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        cfg.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 4;
@@ -5095,13 +5124,13 @@ nodes:
             Some(&OutputType::Text)
         );
 
-        // Failing 40-wide 4-level diamond (unknown runner in leaf `d4`) MUST NOT multiply
+        // Failing 40-wide 4-level diamond (unknown agent profile in leaf `d4`) MUST NOT multiply
         // diagnostics exponentially (must stay O(1)/O(W*D), never 40^4 = 2.56M).
         let mut failing_ctx = ctx.clone();
         failing_ctx.called_workflows.insert(
             "d4".into(),
             crate::workflow::parse_workflow(
-                "version: 1\ndescription: Bad Leaf\ndefaults:\n  runner: missing-runner\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n",
+                "version: 1\ndescription: Bad Leaf\ndefaults:\n  role: missing-agent-profile\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n",
             )
             .unwrap(),
         );
@@ -5113,10 +5142,10 @@ nodes:
             fail_diags.len()
         );
         assert!(
-            fail_diags
-                .iter()
-                .any(|d| d.message.contains("unknown runner `missing-runner`")),
-            "expected unknown runner diagnostic, got: {fail_diags:?}"
+            fail_diags.iter().any(|d| d
+                .message
+                .contains("unknown agent profile `missing-agent-profile`")),
+            "expected unknown agent profile diagnostic, got: {fail_diags:?}"
         );
 
         // Depth-capped 40-wide 4-level diamond (`limits.call_depth = 3`) must stay bounded too.
@@ -5420,7 +5449,7 @@ nodes:
         };
         let runs = |nodes: &str| {
             crate::workflow::parse_workflow(&format!(
-                "version: 1\ndescription: Runs\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\nnodes:\n{nodes}"
+                "version: 1\ndescription: Runs\ndefaults:\n  role: r\n  on_failure: {{ \"*\": ask }}\nnodes:\n{nodes}"
             ))
             .unwrap()
         };
@@ -5430,11 +5459,11 @@ nodes:
             "{plans}  work:\n    kind: tasks\n    plan: nodes.plan.tasks\n    prompt: Build it\n"
         );
         let mut config = Config::default();
-        config.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        config.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         for (leaf, expected) in [(builds.as_str(), true), (plans, false)] {
@@ -5451,16 +5480,16 @@ nodes:
     #[test]
     fn checked_workflow_classifies_scalar_and_non_scalar_outputs_across_expressions_and_calls() {
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        cfg.run.agent_profiles.insert(
+            AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         cfg.run.limits.call_depth = 3;
 
         let child_yaml = r#"version: 1
 description: Child exporting scalar and non-scalar outputs
 defaults:
-  runner: r
+  role: r
   on_failure: { "*": ask }
 inputs:
   request: { type: text, required: true }

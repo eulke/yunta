@@ -15,7 +15,7 @@
 //! round, so a place counts only with its plan: one of a round that another replaced is no place
 //! of the gate that waits, and goes in the text with its round.
 
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::plan::card::PlanStanding;
 use yunta_protocol::methods::{DecisionResolveParams, PartNote, RunRequest, RunStartResult};
@@ -27,7 +27,7 @@ use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, GrantProposa
 use super::deciding::Keeping;
 use super::*;
 use crate::next_model::{same_model_button, ModelPill};
-use crate::relay::runner_of;
+use crate::relay::agent_profile_of;
 
 /// Why words for a decision went nowhere, when somebody else's answer closed it.
 pub(super) const ANSWERED_BEFORE: &str = "It was answered before you sent this.";
@@ -447,22 +447,25 @@ pub struct Recipient {
     pub to: AddresseeKind,
     pub label: String,
     pub chosen: bool,
-    pub runner: Option<String>,
-    pub icon: Option<RunnerIcon>,
+    pub agent_profile: Option<String>,
+    pub icon: Option<AgentProfileIcon>,
 }
 
-fn recipient_runner(run: &RunView, to: &AddresseeKind) -> (Option<String>, Option<RunnerIcon>) {
+fn recipient_agent_profile(
+    run: &RunView,
+    to: &AddresseeKind,
+) -> (Option<String>, Option<AgentProfileIcon>) {
     match to {
         AddresseeKind::Session { session } => run
             .sessions
             .iter()
             .find(|it| it.id == *session)
-            .map(runner_of)
+            .map(agent_profile_of)
             .unwrap_or_default(),
         AddresseeKind::NextAgent { node } => {
             let step = run.route.nodes.iter().find(|it| it.path == *node);
             match step.map(|it| it.seats.as_slice()) {
-                Some([seat]) => (Some(seat.runner.to_string()), seat.icon),
+                Some([seat]) => (Some(seat.agent_profile.to_string()), seat.icon),
                 _ => (None, None),
             }
         }
@@ -913,12 +916,12 @@ impl RunWindow {
         listed
             .iter()
             .map(|to| {
-                let (runner, icon) = recipient_runner(run, &to.to);
+                let (agent_profile, icon) = recipient_agent_profile(run, &to.to);
                 Recipient {
                     to: to.to.clone(),
                     label: to.label.clone(),
                     chosen: to.to == chosen.to,
-                    runner,
+                    agent_profile,
                     icon,
                 }
             })

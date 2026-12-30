@@ -1291,7 +1291,7 @@ impl ProviderIssue {
                 "install the CLI, or set `providers.{provider}.command` to where it is installed"
             ),
             Self::KeepsConversations { .. } => format!(
-                "set `side_chat.runner` to a runner of {}",
+                "set `side_chat.agent_profile` to an agent profile of {}",
                 clis_that_keep_no_conversation()
             ),
             Self::SecretUndeclared { secret, .. } => {
@@ -1540,7 +1540,7 @@ fn own_credential_exits(provider: &str) -> String {
 /// The two exits a private question has from it.
 fn question_credential_exits(provider: &str) -> String {
     format!(
-        "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `side_chat.runner` to a runner of {}",
+        "declare `providers.{provider}.secrets.{}` so a secret carries the credential; or set `side_chat.agent_profile` to an agent profile of {}",
         codex_credential_variable(),
         KnownCli::Claude.profile().name
     )
@@ -1894,7 +1894,7 @@ mod tests {
         });
         assert_eq!(
             issue.fix_for_a_question(false),
-            "declare `providers.codex.secrets.OPENAI_API_KEY` so a secret carries the credential; or set `side_chat.runner` to a runner of Claude Code"
+            "declare `providers.codex.secrets.OPENAI_API_KEY` so a secret carries the credential; or set `side_chat.agent_profile` to an agent profile of Claude Code"
         );
         let other = LaunchIssue::from(NetworkCeilingIssue::OpenNetwork);
         assert_eq!(other.fix_for_a_question(false), other.fix(false));

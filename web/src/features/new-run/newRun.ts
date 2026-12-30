@@ -22,11 +22,11 @@
 // report did, and the start after a finished run names no commit, so one that merged since the
 // last report counts.
 //
-// The models of a run are picked by runner, one row for all the steps that share it, in a picker
+// The models of a run are picked by the name the workflow asks for, one row for all its steps, in a picker
 // that lives here from its `open` to its `close` (`../models/modelPicker` has its rules). Moving in
 // it changes what is held and painted at once and asks nothing: the check goes out when it closes.
-// A row is a runner and not a step because that is how a workflow says which steps think alike; the
-// person splits one when they want otherwise.
+// Two roles can share one configured profile and still take separate picks. Only the plan's profile
+// key identifies the model, effort, icon and fallbacks.
 //
 // A pick is held only where it differs from what the workflow or the project says, so no request
 // carries a default and applying the default stays the daemon's. What is painted is derived from
@@ -44,10 +44,10 @@ import { counted } from "../../lib/words";
 import {
   type EarlyAnswer,
   type EarlyDecision,
+  type ExecutionAgentProfile,
   type ExecutionFallback,
   type ExecutionPlan,
   type ExecutionProvider,
-  type ExecutionRunner,
   type ExecutionSeat,
   type ExecutionStep,
   type KnownCli,
@@ -97,6 +97,7 @@ import {
   sameModel,
   wordsOfStop,
 } from "../models/modelPicker";
+import type { AgentProfileLabel } from "../models/roleBinding";
 import { capital, listed, sentence, timeAgo } from "../models/words";
 import {
   amountIn,
@@ -130,7 +131,7 @@ export const ALL_STEPS = "All steps";
 const CHOOSE_ONE_FOR_ALL = "Choose one for all";
 /** The action that splits a row into its steps. */
 export const CHOOSE_BY_STEP = "Choose by step";
-/** The action that gives every step back the model of its runner. */
+/** The action that gives every step back the model of its profile. */
 export const BACK_TO_DEFAULTS = "Back to the defaults";
 /** The heading over the gates a person can answer before the start. */
 export const DECIDE_EARLY = "Decide now, if you already know";
@@ -140,7 +141,7 @@ const ASK_ME = "Ask me";
 
 /** What the screen says of a run with more steps than a report lists. */
 const STEPS_LEFT_OUT =
-  "This run has more steps than the model picker lists. A step it leaves out runs with the model of its runner.";
+  "This run has more steps than the model picker lists. A step it leaves out runs with the model of its agent profile.";
 
 /** The tag of the model a row has while nobody picks another. */
 const WORKFLOW_DEFAULT = "Workflow default";
@@ -215,7 +216,7 @@ export type ModelsAction =
   | { readonly kind: "back" }
   /** Splits the row on screen into one for each of its steps, and goes back to the rows. */
   | { readonly kind: "choose_by_step" }
-  /** Gives every step back the model of its runner. */
+  /** Gives every step back the model of its profile. */
   | { readonly kind: "back_to_defaults" }
   /**
    * Something in the models of the row on screen. Enter in the search is a `take_first_match`,
@@ -229,15 +230,15 @@ export type ModelsAction =
 export type Sessions =
   /** Those of every step, but the steps whose reviewers must differ. */
   | { readonly kind: "all" }
-  /** Those the workflow gives to a runner and no other row has. */
-  | { readonly kind: "of_runner"; readonly runner: string }
+  /** Those the workflow gives to a role and no other row has. */
+  | { readonly kind: "of_role"; readonly role: string }
   /**
-   * Those of one step on a runner, once the person chose by step, or when the step's reviewers must
-   * differ and its runner works in others too.
+   * Those of one step on a role, once the person chose by step, or when the step's reviewers must
+   * differ and its role works in others too.
    */
-  | { readonly kind: "of_step"; readonly step: string; readonly runner: string }
-  /** The one of a reviewer after the first a step takes from the same runner. */
-  | { readonly kind: "of_reviewer"; readonly step: string; readonly role: string };
+  | { readonly kind: "of_step"; readonly step: string; readonly role: string }
+  /** Another occurrence of the same workflow role in a parallel review. */
+  | { readonly kind: "of_reviewer"; readonly step: string; readonly reviewRole: string };
 
 const EVERY_STEP: Sessions = { kind: "all" };
 
@@ -321,6 +322,8 @@ export function wayOutLabel(wayOut: WayOut): string {
   switch (wayOut.action.kind) {
     case "init_project":
       return "Initialize project config";
+    case "edit_execution":
+      return "Open agent settings";
     case "edit_config":
       return `Open ${capital(wayOut.action.scope)} Settings`;
     case "check_providers":
@@ -330,6 +333,22 @@ export function wayOutLabel(wayOut: WayOut): string {
     case "inspect_workflow":
       return "Open Workflow Studio";
   }
+}
+
+/** When both layers need an edit, the button and keyboard focus identify the same destination. */
+export function noticeButtonLabel(wayOut: WayOut, notice: Notice | null): string {
+  if (wayOut.at === "elsewhere" && wayOut.action.kind === "edit_execution") {
+    const { scope } = wayOut.action;
+    const bothLayers = notice?.waysOut.some(
+      (other) =>
+        other.at === "elsewhere" &&
+        other.action.kind === "edit_execution" &&
+        other.action.scope !== scope,
+    );
+    if (bothLayers)
+      return scope === "person" ? "Open personal agent settings" : "Open project agent settings";
+  }
+  return wayOutLabel(wayOut);
 }
 
 /** What the daemon answered instead of what it was asked for. */
@@ -422,7 +441,7 @@ interface Setup {
   readonly inputs: Map<string, string>;
   /** The models picked, by the row they were picked in. A row at its default is not here. */
   readonly picked: Map<SessionsKey, ModelChoice>;
-  /** The runners whose steps have a row each. */
+  /** The roles whose steps have a row each. */
   readonly byStep: Set<string>;
   /**
    * `picked` as a request says it. Kept because only a report says which rows there are, and a
@@ -734,9 +753,9 @@ export class NewRun {
         return null;
       case "choose_by_step": {
         const at = this.at();
-        const steps = at?.kind === "of_runner" ? this.stepRows(at.runner) : [];
-        if (at?.kind === "of_runner" && steps.length > 1) {
-          this.split(at.runner, steps);
+        const steps = at?.kind === "of_role" ? this.stepRows(at.role) : [];
+        if (at?.kind === "of_role" && steps.length > 1) {
+          this.split(at.role, steps);
           this.goTo(null);
         }
         return null;
@@ -768,7 +787,7 @@ export class NewRun {
     const at = this.at();
     if (at) {
       const rows = this.covered(at);
-      const asked = at.kind !== "all" && rows[0] ? this.askedEffort(rows[0].runner) : null;
+      const asked = at.kind !== "all" && rows[0] ? this.askedEffort(rows[0].profile) : null;
       picker.wanted = this.shared(rows)?.effort ?? asked;
     }
   }
@@ -791,15 +810,15 @@ export class NewRun {
   }
 
   /** Gives each of `steps` a row of its own, with the model their row had. */
-  private split(runner: string, steps: ReadonlyArray<Sessions>): void {
+  private split(role: string, steps: ReadonlyArray<Sessions>): void {
     const setup = this.setupToChange();
     if (!setup) {
       return;
     }
-    const own = keyOf({ kind: "of_runner", runner });
+    const own = keyOf({ kind: "of_role", role });
     const shared = setup.picked.get(own);
     setup.picked.delete(own);
-    setup.byStep.add(runner);
+    setup.byStep.add(role);
     if (shared) {
       for (const step of steps) {
         setup.picked.set(keyOf(step), shared);
@@ -808,11 +827,11 @@ export class NewRun {
     setup.models = this.requestModels();
   }
 
-  /** The rows the one of `runner` splits into. Empty when it has no row of its own. */
-  private stepRows(runner: string): ReadonlyArray<Sessions> {
-    const own: Sessions = { kind: "of_runner", runner };
+  /** The rows the one of `role` splits into. Empty when it has no row of its own. */
+  private stepRows(role: string): ReadonlyArray<Sessions> {
+    const own: Sessions = { kind: "of_role", role };
     const row = this.rows().find(({ sessions }) => same(sessions, own));
-    return (row?.seats ?? []).map(({ step }) => ({ kind: "of_step", step: step.path, runner }));
+    return (row?.seats ?? []).map(({ step }) => ({ kind: "of_step", step: step.path, role }));
   }
 
   private pickInList(action: PickerAction, picking: Picking): Refresh | null {
@@ -854,11 +873,11 @@ export class NewRun {
     let note: string | null = null;
     const held: Held[] = [];
     for (const row of this.covered(at)) {
-      const own = this.ownModel(row.runner);
+      const own = this.ownModel(row.profile);
       if (own && at.kind !== "all" && sameModel(own.model, model)) {
         const inForce = this.modelOf(row);
         if (!inForce || !sameModel(inForce.model, model)) {
-          wanted = own.effort ?? this.askedEffort(row.runner);
+          wanted = own.effort ?? this.askedEffort(row.profile);
           held.push({ row, model: own });
         }
         continue;
@@ -867,7 +886,7 @@ export class NewRun {
         continue;
       }
       const had = efforts.get(keyOf(row.sessions));
-      const effort = wanted ?? had ?? this.askedEffort(row.runner);
+      const effort = wanted ?? had ?? this.askedEffort(row.profile);
       const fit = this.lists.fit(model, effort);
       if (fit) {
         note ??= fit.note;
@@ -901,7 +920,7 @@ export class NewRun {
       return;
     }
     for (const { row, model } of held) {
-      if (same(this.ownModel(row.runner), model)) {
+      if (same(this.ownModel(row.profile), model)) {
         setup.picked.delete(keyOf(row.sessions));
       } else {
         setup.picked.set(keyOf(row.sessions), model);
@@ -926,7 +945,7 @@ export class NewRun {
   }
 
   /**
-   * The pick that names neither step nor runner, when it says what `together` have: every row but
+   * The pick that names neither step nor role, when it says what `together` have: every row but
    * those of steps whose reviewers must differ, which that pick leaves alone.
    */
   private oneForAll(together: ReadonlyArray<SessionRow>): ModelPick | null {
@@ -942,7 +961,7 @@ export class NewRun {
       return null;
     }
     const saysNone = all.every(
-      ({ row, model }) => model && this.effortToAsk(row.runner, model) === null,
+      ({ row, model }) => model && this.effortToAsk(row.profile, model) === null,
     );
     if (saysNone) {
       return pickFor(first, null);
@@ -952,8 +971,8 @@ export class NewRun {
   }
 
   /**
-   * The picks that say the model of `row`, or none when it is the default. A pick for a runner
-   * reaches every session the workflow gives it, so while another row of the runner keeps its
+   * The picks that say the model of `row`, or none when it is the default. A pick for a role
+   * reaches every session the workflow gives it, so while another row of the role keeps its
    * default the pick names each session of this one.
    */
   private picksOf(row: SessionRow, rows: ReadonlyArray<SessionRow>): ReadonlyArray<ModelPick> {
@@ -961,35 +980,34 @@ export class NewRun {
     if (!model) {
       return [];
     }
-    const { sessions, runner, seats } = row;
-    const effort = this.effortToAsk(runner, model);
+    const { sessions, requested, seats } = row;
+    const effort = this.effortToAsk(row.profile, model);
     const steps = seats.map(({ step }) => step.path);
     const reachesAnother = rows.some(
       (other) =>
         !same(other.sessions, sessions) &&
-        other.runner === runner &&
+        other.requested === requested &&
         this.picked(other) === null &&
-        (sessions.kind === "of_runner" ||
-          other.seats.some(({ step }) => steps.includes(step.path))),
+        (sessions.kind === "of_role" || other.seats.some(({ step }) => steps.includes(step.path))),
     );
-    const names: Pick<ModelPick, "step" | "runner">[] = reachesAnother
+    const names: Pick<ModelPick, "step" | "role">[] = reachesAnother
       ? []
-      : sessions.kind === "of_runner"
-        ? [{ runner }]
+      : sessions.kind === "of_role"
+        ? [{ role: sessions.role }]
         : sessions.kind === "of_step"
-          ? [{ step: sessions.step, runner }]
+          ? [{ step: sessions.step, role: sessions.role }]
           : [];
-    const each = seats.map(({ step, seat }) => ({ step: step.path, runner: seat.role }));
+    const each = seats.map(({ step, seat }) => ({ step: step.path, role: seat.role }));
     return (names.length > 0 ? names : each).flatMap((of) => pickFor(model, effort, of) ?? []);
   }
 
   /**
    * The effort of `choice` when a pick has to say it: when the daemon would choose another by
-   * itself, which is the level `runner` asks for if the model has it, else the model's own.
+   * itself, which is the level `profile` asks for if the model has it, else the model's own.
    */
-  private effortToAsk(runner: string, choice: ModelChoice): string | null {
+  private effortToAsk(profile: string, choice: ModelChoice): string | null {
     const model = this.lists.model(choice.model);
-    const isChosen = model && effortFor(model, this.askedEffort(runner)) === choice.effort;
+    const isChosen = model && effortFor(model, this.askedEffort(profile)) === choice.effort;
     return isChosen ? null : choice.effort;
   }
 
@@ -1049,14 +1067,14 @@ export class NewRun {
     for (const row of this.rows()) {
       const stopped = row.seats.filter((at) => this.stopAt(row, at) !== null).length;
       if (stopped > 0 && stopped < row.seats.length) {
-        this.split(row.runner, this.stepRows(row.runner));
+        this.split(row.requested, this.stepRows(row.requested));
       }
     }
     const isListed = this.lists.model(model.model) !== null;
     const stopped = this.rows().filter((row) => this.stopOf(row) !== null);
     this.holdModels(
       stopped.map((row) => {
-        const fit = isListed ? this.lists.fit(model.model, this.askedEffort(row.runner)) : null;
+        const fit = isListed ? this.lists.fit(model.model, this.askedEffort(row.profile)) : null;
         return { row, model: fit?.choice ?? model };
       }),
     );
@@ -1181,7 +1199,7 @@ export class NewRun {
 
   /**
    * The lists of models that answer the `provider.models` sent with `refresh`. The daemon may now
-   * know the version of a runner of this run that the last report did not, so it is asked again. A
+   * know the version of an agent profile of this run that the last report did not, so it is asked again. A
    * report still on its way is compared with them when it lands.
    */
   modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Reaction {
@@ -1218,13 +1236,13 @@ export class NewRun {
     return run ? [this.question(run, false)] : [];
   }
 
-  /** Whether the lists say another version than the last report for a runner this run uses. */
+  /** Whether the lists say another version than the last report for an agent profile this run uses. */
   private reportIsBehind(): boolean {
     return this.rows().some((row) => {
-      const runner = this.declared(row.runner);
-      const list = runner && this.lists.of(runner.provider);
-      const today = list && standsForToday(runner.rule, list);
-      return today != null && runner?.model?.id !== today.id;
+      const profile = this.declared(row.profile);
+      const list = profile && this.lists.of(profile.provider);
+      const today = list && standsForToday(profile.rule, list);
+      return today != null && profile?.model?.id !== today.id;
     });
   }
 
@@ -1549,7 +1567,7 @@ export class NewRun {
         return !field || (was ?? null) === this.held(field);
       }
       case "provider":
-      case "missing_runners":
+      case "missing_agent_profiles":
       case "policy_denied":
       case "gateway_unavailable":
         return same(judged.models, run.models);
@@ -1686,18 +1704,27 @@ export class NewRun {
     return this.plan()?.steps ?? [];
   }
 
-  /** The runner `name` of the project, or `null` when its configuration declares none. */
-  private declared(name: string): ExecutionRunner | null {
-    return this.plan()?.runners.find((runner) => runner.name === name) ?? null;
+  /** The profile `name` of the project, or `null` when its configuration declares none. */
+  private declared(name: string): ExecutionAgentProfile | null {
+    return this.plan()?.agent_profiles.find((profile) => profile.name === name) ?? null;
+  }
+
+  private profileLabel(row: SessionRow): AgentProfileLabel | null {
+    const profile = this.declared(row.profile);
+    if (!profile) return null;
+    const binding = row.seats[0]?.seat.binding;
+    const name =
+      profile.workflow_role ?? (binding?.source === "workflow" ? binding.role : profile.name);
+    return { name, icon: profile.icon, binding };
   }
 
   private provider(id: string): ExecutionProvider | null {
     return this.plan()?.providers.find((provider) => provider.id === id) ?? null;
   }
 
-  /** The model `runner` has while nobody picks another, or `null` when nobody declares it. */
-  private ownModel(runner: string): ModelChoice | null {
-    const declared = this.declared(runner);
+  /** The model `profile` has while nobody picks another, or `null` when nobody declares it. */
+  private ownModel(profile: string): ModelChoice | null {
+    const declared = this.declared(profile);
     if (!declared) {
       return null;
     }
@@ -1714,8 +1741,8 @@ export class NewRun {
     };
   }
 
-  private askedEffort(runner: string): string | null {
-    return this.declared(runner)?.effort ?? null;
+  private askedEffort(profile: string): string | null {
+    return this.declared(profile)?.effort ?? null;
   }
 
   /** The model a person picked for `row`. */
@@ -1723,57 +1750,59 @@ export class NewRun {
     return this.setup()?.picked.get(keyOf(sessions)) ?? null;
   }
 
-  /** The model `row` runs with. `null` when its runner is not declared and nobody picked one. */
+  /** The model `row` runs with. `null` when its profile is not declared and nobody picked one. */
   private modelOf(row: SessionRow): ModelChoice | null {
-    return this.picked(row) ?? this.ownModel(row.runner);
+    return this.picked(row) ?? this.ownModel(row.profile);
   }
 
   /**
-   * The sessions of the run as a person picks models for them: a row for each runner, in the order
-   * the steps first use them, for all the steps that ask for it. The steps of a runner the person
-   * split have a row each, in its place, and so has a step whose reviewers must differ when its
-   * runner works in others too, since a model for all steps reaches only those. A step that takes
-   * several reviewers from one runner gives each one after the first a row of its own, after the
-   * runner's.
+   * Group sessions by requested role in first-use order. A person can split a role by step.
+   * A review that requires different models needs its own row when the role also does ordinary
+   * work. Repeated reviewers get a row each, even when they use the same profile.
    */
   private rows(): ReadonlyArray<SessionRow> {
-    const seats = this.steps().flatMap((step) =>
-      step.seats.map((seat, at): Seated => ({ step, seat, at })),
-    );
-    const runners = new Set(seats.map(({ seat }) => seat.runner));
-    return [...runners].flatMap((runner) =>
-      this.rowsOf(
-        runner,
-        seats.filter(({ seat }) => seat.runner === runner),
-      ),
-    );
+    const roles = new Map<string, Seated[]>();
+    for (const step of this.steps()) {
+      const seen = new Set<string>();
+      for (const [at, seat] of step.seats.entries()) {
+        const requested =
+          seat.binding?.role ??
+          this.declared(seat.agent_profile)?.workflow_role ??
+          seat.agent_profile;
+        const seats = roles.get(requested) ?? [];
+        seats.push({ step, seat, at, first: !seen.has(requested) });
+        seen.add(requested);
+        roles.set(requested, seats);
+      }
+    }
+    return [...roles].flatMap(([requested, seats]) => this.rowsOf(requested, seats));
   }
 
-  private rowsOf(runner: string, seats: ReadonlyArray<Seated>): ReadonlyArray<SessionRow> {
-    const byStep = this.setup()?.byStep.has(runner);
-    const own = seats.filter(isFirstOfItsRunner);
+  private rowsOf(requested: string, seats: ReadonlyArray<Seated>): ReadonlyArray<SessionRow> {
+    const byStep = this.setup()?.byStep.has(requested);
+    const own = seats.filter(({ first }) => first);
     const works = own.some((at) => !mustDiffer(at));
     const rows: SessionRow[] = [];
     for (const at of own) {
       const { path: step } = at.step;
       const sessions: Sessions =
         byStep || (works && mustDiffer(at))
-          ? { kind: "of_step", step, runner }
-          : { kind: "of_runner", runner };
+          ? { kind: "of_step", step, role: requested }
+          : { kind: "of_role", role: requested };
       const shared = rows.find((row) => same(row.sessions, sessions));
       if (shared) {
         shared.seats.push(at);
       } else {
-        rows.push({ sessions, runner, seats: [at] });
+        rows.push({ sessions, requested, profile: at.seat.agent_profile, seats: [at] });
       }
     }
-    const others = seats.filter((at) => !isFirstOfItsRunner(at));
+    const others = seats.filter(({ first }) => !first);
     return [
       ...rows,
       ...others.map((at): SessionRow => {
         const { step, seat } = at;
-        const sessions: Sessions = { kind: "of_reviewer", step: step.path, role: seat.role };
-        return { sessions, runner, seats: [at] };
+        const sessions: Sessions = { kind: "of_reviewer", step: step.path, reviewRole: seat.role };
+        return { sessions, requested, profile: seat.agent_profile, seats: [at] };
       }),
     ];
   }
@@ -1810,14 +1839,14 @@ export class NewRun {
 
   /**
    * Why the session `at` of `row` cannot start, in a few words. A picked model takes the place of
-   * the runner's and not of its fallbacks, which still have to launch.
+   * the profile's and not of its fallbacks, which still have to launch.
    */
   private stopAt(row: SessionRow, { step }: Seated): string | null {
-    const runner = this.declared(row.runner);
-    const own = runner && cannotLaunchIn(runner, step);
+    const profile = this.declared(row.profile);
+    const own = profile && cannotLaunchIn(profile, step);
     const picked = this.picked(row);
     if (!picked) {
-      return runner ? own && wordsOfStop(own) : "Not declared";
+      return profile ? own && wordsOfStop(own) : "Not declared";
     }
     const ofProvider = this.provider(picked.model.provider)?.blocked?.[step.loads];
     const stop = ofProvider ?? (own?.code === FALLBACK_CANNOT_LAUNCH ? own : null);
@@ -1889,20 +1918,22 @@ export class NewRun {
   private offer(at: Sessions, now: number): Offer {
     const rows = this.covered(at);
     const row = at.kind === "all" ? undefined : rows[0];
-    const own = row && this.ownModel(row.runner);
+    const own = row && this.ownModel(row.profile);
+    const binding = row?.seats[0]?.seat.binding;
+    const tag = binding && binding.source !== "workflow" ? "Assigned model" : WORKFLOW_DEFAULT;
     return new Offer({
       lists: this.lists,
       providers: this.providersFor(rows),
       others: row ? this.others(row) : [],
       picked: this.pickedIn(at),
-      tagged: own ? { choice: own, tag: WORKFLOW_DEFAULT } : null,
+      tagged: own ? { choice: own, tag } : null,
       now,
     });
   }
 
   /**
    * A model that can take the place of the ones that cannot launch in every step they stop: the one
-   * of the first runner of the project that can, else the first a provider offers. `null` when no
+   * of the first profile of the project that can, else the first a provider offers. `null` when no
    * pick is sure to start the run: what stops it is a fallback, which a pick leaves as it is, or the
    * report leaves out steps that may be stopped too.
    */
@@ -1914,11 +1945,12 @@ export class NewRun {
     if (!plan || plan.truncated || stopped.length === 0) {
       return null;
     }
-    const blocks = (runner: ExecutionRunner | null, step: ExecutionStep) =>
-      runner ? cannotLaunchIn(runner, step) : null;
+    const blocks = (profile: ExecutionAgentProfile | null, step: ExecutionStep) =>
+      profile ? cannotLaunchIn(profile, step) : null;
     if (
       stopped.some(
-        ({ row, step }) => blocks(this.declared(row.runner), step)?.code === FALLBACK_CANNOT_LAUNCH,
+        ({ row, step }) =>
+          blocks(this.declared(row.profile), step)?.code === FALLBACK_CANNOT_LAUNCH,
       )
     ) {
       return null;
@@ -1937,13 +1969,13 @@ export class NewRun {
         offer.forbids(model, cli) === null
       );
     };
-    const ofRunners = plan.runners
-      .filter((runner) => stopped.every(({ step }) => blocks(runner, step) === null))
+    const ofAgentProfiles = plan.agent_profiles
+      .filter((profile) => stopped.every(({ step }) => blocks(profile, step) === null))
       .flatMap(({ model }) => (model ? choiceOfExact(model) : []));
     const ofProviders = plan.providers
       .flatMap(({ id }) => this.lists.modelsToTry(id))
       .flatMap((model) => this.lists.fit(model, null)?.choice ?? []);
-    const model = [...ofRunners, ...ofProviders].find(launches);
+    const model = [...ofAgentProfiles, ...ofProviders].find(launches);
     return model ? { kind: "use_model", model } : null;
   }
 
@@ -2279,6 +2311,9 @@ export class NewRun {
     const failure = this.failedError();
     if (failure) {
       say(sentence(failure.problem), failure.fix ? sentence(failure.fix) : "");
+      if (failure.technical.rule === "agent_profile_binding") {
+        offer({ at: "elsewhere", action: { kind: "edit_execution", scope: "project" } });
+      }
       offerHere({ kind: "try_again" });
     }
     const issues = this.issues().filter((issue) => this.fieldNamed(issue) === null);
@@ -2415,14 +2450,14 @@ export class NewRun {
 
   /**
    * The name of the model that takes over from the one of `row` when its account has no quota: the
-   * first one in the list of its runner whose own account has. Reviewers that must differ have none.
+   * first one in the list of its profile whose own account has. Reviewers that must differ have none.
    */
   private takesOver(row: SessionRow): string | null {
     if (keepsApart(row)) {
       return null;
     }
     const used = this.modelOf(row)?.model.provider;
-    const next = (this.declared(row.runner)?.fallback ?? [])
+    const next = (this.declared(row.profile)?.fallback ?? [])
       .flatMap((entry) => this.goesOn(entry) ?? [])
       .find(
         ({ provider }) => provider !== used && this.provider(provider)?.out_of_quota_at == null,
@@ -2430,14 +2465,11 @@ export class NewRun {
     return next ? (next.model?.name ?? next.rule) : null;
   }
 
-  /**
-   * What goes on when a runner whose list has `next` cannot: another runner, or a model. `null` for
-   * a runner nobody declares.
-   */
+  /** Resolve a fallback to its profile or inline model. An undeclared profile has no target. */
   private goesOn(
     next: ExecutionFallback,
-  ): Pick<ExecutionRunner, "provider" | "model" | "rule"> | null {
-    return next.kind === "runner" ? this.declared(next.name) : next;
+  ): Pick<ExecutionAgentProfile, "provider" | "model" | "rule"> | null {
+    return next.kind === "agent_profile" ? this.declared(next.name) : next;
   }
 
   /** The runs to start again from, newest first, while the person has written nothing. */
@@ -2506,19 +2538,19 @@ export class NewRun {
     const offer = this.offer(at, now);
     const sections = picker.sections(offer);
     const row = rows.find(({ sessions }) => same(sessions, at));
-    const runner = row && this.declared(row.runner);
+    const profile = row && this.profileLabel(row);
     const several = rows.length > 1;
     const title = row ? (several ? labelOf(row) : PILL_NAMES.model) : ALL_STEPS;
     const nothingPicked =
-      row && !runner
-        ? `The configuration declares no runner ${row.runner}. Pick a model for this run.`
+      row && !profile
+        ? `The configuration declares no agent profile ${row.requested}. Pick a model for this run.`
         : "Pick a model to use it in every step.";
     return {
       kind: "models",
       title,
-      runner: runner ?? null,
+      profile: profile ?? null,
       goesBack: several,
-      byStep: at.kind === "of_runner" && (row?.seats.length ?? 0) > 1,
+      byStep: at.kind === "of_role" && (row?.seats.length ?? 0) > 1,
       models: {
         search: picker.searched,
         sections,
@@ -2526,6 +2558,26 @@ export class NewRun {
         dock: picker.dock(offer, nothingPicked),
         footer: this.lists.footer(MODELS_SCOPE, now),
       },
+    };
+  }
+
+  /** A role's model follows the picks in the box even before the next report comes back. */
+  rolePreview(): readonly StepRow[] {
+    return this.rows()
+      .filter((row) => row.seats[0]?.seat.binding)
+      .map((row) => this.stepRow(row));
+  }
+
+  private stepRow(row: SessionRow): StepRow {
+    const model = this.modelOf(row);
+    return {
+      sessions: row.sessions,
+      profile: this.profileLabel(row),
+      label: labelOf(row),
+      model,
+      reads: model ? modelWords(model) : CHOOSE_A_MODEL,
+      changed: this.picked(row) !== null,
+      stop: this.stopOf(row),
     };
   }
 
@@ -2537,7 +2589,7 @@ export class NewRun {
       together.length > 1
         ? {
             sessions: EVERY_STEP,
-            runner: null,
+            profile: null,
             label: ALL_STEPS,
             model,
             reads: model ? modelWords(model) : CHOOSE_ONE_FOR_ALL,
@@ -2547,18 +2599,7 @@ export class NewRun {
         : null;
     return {
       all,
-      rows: rows.map((row) => {
-        const own = this.modelOf(row);
-        return {
-          sessions: row.sessions,
-          runner: this.declared(row.runner),
-          label: labelOf(row),
-          model: own,
-          reads: own ? modelWords(own) : CHOOSE_A_MODEL,
-          changed: this.picked(row) !== null,
-          stop: this.stopOf(row),
-        };
-      }),
+      rows: rows.map((row) => this.stepRow(row)),
       keep: all && keepTheirOwn(rows),
       backToDefaults: changed || (this.setup()?.byStep.size ?? 0) > 0,
       footer: this.lists.footer(MODELS_SCOPE, now),
@@ -2801,8 +2842,8 @@ export interface StepModels {
 export interface StepRow {
   /** What an `enter` takes. */
   readonly sessions: Sessions;
-  /** A pick for all steps has no single runner. */
-  readonly runner: Pick<ExecutionRunner, "name" | "icon"> | null;
+  /** A pick for all steps has no single profile. */
+  readonly profile: AgentProfileLabel | null;
   /** Their steps: `plan, implement`, `review, second reviewer`. */
   readonly label: string;
   /** `null` when the steps differ, or nobody chose one. */
@@ -2818,7 +2859,7 @@ export interface StepRow {
 export interface RowModels {
   /** `Model` for a run with one row, else the row's label. */
   readonly title: string;
-  readonly runner: StepRow["runner"];
+  readonly profile: StepRow["profile"];
   /** Whether there are rows to go back to. */
   readonly goesBack: boolean;
   /** Whether `CHOOSE_BY_STEP` is offered. */
@@ -2865,7 +2906,7 @@ export interface BranchRow {
   readonly picked: boolean;
 }
 
-const NO_STEPS: ExecutionPlan = { steps: [], runners: [], providers: [], truncated: false };
+const NO_STEPS: ExecutionPlan = { steps: [], agent_profiles: [], providers: [], truncated: false };
 
 /** One session of a step. */
 interface Seated {
@@ -2873,12 +2914,17 @@ interface Seated {
   readonly seat: ExecutionSeat;
   /** Its place among the sessions of the step. */
   readonly at: number;
+  /** The first reviewer under this requested name uses its shared row. */
+  readonly first: boolean;
 }
 
-/** The sessions one model is picked for, all on one runner. */
+/** The sessions one model is picked for, all on one profile. */
 interface SessionRow {
   readonly sessions: Sessions;
-  readonly runner: string;
+  /** The name a pick addresses, even when another role uses the same profile. */
+  readonly requested: string;
+  /** Key in the plan. A workflow default has a private one. */
+  readonly profile: string;
   readonly seats: Seated[];
 }
 
@@ -2898,10 +2944,6 @@ function keyOf(sessions: Sessions): SessionsKey {
 /** Whether it reviews beside others that must not share its model or its provider. */
 function mustDiffer({ step }: Seated): boolean {
   return step.distinct != null;
-}
-
-function isFirstOfItsRunner({ step, seat, at }: Seated): boolean {
-  return !step.seats.slice(0, at).some(({ runner }) => runner === seat.runner);
 }
 
 /** Whether a model for all steps leaves `row` as it is: the reviewers of its steps must differ. */
@@ -2953,7 +2995,7 @@ function keepTheirOwn(rows: ReadonlyArray<SessionRow>): string | null {
 function pickFor(
   { model }: ModelChoice,
   effort: string | null,
-  of: Pick<ModelPick, "step" | "runner"> = {},
+  of: Pick<ModelPick, "step" | "role"> = {},
 ): ModelPick | null {
   if (model.id === null) {
     return null;
@@ -2963,7 +3005,7 @@ function pickFor(
 }
 
 /**
- * The model `rule`, a runner's rule in words, stands for in `list` when it follows what the
+ * The model `rule`, an agent profile's rule in words, stands for in `list` when it follows what the
  * provider says. `null` for a fixed version, which no list changes.
  */
 function standsForToday(rule: string, list: ProviderModelsView): Model | null {
@@ -3107,9 +3149,12 @@ function pillOf(kind: PillKind, label: string, changed: boolean, problem: boolea
   return { kind, label, marks: [], spoken, state, opens: true };
 }
 
-/** Why no session of `step` starts on `runner`, or `null` when one can. */
-function cannotLaunchIn(runner: ExecutionRunner, step: ExecutionStep): LaunchIssueView | null {
-  return runner.blocked?.[step.loads] ?? null;
+/** Why no session of `step` starts on `profile`, or `null` when one can. */
+function cannotLaunchIn(
+  profile: ExecutionAgentProfile,
+  step: ExecutionStep,
+): LaunchIssueView | null {
+  return profile.blocked?.[step.loads] ?? null;
 }
 
 /** Where workflows come from, in the order they list. */
@@ -3156,7 +3201,8 @@ function elsewhere({ kind, remediation }: PreflightIssue): RemediationAction | n
     return null;
   }
   // The other layers belong to the machine and the organization: no screen edits them.
-  const edits =
-    remediation.kind !== "edit_config" || ["project", "person"].includes(remediation.scope);
-  return edits ? remediation : null;
+  if (remediation.kind === "edit_config" || remediation.kind === "edit_execution") {
+    if (remediation.scope !== "project" && remediation.scope !== "person") return null;
+  }
+  return remediation;
 }

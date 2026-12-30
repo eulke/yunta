@@ -404,7 +404,7 @@ impl KnownCli {
         Self::ALL.iter().copied().find(|cli| cli.profile().id == id)
     }
 
-    /// Runner references also accept the executable name.
+    /// Agent profile references also accept the executable name.
     pub fn lookup(name: &str) -> Option<Self> {
         Self::from_id(name).or_else(|| {
             Self::ALL

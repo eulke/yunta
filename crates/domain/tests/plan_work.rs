@@ -179,7 +179,7 @@ fn stops() -> EventBody {
 
 fn resumes() -> EventBody {
     EventBody::RunResumed {
-        runner_override: None,
+        agent_profile_override: None,
         step: None,
         versions: BTreeMap::new(),
     }

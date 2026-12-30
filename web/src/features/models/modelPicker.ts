@@ -1,6 +1,6 @@
 // What a model picker shows and does, for every screen that has one: a row of New run
 // (`../new-run/newRun`), the model a stopped run goes on with (`./nextModel`) and the rule of a
-// runner in Settings (`./runnerSettings`). No RPC, no clock, no painting and no key names: a
+// profile in Settings (`./agentProfileSettings`). No RPC, no clock, no painting and no key names: a
 // screen gives the time in and paints what comes out.
 //
 // `crates/render/src/model_picker.rs` is the twin the terminal and the desktop paint.
@@ -61,7 +61,7 @@ export const MODEL_DEFAULT = "Model default";
 /** What a provider reads that starts in some of the steps a model is picked for. */
 export const NOT_IN_EVERY_STEP = "Not in every step";
 
-/** The code of a runner stopped by one it falls back to. */
+/** The code of an agent profile stopped by one it falls back to. */
 export const FALLBACK_CANNOT_LAUNCH = "fallback_cannot_launch";
 export const CHECKING = "Checking…";
 
@@ -297,7 +297,7 @@ export class ModelLists {
     return this.lists ?? [];
   }
 
-  /** The list of the provider that a runner which writes `provider` runs on. */
+  /** The model list for a provider ID or one of its aliases. */
   of(provider: string): ProviderModelsView | null {
     const answers = ({ provider: own, aliases }: ProviderModelsView) =>
       own === provider || (aliases ?? []).includes(provider);
@@ -309,10 +309,7 @@ export class ModelLists {
     return this.of(provider)?.provider ?? provider;
   }
 
-  /**
-   * The name that takes a runner to the listed `provider`: that of the CLI whose place it takes,
-   * which means the same on a machine without that profile.
-   */
+  /** Prefer the CLI name when writing a profile that can move between machines. */
   toWrite(provider: string): string {
     const aliases = this.of(provider)?.aliases ?? [];
     return aliases.find((name) => knownCli(name) === name) ?? provider;

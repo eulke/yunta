@@ -615,7 +615,7 @@ fn web_sources(root: &Path) -> Vec<PathBuf> {
 }
 
 /// What a person counts here. A unit is none of it: `tokens`, `days`.
-const NOUNS: &str = "agents|automations|cases|changes|checks|choices|commits|criteria|decisions|deliveries|docs|entries|events|faults|fields|files|findings|gaps|grants|groups|guards|indexes|initiatives|issues|items|lines|matches|members|messages|models|nodes|notes|ops|options|people|places|projects|prompts|proposals|providers|questions|reports|repositories|requests|results|risks|rounds|routes|rows|runners|runs|samples|sessions|signals|skills|stages|steps|tasks|teams|tools|visits|workflows|workspaces";
+const NOUNS: &str = "agents|automations|cases|changes|checks|choices|commits|criteria|decisions|deliveries|docs|entries|events|faults|fields|files|findings|gaps|grants|groups|guards|indexes|initiatives|issues|items|lines|matches|members|messages|models|nodes|notes|ops|options|people|places|projects|prompts|proposals|providers|questions|reports|repositories|requests|results|risks|rounds|routes|rows|agent_profiles|runs|samples|sessions|signals|skills|stages|steps|tasks|teams|tools|visits|workflows|workspaces";
 
 /// A value and a plural after it, with at most one word between them. A value named by a constant is
 /// the same every time, so its author sees which noun goes with it. After `the` comes a name:

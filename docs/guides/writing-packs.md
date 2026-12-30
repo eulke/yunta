@@ -18,6 +18,8 @@ contents:
   prompts: [prompts/review.md]
 ```
 
+Give each agent step a role. To ship a model you test with the pack, add a default such as `reviewer: { cli: codex, model: gpt-6.3-astra, effort: high }` under `defaults.roles`. A receiving project can assign `reviewer` to one of its own agent profiles without editing the pack.
+
 ## Install, update, and audit packs
 
 Install a bundled pack by name or a local pack by directory. The [workflow gallery](../gallery.md) shows what each bundled workflow does and links to its definition.
@@ -39,6 +41,6 @@ yunta pack audit --run <run-id>
 
 ## Verify before sharing
 
-Run `yunta check local/review` for the example above. Replace `local` with the publisher from `pack.yaml` and `review` with the workflow filename without `.yaml`. Check each workflow against the target project’s runners and verify the locked digest after installation. In a Yunta source checkout, `cargo xtask packs` validates all bundled packs.
+Run `yunta check local/review` for the example above. Replace `local` with the publisher from `pack.yaml` and `review` with the workflow filename without `.yaml`. Check how the target project [resolves each workflow role](../reference/language.md#workflow-roles-and-agent-profiles) and verify the locked digest after installation. In a Yunta source checkout, `cargo xtask packs` validates all bundled packs.
 
 [Workflow gallery](../gallery.md) · [Require signed packs](ingestion-and-adoption.md#signed-packs-and-gradual-adoption-levels) · [Write a workflow](writing-workflows.md)

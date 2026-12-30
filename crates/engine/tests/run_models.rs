@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::sync::Notify;
-use yunta_domain::config::RunnerIcon::{Fox, Owl};
+use yunta_domain::config::AgentProfileIcon::{Fox, Owl};
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, Failure, RunStatus, SessionFailureCause as LoggedCause,
     Surface,
 };
-use yunta_domain::id::{OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp, WorkerId};
+use yunta_domain::id::{AgentName, OptionId, ProviderId, RunId, SessionId, Timestamp, WorkerId};
 use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::relay::conversations;
@@ -56,8 +56,11 @@ use yunta_testkit::agent_double::{
 use yunta_testkit::plans;
 use yunta_testkit::usage::{request_of, turn_of};
 
-const RUNNERS: &str = "version: 1
-runners:
+#[path = "run_models/roles.rs"]
+mod roles;
+
+const AGENT_PROFILES: &str = "version: 1
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high }
   plain: { provider: claude }
   backed: { provider: claude, model: opus, fallback: [spare] }
@@ -68,23 +71,23 @@ runners:
   gpt-backed: { provider: codex, model: gpt-astra, fallback: [plain] }
 ";
 
-/// One step, on the runner `builder`.
+/// One step, on the agent profile `builder`.
 const BUILD: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   build: { kind: agent, prompt: Build it, outputs: { summary: text } }
 "#;
 
 /// A step on `builder`, then two reviewers that must not share a model.
 const REVIEWED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   build: { kind: agent, prompt: Build it, outputs: { summary: text } }
   review:
     kind: agent
     after: [build]
     permissions: read
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     independence: model
     prompt: Review it
     outputs: { summary: text }
@@ -92,7 +95,7 @@ nodes:
 
 /// A gate, then a step on `builder`.
 const GATED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   approve: { kind: gate, options: [{ id: go }] }
   build: { kind: agent, after: [approve], prompt: Build it, outputs: { summary: text } }
@@ -100,7 +103,7 @@ nodes:
 
 const LEVELS: [&str; 3] = ["low", "medium", "high"];
 
-/// A repository with [`RUNNERS`] and the workflows a test names.
+/// A repository with [`AGENT_PROFILES`] and the workflows a test names.
 struct Project(TempDir);
 
 impl Project {
@@ -108,7 +111,7 @@ impl Project {
         let project = Self(TempDir::new().unwrap());
         let yunta = project.dir("repo/.yunta");
         std::fs::create_dir_all(yunta.join("workflows")).unwrap();
-        std::fs::write(yunta.join("config.yaml"), RUNNERS).unwrap();
+        std::fs::write(yunta.join("config.yaml"), AGENT_PROFILES).unwrap();
         for (name, yaml) in workflows {
             std::fs::write(yunta.join(format!("workflows/{name}.yaml")), yaml).unwrap();
         }
@@ -176,9 +179,9 @@ impl Project {
         engine
     }
 
-    /// The same repository with `runners` in place of [`RUNNERS`].
-    fn configure(&self, runners: &str) {
-        std::fs::write(self.dir("repo/.yunta/config.yaml"), runners).unwrap();
+    /// The same repository with `agent_profiles` in place of [`AGENT_PROFILES`].
+    fn configure(&self, agent_profiles: &str) {
+        std::fs::write(self.dir("repo/.yunta/config.yaml"), agent_profiles).unwrap();
     }
 }
 
@@ -223,12 +226,12 @@ fn preflight(engine: &Engine, request: &RunRequest) -> PreflightReport {
         .unwrap()
 }
 
-/// Each session of `run` in order: its step, its runner, and the model a person reads.
+/// Each session of `run` in order: its step, its agent profile, and the model a person reads.
 fn ran(run: &RunView) -> Vec<String> {
     let line = |session: &SessionView| {
         let effort = session.effort.as_deref().unwrap_or("no effort");
-        let (step, runner) = (&session.node, &session.runner);
-        format!("{step} {runner}: {} {effort}", session.model_name)
+        let (step, agent_profile) = (&session.node, &session.agent_profile);
+        format!("{step} {agent_profile}: {} {effort}", session.model_name)
     };
     run.sessions.iter().map(line).collect()
 }
@@ -298,10 +301,17 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
 
 /// Answers the open gate of `run`, of [`GATED`], and drives it.
 async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
+    engine
+        .resolve_decision(&gate_answer(engine, run), alice())
+        .await
+        .unwrap()
+}
+
+fn gate_answer(engine: &Engine, run: &RunView) -> DecisionResolveParams {
     let mut waits = engine.get_run(&run.id).unwrap().decisions.into_iter();
     let gate = waits.find(|asked| asked.open).unwrap();
     assert_eq!(gate.kind, DecisionKind::Gate);
-    let go = DecisionResolveParams {
+    DecisionResolveParams {
         run_id: run.id.clone(),
         decision_id: gate.id,
         option: OptionId::parse("go").unwrap(),
@@ -311,14 +321,13 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         model: None,
         expected_revision: None,
         outside_plan: None,
-    };
-    engine.resolve_decision(&go, alice()).await.unwrap()
+    }
 }
 
-fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunResumeParams {
+fn to_resume(run: &RunView, agent_profile: Option<&str>, model: Option<&str>) -> RunResumeParams {
     RunResumeParams {
         run_id: run.id.clone(),
-        runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
+        agent_profile_override: agent_profile.map(|name| AgentName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
         grant: None,
     }
@@ -327,10 +336,10 @@ fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunRes
 async fn resume(
     engine: &Engine,
     run: &RunView,
-    runner: Option<&str>,
+    agent_profile: Option<&str>,
     model: Option<&str>,
 ) -> Result<RunView, ProtocolError> {
-    let params = to_resume(run, runner, model);
+    let params = to_resume(run, agent_profile, model);
     engine.resume_run(&params, alice()).await
 }
 
@@ -367,18 +376,18 @@ fn refused_by(provider: &str, cause: SessionFailureCause) -> ProtocolTestMode {
     }
 }
 
-/// A pick and a model in the list work for the same runner. A named fallback brings its own
+/// A pick and a model in the list work for the same agent profile. A named fallback brings its own
 /// instructions. None of these instructions are workflow templates.
 ///
 /// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
-async fn each_model_gets_only_its_runners_personality() {
+async fn each_model_gets_only_its_agent_profiles_personality() {
     let project = Project::new(&[("build", BUILD)]);
     let builder = "Check the diff.\nKeep ${inputs.missing} literal.";
     let spare = "Use café in examples.";
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     model: opus
@@ -393,13 +402,13 @@ runners:
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let trace = from_here_on(&engine, quota_spent(2));
     let report = preflight(&engine, &request("build", &[]));
-    let runners = report
+    let agent_profiles = report
         .execution
-        .runners
+        .agent_profiles
         .iter()
         .map(|r| (r.name.as_str(), r.icon));
     assert_eq!(
-        runners.collect::<Vec<_>>(),
+        agent_profiles.collect::<Vec<_>>(),
         [("builder", Some(Owl)), ("spare", Some(Fox))]
     );
     let run = start(&engine, "build", &["claude-haiku-5-5"]).await;
@@ -432,11 +441,11 @@ runners:
     assert_eq!(counts.prompt_parts["personality"], style.len() as u64);
 }
 
-/// An icon alone leaves every byte of the visit as it is for a runner with no personality.
+/// An icon alone leaves every byte of the visit as it is for an agent profile with no personality.
 ///
 /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/exec_loop/prompt.rs`
 #[tokio::test]
-async fn a_runner_without_a_personality_keeps_the_original_prompt() {
+async fn an_agent_profile_without_a_personality_keeps_the_original_prompt() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let original = "## Visit `build` (visit #1)\n\nBuild it\n\n\
@@ -444,7 +453,7 @@ async fn a_runner_without_a_personality_keeps_the_original_prompt() {
                     - `summary`: text";
     for field in ["", ", icon: owl", ", personality: '   '"] {
         project.configure(&format!(
-            "version: 1\nrunners:\n  builder: {{ provider: claude{field} }}\n  \
+            "version: 1\nagent_profiles:\n  builder: {{ provider: claude{field} }}\n  \
              other: {{ provider: claude, personality: Write a checklist. }}\n"
         ));
         let trace = from_here_on(&engine, ProtocolTestMode::AutoFulfill);
@@ -464,7 +473,7 @@ async fn a_run_keeps_the_personality_until_rebind() {
     let project = Project::new(&[("build", BUILD)]);
     let set = |style, icon| {
         project.configure(&format!(
-            "version: 1\nrunners:\n  builder: {{ provider: claude, icon: {icon}, personality: {style} }}\n"
+            "version: 1\nagent_profiles:\n  builder: {{ provider: claude, icon: {icon}, personality: {style} }}\n"
         ))
     };
     let (first, second) = ("Give an example.", "Lead with the result.");
@@ -478,7 +487,7 @@ async fn a_run_keeps_the_personality_until_rebind() {
     assert!(!shown.contains(first) && !shown.contains(second), "{shown}");
     let drift = decision.config_drift.unwrap();
     assert!(
-        drift.runners[0].to.contains("Personality updated"),
+        drift.agent_profiles[0].to.contains("Personality updated"),
         "{drift:?}"
     );
     set(second, "fox");
@@ -496,23 +505,23 @@ async fn a_run_keeps_the_personality_until_rebind() {
     }
 }
 
-/// An adaptive runner and its fallback can ask for the same model at the same effort. A restart
-/// keeps the runner that was at work, even when its provider opens a fresh conversation.
+/// An adaptive agent profile and its fallback can ask for the same model at the same effort. A restart
+/// keeps the agent profile that was at work, even when its provider opens a fresh conversation.
 ///
 /// Reached by: `crates/engine/src/exec_loop/cut.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
 #[tokio::test]
-async fn a_task_keeps_its_runners_personality_when_the_fallback_matches_its_effort() {
+async fn a_task_keeps_its_agent_profiles_personality_when_the_fallback_matches_its_effort() {
     let workflow = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
-  plan: { kind: agent, runner: planner, prompt: Plan it, outputs: { tasks: tasks } }
+  plan: { kind: agent, role: planner, prompt: Plan it, outputs: { tasks: tasks } }
   approve: { kind: gate, after: [plan], options: [{ id: go }] }
   build: { kind: tasks, after: [approve], plan: nodes.plan.tasks, prompt: Build it }
 "#;
     let project = Project::new(&[("build", workflow)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   planner: { provider: codex, model: gpt-astra }
   builder: { provider: claude, model: opus, effort: adaptive, fallback: [spare], personality: Show the diff. }
   spare: { provider: claude, model: opus, effort: high, personality: List risks. }
@@ -566,19 +575,19 @@ async fn a_run_keeps_the_version_it_started_with() {
 #[tokio::test]
 async fn a_step_with_the_persons_settings_runs_their_default() {
     let steps = "version: 1
-defaults: { runner: plain, on_failure: { \"*\": ask } }
+defaults: { role: plain, on_failure: { \"*\": ask } }
 nodes:
   build: { kind: agent, prompt: Build it, outputs: { summary: text } }
   polish: { kind: agent, after: [build], loads: person, prompt: Polish it, outputs: { summary: text } }
 ";
-    let plain = BUILD.replace("runner: builder", "runner: plain");
+    let plain = BUILD.replace("role: builder", "role: plain");
     let project = Project::new(&[("steps", steps), ("plain", &plain)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let stands_for = |workflow: &str| {
         let report = preflight(&engine, &request(workflow, &[]));
         assert!(report.ok(), "{report:#?}");
-        let mut runners = report.execution.runners.into_iter();
-        let plain = runners.find(|runner| runner.name.as_str() == "plain");
+        let mut agent_profiles = report.execution.agent_profiles.into_iter();
+        let plain = agent_profiles.find(|agent_profile| agent_profile.name.as_str() == "plain");
         plain.unwrap().model.map(|model| model.to_string())
     };
     assert_eq!(stands_for("plain").as_deref(), Some("Opus 5.6 · Medium"));
@@ -611,12 +620,12 @@ nodes:
     assert!(preflight(&engine, &request("plain", &[])).ok());
 }
 
-/// A runner a resume names starts on the step the run goes back to, so it runs the default of
+/// An agent profile a resume names starts on the step the run goes back to, so it runs the default of
 /// what that step loads.
 ///
 /// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/prompt.rs`
 #[tokio::test]
-async fn a_runner_a_resume_names_loads_what_the_step_does() {
+async fn an_agent_profile_a_resume_names_loads_what_the_step_does() {
     for (loads, asked) in [("run", "build: claude-opus-5-6"), ("person", "build: auto")] {
         let project = Project::new(&[(
             "build",
@@ -661,7 +670,7 @@ async fn a_pick_for_every_step_leaves_reviewers_that_must_differ() {
     );
 }
 
-/// `auto` is the model a provider runs by default, in a pick as in a runner: the run keeps the
+/// `auto` is the model a provider runs by default, in a pick as in a role: the run keeps the
 /// version it is now, and nothing asks a CLI for a model called `auto`. A pick is a version, so
 /// one that nothing names is refused.
 ///
@@ -688,14 +697,14 @@ async fn auto_is_the_version_a_provider_runs_by_default() {
     );
 }
 
-/// A pick replaces the runner a step asks for and nothing else of its chain: when the account
-/// of the picked model has no quota left, or has no access to it, the runner's fallback goes on,
+/// A pick replaces the agent profile a step asks for and nothing else of its chain: when the account
+/// of the picked model has no quota left, or has no access to it, the agent profile's fallback goes on,
 /// and the session says which model it took over from and why.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
 #[tokio::test]
 async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
-    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let backed = BUILD.replace("role: builder", "role: backed");
     let message = || "refused by the account".to_owned();
     for (cause, because) in [
         (
@@ -729,17 +738,17 @@ async fn a_picked_model_that_cannot_go_on_leaves_the_step_to_the_fallback() {
     }
 }
 
-/// The list of a runner takes a model as it takes another runner. When the account of the runner
+/// The list of an agent profile takes a model as it takes another agent profile. When the account of the agent profile
 /// is refused, the model goes on in its place, at its level, and the session says which one it
 /// took over from.
 ///
 /// Reached by: `crates/domain/src/config.rs`, `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
-async fn a_model_in_the_list_of_a_runner_goes_on_in_its_place() {
+async fn a_model_in_the_list_of_an_agent_profile_goes_on_in_its_place() {
     let project = Project::new(&[("build", BUILD)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high, fallback: [codex/gpt-astra] }
 ",
     );
@@ -760,15 +769,15 @@ runners:
 }
 
 /// A family in a list keeps the version it stood for when the run started. The definition a
-/// person applies with `rebind` takes the one of that moment, for the list as for the runner.
+/// person applies with `rebind` takes the one of that moment, for the list as for the agent profile.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/fold.rs`
 #[tokio::test]
-async fn a_list_keeps_its_versions_until_its_runner_is_rebound() {
+async fn a_list_keeps_its_versions_until_its_agent_profile_is_rebound() {
     let project = Project::new(&[("build", BUILD)]);
     let listing = |next: &str| {
         project.configure(&format!(
-            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, \
+            "version: 1\nagent_profiles:\n  builder: {{ provider: claude, model: opus, \
              effort: high, fallback: [{next}] }}\n"
         ));
     };
@@ -790,7 +799,7 @@ async fn a_list_keeps_its_versions_until_its_runner_is_rebound() {
     listing("codex/gpt-astra:low, claude");
     let drift = failure(&engine, &run).config_drift.expect("a changed list");
     let opus = "Latest Opus · High · if it can't run:";
-    let [change] = &drift.runners[..] else {
+    let [change] = &drift.agent_profiles[..] else {
         panic!("{drift:#?}");
     };
     assert_eq!(change.from, Some(format!("{opus} Latest GPT Astra · High")));
@@ -809,12 +818,12 @@ async fn a_list_keeps_its_versions_until_its_runner_is_rebound() {
     );
 }
 
-/// What a list names is checked before the run as a runner is: its provider, what the
+/// What a list names is checked before the run as an agent profile is: its provider, what the
 /// organization allows, and what its provider lists. The plan says what each entry stands for.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_model_in_a_list_is_checked_as_a_runner_is() {
+async fn a_model_in_a_list_is_checked_as_an_agent_profile_is() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     only(
@@ -855,11 +864,11 @@ async fn a_model_in_a_list_is_checked_as_a_runner_is() {
         ),
     ] {
         project.configure(&format!(
-            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, \
+            "version: 1\nagent_profiles:\n  builder: {{ provider: claude, model: opus, \
              effort: high, fallback: [{next}] }}\n"
         ));
         let report = preflight(&engine, &request("build", &[]));
-        let builder = &report.execution.runners[0];
+        let builder = &report.execution.agent_profiles[0];
         let [ExecutionFallback::Model { model, .. }] = &builder.fallback[..] else {
             panic!("{next}: {builder:#?}");
         };
@@ -882,7 +891,7 @@ async fn the_list_of_a_reviewer_that_must_differ_is_not_used() {
     let project = Project::new(&[("review", REVIEWED)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus }
   reviewer: { provider: claude, model: opus, fallback: [codex/gpt-6.2-sol, codex/gpt-9-astra] }
   reviewer-alt: { provider: codex, model: gpt-astra }
@@ -893,8 +902,8 @@ runners:
     let report = preflight(&engine, &request("review", &[]));
     assert!(report.ok(), "{report:#?}");
     assert_eq!(report.warnings, [""; 0]);
-    let mut runners = report.execution.runners.iter();
-    let reviewer = runners.find(|each| each.name.as_str() == "reviewer");
+    let mut agent_profiles = report.execution.agent_profiles.iter();
+    let reviewer = agent_profiles.find(|each| each.name.as_str() == "reviewer");
     let reviewer = reviewer.expect("a declared reviewer");
     assert_eq!(reviewer.fallback, []);
     assert!(reviewer.blocked.is_empty(), "{reviewer:#?}");
@@ -915,7 +924,7 @@ runners:
     let run = start(&engine, "review", &["@builder=codex/gpt-6.3-astra"]).await;
     assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
     let stopped = failure(&engine, &run).stopped_on.unwrap();
-    assert_eq!(stopped.runner.as_str(), "reviewer");
+    assert_eq!(stopped.role.as_str(), "reviewer");
     let mut reviews = ran(&run).split_off(1);
     reviews.sort();
     assert_eq!(
@@ -937,7 +946,7 @@ async fn a_provider_in_a_list_is_the_model_it_runs_by_default() {
     let project = Project::new(&[("build", BUILD)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     model: opus
@@ -949,10 +958,10 @@ runners:
     only(&engine, &[OPUS, ASTRA]);
     let report = preflight(&engine, &request("build", &[]));
     assert!(report.ok(), "{report:#?}");
-    let next = report.execution.runners[0].fallback.iter();
+    let next = report.execution.agent_profiles[0].fallback.iter();
     let next: Vec<_> = next
         .map(|each| match each {
-            ExecutionFallback::Runner { name } => format!("a runner, {name}"),
+            ExecutionFallback::AgentProfile { name } => format!("an agent profile, {name}"),
             ExecutionFallback::Model { rule, model, .. } => {
                 let model = model.as_ref().map(ToString::to_string);
                 format!("{rule}: {}", model.unwrap_or_default())
@@ -978,7 +987,7 @@ runners:
 }
 
 /// Who takes over, as a report of a start says it, is whom the run tries, in the same order: the
-/// lists of the runners in a list come after it, and what an earlier one launches is not there
+/// lists of the agent profiles in a list come after it, and what an earlier one launches is not there
 /// again.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/domain/src/model.rs`
@@ -987,7 +996,7 @@ async fn a_report_says_who_takes_over_as_the_run_tries_them() {
     let project = Project::new(&[("build", BUILD)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     model: opus
@@ -998,13 +1007,15 @@ runners:
     );
     let engine = project.engine(ProtocolTestMode::AlwaysQuotaExhausted);
     let plan = preflight(&engine, &request("build", &[])).execution;
-    let runner = |name: &str| {
-        let mut runners = plan.runners.iter();
-        runners.find(|each| each.name.as_str() == name).unwrap()
+    let agent_profile = |name: &str| {
+        let mut agent_profiles = plan.agent_profiles.iter();
+        agent_profiles
+            .find(|each| each.name.as_str() == name)
+            .unwrap()
     };
-    let builder = runner("builder");
+    let builder = agent_profile("builder");
     let next = builder.fallback.iter().map(|next| match next {
-        ExecutionFallback::Runner { name } => &runner(name.as_str()).model,
+        ExecutionFallback::AgentProfile { name } => &agent_profile(name.as_str()).model,
         ExecutionFallback::Model { model, .. } => model,
     });
     let said = std::iter::once(&builder.model).chain(next);
@@ -1041,11 +1052,11 @@ async fn a_rebind_is_judged_by_what_the_run_still_launches() {
     reviews(ProtocolTestMode::AlwaysQuotaExhausted);
     let run = start(&engine, "reviewed", &[]).await;
     let stopped = failure(&engine, &run).stopped_on.unwrap();
-    assert_eq!(stopped.runner.as_str(), "reviewer-alt");
+    assert_eq!(stopped.role.as_str(), "reviewer-alt");
     let configure = |reviewer: &str| {
         let was = "reviewer-alt: { provider: codex, model: gpt-astra }";
         let is = format!("reviewer-alt: {reviewer}");
-        project.configure(&RUNNERS.replace(was, &is));
+        project.configure(&AGENT_PROFILES.replace(was, &is));
     };
 
     configure("{ provider: claude, model: haiku }");
@@ -1060,7 +1071,7 @@ async fn a_rebind_is_judged_by_what_the_run_still_launches() {
     assert_eq!(last, "review reviewer-alt: GPT 6.2 Sol medium");
     let events = events(&engine, &run);
     let warned = events.iter().find_map(|event| match &event.body {
-        EventBody::RunnerRebound { warnings, .. } => Some(warnings.clone()),
+        EventBody::AgentProfileRebound { warnings, .. } => Some(warnings.clone()),
         _ => None,
     });
     assert_eq!(warned.unwrap(), [""; 0], "of a list that is never used");
@@ -1100,7 +1111,7 @@ async fn a_session_says_that_its_reviewer_must_differ() {
 }
 
 /// A session says which reviewer it is as it opens, before its CLI says anything, so no screen
-/// joins it to the work of another one or names it by its runner.
+/// joins it to the work of another one or names it by its agent profile.
 ///
 /// Reached by: `crates/engine/src/projection.rs`, `crates/domain/src/relay.rs`
 #[tokio::test]
@@ -1429,7 +1440,7 @@ fn only(engine: &Engine, models: &[&str]) {
 }
 
 /// A CLI that goes on with a model the organization does not allow stops there, and nothing says
-/// that this model answered. The same runner would meet the same end, so no route of the workflow
+/// that this model answered. The same agent profile would meet the same end, so no route of the workflow
 /// starts it again: the fallback of the role goes on, or a person decides. The fallback says why
 /// the CLI moved, also when it was back on its own model by the time its session ended.
 ///
@@ -1440,7 +1451,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
         r#"on_failure: { "*": ask }"#,
         r#"on_failure: { session: { retry: 2 }, "*": { retry: 2 } }"#,
     );
-    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let backed = BUILD.replace("role: builder", "role: backed");
     let project = Project::new(&[("build", &retried), ("backed", &backed)]);
     let unavailable = || moves(OPUS, HAIKU, Some(RelayCause::Unavailable));
     let rule = "Model `claude-haiku-5-5` is not allowed by organization policy";
@@ -1501,7 +1512,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
     }
 }
 
-/// An organization can change what it allows while a step works. The model of a runner and the one
+/// An organization can change what it allows while a step works. The model of an agent profile and the one
 /// that would take over are judged as each session opens and before each turn, so a model
 /// forbidden meanwhile gets nothing more of the work. The step stops there and says why, as it does
 /// when it cannot open its first session.
@@ -1511,7 +1522,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
 async fn a_model_forbidden_while_a_step_works_gets_nothing_more() {
     let spare_is_forbidden = "provider `codex` is not allowed by organization policy";
     let own_is_forbidden = "model `claude-opus-5-6` is not allowed by organization policy";
-    for (runner, work, allowed, why) in [
+    for (agent_profile, work, allowed, why) in [
         ("backed", TurnWork::Refused, "claude/*", spare_is_forbidden),
         ("builder", TurnWork::Nothing, HAIKU, own_is_forbidden),
         (
@@ -1521,8 +1532,8 @@ async fn a_model_forbidden_while_a_step_works_gets_nothing_more() {
             "provider `claude` is not allowed",
         ),
     ] {
-        let case = format!("{runner} under {allowed}");
-        let project = Project::new(&[("build", &build_on(runner))]);
+        let case = format!("{agent_profile} under {allowed}");
+        let project = Project::new(&[("build", &build_on(agent_profile))]);
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
         let trace = TestProviderTrace::new();
         let has_changed = Arc::new(Notify::new());
@@ -1599,7 +1610,7 @@ async fn a_model_the_organization_does_not_allow_gets_no_turn() {
 async fn a_receipt_has_the_cli_of_every_account() {
     let project = Project::new(&[("build", &build_on("team"))]);
     let team = "  team: { provider: team }\nproviders: { team: { cli: claude } }\n";
-    project.configure(&(RUNNERS.to_owned() + team));
+    project.configure(&(AGENT_PROFILES.to_owned() + team));
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let run = start(&engine, "build", &[]).await;
     let receipt = engine.get_receipt(&run.id).unwrap();
@@ -1618,9 +1629,9 @@ async fn a_receipt_has_the_cli_of_every_account() {
 #[tokio::test]
 async fn a_task_a_disallowed_model_worked_on_is_closed_by_another_model() {
     let workflow = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
-  plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
+  plan: { kind: agent, permissions: read, role: spare, prompt: Plan it, outputs: { tasks: tasks } }
   impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
 "#;
     let plan = plans::filled(serde_json::json!({
@@ -1706,12 +1717,12 @@ async fn the_way_on_after_a_swap_starts_on_the_model_that_was_picked() {
     }
 }
 
-/// A runner a resume names takes the seat of the step the run goes back to. Who goes on when it
+/// An agent profile a resume names takes the seat of the step the run goes back to. Who goes on when it
 /// cannot is who its own list says, not the role it replaced, whose account just stopped the run.
 ///
 /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/launches.rs`, `crates/domain/src/model.rs`
 #[tokio::test]
-async fn a_runner_a_resume_names_brings_its_own_fallbacks_alone() {
+async fn an_agent_profile_a_resume_names_brings_its_own_fallbacks_alone() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(quota_spent(2));
     let run = start(&engine, "build", &[]).await;
@@ -1727,12 +1738,12 @@ async fn a_runner_a_resume_names_brings_its_own_fallbacks_alone() {
     assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
 }
 
-/// The question of a step that failed on the runner a resume named is about that runner: a retry
+/// The question of a step that failed on the agent profile a resume named is about that role: a retry
 /// starts on it, or on the model the person picks in its place.
 ///
 /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
-async fn a_retry_after_a_resume_on_another_runner_starts_on_what_the_person_sees() {
+async fn a_retry_after_a_resume_on_another_agent_profile_starts_on_what_the_person_sees() {
     for (model, goes_on_with) in [
         (Some("claude-haiku-5-5"), "build: claude-haiku-5-5"),
         (None, "build: gpt-6.3-astra"),
@@ -1754,17 +1765,17 @@ async fn a_retry_after_a_resume_on_another_runner_starts_on_what_the_person_sees
             asked_of_the_clis(&engine, &run).split_off(before),
             [goes_on_with]
         );
-        assert_eq!(sees.runner.as_str(), "spare");
+        assert_eq!(sees.role.as_str(), "spare");
         assert_eq!(sees.model.unwrap().to_string(), "GPT 6.3 Astra · Medium");
     }
 }
 
-/// A daemon that stops in the middle of a session goes on, once it starts again, with the runner
+/// A daemon that stops in the middle of a session goes on, once it starts again, with the agent profile
 /// a person resumed with.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/prompt.rs`
 #[tokio::test]
-async fn a_restart_keeps_the_runner_a_resume_named() {
+async fn a_restart_keeps_the_agent_profile_a_resume_named() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(quota_spent(1));
     let run = start(&engine, "build", &[]).await;
@@ -1794,7 +1805,7 @@ async fn a_restart_keeps_the_runner_a_resume_named() {
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`
 #[tokio::test]
 async fn the_one_that_asked_goes_on_with_the_answer() {
-    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let backed = BUILD.replace("role: builder", "role: backed");
     let project = Project::new(&[("backed", &backed)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let spent = ProtocolTestMode::AlwaysQuotaExhausted;
@@ -1824,8 +1835,8 @@ async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
             ..SaidInTurn::default()
         }],
     };
-    for (runner, picks) in [("backed", None), ("builder", Some("codex/gpt-6.3-astra"))] {
-        let project = Project::new(&[("build", &build_on(runner))]);
+    for (agent_profile, picks) in [("backed", None), ("builder", Some("codex/gpt-6.3-astra"))] {
+        let project = Project::new(&[("build", &build_on(agent_profile))]);
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
         let trace = TestProviderTrace::new();
         let factory = ProtocolTestProvider::factory(asks.clone(), Arc::clone(&trace));
@@ -1835,7 +1846,7 @@ async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
         assert_eq!(
             asked_of_the_clis(&engine, &run),
             ["build: claude-opus-5-6"],
-            "{runner}: nobody has the answer yet"
+            "{agent_profile}: nobody has the answer yet"
         );
 
         let mut run = answer_the_questions(&engine, &run).await;
@@ -1849,7 +1860,10 @@ async fn nobody_goes_on_before_the_person_answers_what_the_last_model_asked() {
         );
         let prompts = trace.received_prompts.lock().unwrap();
         let last = prompts.last().unwrap();
-        assert!(last.contains("resolved as `answer`"), "{runner}: {last}");
+        assert!(
+            last.contains("resolved as `answer`"),
+            "{agent_profile}: {last}"
+        );
     }
 }
 
@@ -1888,7 +1902,7 @@ nodes:
   review:
     kind: agent
     permissions: read
-    runners: [{reviewers}]
+    roles: [{reviewers}]
     prompt: Review it
     outputs: {{ summary: text }}
 "#
@@ -2049,10 +2063,10 @@ async fn a_batch_of_a_worker_charges_each_turn_once() {
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_lists.rs`
 #[tokio::test]
 async fn a_stand_in_is_not_what_a_provider_runs_by_default() {
-    let project = Project::new(&[("build", &BUILD.replace("runner: builder", "runner: team"))]);
+    let project = Project::new(&[("build", &BUILD.replace("role: builder", "role: team"))]);
     let providers = "providers: { team: { cli: claude } }\n";
-    let runner = "  team: { provider: team }\n";
-    project.configure(&(RUNNERS.to_owned() + runner + providers));
+    let agent_profile = "  team: { provider: team }\n";
+    project.configure(&(AGENT_PROFILES.to_owned() + agent_profile + providers));
     let engine = project.engine(saying("claude", vec![answers(OPUS), answers(HAIKU)]));
     let run = start(&engine, "build", &[]).await;
     assert_eq!(
@@ -2083,8 +2097,8 @@ async fn a_retry_goes_on_with_another_model() {
     );
     let stopped = asked.stopped_on.expect("a session stopped");
     assert_eq!(stopped.step.as_str(), "build");
-    assert_eq!(stopped.runner.as_str(), "builder");
-    assert_eq!(stopped.role, None);
+    assert_eq!(stopped.role.as_str(), "builder");
+    assert_eq!(stopped.review_role, None);
     assert_eq!(stopped.distinct, None);
     let model = stopped.model.as_ref().map(ExactModel::to_string);
     assert_eq!(model.as_deref(), Some("Opus 5.6 · High"));
@@ -2113,7 +2127,7 @@ async fn a_retry_goes_on_with_another_model() {
 /// Reached by: `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
 #[tokio::test]
 async fn a_quota_question_says_that_the_fallbacks_could_not_go_on() {
-    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let backed = BUILD.replace("role: builder", "role: backed");
     let project = Project::new(&[("backed", &backed)]);
     let engine = project.engine(ProtocolTestMode::AlwaysQuotaExhausted);
     let run = start(&engine, "backed", &[]).await;
@@ -2124,7 +2138,7 @@ async fn a_quota_question_says_that_the_fallbacks_could_not_go_on() {
          could not go on either. Wait and retry, or go on with another model."
     );
     let stopped = asked.stopped_on.expect("a session stopped");
-    assert_eq!(stopped.runner.as_str(), "backed");
+    assert_eq!(stopped.role.as_str(), "backed");
     assert_eq!(stopped.model.unwrap().name, "Opus 5.6");
 }
 
@@ -2134,7 +2148,7 @@ async fn a_quota_question_says_that_the_fallbacks_could_not_go_on() {
 /// Reached by: `crates/engine/src/model_views.rs`
 #[tokio::test]
 async fn a_quota_question_names_the_account_that_ran_out() {
-    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let backed = BUILD.replace("role: builder", "role: backed");
     let project = Project::new(&[("backed", &backed)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let refusing = |provider, cause| {
@@ -2170,7 +2184,7 @@ async fn a_failed_command_has_no_model_to_change() {
     let command = "version: 1\ndefaults: { on_failure: { \"*\": ask } }\nnodes:\n  check: { kind: command, run: lint }\n";
     let project = Project::new(&[("check", command)]);
     project.configure(&format!(
-        "{RUNNERS}commands:\n  lint: {{ cmd: \"false\" }}\n"
+        "{AGENT_PROFILES}commands:\n  lint: {{ cmd: \"false\" }}\n"
     ));
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let run = start(&engine, "check", &[]).await;
@@ -2196,8 +2210,8 @@ async fn a_resume_goes_on_with_another_model() {
         let run = start(&engine, "build", &[]).await;
         let stopped = answer(&engine, &run, "stop", None).await.unwrap();
         assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:#?}");
-        let StoppedSessionView { step, runner, .. } = stopped.stopped_on.clone().unwrap();
-        assert_eq!((step.as_str(), runner.as_str()), ("build", "builder"));
+        let StoppedSessionView { step, role, .. } = stopped.stopped_on.clone().unwrap();
+        assert_eq!((step.as_str(), role.as_str()), ("build", "builder"));
 
         let run = resume(&engine, &stopped, None, model).await.unwrap();
         assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
@@ -2233,7 +2247,7 @@ async fn a_run_stopped_in_the_middle_of_a_session_goes_on_with_another_model() {
         .stopped_on
         .clone()
         .expect("the session it stopped on");
-    assert_eq!((on.step.as_str(), on.runner.as_str()), ("build", "builder"));
+    assert_eq!((on.step.as_str(), on.role.as_str()), ("build", "builder"));
     assert_eq!(on.model.unwrap().to_string(), "Opus 5.6 · High");
 
     let fulfills = ProtocolTestMode::AutoFulfill;
@@ -2256,7 +2270,7 @@ async fn a_run_stopped_in_the_middle_of_a_session_goes_on_with_another_model() {
 }
 
 /// The same resume sent again, before the run did anything, is one resume. The run records it once
-/// and both get one answer, though the first one gave the run the versions it lacked of a runner,
+/// and both get one answer, though the first one gave the run the versions it lacked of an agent profile,
 /// and though the run no longer says which step it stopped on.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
@@ -2267,7 +2281,7 @@ async fn the_same_resume_sent_again_is_one_resume() {
   polish: { kind: agent, after: [approve, build], prompt: Polish it, outputs: { summary: text } }
 ";
     let project = Project::new(&[("gated", &beside_a_gate)]);
-    for (runner, model, goes_on_with) in [
+    for (agent_profile, model, goes_on_with) in [
         (Some("spare"), None, Some("GPT 6.3 Astra · Medium")),
         (None, Some("claude-haiku-5-5"), Some("Haiku 5.5 · High")),
         (None, None, None),
@@ -2275,7 +2289,7 @@ async fn the_same_resume_sent_again_is_one_resume() {
         let engine = project.engine_before_codex_lists(ProtocolTestMode::WaitForSteerOrInterrupt);
         let stopped = stopped_in_a_session(&engine, "gated").await;
         offer(&engine, "codex", &[ASTRA, SOL]);
-        let params = to_resume(&stopped, runner, model);
+        let params = to_resume(&stopped, agent_profile, model);
         let resumes = || engine.commit_resume(&params, alice()).unwrap();
 
         let first = resumes();
@@ -2301,7 +2315,7 @@ nodes:
     kind: agent
     after: [approve]
     permissions: read
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     independence: model
     prompt: Review it
     outputs: { summary: text }
@@ -2325,14 +2339,14 @@ nodes:
 
 /// A resume can come again while the first one sets the run going, before the run did anything.
 /// Somebody drives it by then, because of that very resume, so it is answered as the first one was
-/// and not refused as another model or runner would be. A daemon that stopped in the middle of a
+/// and not refused as another model or agent profile would be. A daemon that stopped in the middle of a
 /// session left this run going with nobody at work.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launches.rs`
 #[tokio::test]
 async fn a_resume_sent_again_as_the_first_sets_the_run_going_gets_its_answer() {
     type Meanwhile = Box<dyn FnOnce() + Send>;
-    for (runner, model) in [(Some("spare"), None), (None, Some("claude-haiku-5-5"))] {
+    for (agent_profile, model) in [(Some("spare"), None), (None, Some("claude-haiku-5-5"))] {
         let project = Project::new(&[("build", BUILD)]);
         let cut = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
         let run = stop_the_daemon_in(&cut, start(&cut, "build", &[])).await;
@@ -2346,7 +2360,7 @@ async fn a_resume_sent_again_as_the_first_sets_the_run_going_gets_its_answer() {
         });
         offer(&engine, "codex", &[ASTRA, SOL]);
         let engine = Arc::new(engine);
-        let params = to_resume(&engine.get_run(&run).unwrap(), runner, model);
+        let params = to_resume(&engine.get_run(&run).unwrap(), agent_profile, model);
         let first = engine.commit_resume(&params, alice()).unwrap();
 
         let (answers, answered) = std::sync::mpsc::channel();
@@ -2464,12 +2478,12 @@ async fn a_failure_that_waits_takes_the_model_with_its_answer() {
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     assert_eq!(ran(&run).last().unwrap(), "build builder: Haiku 5.5 high");
 
-    // A model for the runner is for more than the failed step, so a resume keeps it.
+    // A model for the agent profile is for more than the failed step, so a resume keeps it.
     let engine = project.engine(quota_spent(1));
     let run = start(&engine, "build", &[]).await;
     let stopped = engine.stop_run(&run.id, alice()).await.unwrap();
-    let of_the_runner = Some("@builder=claude-haiku-5-5");
-    let waits = resume(&engine, &stopped, None, of_the_runner)
+    let of_the_agent_profile = Some("@builder=claude-haiku-5-5");
+    let waits = resume(&engine, &stopped, None, of_the_agent_profile)
         .await
         .unwrap();
     assert_eq!(waits.status, RunStatus::Waiting, "{waits:#?}");
@@ -2496,7 +2510,7 @@ async fn a_refused_model_changes_nothing_of_the_run() {
         ("retry", "opsu", "unknown_model"),
         ("retry", "claude-haiku-5-5:max", "effort_not_offered"),
         ("retry", "review=claude-haiku-5-5", "unknown_node"),
-        ("retry", "@reviewer=claude-haiku-5-5", "unknown_runner"),
+        ("retry", "@reviewer=claude-haiku-5-5", "unknown_role"),
         ("retry", "claude-opus-5-5", "policy_model_denied"),
         ("retry", "gpt-6.2-sol", "policy_provider_denied"),
         ("stop", "claude-haiku-5-5", "model_without_retry"),
@@ -2510,13 +2524,13 @@ async fn a_refused_model_changes_nothing_of_the_run() {
 
     let stopped = answer(&engine, &run, "stop", None).await.unwrap();
     let before = events(&engine, &run);
-    for (runner, model, rule) in [
+    for (agent_profile, model, rule) in [
         (None, "opsu", "unknown_model"),
         (None, "claude-opus-5-5", "policy_model_denied"),
         (None, "gpt-6.2-sol", "policy_provider_denied"),
-        (Some("spare"), "claude-haiku-5-5", "model_and_runner"),
+        (Some("spare"), "claude-haiku-5-5", "model_and_agent_profile"),
     ] {
-        let refused = resume(&engine, &stopped, runner, Some(model))
+        let refused = resume(&engine, &stopped, agent_profile, Some(model))
             .await
             .expect_err(model);
         assert_eq!(refused.rule.as_deref(), Some(rule), "{model}: {refused:?}");
@@ -2534,12 +2548,12 @@ async fn a_run_whose_models_are_refused_is_repaired_one_step_at_a_time() {
     let two = "version: 1
 defaults: { on_failure: { \"*\": ask } }
 nodes:
-  build: { kind: agent, runner: builder, prompt: Build it, outputs: { summary: text } }
-  check: { kind: agent, runner: small, after: [build], prompt: Check it, outputs: { summary: text } }
+  build: { kind: agent, role: builder, prompt: Build it, outputs: { summary: text } }
+  check: { kind: agent, role: small, after: [build], prompt: Check it, outputs: { summary: text } }
 ";
     let project = Project::new(&[("two", two)]);
     project.configure(&format!(
-        "{RUNNERS}  small: {{ provider: claude, model: haiku }}\n"
+        "{AGENT_PROFILES}  small: {{ provider: claude, model: haiku }}\n"
     ));
     let engine = project.engine(quota_spent(1));
     offer(
@@ -2675,7 +2689,7 @@ async fn two_reviews_that_ended_on_one_model_do_not_count_as_two() {
         assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
         let asks = failure(&engine, &run);
         // They run at once, so either one can be done last, and that one runs again.
-        let last = asks.stopped_on.unwrap().runner;
+        let last = asks.stopped_on.unwrap().role;
         let its_own = |(role, _): &&(&str, &str)| last.as_str() == *role;
         let (_, own) = picks.iter().find(its_own).unwrap();
         let (first, _) = picks.iter().find(|pick| !its_own(pick)).unwrap();
@@ -2708,7 +2722,7 @@ async fn a_review_made_again_is_of_the_model_that_makes_it_again() {
         .replace(build, "")
         .replace("    after: [build]\n", "");
     let project = Project::new(&[("reviewed", &alone)]);
-    project.configure(&RUNNERS.replace(
+    project.configure(&AGENT_PROFILES.replace(
         "reviewer-alt: { provider: codex, model: gpt-astra }",
         "reviewer-alt: { provider: antigravity, model: claude-haiku-5-5 }",
     ));
@@ -2769,7 +2783,7 @@ async fn the_reviewer_whose_cli_moved_is_the_one_that_runs_again() {
     let picks = ["review@reviewer-alt=claude-haiku-5-5"];
     let run = start(&engine, "reviewed", &picks).await;
     let asks = failure(&engine, &run);
-    assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
+    assert_eq!(asks.stopped_on.unwrap().role.as_str(), "reviewer");
     assert_eq!(
         asks.question,
         "review failed: both reviewer-alt and reviewer ran on Haiku 5.5, and this step asks for \
@@ -2811,7 +2825,7 @@ async fn a_review_by_a_model_nobody_can_place_does_not_count() {
 }
 
 /// A review that finished stays, so its reviewer is what it ran, for the answer and for the
-/// launch after it: a pick for the whole step, or for the runner two reviewers share, is for the
+/// launch after it: a pick for the whole step, or for the agent profile two reviewers share, is for the
 /// one that stopped. The other keeps its own model when the step runs again, so the two still
 /// differ then.
 ///
@@ -2983,8 +2997,8 @@ async fn a_stop_says_every_model_that_did_not_take_the_work() {
     }
 }
 
-/// A model for a run that stopped on one of several reviewers of a runner is for every session of
-/// that runner from there on, its other reviewers and later steps included, so an account without
+/// A model for a run that stopped on one of several reviewers of an agent profile is for every session of
+/// that agent profile from there on, its other reviewers and later steps included, so an account without
 /// quota is one decision. Only where they must differ is it for that reviewer alone.
 ///
 /// Reached by: `crates/engine/src/model_views.rs`, `crates/engine/src/live_models.rs`
@@ -2993,7 +3007,7 @@ async fn a_model_to_go_on_with_is_for_every_reviewer_that_may_share_it() {
     let twins = REVIEWED
         .replace("[reviewer, reviewer-alt]", "[reviewer, reviewer]")
         .replace("    independence: model\n", "")
-        + "  polish: { kind: agent, runner: reviewer, after: [review], prompt: Polish it, outputs: { summary: text } }\n";
+        + "  polish: { kind: agent, role: reviewer, after: [review], prompt: Polish it, outputs: { summary: text } }\n";
     let must_differ = twins.replace(
         "[reviewer, reviewer]\n",
         "[reviewer, reviewer]\n    independence: provider\n",
@@ -3006,7 +3020,7 @@ async fn a_model_to_go_on_with_is_for_every_reviewer_that_may_share_it() {
     ));
     let build = "@builder=codex/gpt-6.2-sol";
     let run = start(&engine, "twins", &[build]).await;
-    assert_eq!(failure(&engine, &run).stopped_on.unwrap().role, None);
+    assert_eq!(failure(&engine, &run).stopped_on.unwrap().review_role, None);
     let run = answer(&engine, &run, "retry", Some("codex/gpt-6.3-astra"))
         .await
         .unwrap();
@@ -3019,20 +3033,20 @@ async fn a_model_to_go_on_with_is_for_every_reviewer_that_may_share_it() {
 
     let picks = [build, "review@review-2=codex/gpt-6.3-astra"];
     let run = start(&engine, "differ", &picks).await;
-    let role = failure(&engine, &run).stopped_on.unwrap().role;
-    assert_eq!(role.as_ref().map(RunnerName::as_str), Some("review-1"));
+    let role = failure(&engine, &run).stopped_on.unwrap().review_role;
+    assert_eq!(role.as_ref().map(AgentName::as_str), Some("review-1"));
 }
 
 /// `rebind` takes what the configuration says now, so it drops the model picked before for that
-/// runner, and the run fixes the version the new rule stands for then.
+/// agent profile, and the run fixes the version the new rule stands for then.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/model.rs`
 #[tokio::test]
-async fn a_rebind_drops_the_model_picked_for_its_runner() {
+async fn a_rebind_drops_the_model_picked_for_its_agent_profile() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(quota_spent(1));
     let run = start(&engine, "build", &["claude-haiku-5-5"]).await;
-    project.configure(&RUNNERS.replace(
+    project.configure(&AGENT_PROFILES.replace(
         "builder: { provider: claude, model: opus, effort: high }",
         "builder: { provider: codex, model: gpt-astra }",
     ));
@@ -3049,9 +3063,14 @@ async fn a_rebind_drops_the_model_picked_for_its_runner() {
     let rebound: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound {
-                runner, versions, ..
-            } => versions[runner].own.as_ref().map(ToString::to_string),
+            EventBody::AgentProfileRebound {
+                agent_profile,
+                versions,
+                ..
+            } => versions[agent_profile]
+                .own
+                .as_ref()
+                .map(ToString::to_string),
             _ => None,
         })
         .collect();
@@ -3068,21 +3087,21 @@ fn rebind_withheld(engine: &Engine, run: &RunView) -> Option<String> {
     rebind.not_offered_reason
 }
 
-/// A run can start before a CLI lists its models. The runner a person resumes it with stands for
+/// A run can start before a CLI lists its models. The agent profile a person resumes it with stands for
 /// the version listed at that moment, whether it names a family, leaves the model to its provider
 /// or is that provider's bare name. The run says that version, and a retry and a restart launch
 /// it again whatever came out meanwhile. An organization that allows only that version allows it.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/model.rs`, `crates/domain/src/fold.rs`
 #[tokio::test]
-async fn a_run_fixes_the_version_of_the_runner_a_resume_names() {
-    for (runner, limited) in ["spare", "plain", "codex"]
+async fn a_run_fixes_the_version_of_the_agent_profile_a_resume_names() {
+    for (agent_profile, limited) in ["spare", "plain", "codex"]
         .into_iter()
-        .flat_map(|runner| [(runner, false), (runner, true)])
+        .flat_map(|agent_profile| [(agent_profile, false), (agent_profile, true)])
     {
         let project = Project::new(&[("build", BUILD)]);
         project.configure(
-            "version: 1\nrunners:\n  builder: { provider: claude, model: opus, effort: high }\n  \
+            "version: 1\nagent_profiles:\n  builder: { provider: claude, model: opus, effort: high }\n  \
              spare: { provider: codex, model: gpt-astra }\n  plain: { provider: codex }\n",
         );
         let started = |mode: ProtocolTestMode| {
@@ -3097,9 +3116,10 @@ async fn a_run_fixes_the_version_of_the_runner_a_resume_names() {
         let stopped = answer(&engine, &run, "stop", None).await.unwrap();
 
         offer(&engine, "codex", &[ASTRA, SOL]);
-        let run = resume(&engine, &stopped, Some(runner), None).await;
-        let run = run.unwrap_or_else(|refused| panic!("{runner}, limited {limited}: {refused:?}"));
-        let says = format!("{runner}: GPT 6.3 Astra · Medium");
+        let run = resume(&engine, &stopped, Some(agent_profile), None).await;
+        let run =
+            run.unwrap_or_else(|refused| panic!("{agent_profile}, limited {limited}: {refused:?}"));
+        let says = format!("{agent_profile}: GPT 6.3 Astra · Medium");
         assert_eq!(seats(&run, "build"), [says], "limited {limited}");
         let sees = failure(&engine, &run).stopped_on.unwrap().model.unwrap();
         assert_eq!(sees.id, ASTRA);
@@ -3117,21 +3137,21 @@ async fn a_run_fixes_the_version_of_the_runner_a_resume_names() {
         assert_eq!(
             asked_of_the_clis(&engine, &run),
             ["build: claude-opus-5-6", astra, astra, astra],
-            "{runner}, limited {limited}"
+            "{agent_profile}, limited {limited}"
         );
     }
 }
 
-/// A resume with a runner fixes the versions the run lacks, of that runner and of everyone in its
+/// A resume with an agent profile fixes the versions the run lacks, of that agent profile and of everyone in its
 /// line, and moves none it had fixed.
 ///
 /// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`
 #[tokio::test]
-async fn a_resume_fixes_the_line_of_its_runner_and_moves_nothing() {
+async fn a_resume_fixes_the_line_of_its_agent_profile_and_moves_nothing() {
     let project = Project::new(&[("build", BUILD)]);
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: haiku }
   spare: { provider: claude, model: opus, fallback: [codex/gpt-astra:low, last] }
   last: { provider: codex, model: gpt-sol }
@@ -3158,16 +3178,16 @@ runners:
     assert_eq!(ran(&run)[4..], line);
 }
 
-/// A rebind gives its runner the versions listed at that moment, and fixes those the run lacks of
-/// a runner that the new list names, which did not change itself.
+/// A rebind gives its agent profile the versions listed at that moment, and fixes those the run lacks of
+/// an agent profile that the new list names, which did not change itself.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/model_picks.rs`, `crates/domain/src/model.rs`, `crates/domain/src/fold.rs`
 #[tokio::test]
-async fn a_rebind_fixes_what_the_run_lacks_of_the_runners_in_the_list() {
+async fn a_rebind_fixes_what_the_run_lacks_of_the_agent_profiles_in_the_list() {
     let project = Project::new(&[("build", BUILD)]);
     let listing = |next: &str| {
         project.configure(&format!(
-            "version: 1\nrunners:\n  builder: {{ provider: claude, model: opus, fallback: [{next}] }}\n  \
+            "version: 1\nagent_profiles:\n  builder: {{ provider: claude, model: opus, fallback: [{next}] }}\n  \
              spare: {{ provider: codex, model: gpt-astra }}\n"
         ));
     };
@@ -3190,7 +3210,7 @@ async fn a_rebind_fixes_what_the_run_lacks_of_the_runners_in_the_list() {
     assert_eq!(asked_of_the_clis(&engine, &run)[3..], line);
 }
 
-/// A version nobody says stops a resume with a runner and a rebind as it stops a start, before
+/// A version nobody says stops a resume with an agent profile and a rebind as it stops a start, before
 /// anything is written. The question still offers `rebind`, because its answer asks the CLIs for
 /// the lists first.
 ///
@@ -3212,7 +3232,7 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
         (refusal.problem, refusal.fix.unwrap_or_default())
     };
 
-    project.configure(&RUNNERS.replace(
+    project.configure(&AGENT_PROFILES.replace(
         "builder: { provider: claude, model: opus, effort: high }",
         "builder: { provider: codex, model: gpt-astra }",
     ));
@@ -3223,9 +3243,9 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
 
     let stopped = answer(&engine, &run, "stop", None).await.unwrap();
     let before = events(&engine, &run);
-    for runner in ["spare", "backed"] {
-        let said = refused(resume(&engine, &stopped, Some(runner), None).await);
-        assert_eq!(said, astra, "{runner}");
+    for agent_profile in ["spare", "backed"] {
+        let said = refused(resume(&engine, &stopped, Some(agent_profile), None).await);
+        assert_eq!(said, astra, "{agent_profile}");
     }
     only(&engine, &[OPUS, ASTRA]);
     let said = refused(resume(&engine, &stopped, Some("codex"), None).await);
@@ -3239,25 +3259,25 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     assert_eq!(events(&engine, &run), before);
 }
 
-/// The runner a request puts in a step of a call is the one a rebind changes there. The one the
+/// The agent profile a request puts in a step of a call is the one a rebind changes there. The one the
 /// called workflow names runs nothing of it, so a change of that one is no change.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/live_models.rs`
 #[tokio::test]
-async fn a_rebind_inside_a_call_is_of_the_runner_the_step_runs_on() {
+async fn a_rebind_inside_a_call_is_of_the_agent_profile_the_step_runs_on() {
     let calls = "version: 1\nnodes:\n  first: { kind: call, workflow: build }\n";
     let project = Project::new(&[("build", BUILD), ("calls", calls)]);
     let engine = project.engine(quota_spent(1));
     let request = RunRequest {
-        runners: BTreeMap::from([(
+        agent_profiles: BTreeMap::from([(
             "first/build".to_owned(),
-            RunnerName::parse("spare").unwrap(),
+            AgentName::parse("spare").unwrap(),
         )]),
         ..request("calls", &[])
     };
     let run = engine.start_run(&request, alice()).await.unwrap();
     let builder = "builder: { provider: claude, model: opus, effort: high }";
-    let unused = RUNNERS.replace(builder, "builder: { provider: claude, model: haiku }");
+    let unused = AGENT_PROFILES.replace(builder, "builder: { provider: claude, model: haiku }");
 
     project.configure(&unused);
     let refused = answer(&engine, &run, "rebind", None).await.unwrap_err();
@@ -3268,8 +3288,8 @@ async fn a_rebind_inside_a_call_is_of_the_runner_the_step_runs_on() {
         "spare: { provider: codex, model: gpt-sol }",
     ));
     let drift = failure(&engine, &run).config_drift.expect("a new spare");
-    let changed: Vec<&str> = (drift.runners.iter())
-        .map(|change| change.runner.as_str())
+    let changed: Vec<&str> = (drift.agent_profiles.iter())
+        .map(|change| change.agent_profile.as_str())
         .collect();
     assert_eq!(changed, ["spare"]);
     let run = answer(&engine, &run, "rebind", None).await.unwrap();
@@ -3283,7 +3303,7 @@ async fn a_rebind_inside_a_call_is_of_the_runner_the_step_runs_on() {
     );
 }
 
-/// What a start refuses of a runner's definition, a rebind to it refuses in the same words before
+/// What a start refuses of an agent profile's definition, a rebind to it refuses in the same words before
 /// the run moves, and the question says it instead of offering it: a list that names nobody, a
 /// level written wrong in one, and reviewers that would share a model.
 ///
@@ -3324,7 +3344,7 @@ async fn a_rebind_a_start_would_refuse_is_withheld() {
         let run = start(&engine, workflow, &[]).await;
         let before = events(&engine, &run);
 
-        project.configure(&RUNNERS.replace(was, is));
+        project.configure(&AGENT_PROFILES.replace(was, is));
         let started = engine.start_run(&request(workflow, &[]), alice()).await;
         let of_a_start = started.map(|run| ran(&run)).unwrap_err();
         assert_eq!(of_a_start.rule.as_deref(), Some(rule));
@@ -3364,7 +3384,7 @@ async fn a_level_written_wrong_in_a_list_is_refused_as_in_a_pick() {
         ("claude/opus:low", None),
     ] {
         project.configure(&format!(
-            "version: 1\nproviders: {{ local: {{ acp: [local-agent] }} }}\nrunners:\n  \
+            "version: 1\nproviders: {{ local: {{ acp: [local-agent] }} }}\nagent_profiles:\n  \
              builder: {{ provider: claude, model: haiku, fallback: [\"{next}\"] }}\n"
         ));
         let report = preflight(&engine, &request("build", &[]));
@@ -3389,7 +3409,7 @@ async fn a_level_written_wrong_in_a_list_is_refused_as_in_a_pick() {
 
     project.configure(
         "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: haiku }
   spare: { provider: codex, model: gpt-astra, fallback: [\"claude/opus:hgih\"] }
 ",
@@ -3403,13 +3423,13 @@ runners:
     assert_eq!(events(&engine, &run), before);
 }
 
-/// A model is enough for a runner nobody configured: the run defines it for itself, and the
-/// configuration's own runners stay as they are.
+/// A model is enough for an agent profile nobody configured: the run defines it for itself, and the
+/// configuration's own agent profiles stay as they are.
 ///
 /// Reached by: `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
 #[tokio::test]
-async fn a_picked_model_defines_a_runner_nobody_configured() {
-    let asks = BUILD.replace("runner: builder", "runner: scribe");
+async fn a_picked_model_defines_an_agent_profile_nobody_configured() {
+    let asks = BUILD.replace("role: builder", "role: scribe");
     let project = Project::new(&[("scribe", &asks)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let without = preflight(&engine, &request("scribe", &[]));
@@ -3419,7 +3439,7 @@ async fn a_picked_model_defines_a_runner_nobody_configured() {
     assert!(picked.ok(), "{picked:#?}");
     let declared: Vec<_> = picked
         .execution
-        .runners
+        .agent_profiles
         .iter()
         .map(|each| &each.name)
         .collect();
@@ -3458,15 +3478,17 @@ async fn a_pick_names_a_step_inside_a_called_workflow() {
     );
 }
 
-/// `agy` is the program of Antigravity, and a runner can write that name. The lists and the
+/// `agy` is the program of Antigravity, and an agent profile can write that name. The lists and the
 /// organization have the provider by its own, so every view says that one, and a policy that
 /// allows it lets the run go on.
 ///
 /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/exec_loop/prompt.rs`
 #[tokio::test]
-async fn a_runner_can_write_another_name_of_its_provider() {
+async fn an_agent_profile_can_write_another_name_of_its_provider() {
     let project = Project::new(&[("build", BUILD)]);
-    project.configure("version: 1\nrunners:\n  builder: { provider: agy, model: gemini-neon }\n");
+    project.configure(
+        "version: 1\nagent_profiles:\n  builder: { provider: agy, model: gemini-neon }\n",
+    );
     let engine = project.engine(quota_spent(1));
     offer(&engine, "antigravity", &["gemini-4-neon"]);
     let allow = |provider: &str| {
@@ -3479,7 +3501,7 @@ async fn a_runner_can_write_another_name_of_its_provider() {
 
     let report = preflight(&engine, &request("build", &[]));
     assert!(report.ok(), "{report:#?}");
-    let builder = &report.execution.runners[0];
+    let builder = &report.execution.agent_profiles[0];
     let model = builder.model.as_ref().expect("a listed version");
     assert_eq!(builder.provider.as_str(), "antigravity");
     assert_eq!(model.provider, builder.provider);
@@ -3508,7 +3530,7 @@ async fn a_rule_nobody_listed_a_version_for_waits_for_the_list() {
     let project = Project::new(&[("build", BUILD)]);
     project.configure(
         "version: 1\nproviders: { team: { cli: claude } }\n\
-         runners:\n  builder: { provider: team, model: opus }\n",
+         agent_profiles:\n  builder: { provider: team, model: opus }\n",
     );
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     engine.set_active_policy(Some(OrgPolicy {
@@ -3526,7 +3548,7 @@ async fn a_rule_nobody_listed_a_version_for_waits_for_the_list() {
         })
         .collect();
     assert_eq!(said, ["models_not_listed"]);
-    let builder = &report.execution.runners[0];
+    let builder = &report.execution.agent_profiles[0];
     assert!(builder.blocked.is_empty(), "{builder:#?}");
 
     let team = ProviderId::parse("team").unwrap();
@@ -3552,7 +3574,7 @@ async fn a_rule_nobody_listed_a_version_for_waits_for_the_list() {
 /// Reached by: `crates/domain/src/policy.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/model_lists.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn the_organization_judges_the_exact_version() {
-    let plain = BUILD.replace("runner: builder", "runner: plain");
+    let plain = BUILD.replace("role: builder", "role: plain");
     let project = Project::new(&[("build", BUILD), ("plain", &plain)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let denied = Err("policy_model_denied");
@@ -3587,8 +3609,8 @@ async fn the_organization_judges_the_exact_version() {
 const ASTRA: &str = "gpt-6.3-astra";
 const SOL: &str = "gpt-6.2-sol";
 
-fn build_on(runner: &str) -> String {
-    BUILD.replace("runner: builder", &format!("runner: {runner}"))
+fn build_on(agent_profile: &str) -> String {
+    BUILD.replace("role: builder", &format!("role: {agent_profile}"))
 }
 
 /// `provider` flags every request of its models as unsafe. Its CLI goes on with `to` where the
@@ -3682,7 +3704,7 @@ async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
         "build listed: Opus 5.6 medium",
         "build listed: GPT 6.2 Sol high",
     ];
-    for (runner, mode, sessions, from) in [
+    for (agent_profile, mode, sessions, from) in [
         (
             "backed",
             flags("claude", Some(HAIKU)),
@@ -3708,8 +3730,8 @@ async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
             "GPT 6.3 Astra",
         ),
     ] {
-        let case = format!("{runner}, {mode:?}");
-        let project = Project::new(&[("build", &build_on(runner))]);
+        let case = format!("{agent_profile}, {mode:?}");
+        let project = Project::new(&[("build", &build_on(agent_profile))]);
         let engine = project.engine(mode);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Finished, "{case}: {run:#?}");
@@ -3850,7 +3872,7 @@ async fn a_turn_that_went_over_its_limit_first_is_not_handed_over() {
 async fn with_nobody_next_the_model_a_cli_chooses_goes_on() {
     let chosen = ["runs Haiku 5.5 for Opus 5.6, flagged request"];
     let reviewer = "reviewer: { provider: claude, model: opus";
-    let backed = RUNNERS.replace(reviewer, &format!("{reviewer}, fallback: [plain]"));
+    let backed = AGENT_PROFILES.replace(reviewer, &format!("{reviewer}, fallback: [plain]"));
     for (workflow, codex, last) in [
         (
             build_on("builder"),
@@ -3920,7 +3942,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
     ]
     .map(|cause| refused_by("codex", cause));
     let [opus, astra] = ["Opus 5.6", "GPT 6.3 Astra"];
-    for (runner, claude, codex, refused, question) in [
+    for (agent_profile, claude, codex, refused, question) in [
         (
             "builder",
             flags("claude", None),
@@ -3972,7 +3994,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
              model.",
         ),
     ] {
-        let retried = build_on(runner).replace(
+        let retried = build_on(agent_profile).replace(
             r#"on_failure: { "*": ask }"#,
             r#"on_failure: { session: { retry: 2 }, "*": { retry: 2 } }"#,
         );
@@ -3981,7 +4003,7 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
         apart(&engine, claude, codex);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{question}: {run:#?}");
-        let sessions = if runner == "backed" { 2 } else { 1 };
+        let sessions = if agent_profile == "backed" { 2 } else { 1 };
         assert_eq!(run.sessions.len(), sessions, "{question}: {run:#?}");
         let asks = failure(&engine, &run);
         assert_eq!(asks.question, question);
@@ -4005,12 +4027,12 @@ async fn a_flagged_request_nobody_takes_asks_the_person() {
 /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn a_flagged_request_of_a_task_goes_to_the_next_one_of_its_line() {
-    let workflow = |runner: &str| {
+    let workflow = |agent_profile: &str| {
         format!(
             r#"version: 1
-defaults: {{ runner: {runner}, on_failure: {{ "*": ask }} }}
+defaults: {{ role: {agent_profile}, on_failure: {{ "*": ask }} }}
 nodes:
-  plan: {{ kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: {{ tasks: tasks }} }}
+  plan: {{ kind: agent, permissions: read, role: spare, prompt: Plan it, outputs: {{ tasks: tasks }} }}
   impl: {{ kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }}
 "#
         )
@@ -4073,12 +4095,12 @@ async fn a_forbidden_model_for_a_flagged_request_is_a_flagged_request_while_some
     assert!(asks.contains("[policy_model_denied]"), "{asks}");
 }
 
-/// Several reviewers of a step have no single seat, so a runner to resume with cannot take it: the
+/// Several reviewers of a step have no single seat, so an agent profile to resume with cannot take it: the
 /// resume is refused before it writes anything, and says what to do.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
+async fn an_agent_profile_for_a_step_with_several_reviewers_is_refused() {
     let project = Project::new(&[("reviewed", REVIEWED)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     apart(
@@ -4092,21 +4114,21 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
     let refused = resume(&engine, &stopped, Some("backed"), None)
         .await
         .unwrap_err();
-    assert_eq!(refused.rule.as_deref(), Some("runner_for_reviewers"));
+    assert_eq!(refused.rule.as_deref(), Some("agent_profile_for_reviewers"));
     assert_eq!(
         refused.problem,
-        "review has several reviewers, each with its own runner. Pick a model for one of them, as \
+        "review has several reviewers, each with its own agent profile. Pick a model for one of them, as \
          review@reviewer=codex/gpt-6.3-astra."
     );
     assert_eq!(events(&engine, &run), before);
 }
 
-/// A runner to resume with takes the step that the run left halfway. A run stopped at a gate left
+/// An agent profile to resume with takes the step that the run left halfway. A run stopped at a gate left
 /// none, so the resume is refused before it writes anything. What the refusal says to do works.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_runner_with_no_step_to_take_is_refused() {
+async fn an_agent_profile_with_no_step_to_take_is_refused() {
     let project = Project::new(&[("gated", GATED)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let run = start(&engine, "gated", &[]).await;
@@ -4115,7 +4137,7 @@ async fn a_runner_with_no_step_to_take_is_refused() {
     let refused = resume(&engine, &stopped, Some("spare"), None)
         .await
         .unwrap_err();
-    assert_eq!(refused.rule.as_deref(), Some("runner_without_step"));
+    assert_eq!(refused.rule.as_deref(), Some("agent_profile_without_step"));
     assert_eq!(
         refused.problem,
         "This run left no step halfway, so spare has none to take. Pick a model for a step to \
@@ -4129,13 +4151,13 @@ async fn a_runner_with_no_step_to_take_is_refused() {
     assert_eq!(asked_of_the_clis(&engine, &run), ["build: gpt-6.3-astra"]);
 }
 
-/// A runner a person resumes with has the seat of the step the run goes back to, for every reader:
-/// the map says it, and the question of the step is about it. A resume that names no runner leaves
+/// An agent profile a person resumes with has the seat of the step the run goes back to, for every reader:
+/// the map says it, and the question of the step is about it. A resume that names no agent profile leaves
 /// it there, and one that names the step's own gives it back. The step after it is its own role's.
 ///
 /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/reach.rs`, `crates/engine/src/model_views.rs`
 #[tokio::test]
-async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
+async fn an_agent_profile_a_resume_names_has_the_seat_until_the_step_is_done() {
     let steps = BUILD.to_owned()
         + "  polish: { kind: agent, after: [build], prompt: Polish it, outputs: { summary: text } }\n";
     let project = Project::new(&[("steps", &steps)]);
@@ -4160,7 +4182,7 @@ async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
 
         let stopped = answer(&engine, &run, "stop", None).await.unwrap();
         let on = stopped.stopped_on.as_ref().unwrap();
-        assert_eq!(on.runner.as_str(), "spare");
+        assert_eq!(on.role.as_str(), "spare");
         let after = asked_of_the_clis(&engine, &run).len();
         let run = resume(&engine, &stopped, named, None).await.unwrap();
         assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
@@ -4187,12 +4209,12 @@ async fn a_runner_a_resume_names_has_the_seat_until_the_step_is_done() {
     );
 }
 
-/// A model a person picks for a step that another runner has is for that one: what the resume says
+/// A model a person picks for a step that another agent profile has is for that one: what the resume says
 /// goes on is what runs, whether the step failed or waits for an answer.
 ///
 /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/exec_loop/cut.rs`
 #[tokio::test]
-async fn a_model_picked_after_a_resume_on_another_runner_is_the_one_that_runs() {
+async fn a_model_picked_after_a_resume_on_another_agent_profile_is_the_one_that_runs() {
     for asks in [false, true] {
         let project = Project::new(&[("build", BUILD)]);
         let engine = project.engine(quota_spent(2));
@@ -4257,7 +4279,7 @@ async fn goes_on_by_itself(engine: &Engine, run: &RunId) -> RunView {
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn a_restart_between_one_and_the_next_goes_on_with_the_next() {
-    for (runner, cause, because) in [
+    for (agent_profile, cause, because) in [
         ("backed", LoggedCause::FlaggedRequest, RelayCause::Flagged),
         (
             "backed",
@@ -4266,7 +4288,7 @@ async fn a_restart_between_one_and_the_next_goes_on_with_the_next() {
         ),
         ("builder", LoggedCause::FlaggedRequest, RelayCause::Flagged),
     ] {
-        let project = Project::new(&[("build", &build_on(runner))]);
+        let project = Project::new(&[("build", &build_on(agent_profile))]);
         let engine = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
         let work = request("build", &[]);
         let run = stop_the_daemon_in(&engine, engine.start_run(&work, alice())).await;
@@ -4288,7 +4310,7 @@ async fn a_restart_between_one_and_the_next_goes_on_with_the_next() {
         };
         engine.store_arc().append(&lost).unwrap();
         let run = goes_on_by_itself(&engine, &run).await;
-        if runner == "builder" {
+        if agent_profile == "builder" {
             assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
             assert_eq!(ran(&run), ["build builder: Opus 5.6 high"]);
             let asks = failure(&engine, &run).question;
@@ -4507,7 +4529,7 @@ async fn a_link_that_makes_no_sense_is_no_link() {
 #[tokio::test]
 async fn a_review_is_by_every_model_that_wrote_part_of_it() {
     let project = Project::new(&[("reviewed", REVIEWED)]);
-    project.configure(&RUNNERS.replace(
+    project.configure(&AGENT_PROFILES.replace(
         "reviewer-alt: { provider: codex, model: gpt-astra }",
         "reviewer-alt: { provider: antigravity, model: claude-haiku-5-5 }",
     ));
@@ -4531,5 +4553,5 @@ async fn a_review_is_by_every_model_that_wrote_part_of_it() {
         "review failed: both reviewer-alt and reviewer ran on Claude Haiku 5.5, and this step asks \
          for different models."
     );
-    assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
+    assert_eq!(asks.stopped_on.unwrap().role.as_str(), "reviewer");
 }

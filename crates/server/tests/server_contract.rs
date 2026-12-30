@@ -181,7 +181,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -209,7 +209,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             model_name: None,
             cli: None,
             effort: None,
-            runner_name: None,
+            agent_profile_name: None,
             launch: yunta_domain::launch::SessionLaunch::example(),
         },
         EventBody::TurnStarted {
@@ -354,11 +354,11 @@ async fn restart_releases_a_dead_process_without_answering_its_question_or_waivi
     assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
 }
 
-/// One agent node on the `builder` runner, whose failure asks the person.
+/// One agent node on the `builder` agent profile, whose failure asks the person.
 const BUILDER_WORKFLOW: &str = "version: 1
 description: One agent node whose failure the person answers
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -369,10 +369,10 @@ nodes:
       summary: text
 ";
 
-/// A project configuration whose `builder` runner is `provider / model`.
+/// A project configuration whose `builder` agent profile is `provider / model`.
 fn builder_config(provider: &str, model: &str) -> String {
     format!(
-        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: {provider}\n    model: {model}\n"
+        "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: {provider}\n    model: {model}\n"
     )
 }
 
@@ -393,7 +393,7 @@ async fn rpc_ok(
     reply.result.expect("a result")
 }
 
-/// The run `BUILDER_WORKFLOW` started on `dispatcher` and its open decision, once the runner's
+/// The run `BUILDER_WORKFLOW` started on `dispatcher` and its open decision, once the agent profile's
 /// sessions fail as `cause` says.
 async fn waiting_on_a_decision(
     dispatcher: &Dispatcher,
@@ -436,17 +436,17 @@ async fn waiting_on_a_decision(
     (run, decision)
 }
 
-/// `rebind` applies the runner the configuration gives when the answer is recorded, and the
+/// `rebind` applies the agent profile the configuration gives when the answer is recorded, and the
 /// answer says so: the decision was read with one change, the file was edited again, and the
-/// result names the later definition, as the log's `runner_rebound` does. The same answer sent
+/// result names the later definition, as the log's `agent_profile_rebound` does. The same answer sent
 /// again reads the same.
 ///
 /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_recorded() {
+async fn rebind_answers_the_agent_profile_the_configuration_gives_when_the_answer_is_recorded() {
     use yunta_domain::event::EventBody;
     use yunta_protocol::methods::DecisionResolveResult;
-    use yunta_protocol::views::{DecisionView, RunnerChangeView};
+    use yunta_protocol::views::{AgentProfileChangeView, DecisionView};
 
     let (tmp, _forge, dispatcher) =
         server_fixture(&builder_config("claude", "opus"), "build", BUILDER_WORKFLOW);
@@ -458,8 +458,8 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
     )
     .await;
     let config = tmp.path().join("project/.yunta/config.yaml");
-    let row = |to: &str| RunnerChangeView {
-        runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+    let row = |to: &str| AgentProfileChangeView {
+        agent_profile: yunta_domain::id::AgentName::parse("builder").unwrap(),
         from: Some("Latest Opus on Claude Code".into()),
         to: to.into(),
     };
@@ -478,7 +478,7 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
         shown
             .config_drift
             .expect("the decision shows the change")
-            .runners,
+            .agent_profiles,
         [row("GPT 5.3 Codex")]
     );
 
@@ -495,7 +495,7 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
     let recorded: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { config, .. } => {
+            EventBody::AgentProfileRebound { config, .. } => {
                 Some((config.provider.as_str(), config.model.as_deref()))
             }
             _ => None,
@@ -827,7 +827,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
                 ask_always: false,
                 base: None,
                 with_changes: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 idempotency_key: Some("transport-1".into()),
                 project: None,
@@ -1069,7 +1069,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
                 ask_always: false,
                 base: None,
                 with_changes: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 idempotency_key: Some("wh-1".into()),
                 project: None,
@@ -1202,10 +1202,10 @@ async fn diagnose_redacts_planted_secrets_and_backup_preserves_db_and_objects() 
 #[tokio::test]
 async fn a_plan_is_read_without_the_secrets_it_quotes() {
     let (_tmp, _forge, disp) = server_fixture(
-        "runners: { builder: { provider: claude } }\n",
+        "agent_profiles: { builder: { provider: claude } }\n",
         "plan",
         "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 nodes:
   plan: { kind: agent, prompt: Plan it., outputs: { tasks: tasks } }
   approve:
@@ -2040,7 +2040,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: std::collections::BTreeMap::new(),
+                agent_profile_overrides: std::collections::BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,

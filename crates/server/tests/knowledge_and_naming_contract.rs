@@ -517,7 +517,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,

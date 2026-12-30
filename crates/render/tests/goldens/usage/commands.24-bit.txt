@@ -1604,9 +1604,9 @@ Fable 5.2      ^[[0;38;2;139;180;255m██████████████�
 ^[[0;1;38;2;237;240;246mPrices^[[0m
 ^[[0;38;2;139;180;255m─────────────────────────────────────────────^[[0m
 
-^[[0;38;2;211;214;221mThe models of your runners show here once^[[0m
-^[[0;38;2;211;214;221mYunta has listed them, and the ones your runs^[[0m
-^[[0;38;2;211;214;221muse.^[[0m
+^[[0;38;2;211;214;221mThe models of your agent profiles show here^[[0m
+^[[0;38;2;211;214;221monce Yunta has listed them, and the ones your^[[0m
+^[[0;38;2;211;214;221mruns use.^[[0m
 
 ^[[0;38;2;148;152;161mPublished prices, updated 2026-12-27 12:00^[[0m
 ^[[0;38;2;148;152;161mUTC.^[[0m
@@ -1614,15 +1614,15 @@ Fable 5.2      ^[[0;38;2;139;180;255m██████████████�
 ^[[0;1;38;2;237;240;246mPrices^[[0m
 ^[[0;38;2;139;180;255m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;38;2;211;214;221mThe models of your runners show here once Yunta has listed them, and the ones^[[0m
-^[[0;38;2;211;214;221myour runs use.^[[0m
+^[[0;38;2;211;214;221mThe models of your agent profiles show here once Yunta has listed them, and the^[[0m
+^[[0;38;2;211;214;221mones your runs use.^[[0m
 
 ^[[0;38;2;148;152;161mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
 === yunta provider prices, before any model is known · 120 columns
 ^[[0;1;38;2;237;240;246mPrices^[[0m
 ^[[0;38;2;139;180;255m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;38;2;211;214;221mThe models of your runners show here once Yunta has listed them, and the ones your runs use.^[[0m
+^[[0;38;2;211;214;221mThe models of your agent profiles show here once Yunta has listed them, and the ones your runs use.^[[0m
 
 ^[[0;38;2;148;152;161mPublished prices, updated 2026-12-27 12:00 UTC.^[[0m
 === yunta provider prices, with prices hidden and an old list · 45 columns

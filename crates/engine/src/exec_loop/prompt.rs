@@ -1,4 +1,4 @@
-//! Runner chain resolution, prompt file loading, `${...}` template rendering,
+//! Agent profile chain resolution, prompt file loading, `${...}` template rendering,
 //! immutable-first KV-cache visit prompt compilation, handover digests, and
 //! carried-note / plan / spec collection helpers.
 
@@ -14,7 +14,7 @@ use yunta_domain::event::{Event, EventBody, NoteKey, TaskRef};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId,
+    AgentName, GateId, NodePath, OptionId, ProviderId, RunId, Seq, SessionId, TaskId,
 };
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::model::Candidate;
@@ -56,8 +56,8 @@ use yunta_sandbox::process::ProcessMark;
 const HANDOVER_SUMMARY_MAX_CHARS: usize = 800;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedRunner {
-    pub(crate) name: RunnerName,
+pub(crate) struct ResolvedAgentProfile {
+    pub(crate) name: AgentName,
     pub(crate) provider_id: ProviderId,
     pub(crate) kind: ProviderKind,
     pub(crate) declaration: ProviderDeclaration,
@@ -69,7 +69,7 @@ pub(crate) struct ResolvedRunner {
     pub(crate) effort: Option<String>,
 }
 
-impl ResolvedRunner {
+impl ResolvedAgentProfile {
     /// The CLI whose levels it takes one of for each task, by how hard the task is. `None` when it
     /// asks for one level, and for a custom profile, which owns its effort vocabulary, a literal
     /// `adaptive` included.
@@ -88,7 +88,7 @@ pub(crate) fn line_of_the_step(
     path: &NodePath,
     node: &Node,
     workflow: &Workflow,
-) -> Result<Vec<ResolvedRunner>, ProtocolError> {
+) -> Result<Vec<ResolvedAgentProfile>, ProtocolError> {
     let taken = &state.taken_seats;
     let place = place(path.clone(), node, workflow, &state.config, taken);
     let line = place.and_then(|place| {
@@ -102,15 +102,17 @@ pub(crate) fn line_of_the_step(
 pub(crate) fn resolve_line(
     line: &[Candidate],
     config: &Config,
-) -> Result<Vec<ResolvedRunner>, ProtocolError> {
-    let resolved = line.iter().map(|next| resolve_single_runner(next, config));
+) -> Result<Vec<ResolvedAgentProfile>, ProtocolError> {
+    let resolved = line
+        .iter()
+        .map(|next| resolve_single_agent_profile(next, config));
     resolved.collect()
 }
 
-pub(crate) fn resolve_single_runner(
+pub(crate) fn resolve_single_agent_profile(
     candidate: &Candidate,
     config: &Config,
-) -> Result<ResolvedRunner, ProtocolError> {
+) -> Result<ResolvedAgentProfile, ProtocolError> {
     let provider_id = &candidate.provider;
     let resolved = config
         .host.resolve_provider_config(provider_id)
@@ -134,8 +136,8 @@ pub(crate) fn resolve_single_runner(
     let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
-    Ok(ResolvedRunner {
-        name: candidate.runner.clone(),
+    Ok(ResolvedAgentProfile {
+        name: candidate.agent_profile.clone(),
         provider_id: canonical_id,
         kind,
         declaration: decl,
@@ -646,12 +648,12 @@ pub(super) fn prior_plan_output(
 }
 
 pub(crate) fn task_effort(
-    runner: &ResolvedRunner,
+    agent_profile: &ResolvedAgentProfile,
     task: Option<&PlanStep>,
     repair: bool,
 ) -> Option<String> {
-    let Some(cli) = runner.adapts_to_the_task() else {
-        return runner.effort.clone();
+    let Some(cli) = agent_profile.adapts_to_the_task() else {
+        return agent_profile.effort.clone();
     };
     let t = task?;
     let levels = cli.profile().efforts;
@@ -672,7 +674,7 @@ pub(crate) fn task_effort(
 
 pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
-    runner: &RunnerName,
+    agent_profile: &AgentName,
     draft: Option<&PlanDraft>,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
@@ -691,10 +693,10 @@ pub(crate) fn build_compiled_visit_prompt(
         .unwrap_or_default();
 
     let mut volatile = String::new();
-    let definition = inv.state.config.runners.get(runner);
+    let definition = inv.state.config.agent_profiles.get(agent_profile);
     if let Some(style) = definition.and_then(|it| it.personality.as_ref()) {
         volatile.push_str(
-            "## Runner personality\n\nFollow this guidance unless it conflicts with the workflow, \
+            "## Agent profile personality\n\nFollow this guidance unless it conflicts with the workflow, \
              the person's instructions, or session rules.\n\n",
         );
         volatile.push_str(style.as_str());
@@ -850,7 +852,7 @@ pub(crate) fn build_compiled_visit_prompt(
 pub(crate) fn build_handover_digest(
     engine: &Engine,
     inv: &SessionInvocation,
-    previous_runner: &str,
+    previous_agent_profile: &str,
     reason: &str,
     green_criteria: &[String],
     red_criteria: &[String],
@@ -874,7 +876,7 @@ pub(crate) fn build_handover_digest(
         .take(HANDOVER_SUMMARY_MAX_CHARS)
         .collect();
     HandoverDigest {
-        previous_runner: previous_runner.to_string(),
+        previous_agent_profile: previous_agent_profile.to_string(),
         reason: reason.to_string(),
         diff_stat: audit.diff_stat,
         touched_files: touched,
@@ -3366,13 +3368,13 @@ mod tests {
 
     /// Reached by: `crates/domain/src/config.rs`, `crates/providers/src/declaration.rs`, `crates/engine/src/exec_loop/session.rs`
     #[test]
-    fn a_task_takes_the_effort_of_the_runner_it_starts_on() {
+    fn a_task_takes_the_effort_of_the_agent_profile_it_starts_on() {
         let config = yunta_domain::config::parse_single_config(
             r#"version: 1
 providers:
   custom: {acp: [custom]}
   named: {cli: claude}
-runners:
+agent_profiles:
   default: {provider: claude}
   native: {provider: codex, effort: adaptive}
   alias: {provider: agy, effort: adaptive}
@@ -3383,9 +3385,10 @@ runners:
         )
         .unwrap();
         let models = RunModels::default();
-        let chain = |runner: &str| {
-            let runner = RunnerName::parse(runner).unwrap();
-            let line = models.line_of_a_runner(&config, config.run.default_loads, &runner);
+        let chain = |agent_profile: &str| {
+            let agent_profile = AgentName::parse(agent_profile).unwrap();
+            let line =
+                models.line_of_an_agent_profile(&config, config.run.default_loads, &agent_profile);
             resolve_line(&line, &config).unwrap()
         };
         let mut simple = plans::parser().steps[0].clone();
@@ -3471,19 +3474,19 @@ nodes:
     fn explicit_acp_shadows_every_builtin_name_and_binary() {
         for &cli in KnownCli::ALL {
             for id in [cli.profile().id, cli.profile().binary] {
-                let yaml = format!("version: 1\nproviders: {{{id}: {{acp: [custom]}}}}\nrunners: {{dev: {{provider: {id}, effort: Custom, model: haiku}}}}\n");
+                let yaml = format!("version: 1\nproviders: {{{id}: {{acp: [custom]}}}}\nagent_profiles: {{dev: {{provider: {id}, effort: Custom, model: haiku}}}}\n");
                 let cfg = yunta_domain::config::parse_config(
                     &yaml,
                     yunta_domain::config::ConfigScope::Project,
                 )
                 .unwrap()
                 .config;
-                let runner = cfg.run.runners.values().next().unwrap();
-                assert_eq!(runner.effort.as_deref(), Some("Custom"));
-                let dev = RunnerName::parse("dev").unwrap();
+                let agent_profile = cfg.run.agent_profiles.values().next().unwrap();
+                assert_eq!(agent_profile.effort.as_deref(), Some("Custom"));
+                let dev = AgentName::parse("dev").unwrap();
                 let models = RunModels::default();
-                let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &dev);
-                let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
+                let line = models.line_of_an_agent_profile(&cfg, cfg.run.default_loads, &dev);
+                let resolved = resolve_single_agent_profile(&line[0], &cfg).unwrap();
                 assert_eq!(resolved.model.as_deref(), Some("haiku"));
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
@@ -3513,10 +3516,10 @@ nodes:
                 source_scope: None,
             },
         );
-        let runner = RunnerName::parse("my-acp").unwrap();
+        let agent_profile = AgentName::parse("my-acp").unwrap();
         let models = RunModels::default();
-        let line = models.line_of_a_runner(&cfg, cfg.run.default_loads, &runner);
-        let resolved = resolve_single_runner(&line[0], &cfg).unwrap();
+        let line = models.line_of_an_agent_profile(&cfg, cfg.run.default_loads, &agent_profile);
+        let resolved = resolve_single_agent_profile(&line[0], &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");
@@ -3574,7 +3577,7 @@ nodes:
                 model_name: None,
                 cli: None,
                 effort: None,
-                runner_name: None,
+                agent_profile_name: None,
                 resume_handle: None,
                 launch: yunta_domain::launch::SessionLaunch::example(),
             },
@@ -4017,7 +4020,7 @@ nodes:
             person.join("prompts/guide.md"),
         )
         .unwrap();
-        let personal_wf_src = "version: 1\ndescription: Personal symlink prompt\ndefaults:\n  runner: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/guide.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
+        let personal_wf_src = "version: 1\ndescription: Personal symlink prompt\ndefaults:\n  role: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/guide.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
         let personal_wf_path = person.join("workflows/personal-symlink.yaml");
         std::fs::write(&personal_wf_path, personal_wf_src).unwrap();
         // 5. Large safe context file to test blob ownership recording on truncation.
@@ -4057,7 +4060,7 @@ nodes:
 
         // Trusted personal workflow with symlinked prompt file passes static check AND runtime load.
         let check_cfg = yunta_domain::config::parse_config(
-            "version: 1\nproviders:\n  claude: { cli: claude }\nrunners:\n  dev: { provider: claude }\n",
+            "version: 1\nproviders:\n  claude: { cli: claude }\nagent_profiles:\n  dev: { provider: claude }\n",
             yunta_domain::config::ConfigScope::Person,
         )
         .unwrap()
@@ -4087,7 +4090,7 @@ nodes:
             outside_secret.display().to_string(),
         ] {
             let bad_personal_wf = format!(
-                "version: 1\ndescription: Bad personal escape\ndefaults:\n  runner: dev\n  on_failure: {{ \"*\": ask }}\nnodes:\n  step:\n    kind: agent\n    prompt: {{ file: \"{bad_rel}\" }}\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - {{ id: approve, label: Approve }}\n"
+                "version: 1\ndescription: Bad personal escape\ndefaults:\n  role: dev\n  on_failure: {{ \"*\": ask }}\nnodes:\n  step:\n    kind: agent\n    prompt: {{ file: \"{bad_rel}\" }}\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - {{ id: approve, label: Approve }}\n"
             );
             let bad_check = engine.workflows().check_source_with_context_scoped(
                 &bad_personal_wf,
@@ -4107,7 +4110,7 @@ nodes:
         }
         // Negative control: project workflow referencing a symlinked prompt file MUST fail static
         // check even when `allow_person = true`.
-        let proj_sym_wf_src = "version: 1\ndescription: Project symlink prompt\ndefaults:\n  runner: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/evil.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
+        let proj_sym_wf_src = "version: 1\ndescription: Project symlink prompt\ndefaults:\n  role: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/evil.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
         let proj_sym_wf_path = project.join(".yunta/workflows/proj-symlink.yaml");
         let proj_check = engine.workflows().check_source_with_context_scoped(
             proj_sym_wf_src,

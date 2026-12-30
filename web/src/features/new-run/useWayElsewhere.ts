@@ -23,6 +23,13 @@ export function useWayElsewhere(selected: Target, paused: PausedSetup) {
         return navigate({ to: "/settings/$scope", params: { scope: "project" } });
       case "edit_config":
         return navigate({ to: "/settings/$scope", params: { scope: action.scope } });
+      case "edit_execution":
+        return navigate({
+          to: "/settings/$scope",
+          params: { scope: "execution" },
+          search: { layer: action.scope === "person" ? "person" : "project" },
+          hash: "profiles",
+        });
       case "check_providers":
         return navigate({ to: "/providers" });
       case "run_migrate":

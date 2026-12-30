@@ -19,8 +19,8 @@ use crate::event::{
 };
 use crate::grant::GrantScope;
 use crate::id::{
-    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
-    ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, StepId, TaskId, Timestamp,
+    AgentName, DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId,
+    OutputName, ProjectId, ProviderId, RunId, Seq, SessionId, StepId, TaskId, Timestamp,
     WorkflowName,
 };
 use crate::mark::Marked;
@@ -335,17 +335,17 @@ pub struct RunState {
     /// Whether this run started with `ask_always: true`.
     #[serde(default)]
     pub ask_always: bool,
-    /// Per-node or wildcard runner overrides recorded at run start.
+    /// Per-node or wildcard agent profile overrides recorded at run start.
     #[serde(default)]
-    pub runner_overrides: BTreeMap<String, crate::id::RunnerName>,
+    pub agent_profile_overrides: BTreeMap<String, crate::id::AgentName>,
     /// The versions the run fixed and the models people picked for it.
     #[serde(default)]
     pub models: crate::model::RunModels,
-    /// The runner a person resumed with in the one seat of each of these steps. It has the seat
+    /// The agent profile a person resumed with in the one seat of each of these steps. It has the seat
     /// until the step finishes or a person names another: a resume that names none and a restart
-    /// of the daemon leave it there. Not a pick, which gives a runner another model in its seat.
+    /// of the daemon leave it there. Not a pick, which gives an agent profile another model in its seat.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub taken_seats: BTreeMap<NodePath, RunnerName>,
+    pub taken_seats: BTreeMap<NodePath, AgentName>,
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
@@ -410,7 +410,7 @@ impl Default for RunState {
             spend_project: None,
             changed_paths: BTreeSet::new(),
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: crate::model::RunModels::default(),
             taken_seats: BTreeMap::new(),
             merge_repair_item_id: None,
@@ -811,7 +811,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             effective_level,
             spend_project,
             ask_always,
-            runner_overrides,
+            agent_profile_overrides,
             models,
             merge_repair_item_id,
             ..
@@ -830,7 +830,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.effective_level = *effective_level;
             state.spend_project = spend_project.clone();
             state.ask_always = *ask_always;
-            state.runner_overrides = runner_overrides.clone();
+            state.agent_profile_overrides = agent_profile_overrides.clone();
             state.models = models.clone();
             state.merge_repair_item_id = merge_repair_item_id.clone();
             state.status = RunStatus::Running;
@@ -849,12 +849,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.visits.run_stops(at, &state.outlives_a_stop());
         }
         EventBody::RunResumed {
-            runner_override,
+            agent_profile_override,
             step,
             versions,
         } => {
-            if let Some((step, runner)) = step.clone().zip(runner_override.clone()) {
-                state.taken_seats.insert(step, runner);
+            if let Some((step, agent_profile)) = step.clone().zip(agent_profile_override.clone()) {
+                state.taken_seats.insert(step, agent_profile);
             }
             state.models.fix(versions.clone());
             state.stop_reason = None;
@@ -891,14 +891,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.grants.entry(scope).or_insert(0);
             *entry = entry.saturating_add(*amount);
         }
-        EventBody::RunnerRebound {
-            runner,
+        EventBody::AgentProfileRebound {
+            agent_profile,
             config,
             versions,
             ..
         } => {
-            state.config.runners.insert(runner.clone(), config.clone());
-            state.models.redefine(runner);
+            state
+                .config
+                .agent_profiles
+                .insert(agent_profile.clone(), config.clone());
+            state.models.redefine(agent_profile);
             state.models.fix(versions.clone());
         }
         EventBody::ModelPicked { pick, .. } => state.models.picks.push(pick.clone()),
@@ -1439,7 +1442,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         node_state.last_failed = None;
                         node_state.stopped = stopped;
                         node_state.consecutive_failures = 0;
-                        // `rebind` swaps the runner's definition, then continues as `retry`.
+                        // `rebind` swaps the agent profile's definition, then continues as `retry`.
                         if !is_active_call
                             && matches!(option.as_str(), "retry" | "rebind")
                             && node_state.last_visit_was_routed
@@ -1869,7 +1872,7 @@ mod tests {
             cli: KnownCli::lookup(provider),
             effort: None,
             review_role: None,
-            runner_name: None,
+            agent_profile_name: None,
             launch: crate::launch::SessionLaunch::example(),
         }
     }
@@ -2192,14 +2195,14 @@ mod tests {
         assert_eq!(read, state);
     }
 
-    /// Each step keeps the runner a person resumed with there until it finishes, or the call it is
+    /// Each step keeps the agent profile a person resumed with there until it finishes, or the call it is
     /// in does. A resume for another step takes nothing from it, and neither does one that names no
-    /// runner.
+    /// agent profile.
     #[test]
-    fn a_step_keeps_the_runner_a_person_resumed_with() {
+    fn a_step_keeps_the_agent_profile_a_person_resumed_with() {
         let step = |path: &str| NodePath::parse(path).unwrap();
         let resumes = |path: Option<&str>| EventBody::RunResumed {
-            runner_override: path.map(|_| RunnerName::parse("spare").unwrap()),
+            agent_profile_override: path.map(|_| AgentName::parse("spare").unwrap()),
             step: path.map(step),
             versions: BTreeMap::new(),
         };
@@ -2230,22 +2233,22 @@ mod tests {
         }
     }
 
-    /// A rebound runner replaces the frozen definition, so every later launch of it reads the new
+    /// A rebound agent profile replaces the frozen definition, so every later launch of it reads the new
     /// one with no config file in sight.
     #[test]
-    fn a_rebound_runner_replaces_the_frozen_definition() {
-        let builder = crate::id::RunnerName::parse("builder").unwrap();
+    fn a_rebound_agent_profile_replaces_the_frozen_definition() {
+        let builder = crate::id::AgentName::parse("builder").unwrap();
         let mut state = RunState::default();
-        state.config.runners.insert(
+        state.config.agent_profiles.insert(
             builder.clone(),
-            crate::config::RunnerConfig {
+            crate::config::AgentProfile {
                 model: Some("opus".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
-        let rebound = crate::config::RunnerConfig {
+        let rebound = crate::config::AgentProfile {
             model: Some("gemini-4-neon".into()),
-            ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("antigravity").unwrap())
+            ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("antigravity").unwrap())
         };
         let state = fold(
             state,
@@ -2254,15 +2257,15 @@ mod tests {
                 seq: Seq::new(1).unwrap(),
                 at: Timestamp::from_millis(1),
                 actor: Actor::engine(),
-                body: EventBody::RunnerRebound {
-                    runner: builder.clone(),
+                body: EventBody::AgentProfileRebound {
+                    agent_profile: builder.clone(),
                     config: rebound.clone(),
                     versions: BTreeMap::new(),
                     warnings: Vec::new(),
                 },
             },
         );
-        assert_eq!(state.config.runners[&builder], rebound);
+        assert_eq!(state.config.agent_profiles[&builder], rebound);
     }
 
     #[test]
@@ -2377,7 +2380,7 @@ mod tests {
                     effective_level: None,
                     spend_project: Some("payments".into()),
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,

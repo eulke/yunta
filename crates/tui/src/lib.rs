@@ -585,17 +585,17 @@ mod tests {
         );
     }
 
-    /// The run preview identifies the active runner even when the review role has a different name.
+    /// The run preview identifies the active agent profile even when the review role has a different name.
     /// Reached by: `crates/render/src/relay.rs`, `crates/tui/src/views/runs.rs`
     #[cfg(unix)]
     #[test]
-    fn runner_icons_keep_the_active_reviewer_and_its_model_in_the_run_preview() {
+    fn agent_profile_icons_keep_the_active_reviewer_and_its_model_in_the_run_preview() {
         let mut run = yunta_testkit::run_thread::RecordedRun::in_state("beside_reviewing")
             .unwrap()
             .run;
         let agent = run.sessions.iter_mut().find(|s| s.active).unwrap();
-        agent.runner = "rescue".into();
-        agent.icon = Some(yunta_domain::config::RunnerIcon::Fox);
+        agent.agent_profile = "rescue".into();
+        agent.icon = Some(yunta_domain::config::AgentProfileIcon::Fox);
         let mut app = seeded_app();
         app.runs.clear();
         app.apply_news(News::RunsLoaded(vec![run]));
@@ -1231,19 +1231,19 @@ nodes:
 
     #[test]
     fn editor_handles_agent_workflow_vscode_wait_workflow_switch_settings_and_palette_paste() {
-        // 1. Agent workflow YAML with runner name not in Config::default() passes local syntax check.
+        // 1. Agent workflow YAML with role name not in Config::default() passes local syntax check.
         let agent_yaml = "\
 version: 1
-description: custom runner agent workflow
+description: custom role agent workflow
 nodes:
   plan:
     kind: agent
-    runner: custom-claude
+    role: custom-claude
     prompt: Draft the implementation plan
 ";
         assert!(
             crate::editor::extract_workflow_syntax_diagnostics(agent_yaml).is_empty(),
-            "local syntax check must never fail on custom runners outside Config::default()"
+            "local syntax check must never fail on custom roles outside Config::default()"
         );
 
         // 2. VS Code / Cursor always pass --wait even when jump_line is None, never duplicating it.
@@ -1566,7 +1566,7 @@ nodes:
                 risk: MigrationRisk::UserFileEdit,
                 target: ".yunta/config.yaml".into(),
                 summary: "Migrate pinned starter models to provider auto default".into(),
-                preview: "--- .yunta/config.yaml\n+++ .yunta/config.yaml\n@@ -2,3 +2,2 @@\n runners:\n-  model: claude-sonnet-4-6\n".into(),
+                preview: "--- .yunta/config.yaml\n+++ .yunta/config.yaml\n@@ -2,3 +2,2 @@\n agent_profiles:\n-  model: claude-sonnet-4-6\n".into(),
                 backup_path: None,
                 reversible: true,
                 expected_revision: Some("sha256-cfg-1".into()),
@@ -1907,7 +1907,7 @@ nodes:
     fn providers_says_each_list_by_family_and_why_there_is_none() {
         use yunta_domain::model::{ModelFamily, ModelRule};
         use yunta_protocol::methods::Refresh;
-        use yunta_protocol::views::RunnerModelView;
+        use yunta_protocol::views::AgentProfileModelView;
         use yunta_testkit::model_picker::{CaseLists, ListChange, ModelPickerScript};
 
         let script = ModelPickerScript::load().expect("the model picker script parses");
@@ -1917,7 +1917,7 @@ nodes:
             fix: "install the CLI".into(),
         };
         let mut statuses = script.statuses(&[("codex".to_string(), not_installed)].into());
-        let latest = RunnerModelView {
+        let latest = AgentProfileModelView {
             icon: None,
             rule: ModelRule::Latest {
                 family: ModelFamily {
@@ -1930,11 +1930,11 @@ nodes:
             newer: None,
             from_starter: false,
         };
-        let reviewer = RunnerModelView {
-            icon: Some(yunta_domain::config::RunnerIcon::Owl),
+        let reviewer = AgentProfileModelView {
+            icon: Some(yunta_domain::config::AgentProfileIcon::Owl),
             ..latest.clone()
         };
-        statuses[0].runner_models = [
+        statuses[0].agent_profile_models = [
             ("builder".to_string(), latest),
             ("reviewer".to_string(), reviewer),
         ]
@@ -2056,7 +2056,7 @@ nodes:
             available: true,
             hosts: vec!["api.anthropic.com".into()],
             loopback_ipc: false,
-            runner_models: Default::default(),
+            agent_profile_models: Default::default(),
             gateway: None,
             issues: vec![route_issue.clone()],
         }]));
@@ -2435,7 +2435,7 @@ nodes:
                 available: true,
                 hosts: Vec::new(),
                 loopback_ipc: false,
-                runner_models: Default::default(),
+                agent_profile_models: Default::default(),
                 gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
                     builtin: false,
                     origin: Some("http://127.0.0.1:18787".into()),

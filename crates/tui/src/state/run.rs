@@ -179,9 +179,9 @@ pub(crate) enum Wants {
     NewRun {
         request: String,
     },
-    /// The list of who takes over from `runner`, in Settings.
+    /// The list of who takes over from `agent_profile`, in Settings.
     WhoTakesOver {
-        runner: String,
+        agent_profile: String,
     },
     /// The text of the box in the person's own editor.
     EditText,
@@ -1501,7 +1501,9 @@ impl RunScreen {
                 self.keeps_in_view = true;
                 self.turn_over(Fold::Relay(at), false)
             }
-            Stop::TakesOver { runner, .. } => Turn::wants(Wants::WhoTakesOver { runner }),
+            Stop::TakesOver { agent_profile, .. } => {
+                Turn::wants(Wants::WhoTakesOver { agent_profile })
+            }
             Stop::Tools(session, call) => {
                 let by_itself = self.rests_open(&session, call);
                 self.turn_over(Fold::Tools(session, call), by_itself)
@@ -1836,7 +1838,7 @@ impl RunScreen {
     }
 
     pub(crate) fn recipient_label(&self, to: &Recipient) -> String {
-        let (Some(runner), Some(_)) = (&to.runner, to.icon) else {
+        let (Some(agent_profile), Some(_)) = (&to.agent_profile, to.icon) else {
             return to.label.clone();
         };
         let role = match (&to.to, self.window.run()) {
@@ -1845,9 +1847,9 @@ impl RunScreen {
                 .iter()
                 .find(|s| &s.id == session)
                 .map(|s| self.session_role(s)),
-            _ => Some(runner.as_str()),
+            _ => Some(agent_profile.as_str()),
         };
-        crate::theme::with_runner(&to.label, role, runner, to.icon)
+        crate::theme::with_agent_profile(&to.label, role, agent_profile, to.icon)
     }
 
     fn pick_recipient(&mut self) {

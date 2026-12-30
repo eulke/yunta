@@ -421,7 +421,7 @@ impl Effect {
                 resume: RunResumeParams {
                     run_id: run_id.clone(),
                     grant: None,
-                    runner_override: None,
+                    agent_profile_override: None,
                     model: None,
                 },
                 return_after_commit: true,
@@ -1351,7 +1351,7 @@ impl TextEditBuffer {
         self.insert(&clean_lines(raw));
     }
 
-    /// Commands and runner instructions keep literal whitespace. Reject unsafe controls as
+    /// Commands and agent profile instructions keep literal whitespace. Reject unsafe controls as
     /// a unit so removing them cannot join tokens or change what the person asks for.
     pub(crate) fn insert_literal(&mut self, raw: &str) -> bool {
         let text = raw.replace("\r\n", "\n").replace('\r', "\n");

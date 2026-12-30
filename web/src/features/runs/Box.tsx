@@ -11,17 +11,19 @@ import {
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { AgentFace } from "../../components/AgentFace";
 import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
-import { RunnerFace } from "../../components/RunnerFace";
 import { ErrorBanner } from "../../components/StateNotice";
 import { LevelMark, UsageBar } from "../../components/UsageMeter";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import { markOf } from "../../lib/marks";
+import { AgentName } from "../models/AgentName";
 import { ModelList, ModelsFooter } from "../models/ModelList";
 import type { ModelPill } from "../models/nextModel";
 import { ProviderMark } from "../models/ProviderMark";
+import { spokenAgentProfile } from "../models/roleBinding";
 import { AmountToAdd } from "./AmountToAdd";
 import { Confirming } from "./Confirming";
 import { LeewayLine, LeewayWays } from "./Leeway";
@@ -385,7 +387,7 @@ function Recipients({
   const label = privateQuestion ? "Side chat" : current.label;
   const name = label.replace(/^To /, "").split(" · ")[0];
   const avatar = privateQuestion ? <PrivateChatMark /> : <RecipientMark recipient={current} />;
-  const description = privateQuestion ? "Only you" : runnerDescription(current);
+  const description = privateQuestion ? "Only you" : profileDescription(current);
   const change = interrupt ? "Change recipient or interrupt turn" : "Change recipient";
   if (recipients.length === 1 && !mayAsk && !interrupt) {
     return (
@@ -433,7 +435,7 @@ function Recipients({
           <DropdownMenu.RadioGroup value={privateQuestion ? "side_chat" : current.id}>
             {recipients.map((recipient) => {
               const { id, label, to } = recipient;
-              const details = runnerDescription(recipient);
+              const details = profileDescription(recipient);
               return (
                 <DropdownMenu.RadioItem
                   key={id}
@@ -492,14 +494,14 @@ function Recipients({
   );
 }
 
-function runnerDescription({ runner, icon }: Recipient) {
-  if (!runner) return undefined;
-  return icon ? `Runner ${runner} · ${icon}` : `Runner ${runner}`;
+function profileDescription({ agent_profile: profile, icon }: Recipient) {
+  if (!profile) return undefined;
+  return icon ? `Agent profile ${profile} · ${icon}` : `Agent profile ${profile}`;
 }
 
 function RecipientMark({ recipient }: { recipient: Recipient }) {
   return isAnAgent(recipient.to) ? (
-    <RunnerFace icon={recipient.icon} size={25} />
+    <AgentFace icon={recipient.icon} size={25} />
   ) : (
     <GitBranch aria-hidden />
   );
@@ -592,6 +594,11 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
 function NextModelPill({ pill, off }: { pill: ModelPill; off: string | null }) {
   const { live } = useRunScreen();
   const view = live.model.models(useClock(live));
+  const { target } = pill;
+  const reviewer = target?.reviewer ? `${target.reviewer} · ` : "";
+  const description = target
+    ? reviewer + spokenAgentProfile(target)
+    : `Workflow role: ${pill.role}${pill.icon ? ` · ${pill.icon}` : ""}`;
   const close = () => live.act({ kind: "model", act: { kind: "close" } });
   return (
     <Picker
@@ -609,12 +616,12 @@ function NextModelPill({ pill, off }: { pill: ModelPill; off: string | null }) {
           className="pill"
           data-pill="open"
           aria-disabled={off !== null}
-          title={off ?? (pill.icon ? `Model for ${pill.runner}` : undefined)}
+          title={off ?? description}
           aria-label={pill.spoken}
-          aria-description={pill.icon ? `Runner ${pill.runner} · ${pill.icon}` : undefined}
+          aria-description={description}
         >
           {pill.icon ? (
-            <RunnerFace icon={pill.icon} size={19} />
+            <AgentFace icon={pill.icon} size={19} />
           ) : pill.provider ? (
             <ProviderMark cli={pill.cli} />
           ) : null}
@@ -625,6 +632,14 @@ function NextModelPill({ pill, off }: { pill: ModelPill; off: string | null }) {
     >
       {view ? (
         <>
+          {target && (
+            <div className="picker-back">
+              <span className="pl-2 [overflow-wrap:anywhere]">
+                {reviewer}
+                <AgentName {...target} />
+              </span>
+            </div>
+          )}
           <ModelList
             view={view}
             onAct={(step) => live.act({ kind: "model", act: { kind: "step", step } })}

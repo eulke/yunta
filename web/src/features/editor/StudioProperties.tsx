@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Button } from "../../components/ui";
 import type { WasmGraphNode, WorkflowEditOp } from "../../lib/domainWasm";
 import type { WorkflowUsageView } from "../../protocol/generated";
-import { hasRunner } from "./RunnerFields";
+import { hasRole } from "./RoleFields";
 import { LIMIT_KEYS, type LimitDraft, StudioLimit } from "./StudioLimit";
 
 const labels: Record<string, string> = {
@@ -37,7 +37,7 @@ const lists = new Set([
   "allows_protected_proposal",
   "approvers",
 ]);
-const RUNNER_KEYS = new Set(["runner", "runners"]);
+const ROLE_KEYS = new Set(["role", "roles"]);
 const mappings = new Set(["attributes", "outputs", "inputs", "gates", "defaults", "set"]);
 const flags = new Set(["standby", "invariant", "draft", "repeatable"]);
 const mainFields: Record<string, string[]> = {
@@ -57,7 +57,7 @@ export type PropertyDraft = { kind: "property"; key: string; value: string };
 export type ApplyEdit = (edit: WorkflowEditOp, then?: WorkflowEditOp) => boolean;
 
 export function StudioProperties({
-  runners,
+  roleChoices,
   outsidePlan,
   connections,
   node,
@@ -69,8 +69,8 @@ export function StudioProperties({
   setDraft,
   apply,
 }: {
-  /** Who runs it, which is chosen among the runners of the project. */
-  runners: ReactNode;
+  /** Who runs it, chosen among workflow roles and agent profiles. */
+  roleChoices: ReactNode;
   /** How far it goes by itself, in a control of its own. `null` leaves it a field of text. */
   outsidePlan: ReactNode;
   connections: ReactNode;
@@ -91,7 +91,7 @@ export function StudioProperties({
   const fields = properties.filter(
     ([key]) =>
       !LIMIT_KEYS.includes(key) &&
-      (!node || !hasRunner(node) || !RUNNER_KEYS.has(key)) &&
+      (!node || !hasRole(node) || !ROLE_KEYS.has(key)) &&
       (outsidePlan === null || key !== "outside_plan"),
   );
   const keys = new Map(fields);
@@ -224,9 +224,9 @@ export function StudioProperties({
 
   return (
     <>
-      {(runners || primary.length > 0) && (
+      {(roleChoices || primary.length > 0) && (
         <section className="studio-primary space-y-3">
-          {runners}
+          {roleChoices}
           {primary.map(field)}
         </section>
       )}

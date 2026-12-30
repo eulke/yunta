@@ -23,7 +23,7 @@ use super::work::PlanWork;
 use super::{PlanDocument, PlanStep};
 use crate::document::SpecDocument;
 use crate::event::{Event, EventBody};
-use crate::id::{DecisionId, NodePath, RunnerName, Seq, SessionId, TaskId};
+use crate::id::{AgentName, DecisionId, NodePath, Seq, SessionId, TaskId};
 use crate::model::capital;
 use crate::outline::step_name;
 use crate::outside_plan::{
@@ -426,7 +426,7 @@ struct Facts<'a> {
 
 /// What one reviewer thinks of a test.
 struct Answer<'a> {
-    by: (&'a NodePath, Option<&'a RunnerName>),
+    by: (&'a NodePath, Option<&'a AgentName>),
     content: Option<&'a str>,
     agrees: bool,
     says: &'a str,
@@ -448,7 +448,7 @@ impl<'a> Facts<'a> {
             tests.extend(found.map(|(file, _)| file.was.as_ref().unwrap_or(&file.path).clone()));
         }
         let mut asked_by_name = BTreeSet::new();
-        let mut roles: BTreeMap<&SessionId, Option<&RunnerName>> = BTreeMap::new();
+        let mut roles: BTreeMap<&SessionId, Option<&AgentName>> = BTreeMap::new();
         let mut reviews: BTreeMap<&str, Vec<Answer<'a>>> = BTreeMap::new();
         for event in run.events {
             match &event.body {

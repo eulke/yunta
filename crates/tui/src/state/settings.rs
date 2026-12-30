@@ -2,32 +2,33 @@
 //! Local edits are checked before changing the draft. A late server preview
 //! can update effective labels for the matching generation, never the source.
 //!
-//! The runners of a layer have lines among its fields and rules of their own: [`runners`]. So does
+//! The agent profiles of a layer have lines among its fields and rules of their own: [`agent_profiles`]. So does
 //! what a step does outside its plan, in [`leeway`].
 
+pub(crate) mod agent_profiles;
 mod controls;
 pub(crate) mod fallbacks;
 pub(crate) mod identity;
 pub(crate) mod leeway;
-pub(crate) mod runners;
 #[cfg(test)]
 mod tests;
 mod values;
 
 pub(crate) use crate::settings::local_value;
 use crate::settings::{field_choices, full_label, Choices};
+use agent_profiles::{agent_profile_line, AGENT_PROFILES};
 use controls::ordered;
 pub(crate) use controls::Selection;
-use runners::{runner_line, RUNNERS};
 use values::{cycle_unit, json_value, typed_price, typed_value};
-use yunta_domain::id::CommandName;
+use yunta_domain::id::{AgentName, CommandName};
+use yunta_render::role_assignments;
 
 use std::ops::Range;
 
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::settings::{form, ConfigEdit, ConfigField, ConfigForm};
-use yunta_render::runner_settings::RunnersAction;
+use yunta_render::agent_profile_settings::AgentProfilesAction;
 
 use super::{
     Effect, KeyCode, KeyEvent, KeyModifiers, ScopeConfigState, SettingsScope, TuiApp, UpdateOutcome,
@@ -38,11 +39,12 @@ type Edited = Result<Vec<Effect>, String>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
-    pub runners: runners::Runners,
+    pub agent_profiles: agent_profiles::AgentProfiles,
     leeway: leeway::LeewayDraft,
     pub form: Option<ConfigForm>,
     pub cursor: usize,
     pub advanced: bool,
+    focus_agent_profiles: bool,
     pub generation: u64,
     pub error: Option<String>,
     pub preview_error: Option<String>,
@@ -80,7 +82,8 @@ pub(crate) enum Edit {
 impl Edit {
     pub fn prompt(&self) -> String {
         match self {
-            Self::Name(RUNNERS) => "Runner name".into(),
+            Self::Name(AGENT_PROFILES) => "Profile name".into(),
+            Self::Name(role_assignments::KEY) => "Workflow role".into(),
             Self::Name("commands") => "Command name".into(),
             Self::Name(PRICES) => "Model to price, by its ID".into(),
             Self::Name(_) => "Dotted field path".into(),
@@ -156,9 +159,9 @@ impl ScopeConfigState {
         if let Some(before) = &self.fields.form {
             draft.keep_the_other_layers(before);
         }
-        self.fields.runners.settings.form_read(&draft);
+        self.fields.agent_profiles.settings.form_read(&draft);
         self.fields.form = Some(draft);
-        self.fields.list_runners(selected.as_deref());
+        self.fields.list_agent_profiles(selected.as_deref());
         self.fields.error = None;
         self.fields.preview_error = None;
         self.fields.generation = self.fields.generation.wrapping_add(1);
@@ -203,9 +206,9 @@ impl Fields {
                     }
                 }
             }
-            self.runners.settings.form_read(form);
+            self.agent_profiles.settings.form_read(form);
         }
-        self.place_runners();
+        self.place_agent_profiles();
     }
 }
 
@@ -304,7 +307,11 @@ fn add_named_fields(form: &mut ConfigForm) {
         .count();
     form.fields.splice(at..at, extra);
     fn visit(value: &Value, path: &mut Vec<String>, fields: &mut Vec<ConfigField>) {
-        if path == &["version"] || path == &[RUNNERS] || fields.iter().any(|f| &f.path == path) {
+        if path == &["version"]
+            || path == &[role_assignments::KEY]
+            || path == &[AGENT_PROFILES]
+            || fields.iter().any(|f| &f.path == path)
+        {
             return;
         }
         if let Some(map) = value.as_object() {
@@ -355,8 +362,8 @@ impl TuiApp {
             edit.select(0);
         }
         self.settings_edit_line.insert_paste(raw);
-        if matches!(self.editing_field, Some(Edit::Name(RUNNERS))) {
-            self.runner_name_changed();
+        if matches!(self.editing_field, Some(Edit::Name(AGENT_PROFILES))) {
+            self.agent_profile_name_changed();
         }
     }
 
@@ -382,6 +389,9 @@ impl TuiApp {
         let edit = match edit {
             ConfigEdit::Set { path, value } => {
                 if let Some(form) = &cfg.fields.form {
+                    if matches!(path.as_slice(), [group, _] if group == role_assignments::KEY) {
+                        role_assignments::check_target(form, value.as_str().unwrap_or_default())?;
+                    }
                     if let Some(reason) = form
                         .fields
                         .iter()
@@ -464,7 +474,7 @@ impl TuiApp {
                     value,
                 }
             }
-            Edit::Name(RUNNERS) => return self.keep_runner_name(),
+            Edit::Name(AGENT_PROFILES) => return self.keep_agent_profile_name(),
             Edit::Name(group) => {
                 let name = text.trim().to_owned();
                 if group == "commands" {
@@ -491,6 +501,20 @@ impl TuiApp {
                 {
                     return Err("Already in this layer. Edit the existing field.".into());
                 }
+                if group == role_assignments::KEY {
+                    AgentName::parse(&name)
+                        .map_err(|_| "Enter a workflow role such as reviewer.")?;
+                    let form = self
+                        .config_state(self.settings_scope)
+                        .fields
+                        .form
+                        .as_ref()
+                        .ok_or("Open Settings again.")?;
+                    let role = field(path, role_assignments::SECTION, &name, "text");
+                    let (edit, text) = self.start_field(form, role)?;
+                    self.open_setting(edit, text);
+                    return Ok(Vec::new());
+                }
                 self.open_setting(Edit::New { group, name }, String::new());
                 return Ok(Vec::new());
             }
@@ -516,11 +540,11 @@ impl TuiApp {
             Edit::Remove { path, .. } => {
                 if let Some(name) = path
                     .get(1)
-                    .filter(|_| path.first().is_some_and(|at| at == RUNNERS))
+                    .filter(|_| path.first().is_some_and(|at| at == AGENT_PROFILES))
                 {
-                    let remove = RunnersAction::RemoveRunner(name.clone());
+                    let remove = AgentProfilesAction::RemoveAgentProfile(name.clone());
                     self.close_setting();
-                    return Ok(self.act_on_runners(remove));
+                    return Ok(self.act_on_agent_profiles(remove));
                 }
                 ConfigEdit::Unset { path }
             }
@@ -585,8 +609,8 @@ impl TuiApp {
                     if let Edit::Order { adding, .. } = &mut edit {
                         *adding = None;
                         self.open_setting(edit, String::new());
-                    } else if matches!(edit, Edit::Name(RUNNERS)) {
-                        self.leave_runner_name();
+                    } else if matches!(edit, Edit::Name(AGENT_PROFILES)) {
+                        self.leave_agent_profile_name();
                     } else {
                         self.close_setting();
                     }
@@ -635,10 +659,10 @@ impl TuiApp {
                         _ => return Ok(Vec::new()),
                     }
                     edit.select(0);
-                    let names_a_runner = matches!(edit, Edit::Name(RUNNERS));
+                    let names_an_agent_profile = matches!(edit, Edit::Name(AGENT_PROFILES));
                     self.editing_field = Some(edit);
-                    if names_a_runner {
-                        self.runner_name_changed();
+                    if names_an_agent_profile {
+                        self.agent_profile_name_changed();
                     }
                 }
             }
@@ -650,15 +674,24 @@ impl TuiApp {
             .as_ref()
             .ok_or("Open Advanced YAML to repair this layer.")?;
         let selected = fields.selected().ok_or("No field selected.")?.clone();
-        if let Some(line) = runner_line(&selected) {
+        if let Some(line) = agent_profile_line(&selected) {
             match (key.code, line) {
-                (KeyCode::Enter | KeyCode::Char(' '), line) => return self.open_runner_line(line),
-                (KeyCode::Char('f'), runners::RunnerLine::Runner(runner)) => {
-                    return self.edit_identity(runner)
+                (KeyCode::Enter | KeyCode::Char(' '), line) => {
+                    return self.open_agent_profile_line(line)
                 }
-                (KeyCode::Char('x'), line) => return self.remove_runner_line(line),
+                (
+                    KeyCode::Char('f'),
+                    agent_profiles::AgentProfileLine::AgentProfile(agent_profile),
+                ) => return self.edit_identity(agent_profile),
+                (KeyCode::Char('x'), line) => return self.remove_agent_profile_line(line),
                 _ => {}
             }
+        }
+        if selected.kind == "add_assignment"
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+        {
+            self.open_setting(Edit::Name(role_assignments::KEY), String::new());
+            return Ok(Vec::new());
         }
         let value = local_value(form, &selected.path);
         let leeway = selected.leeway.as_ref().and_then(|_| fields.leeway());
@@ -667,7 +700,7 @@ impl TuiApp {
             return self.reset_leeway(&view);
         }
         match key.code {
-            KeyCode::Char('+') => return self.add_runner(),
+            KeyCode::Char('+') => return self.add_agent_profile(),
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
             KeyCode::Char('p') if self.settings_scope == SettingsScope::Person => {
                 self.open_setting(Edit::Name(PRICES), String::new());
@@ -743,7 +776,7 @@ impl TuiApp {
                 return idle();
             }
             if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                && self.step_in_runner(key.code == KeyCode::Right)
+                && self.step_in_agent_profile(key.code == KeyCode::Right)
             {
                 return idle();
             }
@@ -768,7 +801,9 @@ impl TuiApp {
                 }
                 KeyCode::Home | KeyCode::Char('g') => Some(0),
                 KeyCode::End | KeyCode::Char('G') => Some(total.saturating_sub(1)),
-                KeyCode::Char('f') if fields.selected().and_then(runner_line).is_some() => None,
+                KeyCode::Char('f') if fields.selected().and_then(agent_profile_line).is_some() => {
+                    None
+                }
                 KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a' | 'p') => None,
                 _ => return None,
             };

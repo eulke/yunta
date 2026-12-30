@@ -7,13 +7,13 @@
 //!
 //! - The arrows pick each model they pass, and in Settings each pick goes to the draft. So
 //!   `edits_made` compares the draft those edits leave with the one the stated edits leave.
-//! - In a wide window a runner's fallbacks have a column; in a narrow one they are under its model.
+//! - In a wide window an agent profile's fallbacks have a column; in a narrow one they are under its model.
 //!   Its provider and what names it are not in its line: they are read where the terminal says
 //!   them, in the help of the line and in the question before it is removed. Names without room
 //!   there end in an ellipsis, and the open list has them all.
 //! - `lead_says` reads what stands under the table while the keys are in it.
 //! - `can_save` presses `w` on a copy: a draft that can be saved is checked first.
-//! - `create_runner` is `+`, the key that adds one, on the runner being added.
+//! - `create_agent_profile` is `+`, the key that adds one, on the agent profile being added.
 //! - `another_model` presses `Enter` on that row of an open list. The arrows of a list pick
 //!   nothing, so while its models are open `pick_model` goes to the model and presses `Enter`.
 //! - The terminal scrolls the table, the models and the fallbacks, so what a case looks at is read
@@ -23,19 +23,19 @@ use std::collections::{BTreeMap, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::config::ConfigScope;
-use yunta_domain::id::RunnerName;
+use yunta_domain::id::AgentName;
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::{Refresh, Role};
 use yunta_protocol::views::ProjectView;
+use yunta_render::agent_profile_settings::{ANOTHER_MODEL, IF_IT_CANNOT_RUN};
 use yunta_render::model_picker::CHOOSE_A_MODEL;
-use yunta_render::runner_settings::{ANOTHER_MODEL, IF_IT_CANNOT_RUN};
 use yunta_testkit::model_picker::{
-    ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownFallback, ShownFallbacks,
-    ShownRule, ShownRunner, Step,
+    ListChange, ModelPickerScript, Place, ScriptCase, SettingsPlace, ShownAgentProfile,
+    ShownFallback, ShownFallbacks, ShownRule, Step,
 };
 
 use crate::intent::{Effect, News, SettingsScope};
-use crate::state::settings::runners::runner_line;
+use crate::state::settings::agent_profiles::agent_profile_line;
 use crate::state::{seeded_app, ScreenId};
 use crate::theme::TuiTheme;
 use crate::views::buffer_to_plain_lines;
@@ -56,21 +56,21 @@ const TALL: u16 = 120;
 
 /// Every case holds on the terminal; a failure names each case that fails, not only the first.
 ///
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/agent_profile_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_runners_of_settings_run_every_case() {
+fn the_agent_profiles_of_settings_run_every_case() {
     run_script(WIDE, &TuiTheme::plain_unicode());
 }
 
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/agent_profile_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_runners_of_settings_run_every_case_on_the_smallest_terminal() {
+fn the_agent_profiles_of_settings_run_every_case_on_the_smallest_terminal() {
     run_script(SMALL, &TuiTheme::plain_unicode());
 }
 
-/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/runner_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
+/// Reached by: `crates/render/src/model_picker.rs`, `crates/render/src/agent_profile_settings.rs`, `crates/testkit/data/model_picker_script.json`, `crates/testkit/src/model_picker.rs`
 #[test]
-fn the_runners_of_settings_run_every_case_without_the_glyphs_of_a_rich_terminal() {
+fn the_agent_profiles_of_settings_run_every_case_without_the_glyphs_of_a_rich_terminal() {
     run_script(SMALL, &TuiTheme::plain_ascii());
 }
 
@@ -189,13 +189,18 @@ impl<'a> Driver<'a> {
             }
             None => SettingsScope::Person,
         };
-        let runners = place.runners.iter().map(|(name, entry)| ConfigEdit::Set {
-            path: vec!["runners".into(), name.clone()],
-            value: entry.clone(),
-        });
-        let runners: Vec<ConfigEdit> = runners.collect();
-        let written = form("", ConfigScope::Project, &runners, None);
-        self.taken = written.expect("the script's runners are a form").source;
+        let agent_profiles = place
+            .agent_profiles
+            .iter()
+            .map(|(name, entry)| ConfigEdit::Set {
+                path: vec!["agent_profiles".into(), name.clone()],
+                value: entry.clone(),
+            });
+        let agent_profiles: Vec<ConfigEdit> = agent_profiles.collect();
+        let written = form("", ConfigScope::Project, &agent_profiles, None);
+        self.taken = written
+            .expect("the script's agent profiles are a form")
+            .source;
         self.app.settings_scope = scope;
         self.press(KeyCode::Char('S'));
         self.tell(News::ConfigLoaded {
@@ -227,7 +232,10 @@ impl<'a> Driver<'a> {
                 } if self.answers => {
                     let draft = form(&source, ConfigScope::Project, &[], None);
                     let draft = draft.expect("the draft stays a configuration");
-                    let written = draft.values.get("runners").and_then(|at| at.as_object());
+                    let written = draft
+                        .values
+                        .get("agent_profiles")
+                        .and_then(|at| at.as_object());
                     let written = written.cloned().unwrap_or_default();
                     let mut preview = self.script.form(self.place, &written);
                     preview.source = source;
@@ -288,7 +296,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// Leaves the name of the runner being added, which goes on to its model.
+    /// Leaves the name of the agent profile being added, which goes on to its model.
     fn leave_name(&mut self) -> Outcome {
         if self.app.editing_settings {
             self.press(KeyCode::Enter);
@@ -304,7 +312,7 @@ impl<'a> Driver<'a> {
     fn on_line(&self) -> Option<&str> {
         let fields = &self.app.config_state(self.app.settings_scope).fields;
         let line = fields.selected()?;
-        runner_line(line).map(|_| line.label.as_str())
+        agent_profile_line(line).map(|_| line.label.as_str())
     }
 
     /// Presses the keys that go to the first line of the table `is_it` takes.
@@ -319,8 +327,8 @@ impl<'a> Driver<'a> {
         Err("the table has no such line to go to".into())
     }
 
-    /// Goes to the line of the runner `name`.
-    fn reach_runner(&mut self, name: &str) -> Outcome {
+    /// Goes to the line of the agent profile `name`.
+    fn reach_agent_profile(&mut self, name: &str) -> Outcome {
         self.close_popup();
         self.go_to_line(|line| line == name)?;
         // The terminal's own grid scrolls to the line with the keys.
@@ -331,15 +339,15 @@ impl<'a> Driver<'a> {
         )
     }
 
-    /// The name on the line of the runner being added.
+    /// The name on the line of the agent profile being added.
     fn new_name(&mut self) -> Result<String, String> {
         let row = self.look().table.rows.pop();
         let row = row.filter(|row| row.fallbacks.is_none());
-        Ok(row.ok_or("no runner is being added")?.name)
+        Ok(row.ok_or("no agent profile is being added")?.name)
     }
 
-    fn open_part(&mut self, runner: &str, part: KeyCode) -> Outcome {
-        self.reach_runner(runner)?;
+    fn open_part(&mut self, agent_profile: &str, part: KeyCode) -> Outcome {
+        self.reach_agent_profile(agent_profile)?;
         self.press(part);
         self.press(KeyCode::Enter);
         same(&self.paint().popup.is_some(), &true)
@@ -433,14 +441,14 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         match step {
-            Step::OpenModels { runner } => match runner {
-                Some(runner) => self.open_part(runner, KeyCode::Left)?,
+            Step::OpenModels { agent_profile } => match agent_profile {
+                Some(agent_profile) => self.open_part(agent_profile, KeyCode::Left)?,
                 None if self.app.editing_settings => {
                     self.press(KeyCode::Enter);
                 }
                 None => {
                     let name = self.new_name()?;
-                    self.reach_runner(&name)?;
+                    self.reach_agent_profile(&name)?;
                     self.press(KeyCode::Right);
                     self.press(KeyCode::Enter);
                 }
@@ -464,13 +472,15 @@ impl<'a> Driver<'a> {
                 self.models()?.follow_latest.ok_or("nothing offers it")?;
                 self.press(KeyCode::Char('f'));
             }
-            Step::OpenFallbacks { runner } => self.open_part(runner, KeyCode::Right)?,
+            Step::OpenFallbacks { agent_profile } => {
+                self.open_part(agent_profile, KeyCode::Right)?
+            }
             Step::AnotherModel {} => {
                 self.reach_in_list(|on| *on == OnRow::AnotherModel)?;
                 self.press(KeyCode::Enter);
             }
-            Step::AddFallback { runner } => {
-                self.reach_fallback(runner)?;
+            Step::AddFallback { agent_profile } => {
+                self.reach_fallback(agent_profile)?;
                 self.press(KeyCode::Enter);
             }
             Step::MoveFallbackUp { entry } => {
@@ -485,29 +495,29 @@ impl<'a> Driver<'a> {
                 self.reach_fallback(entry)?;
                 self.press(KeyCode::Char('x'));
             }
-            Step::RemoveRunner { runner } => {
-                self.reach_runner(runner)?;
+            Step::RemoveAgentProfile { agent_profile } => {
+                self.reach_agent_profile(agent_profile)?;
                 self.press(KeyCode::Char('x'));
                 self.press(KeyCode::Enter);
             }
-            Step::AddRunner {} => self.press(KeyCode::Char('+')),
-            Step::NameRunner { name } => {
+            Step::AddAgentProfile {} => self.press(KeyCode::Char('+')),
+            Step::NameAgentProfile { name } => {
                 if !self.app.editing_settings {
                     let old = self.new_name()?;
-                    self.reach_runner(&old)?;
+                    self.reach_agent_profile(&old)?;
                     self.press(KeyCode::Left);
                     self.press(KeyCode::Enter);
                 }
                 self.write(name);
             }
-            Step::CreateRunner {} => {
+            Step::CreateAgentProfile {} => {
                 self.leave_name()?;
                 self.press(KeyCode::Char('+'));
             }
-            Step::CancelRunner {} => {
+            Step::CancelAgentProfile {} => {
                 self.leave_name()?;
                 let name = self.new_name()?;
-                self.reach_runner(&name)?;
+                self.reach_agent_profile(&name)?;
                 self.press(KeyCode::Char('x'));
             }
             Step::ModelsListed { changes } => self.list_models(changes)?,
@@ -521,29 +531,30 @@ impl<'a> Driver<'a> {
             Step::ModelsAsked { refresh } => same(&self.models_asked.pop_front(), &Some(*refresh)),
             Step::CheckedSays { words } => same(&self.models()?.checked, &self.theme.words(words)),
             Step::LeadSays { words } => {
+                let words = self.theme.words(words);
                 self.close_popup();
                 self.go_to_line(|_| true)?;
                 while self.on_line().is_some() {
                     let screen = self.look().rows.join(" ").replace(['│', '|'], " ");
                     let screen: Vec<&str> = screen.split_whitespace().collect();
-                    if screen.join(" ").contains(words) {
+                    if screen.join(" ").contains(&words) {
                         return Ok(());
                     }
                     self.press(KeyCode::Down);
                 }
                 Err("no line of the table says it".into())
             }
-            Step::RunnersShow { runners } => {
+            Step::AgentProfilesShow { agent_profiles } => {
                 let shown = self.table()?;
-                let stated = runners.iter().enumerate();
-                let stated = stated.map(|(at, row)| self.runner_in_text(row, shown.get(at)));
+                let stated = agent_profiles.iter().enumerate();
+                let stated = stated.map(|(at, row)| self.agent_profile_in_text(row, shown.get(at)));
                 same(&shown, &stated.collect())
             }
-            Step::RunnerShows(stated) => {
+            Step::AgentProfileShows(stated) => {
                 let mut rows = self.table()?.into_iter();
                 let row = rows.find(|row| row.name == stated.name);
-                let row = row.ok_or("no such runner")?;
-                same(&row, &self.runner_in_text(stated, Some(&row)))
+                let row = row.ok_or("no such agent profile")?;
+                same(&row, &self.agent_profile_in_text(stated, Some(&row)))
             }
             Step::RuleShows(stated) => {
                 let seen = self.models()?;
@@ -618,8 +629,8 @@ impl<'a> Driver<'a> {
         self.observe(&Step::EditsMade { edits: Vec::new() })
     }
 
-    /// The table with what the terminal says of each runner outside its line.
-    fn table(&mut self) -> Result<Vec<ShownRunner>, String> {
+    /// The table with what the terminal says of each agent profile outside its line.
+    fn table(&mut self) -> Result<Vec<ShownAgentProfile>, String> {
         self.on_a_copy(|driver| {
             driver.close_popup();
             let mut rows = driver.look().table.rows;
@@ -632,7 +643,7 @@ impl<'a> Driver<'a> {
     }
 
     /// Goes to the line of each of `rows` for what the terminal says of it elsewhere.
-    fn read_beside(&mut self, rows: &mut [ShownRunner]) -> Outcome {
+    fn read_beside(&mut self, rows: &mut [ShownAgentProfile]) -> Outcome {
         let lists = self.script.listed(&self.case.lists, &BTreeMap::new());
         for row in rows.iter_mut().filter(|row| row.model.is_some()) {
             self.go_to_line(|line| line == row.name)?;
@@ -661,7 +672,11 @@ impl<'a> Driver<'a> {
 
     /// `row` as this terminal paints it. A list of names without room ends as it does in `painted`,
     /// when what is there is its start.
-    fn runner_in_text(&self, row: &ShownRunner, painted: Option<&ShownRunner>) -> ShownRunner {
+    fn agent_profile_in_text(
+        &self,
+        row: &ShownAgentProfile,
+        painted: Option<&ShownAgentProfile>,
+    ) -> ShownAgentProfile {
         let all = row.fallbacks.as_ref();
         let is_cut = |shown: &&String| {
             let start = shown.strip_suffix(self.theme.ellipsis());
@@ -670,7 +685,7 @@ impl<'a> Driver<'a> {
             })
         };
         let cut = painted.and_then(|painted| painted.fallbacks.as_ref());
-        ShownRunner {
+        ShownAgentProfile {
             model: row.model.as_ref().map(|model| self.theme.words(model)),
             fallbacks: cut.filter(is_cut).or(all).cloned(),
             ..row.clone()
@@ -711,18 +726,18 @@ impl PressesPicker for Driver<'_> {
     }
 }
 
-/// The table of runners, with what its lines say.
+/// The table of agent profiles, with what its lines say.
 #[derive(Debug, Clone, Default)]
 struct PaintedTable {
-    rows: Vec<ShownRunner>,
-    /// The runner the keys are on.
+    rows: Vec<ShownAgentProfile>,
+    /// The agent profile the keys are on.
     on: Option<String>,
 }
 
 /// The row of the open list the keys are on.
 #[derive(Debug, Clone, PartialEq)]
 enum OnRow {
-    /// An entry, or a runner to add, by its place among them: two entries can read the same.
+    /// An entry, or an agent profile to add, by its place among them: two entries can read the same.
     Listed(usize, String),
     AnotherModel,
     Search,
@@ -831,11 +846,11 @@ impl PaintedFallbacks {
                     let name = says.split(&sep).next().unwrap_or_default();
                     on = Some(OnRow::Listed(place, name.to_string()));
                 }
-                // A model is no name of a runner, and has its provider at the right.
+                // A model is no name of an agent profile, and has its provider at the right.
                 let beside = words.next().map(|(_, beside)| beside);
-                let is_runner = RunnerName::parse(says).is_ok();
+                let is_agent_profile = AgentName::parse(says).is_ok();
                 let says = Some(says.to_string());
-                let (name, model) = if is_runner {
+                let (name, model) = if is_agent_profile {
                     (says, beside)
                 } else {
                     (None, says)
@@ -876,7 +891,7 @@ impl PaintedTable {
         let edge = 1;
         let width = usize::from(grid.buffer.area.width);
         let inside = |y: usize| grid.text(y, edge..width - edge);
-        let heading = (0..screen.len()).find(|y| inside(*y).starts_with("Runners"));
+        let heading = (0..screen.len()).find(|y| inside(*y).starts_with("Agent profiles"));
         let Some(heading) = heading else {
             return Self::default();
         };
@@ -896,7 +911,7 @@ impl PaintedTable {
         for y in heading + 1..screen.len() {
             let full = inside(y);
             let full = bare(full.trim());
-            if full.trim_start_matches("+ ") == "Add runner" {
+            if full.trim_start_matches("+ ") == "Add agent profile" {
                 break;
             }
             let words = grid.words(y, name..width - edge);
@@ -913,12 +928,12 @@ impl PaintedTable {
                 continue;
             }
             if starts {
-                let row = ShownRunner {
+                let row = ShownAgentProfile {
                     name: match bare(first).as_str() {
                         "name" => String::new(),
                         name => name.to_string(),
                     },
-                    ..ShownRunner::default()
+                    ..ShownAgentProfile::default()
                 };
                 let is_on = (edge..width - edge).any(|x| grid.ink(x, y) == Ink::Selected);
                 if is_on || grid.text(y, edge..edge + 2) == sign {

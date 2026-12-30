@@ -143,7 +143,7 @@ pub enum ProviderAction {
 /// A field in one writable configuration layer.
 #[derive(Debug, Clone, Args)]
 pub struct ConfigKey {
-    /// Dotted setting path, for example `runners.builder.model`.
+    /// Dotted setting path, for example `agent_profiles.builder.model`.
     pub key: String,
     /// Layer to read or change. Unset fields inherit from the other layers.
     #[arg(long, value_enum, default_value_t = ConfigScopeArg::Project)]

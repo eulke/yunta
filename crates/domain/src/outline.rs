@@ -47,7 +47,7 @@ use crate::event::{
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{NodeVisitState, OpenDecision, RunState, Work};
 use crate::grant::who_reached;
-use crate::id::{DecisionId, NodeId, NodePath, RunnerName, SessionId, Timestamp};
+use crate::id::{AgentName, DecisionId, NodeId, NodePath, SessionId, Timestamp};
 use crate::mark::{Mark, Marked};
 use crate::model::capital;
 #[cfg(feature = "full")]
@@ -98,19 +98,19 @@ pub struct RouteStop {
     /// Its visits, once the run had to come back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign: Option<VisitsSign>,
-    /// The runners the sessions of an agent start on, before their fallbacks: one for each of
+    /// The roles the sessions of an agent start on, before their fallbacks: one for each of
     /// its reviewers. Empty for every other kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runners: Vec<RunnerName>,
+    pub roles: Vec<AgentName>,
 }
 
 impl RouteStop {
-    /// Whom a person talks to at the stop, known before anybody is there: its one runner. Which
+    /// Whom a person talks to at the stop, known before anybody is there: its one role. Which
     /// of several reviewers answers is known once one of them is at work.
     #[must_use]
-    pub fn only_runner(&self) -> Option<&RunnerName> {
-        match self.runners.as_slice() {
-            [runner] => Some(runner),
+    pub fn only_role(&self) -> Option<&AgentName> {
+        match self.roles.as_slice() {
+            [role] => Some(role),
             _ => None,
         }
     }
@@ -370,7 +370,7 @@ struct RouteStep<'a> {
     answer: Option<&'a GateOption>,
     /// The step this one waits on to know whether it runs.
     decided_by: Option<&'a NodeId>,
-    runners: Vec<RunnerName>,
+    roles: Vec<AgentName>,
 }
 
 impl RouteStep<'_> {
@@ -390,7 +390,7 @@ impl RouteStep<'_> {
             },
             standing: self.standing,
             sign: self.sign.clone(),
-            runners: self.runners.clone(),
+            roles: self.roles.clone(),
         }
     }
 }
@@ -593,8 +593,8 @@ impl<'a> Route<'a> {
                     sign: route.visits().sign_of_node(&NodePath::from_node(id)),
                     answer: given.filter(|_| standing == StepStanding::Answered),
                     decided_by: deciders.get(id).copied().filter(|_| !on_the_way),
-                    runners: (node.seats(&plan.workflow.defaults).into_iter())
-                        .map(|seat| seat.runner)
+                    roles: (node.seats(&plan.workflow.defaults).into_iter())
+                        .map(|seat| seat.agent_profile)
                         .collect(),
                 })
             })
@@ -686,7 +686,7 @@ impl<'a> Route<'a> {
             node: Some(node),
             standing: standing.filter(|_| !is_a_step)?,
             sign: self.visits().sign(&judged),
-            runners: Vec::new(),
+            roles: Vec::new(),
         })
     }
 
@@ -758,7 +758,7 @@ impl<'a> Route<'a> {
                     label: format!("steps depend on {decider}"),
                     standing: *standing,
                     sign: None,
-                    runners: Vec::new(),
+                    roles: Vec::new(),
                 }],
                 _ => steps.iter().map(RouteStep::stop).collect(),
             })
@@ -2266,7 +2266,7 @@ nodes:
 
     /// A workflow another one calls: it edits.
     const CALLED: &str = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   write: {kind: agent, permissions: edit, scope: tree, prompt: Write it.}
 "#;
@@ -2488,7 +2488,7 @@ nodes:
                 effective_level: None,
                 spend_project: None,
                 ask_always: request.ask_always,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -2698,7 +2698,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 goes_on_from: None,
                 launch: SessionLaunch::example(),
             });
@@ -2759,7 +2759,7 @@ nodes:
 
         fn resumes(&mut self) {
             self.log(EventBody::RunResumed {
-                runner_override: None,
+                agent_profile_override: None,
                 step: None,
                 versions: BTreeMap::new(),
             });
@@ -3496,7 +3496,7 @@ nodes:
                 label: "tests".into(),
                 standing: *standing,
                 sign: None,
-                runners: Vec::new(),
+                roles: Vec::new(),
             };
             current_stop(&standings.iter().map(stop).collect::<Vec<_>>())
         };
@@ -3570,7 +3570,7 @@ nodes:
     /// A workflow of these nodes, with a builder that runs its agents.
     fn of(nodes: &str) -> String {
         format!(
-            "version: 1\ndefaults: {{runner: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}"
+            "version: 1\ndefaults: {{role: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}"
         )
     }
 
@@ -3811,7 +3811,7 @@ nodes:
     #[test]
     fn a_gate_the_inputs_rule_out_is_no_decision() {
         let source = format!(
-            "version: 1\ninputs: {{consult: {{type: bool, default: true}}}}\ndefaults: {{runner: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{}",
+            "version: 1\ninputs: {{consult: {{type: bool, default: true}}}}\ndefaults: {{role: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{}",
             gate("plan", ", when: 'inputs.consult'")
         );
         let decisions = |given: &str| {
@@ -4593,7 +4593,7 @@ nodes:
 ";
         let called = "version: 1
 inputs: {plan: {type: tasks}}
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   work: {kind: tasks, plan: inputs.plan, prompt: Build.}
   look: {kind: command, after: [work], script: 'true'}
@@ -4676,7 +4676,7 @@ nodes:
             "  plan: {kind: agent, permissions: read, prompt: Plan., outputs: {tasks: tasks}}\n";
         let looks = format!(
             "version: 1
-defaults: {{runner: builder, on_failure: {{\"*\": ask}}}}
+defaults: {{role: builder, on_failure: {{\"*\": ask}}}}
 nodes:
   look: {{kind: agent, permissions: read, context: [changes], prompt: Look.}}
 {}",
@@ -4695,7 +4695,7 @@ nodes:
 
         let builds = "version: 1
 inputs: {plan: {type: tasks}}
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   work: {kind: tasks, plan: inputs.plan, prompt: Build.}
 ";
@@ -4802,26 +4802,26 @@ nodes:
 
     #[test]
     fn each_agent_says_whom_a_person_talks_to_there() {
-        let nodes = "  own: {kind: agent, runner: triage, prompt: Sort it.}
+        let nodes = "  own: {kind: agent, role: triage, prompt: Sort it.}
   default: {kind: agent, prompt: Do it.}
-  both: {kind: agent, runners: [reviewer, reviewer-alt], prompt: Read it.}
+  both: {kind: agent, roles: [reviewer, reviewer-alt], prompt: Read it.}
   tests: {kind: command, run: test}
   called: {kind: call, workflow: audit}
 ";
         let settled = gate("accept", ", after: [own, default, both], shows: [findings]");
-        let runners = |source: &str| -> Vec<String> {
+        let agent_profiles = |source: &str| -> Vec<String> {
             let (state, plan) = request(source, "");
             let route = Route::of(&state, &plan, &BTreeMap::new());
             let stops = route.stops().into_iter();
             stops
                 .map(|stop| {
-                    let runners: Vec<_> = stop.runners.iter().map(RunnerName::as_str).collect();
-                    format!("{}: {}", stop.label, runners.join(", "))
+                    let agent_profiles: Vec<_> = stop.roles.iter().map(AgentName::as_str).collect();
+                    format!("{}: {}", stop.label, agent_profiles.join(", "))
                 })
                 .collect()
         };
         assert_eq!(
-            runners(&of(&format!("{nodes}{settled}"))),
+            agent_profiles(&of(&format!("{nodes}{settled}"))),
             [
                 "own: triage",
                 "default: builder",

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
 use yunta_domain::outside_plan::Choice;
 use yunta_domain::plan::card::PlanTarget;
@@ -70,10 +70,10 @@ pub(crate) enum Stop {
     Visits(String),
     FurtherBack(SessionId),
     Relay(RelayAt),
-    /// Who takes over from a runner, in the open line of one that did.
+    /// Who takes over from an agent profile, in the open line of one that did.
     TakesOver {
         at: RelayAt,
-        runner: String,
+        agent_profile: String,
     },
     Tools(SessionId, u64),
     Call(SessionId, u64),
@@ -579,8 +579,8 @@ pub(crate) enum How {
     /// Nothing in it folds.
     Still,
     /// The line of a step that ended. Its session can arrive after its thread.
-    Step(StepColumns, Option<RunnerIcon>),
-    Message(bool, Option<RunnerIcon>),
+    Step(StepColumns, Option<AgentProfileIcon>),
+    Message(bool, Option<AgentProfileIcon>),
     Whole(bool),
     Relay {
         counts: bool,

@@ -143,7 +143,7 @@
       "checked_at": 1789992800000
     }
   ],
-  "runners": [
+  "agent_profiles": [
     {
       "name": "builder",
       "provider": "codex",
@@ -177,8 +177,8 @@
       "provider": "antigravity",
       "rule": "Antigravity default",
       "fallback": [
-        { "kind": "runner", "name": "reviewer" },
-        { "kind": "runner", "name": "builder" }
+        { "kind": "agent_profile", "name": "reviewer" },
+        { "kind": "agent_profile", "name": "builder" }
       ]
     },
     {
@@ -193,7 +193,7 @@
         "effort": "medium"
       },
       "effort": "medium",
-      "fallback": [{ "kind": "runner", "name": "builder" }]
+      "fallback": [{ "kind": "agent_profile", "name": "builder" }]
     }
   ],
   "recent_runs": [
@@ -324,17 +324,17 @@
         ]
       },
       "steps": [
-        { "path": "plan", "seats": [{ "role": "reviewer", "runner": "reviewer" }], "loads": "run" },
+        { "path": "plan", "seats": [{ "role": "reviewer", "agent_profile": "reviewer" }], "loads": "run" },
         {
           "path": "implement",
-          "seats": [{ "role": "builder", "runner": "builder" }],
+          "seats": [{ "role": "builder", "agent_profile": "builder" }],
           "loads": "run"
         },
         {
           "path": "review",
           "seats": [
-            { "role": "reviewer", "runner": "reviewer" },
-            { "role": "reviewer-alt", "runner": "reviewer-alt" }
+            { "role": "reviewer", "agent_profile": "reviewer" },
+            { "role": "reviewer-alt", "agent_profile": "reviewer-alt" }
           ],
           "loads": "run"
         }
@@ -342,15 +342,15 @@
       "outline": {
         "summary": "Edits in its own worktree, runs tests and asks you before opening a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "roles": ["reviewer"] },
           { "kind": "gate", "label": "depth", "standing": { "kind": "ahead" } },
           { "kind": "undecided", "label": "steps depend on depth", "standing": { "kind": "ahead" } },
-          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "roles": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
             "standing": { "kind": "ahead" },
-            "runners": ["reviewer", "reviewer-alt"]
+            "roles": ["reviewer", "reviewer-alt"]
           },
           { "kind": "command", "label": "tests", "standing": { "kind": "ahead" } },
           { "kind": "gate", "label": "ship", "standing": { "kind": "asks" } },
@@ -470,12 +470,12 @@
         ]
       },
       "steps": [
-        { "path": "change", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" }
+        { "path": "change", "seats": [{ "role": "builder", "agent_profile": "builder" }], "loads": "run" }
       ],
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "roles": ["builder"] },
           { "kind": "pull_request", "label": "pr", "standing": { "kind": "ahead" } }
         ]
       }
@@ -506,11 +506,11 @@
         ]
       },
       "steps": [
-        { "path": "tidy", "seats": [{ "role": "reviewer", "runner": "reviewer" }], "loads": "run" }
+        { "path": "tidy", "seats": [{ "role": "reviewer", "agent_profile": "reviewer" }], "loads": "run" }
       ],
       "outline": {
         "summary": "Edits in its own worktree.",
-          "stops": [{ "kind": "agent", "label": "tidy", "standing": { "kind": "ahead" }, "runners": ["reviewer"] }]
+          "stops": [{ "kind": "agent", "label": "tidy", "standing": { "kind": "ahead" }, "roles": ["reviewer"] }]
         },
         "usage": {
           "runs": [
@@ -561,19 +561,19 @@
       "steps": [
         {
           "path": "notes",
-          "seats": [{ "role": "reviewer", "runner": "reviewer" }],
+          "seats": [{ "role": "reviewer", "agent_profile": "reviewer" }],
           "loads": "run"
         },
         {
           "path": "publish/announce",
-          "seats": [{ "role": "reviewer", "runner": "reviewer" }],
+          "seats": [{ "role": "reviewer", "agent_profile": "reviewer" }],
           "loads": "person"
         }
       ],
       "outline": {
         "summary": "Edits in its own worktree and runs the acme/publish workflow.",
         "stops": [
-          { "kind": "agent", "label": "notes", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "agent", "label": "notes", "standing": { "kind": "ahead" }, "roles": ["reviewer"] },
           { "kind": "call", "label": "publish", "standing": { "kind": "ahead" } }
         ]
       }
@@ -587,18 +587,18 @@
         "has_agents": true
       },
       "steps": [
-        { "path": "plan", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" },
+        { "path": "plan", "seats": [{ "role": "builder", "agent_profile": "builder" }], "loads": "run" },
         {
           "path": "implement",
-          "seats": [{ "role": "builder", "runner": "builder" }],
+          "seats": [{ "role": "builder", "agent_profile": "builder" }],
           "loads": "run"
         },
-        { "path": "fix", "seats": [{ "role": "fixer", "runner": "fixer" }], "loads": "run" },
+        { "path": "fix", "seats": [{ "role": "fixer", "agent_profile": "fixer" }], "loads": "run" },
         {
           "path": "audit",
           "seats": [
-            { "role": "reviewer", "runner": "reviewer" },
-            { "role": "reviewer-alt", "runner": "reviewer-alt" }
+            { "role": "reviewer", "agent_profile": "reviewer" },
+            { "role": "reviewer-alt", "agent_profile": "reviewer-alt" }
           ],
           "distinct": "model",
           "loads": "run"
@@ -607,14 +607,14 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["builder"] },
-          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
-          { "kind": "agent", "label": "fix", "standing": { "kind": "ahead" }, "runners": ["fixer"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "roles": ["builder"] },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "roles": ["builder"] },
+          { "kind": "agent", "label": "fix", "standing": { "kind": "ahead" }, "roles": ["fixer"] },
           {
             "kind": "agent",
             "label": "audit",
             "standing": { "kind": "ahead" },
-            "runners": ["reviewer", "reviewer-alt"]
+            "roles": ["reviewer", "reviewer-alt"]
           }
         ]
       }
@@ -623,17 +623,17 @@
       "listed": {
         "name": "twins",
         "place": { "kind": "project" },
-        "description": "Makes a change that two reviewers of one runner read",
+        "description": "Makes a change that two reviewers of one agent profile read",
         "node_count": 2,
         "has_agents": true
       },
       "steps": [
-        { "path": "change", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" },
+        { "path": "change", "seats": [{ "role": "builder", "agent_profile": "builder" }], "loads": "run" },
         {
           "path": "review",
           "seats": [
-            { "role": "review-1", "runner": "reviewer" },
-            { "role": "review-2", "runner": "reviewer" }
+            { "role": "review-1", "agent_profile": "reviewer" },
+            { "role": "review-2", "agent_profile": "reviewer" }
           ],
           "loads": "run"
         }
@@ -641,12 +641,12 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "roles": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
             "standing": { "kind": "ahead" },
-            "runners": ["reviewer", "reviewer"]
+            "roles": ["reviewer", "reviewer"]
           }
         ]
       }
@@ -895,7 +895,7 @@
     },
     {
       "name": "a_model_that_cannot_launch_offers_another",
-      "rule": "A model that cannot launch marks its pill, and the notice says why and offers one that can, at the effort the runner asks for; taking it asks again and clears both.",
+      "rule": "A model that cannot launch marks its pill, and the notice says why and offers one that can, at the effort the agent profile asks for; taking it asks again and clears both.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -943,7 +943,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         {
           "step": "report",
@@ -1233,7 +1233,7 @@
     },
     {
       "name": "the_model_of_a_run_with_one_step",
-      "rule": "A run whose steps share one runner has no list of steps: the picker opens on its models, grouped by provider with the newest of each family first. Another is sent for that runner, and the default picked back is not sent.",
+      "rule": "A run whose steps share one agent profile has no list of steps: the picker opens on its models, grouped by provider with the newest of each family first. Another is sent for that agent profile, and the default picked back is not sent.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -1336,7 +1336,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         { "step": "report" },
         {
@@ -1402,7 +1402,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
+          "models": [{ "role": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
         },
         { "step": "report" },
         { "step": "type", "field": "request", "text": "Tidy the docs" },
@@ -1413,7 +1413,7 @@
           "step": "start_sent",
           "workflow": "tidy",
           "request": "Tidy the docs",
-          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-haiku-5-5" }]
+          "models": [{ "role": "reviewer", "provider": "claude", "model": "claude-haiku-5-5" }]
         },
         { "step": "models_open", "open": false },
         { "step": "run_started" }
@@ -1486,7 +1486,7 @@
           "workflow": "tidy",
           "models": [
             {
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "claude",
               "model": "claude-sonnet-5-6",
               "effort": "low"
@@ -1570,7 +1570,7 @@
           "workflow": "tidy",
           "models": [
             {
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "codex",
               "model": "gpt-6.3-astra",
               "effort": "medium"
@@ -1640,7 +1640,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         { "step": "open_models" },
         {
@@ -1776,7 +1776,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-opus-5-5" }]
+          "models": [{ "role": "reviewer", "provider": "claude", "model": "claude-opus-5-5" }]
         },
         { "step": "open_models" },
         { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.5" }
@@ -1784,7 +1784,7 @@
     },
     {
       "name": "one_model_for_all_steps",
-      "rule": "A run on several runners lists its steps by runner, each with its model, and a row over them for all. One model for all is one pick, each step at the effort its runner asks for; a step apart from it splits the pick, and the defaults come back together.",
+      "rule": "A run on several agent profiles lists its steps by agent profile, each with its model, and a row over them for all. One model for all is one pick, each step at the effort its agent profile asks for; a step apart from it splits the pick, and the defaults come back together.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -1891,13 +1891,13 @@
           "workflow": "acme/build",
           "models": [
             {
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "claude",
               "model": "claude-sonnet-5-6",
               "effort": "max"
             },
             {
-              "runner": "reviewer-alt",
+              "role": "reviewer-alt",
               "provider": "claude",
               "model": "claude-sonnet-5-6",
               "effort": "max"
@@ -1928,7 +1928,7 @@
       ]
     },
     {
-      "name": "a_runner_chosen_by_step_has_a_row_for_each",
+      "name": "an_agent_profile_chosen_by_step_has_a_row_for_each",
       "rule": "A row of several steps splits into one for each, which keep the model it had, and each pick is sent for its step. Going back to the defaults joins them again.",
       "steps": [
         { "step": "open" },
@@ -1998,10 +1998,10 @@
           "step": "preflight_sent",
           "workflow": "deep",
           "models": [
-            { "step": "plan", "runner": "builder", "provider": "codex", "model": "gpt-6.3-astra" },
+            { "step": "plan", "role": "builder", "provider": "codex", "model": "gpt-6.3-astra" },
             {
               "step": "implement",
-              "runner": "builder",
+              "role": "builder",
               "provider": "claude",
               "model": "claude-sonnet-5-6"
             }
@@ -2149,7 +2149,7 @@
           "step": "preflight_sent",
           "workflow": "deep",
           "models": [
-            { "runner": "reviewer-alt", "provider": "claude", "model": "claude-opus-5-5" }
+            { "role": "reviewer-alt", "provider": "claude", "model": "claude-opus-5-5" }
           ]
         },
         { "step": "report" },
@@ -2195,8 +2195,8 @@
       ]
     },
     {
-      "name": "a_second_reviewer_of_one_runner_has_a_model_of_its_own",
-      "rule": "A step that takes two reviewers from one runner gives the second a row, and while only one of them changes its pick names that reviewer alone.",
+      "name": "a_second_reviewer_of_one_agent_profile_has_a_model_of_its_own",
+      "rule": "A step that takes two reviewers from one agent profile gives the second a row, and while only one of them changes its pick names that reviewer alone.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -2222,7 +2222,7 @@
           "models": [
             {
               "step": "review",
-              "runner": "review-1",
+              "role": "review-1",
               "provider": "claude",
               "model": "claude-sonnet-5-6"
             }
@@ -2237,10 +2237,10 @@
           "step": "preflight_sent",
           "workflow": "twins",
           "models": [
-            { "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" },
+            { "role": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" },
             {
               "step": "review",
-              "runner": "review-2",
+              "role": "review-2",
               "provider": "codex",
               "model": "gpt-6.3-astra"
             }
@@ -2273,7 +2273,7 @@
           "step": "preflight_sent",
           "workflow": "acme/build",
           "base": "release/2.4",
-          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
+          "models": [{ "role": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
         }
       ]
     },
@@ -3202,7 +3202,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         {
           "step": "report",
@@ -3446,7 +3446,7 @@
           "models": [
             {
               "step": "publish/announce",
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "codex",
               "model": "gpt-6.2-sol"
             }
@@ -3549,14 +3549,14 @@
           "models": [
             {
               "step": "notes",
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "claude",
               "model": "claude-sonnet-5-6",
               "effort": "max"
             },
             {
               "step": "publish/announce",
-              "runner": "reviewer",
+              "role": "reviewer",
               "provider": "codex",
               "model": "gpt-6.2-sol"
             }
@@ -3652,7 +3652,7 @@
     },
     {
       "name": "no_model_is_offered_when_a_fallback_cannot_launch",
-      "rule": "A runner whose fallback cannot launch does not start whatever its own model is, so its step says so and no model is offered as the way out.",
+      "rule": "An agent profile whose fallback cannot launch does not start whatever its own model is, so its step says so and no model is offered as the way out.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -3711,8 +3711,8 @@
       ]
     },
     {
-      "name": "a_step_on_a_runner_nobody_declared_offers_a_model",
-      "rule": "A step whose runner the configuration does not declare asks for a model on its pill and stops the start; the way out gives one to every step that has none.",
+      "name": "a_step_on_an_agent_profile_nobody_declared_offers_a_model",
+      "rule": "A step whose agent profile the configuration does not declare asks for a model on its pill and stops the start; the way out gives one to every step that has none.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -3722,10 +3722,10 @@
           "step": "report",
           "issues": [
             {
-              "kind": { "code": "missing_runners", "runners": ["reviewer"] },
-              "message": "workflow `release` requires undeclared runner: reviewer",
-              "fix": "add the missing runners under `runners:` in `.yunta/config.yaml`",
-              "remediation": { "kind": "edit_config", "scope": "project" }
+              "kind": { "code": "missing_agent_profiles", "agent_profiles": ["reviewer"] },
+              "message": "workflow `release` needs an agent profile for role `reviewer`",
+              "fix": "assign a profile in Workflow roles or set `assignments` in `.yunta/config.yaml`",
+              "remediation": { "kind": "edit_execution", "scope": "project" }
             }
           ],
           "not_declared": ["reviewer"]
@@ -3739,9 +3739,9 @@
         },
         {
           "step": "notice_says",
-          "words": "Workflow `release` requires undeclared runner: reviewer. Add the missing runners under `runners:` in `.yunta/config.yaml`."
+          "words": "Workflow `release` needs an agent profile for role `reviewer`. Assign a profile in Workflow roles or set `assignments` in `.yunta/config.yaml`."
         },
-        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol", "Open Project Settings"] },
+        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol", "Open agent settings"] },
         { "step": "open_models" },
         {
           "step": "models_show",
@@ -3772,14 +3772,14 @@
         },
         {
           "step": "dock_shows",
-          "about": "The configuration declares no runner reviewer. Pick a model for this run."
+          "about": "The configuration declares no agent profile reviewer. Pick a model for this run."
         },
         { "step": "close_models" },
         { "step": "take_way_out", "label": "Use GPT 6.2 Sol" },
         {
           "step": "preflight_sent",
           "workflow": "release",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         { "step": "report", "not_declared": ["reviewer"] },
         { "step": "notice_says", "words": null },
@@ -3794,8 +3794,8 @@
       ]
     },
     {
-      "name": "a_model_picked_for_an_undeclared_runner_clears_its_stop",
-      "rule": "Among several rows, the one of an undeclared runner says why it cannot start, and a model picked for it clears the stop before the next report.",
+      "name": "a_model_picked_for_an_undeclared_agent_profile_clears_its_stop",
+      "rule": "Among several rows, the one of an undeclared agent profile says why it cannot start, and a model picked for it clears the stop before the next report.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -3803,10 +3803,10 @@
           "step": "report",
           "issues": [
             {
-              "kind": { "code": "missing_runners", "runners": ["builder"] },
-              "message": "workflow `acme/build` requires undeclared runner: builder",
-              "fix": "add the missing runners under `runners:` in `.yunta/config.yaml`",
-              "remediation": { "kind": "edit_config", "scope": "project" }
+              "kind": { "code": "missing_agent_profiles", "agent_profiles": ["builder"] },
+              "message": "workflow `acme/build` needs an agent profile for role `builder`",
+              "fix": "assign a profile in Workflow roles or set `assignments` in `.yunta/config.yaml`",
+              "remediation": { "kind": "edit_execution", "scope": "project" }
             }
           ],
           "not_declared": ["builder"]
@@ -3839,7 +3839,7 @@
         {
           "step": "preflight_sent",
           "workflow": "acme/build",
-          "models": [{ "runner": "builder", "provider": "codex", "model": "gpt-6.3-astra" }]
+          "models": [{ "role": "builder", "provider": "codex", "model": "gpt-6.3-astra" }]
         }
       ]
     },
@@ -3930,7 +3930,7 @@
         {
           "step": "warnings_show",
           "words": [
-            "This run has more steps than the model picker lists. A step it leaves out runs with the model of its runner."
+            "This run has more steps than the model picker lists. A step it leaves out runs with the model of its agent profile."
           ]
         },
         { "step": "pick_workflow", "workflow": "tidy" },
@@ -3989,7 +3989,7 @@
         {
           "step": "preflight_sent",
           "workflow": "tidy",
-          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+          "models": [{ "role": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         { "step": "report", "ran_out_ms_ago": { "claude": 1200000 } },
         { "step": "warnings_show", "words": [] },
@@ -4050,7 +4050,7 @@
     },
     {
       "name": "models_that_come_after_the_report_name_the_version",
-      "rule": "The picker opens before any list arrives, with what the report says. The first answer is what the daemon had, so the lists that are old are asked for next, and a runner whose version the report did not know is checked again.",
+      "rule": "The picker opens before any list arrives, with what the report says. The first answer is what the daemon had, so the lists that are old are asked for next, and an agent profile whose version the report did not know is checked again.",
       "lists": { "by_step": true },
       "steps": [
         { "step": "open" },
@@ -4172,8 +4172,8 @@
       ]
     },
     {
-      "name": "looking_for_new_models_moves_a_runner_to_the_newest",
-      "rule": "Looking for new models asks every CLI once, however many times it is pressed. A runner that follows a family moves to the version that came out, which is checked, and a screen a person comes back to asks only for the lists that are old.",
+      "name": "looking_for_new_models_moves_an_agent_profile_to_the_newest",
+      "rule": "Looking for new models asks every CLI once, however many times it is pressed. An agent profile that follows a family moves to the version that came out, which is checked, and a screen a person comes back to asks only for the lists that are old.",
       "lists": { "by_step": true },
       "steps": [
         { "step": "open" },
@@ -4379,15 +4379,15 @@
           "issues": [
             {
               "kind": { "code": "project_not_initialized" },
-              "message": "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)",
-              "fix": "run `yunta init` to configure runners and commands for this repository",
+              "message": "repository is not initialized (missing `.yunta/config.yaml` and no configured agent profiles)",
+              "fix": "run `yunta init` to configure agent profiles and commands for this repository",
               "remediation": { "kind": "init_project" }
             }
           ]
         },
         {
           "step": "notice_says",
-          "words": "Repository is not initialized (missing `.yunta/config.yaml` and no configured runners). Run `yunta init` to configure runners and commands for this repository."
+          "words": "Repository is not initialized (missing `.yunta/config.yaml` and no configured agent profiles). Run `yunta init` to configure agent profiles and commands for this repository."
         },
         { "step": "ways_out", "labels": ["Initialize project config"] }
       ]

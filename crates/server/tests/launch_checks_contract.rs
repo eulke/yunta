@@ -27,7 +27,7 @@ use yunta_domain::config::{HostConfig, KnownCli, LoadsPolicy};
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, Surface,
 };
-use yunta_domain::id::{GateId, OptionId, ProviderId, RunnerName, SecretName, Timestamp};
+use yunta_domain::id::{AgentName, GateId, OptionId, ProviderId, SecretName, Timestamp};
 use yunta_domain::launch::{LaunchIssue, SecretIssue};
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::{ExecutionMode, OrgPolicy};
@@ -40,7 +40,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    ExecutionFallback, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue,
+    ExecutionAgentProfile, ExecutionFallback, ExecutionStep, LaunchIssueView, PreflightIssue,
     PreflightIssueKind, PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
@@ -65,14 +65,14 @@ struct Fixture {
     disp: Dispatcher,
 }
 
-/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, one run at a time.
+/// The repository's `.yunta/config.yaml`: the agent profile `builder` on `claude`, one run at a time.
 const PROJECT_CONFIG: &str =
-    "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
+    "version: 1\nlimits:\n  parallel_runs: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n";
 
 /// The repository's `launch` workflow: a gate, then the agent node `work` as `builder`.
 const LAUNCH_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   entry:
@@ -123,7 +123,7 @@ fn repository(claude_keys: Option<&str>) -> Fixture {
         repo.join(".yunta/workflows/ship.yaml"),
         r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 inputs:
   request: { type: text, required: true }
@@ -276,7 +276,7 @@ secrets: { BUILD_KEY: { env: PRIVATE_SOURCE } }
     assert_eq!(adoption["effective"], "1");
     assert_eq!(adoption["rules"]["origin"], "Organization policy");
     assert_eq!(draft["values"]["adoption"]["level"], 3);
-    assert!(draft["catalog"]["runners"]
+    assert!(draft["catalog"]["agent_profiles"]
         .as_array()
         .unwrap()
         .iter()
@@ -387,17 +387,20 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     let paths: Vec<_> = plan.steps.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, ["left/work", "right/work"]);
     assert!(plan.steps.iter().all(|step| asks_for(step) == ["builder"]));
-    let mut runners = plan.runners.iter();
-    let alt = runners
-        .find(|runner| runner.name.as_str() == "alternate")
+    let mut agent_profiles = plan.agent_profiles.iter();
+    let alt = agent_profiles
+        .find(|agent_profile| agent_profile.name.as_str() == "alternate")
         .unwrap();
     assert_eq!(alt.provider.as_str(), "codex");
     assert!(alt.model.is_none());
     assert_eq!(alt.rule, "Codex default");
-    let name = RunnerName::parse("builder").unwrap();
-    assert_eq!(alt.fallback, [ExecutionFallback::Runner { name }]);
+    let name = AgentName::parse("builder").unwrap();
+    assert_eq!(alt.fallback, [ExecutionFallback::AgentProfile { name }]);
     let changed = RunRequest {
-        runners: BTreeMap::from([("left/work".into(), RunnerName::parse("alternate").unwrap())]),
+        agent_profiles: BTreeMap::from([(
+            "left/work".into(),
+            AgentName::parse("alternate").unwrap(),
+        )]),
         ..named("pair")
     };
     let plan = preflight(&fx, &changed, PreflightMode::Launch)
@@ -409,9 +412,12 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     assert_eq!(asks_for(&unchanged.execution.steps[0]), ["builder"]);
 }
 
-/// The runners of `step`, one for each session it opens.
+/// The agent profiles of `step`, one for each session it opens.
 fn asks_for(step: &ExecutionStep) -> Vec<&str> {
-    step.seats.iter().map(|seat| seat.runner.as_str()).collect()
+    step.seats
+        .iter()
+        .map(|seat| seat.agent_profile.as_str())
+        .collect()
 }
 
 /// A one-run selection can recover from a missing CLI. The session uses the previewed
@@ -431,7 +437,7 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
             GateId::parse("entry").unwrap(),
             OptionId::parse("go").unwrap(),
         )]),
-        runners: BTreeMap::from([("work".into(), RunnerName::parse("other").unwrap())]),
+        agent_profiles: BTreeMap::from([("work".into(), AgentName::parse("other").unwrap())]),
         ..default.clone()
     };
     let selected = preflight(&fx, &req, PreflightMode::Launch).await;
@@ -441,7 +447,7 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
         serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(req)).await).unwrap();
     let events = fx.engine.events_for_run(&run.id).unwrap();
     assert!(events.iter().any(|e| matches!(&e.body,
-        EventBody::RunCreated {runner_overrides,..} if runner_overrides == &req.runners)));
+        EventBody::RunCreated {agent_profile_overrides,..} if agent_profile_overrides == &req.agent_profiles)));
     let launched: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.body {
@@ -461,21 +467,21 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
     assert!(!next.ok());
 }
 
-/// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
-/// missing CLI: the runner's own provider, by the name of its CLI, of its profile or of one a
-/// person made of that CLI, or one it falls back to. Each says it in the name its own runner gives
+/// A gateway that does not answer stops the agent profiles behind it, so the choices say it as they say a
+/// missing CLI: the agent profile's own provider, by the name of its CLI, of its profile or of one a
+/// person made of that CLI, or one it falls back to. Each says it in the name its own agent profile gives
 /// the provider, as its start would. It stops them whatever settings a step loads.
 /// One behind no such gateway stays free, and picking it starts the run.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
 #[tokio::test]
-async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
+async fn a_gateway_that_does_not_answer_blocks_the_agent_profiles_behind_it() {
     let fx = launchable_fixture();
     let more = "  corp: { provider: claude-corp }\n  mine: { provider: claude-mine }\n  backed: { provider: codex, fallback: [corp] }\n  spare: { provider: codex }\n";
     write(&fx, PROJECT_CONFIG_PATH, &format!("{PROJECT_CONFIG}{more}"));
     write(&fx, ORG_CONFIG_PATH, &unanswered_gateway("claude-corp"));
     let mine = "version: 1\nproviders:\n  claude-mine: { cli: claude }\n";
     write(&fx, "person/config.yaml", mine);
-    let post = "  post:\n    kind: agent\n    runner: spare\n    loads: person\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    let post = "  post:\n    kind: agent\n    role: spare\n    loads: person\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
     let both = format!("{LAUNCH_WORKFLOW}{post}");
     write(&fx, "repo/.yunta/workflows/post.yaml", &both);
     let report = preflight(&fx, &named("post"), PreflightMode::Launch).await;
@@ -492,13 +498,13 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
         plan.steps.iter().map(|step| step.loads).collect::<Vec<_>>(),
         [LoadsPolicy::Run, LoadsPolicy::Person]
     );
-    let stops = |choice: &ExecutionRunner| -> Vec<Option<LaunchIssueView>> {
+    let stops = |choice: &ExecutionAgentProfile| -> Vec<Option<LaunchIssueView>> {
         let steps = plan.steps.iter();
         steps
             .map(|step| choice.cannot_launch_in(step).cloned())
             .collect()
     };
-    let stops: Vec<_> = (plan.runners.iter())
+    let stops: Vec<_> = (plan.agent_profiles.iter())
         .map(|choice| (choice.name.as_str(), stops(choice)))
         .collect();
     let own = |provider: &str| LaunchIssueView {
@@ -524,13 +530,13 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
         ]
     );
     let picked = RunRequest {
-        runners: BTreeMap::from([("work".into(), RunnerName::parse("spare").unwrap())]),
+        agent_profiles: BTreeMap::from([("work".into(), AgentName::parse("spare").unwrap())]),
         ..named("post")
     };
     assert!(preflight(&fx, &picked, PreflightMode::Launch).await.ok());
 }
 
-/// One local gateway can serve several providers. When nothing answers there, it stops the runners
+/// One local gateway can serve several providers. When nothing answers there, it stops the agent profiles
 /// of every one of them, and each says it as its own start would be refused: in the name of its
 /// provider, with the URL that provider gives the gateway. One whose gateway answers starts.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
@@ -538,7 +544,7 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
 async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
     let fx = launchable_fixture();
     let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    bind_runners(
+    bind_agent_profiles(
         &fx,
         &[
             ("builder", "claude", "localhost", SILENT_PORT),
@@ -553,10 +559,10 @@ async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
         ],
     );
     let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
-    for runner in ["builder", "codex", "lab"] {
-        let refused = refused_on(&fx, runner).await;
-        assert!(refused.is_some(), "{runner} starts");
-        assert_eq!(blocked_at(&report, runner), refused);
+    for agent_profile in ["builder", "codex", "lab"] {
+        let refused = refused_on(&fx, agent_profile).await;
+        assert!(refused.is_some(), "{agent_profile} starts");
+        assert_eq!(blocked_at(&report, agent_profile), refused);
     }
     assert_eq!(blocked_at(&report, "live"), None);
     assert_eq!(refused_on(&fx, "live").await, None);
@@ -569,7 +575,7 @@ async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
 #[tokio::test]
 async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
     let fx = launchable_fixture();
-    bind_runners(
+    bind_agent_profiles(
         &fx,
         &[
             ("builder", "claude", "127.0.0.1", SILENT_PORT),
@@ -577,7 +583,7 @@ async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
             ("both", "codex", "localhost", SILENT_PORT),
         ],
     );
-    let post = "  post:\n    kind: agent\n    runner: second\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    let post = "  post:\n    kind: agent\n    role: second\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
     write(
         &fx,
         "repo/.yunta/workflows/post.yaml",
@@ -612,41 +618,47 @@ async fn a_silent_gateway_a_host_file_prints_blocks_every_name_of_its_provider()
     assert_eq!(blocked_at(&report, "corp"), refused);
 }
 
-/// Declares each `(runner, cli, host, port)`: a runner of its own provider, of that CLI, behind a
+/// Declares each `(agent profile, cli, host, port)`: an agent profile of its own provider, of that CLI, behind a
 /// gateway at that address.
-fn bind_runners(fx: &Fixture, bound: &[(&str, &str, &str, u16)]) {
+fn bind_agent_profiles(fx: &Fixture, bound: &[(&str, &str, &str, u16)]) {
     let mut providers = String::from("version: 1\nproviders:\n");
-    let mut runners = String::from("version: 1\nrunners:\n");
-    for (runner, cli, host, port) in bound {
+    let mut agent_profiles = String::from("version: 1\nagent_profiles:\n");
+    for (agent_profile, cli, host, port) in bound {
         providers.push_str(&format!(
-            "  {cli}-{runner}:\n    cli: {cli}\n    gateway:\n      url: \"http://{host}:{port}\"\n      access: private\n"
+            "  {cli}-{agent_profile}:\n    cli: {cli}\n    gateway:\n      url: \"http://{host}:{port}\"\n      access: private\n"
         ));
-        runners.push_str(&format!("  {runner}: {{ provider: {cli}-{runner} }}\n"));
+        agent_profiles.push_str(&format!(
+            "  {agent_profile}: {{ provider: {cli}-{agent_profile} }}\n"
+        ));
     }
     write(fx, ORG_CONFIG_PATH, &providers);
-    write(fx, PROJECT_CONFIG_PATH, &runners);
+    write(fx, PROJECT_CONFIG_PATH, &agent_profiles);
 }
 
-/// What the choice `runner` says against the first step of `report`: a message and its fix.
-fn blocked_at(report: &PreflightReport, runner: &str) -> Option<(String, String)> {
-    let mut choices = report.execution.runners.iter();
-    let choice = choices.find(|choice| choice.name.as_str() == runner);
+/// What the choice `agent_profile` says against the first step of `report`: a message and its fix.
+fn blocked_at(report: &PreflightReport, agent_profile: &str) -> Option<(String, String)> {
+    let mut choices = report.execution.agent_profiles.iter();
+    let choice = choices.find(|choice| choice.name.as_str() == agent_profile);
     let stop = choice
         .unwrap()
         .cannot_launch_in(&report.execution.steps[0])?;
     Some((stop.message.clone(), stop.fix.clone()))
 }
 
-/// What a start of `launch` with `runner` in its step is refused with, when it is.
-async fn refused_on(fx: &Fixture, runner: &str) -> Option<(String, String)> {
+/// What a start of `launch` with `agent_profile` in its step is refused with, when it is.
+async fn refused_on(fx: &Fixture, agent_profile: &str) -> Option<(String, String)> {
     let request = RunRequest {
-        runners: BTreeMap::from([("work".into(), RunnerName::parse(runner).unwrap())]),
+        agent_profiles: BTreeMap::from([("work".into(), AgentName::parse(agent_profile).unwrap())]),
         ..named("launch")
     };
     let report = preflight(fx, &request, PreflightMode::Launch).await;
     let mut issues = report.issues.into_iter();
     let issue = issues.next()?;
-    assert_eq!(issues.next(), None, "the gateway alone stops {runner}");
+    assert_eq!(
+        issues.next(),
+        None,
+        "the gateway alone stops {agent_profile}"
+    );
     Some((issue.message, issue.fix))
 }
 
@@ -1153,7 +1165,7 @@ const ORG_CONFIG_PATH: &str = "data/org-config.yaml";
 /// An agent node `work` that edits files under `scope`, as `builder`.
 fn edit_workflow(scope: &str) -> String {
     format!(
-        "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  work:\n    kind: agent\n    permissions: edit\n{scope}    prompt: Fix the failing test\n    outputs:\n      summary: text\n"
+        "version: 1\ndefaults:\n  role: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  work:\n    kind: agent\n    permissions: edit\n{scope}    prompt: Fix the failing test\n    outputs:\n      summary: text\n"
     )
 }
 
@@ -1234,7 +1246,7 @@ async fn refused_without_inputs(
 /// request the engine's start refuses under a rule, as the start of a schedule would be, gets a
 /// launch report that blocks it, and `run.start` is refused by that report. In the start's
 /// order: the configuration it freezes, the workflow's lookup and file, the request's gates and
-/// runners, its inputs, the organization's pack and run policy, the adoption level, the
+/// agent profiles, its inputs, the organization's pack and run policy, the adoption level, the
 /// workflow's check, the base commit, and the name the run records its workflow by. The gateway
 /// check's rules have their own test. A reserved input, refused before the start looks for a
 /// run its idempotency key started, is in the report too.
@@ -1303,9 +1315,9 @@ async fn every_refusal_of_the_start_before_it_writes_a_run_is_in_the_launch_repo
     refused_alike(
         &fx,
         &RunRequest {
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "work/deep".to_string(),
-                RunnerName::parse("builder").unwrap(),
+                AgentName::parse("builder").unwrap(),
             )]),
             ..ship(&[])
         },
@@ -1490,7 +1502,7 @@ async fn every_refusal_of_the_start_before_it_writes_a_run_is_in_the_launch_repo
 
 /// Each rule the start's gateway check refuses a start with is in the launch report, and in the
 /// readiness report, since no input changes it: a project entry that rebinds a gateway-bound
-/// provider, a runner or a fallback that names no provider, a bare CLI two gateway profiles
+/// provider, an agent profile or a fallback that names no provider, a bare CLI two gateway profiles
 /// bind, and a gateway-bound provider that fills a variable from a secret no layer declares.
 /// `config.check` says the fallback that names no provider too. The validator's other rules
 /// refuse a layer as it is read, so a start is refused for that layer as invalid first, and
@@ -1763,18 +1775,18 @@ async fn config_check_reports_a_managed_url_past_the_builtin_gateway_while_a_lay
     assert!(check.ok, "{check:#?}");
 }
 
-/// The start's gateway check covers every runner the request overrides with, whether a session
+/// The start's gateway check covers every agent profile the request overrides with, whether a session
 /// uses it or not, and the launch report says what it refuses once. A `*` override on a
-/// workflow whose node names its own runner sets a default no session uses; naming a runner on
+/// workflow whose node names its own agent profile sets a default no session uses; naming an agent profile on
 /// a provider nothing declares, it refuses the start all the same, and the report says it as the
-/// request's override, in readiness too. An override that names no runner is refused for that
-/// alone, before its gateways are read. The same runner put on the node is the provider issue
+/// request's override, in readiness too. An override that names no agent profile is refused for that
+/// alone, before its gateways are read. The same agent profile put on the node is the provider issue
 /// the launch check says, alone; and a bare CLI the start checks under the gateway profile it
-/// resolves to is said once, under the name the runner gives.
+/// resolves to is said once, under the name the agent profile gives.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/config.rs`
 #[tokio::test]
-async fn every_runner_the_request_overrides_with_has_its_gateway_checked_once() {
+async fn every_agent_profile_the_request_overrides_with_has_its_gateway_checked_once() {
     let fx = launchable_fixture();
     write(
         &fx,
@@ -1784,10 +1796,10 @@ async fn every_runner_the_request_overrides_with_has_its_gateway_checked_once() 
     write(
         &fx,
         "repo/.yunta/workflows/pinned.yaml",
-        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    role: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
     );
     let overriding = |node: &str| RunRequest {
-        runners: BTreeMap::from([(node.to_string(), RunnerName::parse("other").unwrap())]),
+        agent_profiles: BTreeMap::from([(node.to_string(), AgentName::parse("other").unwrap())]),
         ..named("pinned")
     };
     let unused = overriding("*");
@@ -1803,15 +1815,15 @@ async fn every_runner_the_request_overrides_with_has_its_gateway_checked_once() 
     let ready = preflight(&fx, &unused, PreflightMode::Readiness).await;
     assert_eq!(ready.issues, report.issues, "{ready:#?}");
 
-    // An override that names no runner refuses the start before its gateways are read.
+    // An override that names no agent profile refuses the start before its gateways are read.
     let (_, report) = refused_alike(
         &fx,
         &RunRequest {
-            runners: BTreeMap::from([("*".to_string(), RunnerName::parse("nobody").unwrap())]),
+            agent_profiles: BTreeMap::from([("*".to_string(), AgentName::parse("nobody").unwrap())]),
             ..named("pinned")
         },
-        "unknown_runner",
-        |kind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule } if rule == "unknown_runner"),
+        "unknown_agent_profile",
+        |kind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule } if rule == "unknown_agent_profile"),
     )
     .await;
     assert_eq!(report.issues.len(), 1, "{report:#?}");
@@ -2123,7 +2135,7 @@ const UNSET_VARIABLE: &str = "YUNTA_LAUNCH_CHECKS_CONTRACT_NEVER_SET";
 const COMMAND_NEEDING_SECRET: &str = "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n    secrets: [LAUNCH_CHECK_TOKEN]\n";
 
 /// The workflow `needs`: its agent node `work`, as `builder`, declares [`LAUNCH_SECRET`].
-const AGENT_NEEDING_SECRET: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    secrets: [LAUNCH_CHECK_TOKEN]\n    outputs:\n      summary: text\n";
+const AGENT_NEEDING_SECRET: &str = "version: 1\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    secrets: [LAUNCH_CHECK_TOKEN]\n    outputs:\n      summary: text\n";
 
 /// A repository on a machine where `claude` launches, whose organization layer declares
 /// [`LAUNCH_SECRET`] from `source` (a YAML flow mapping such as `{ env: VAR }`) and whose
@@ -2369,7 +2381,7 @@ async fn a_secret_whose_source_gives_no_value_is_in_the_launch_report() {
 async fn a_secret_of_a_command_the_workflow_runs_is_in_the_launch_report() {
     const CHECK_COMMAND: &str =
         "commands:\n  check:\n    cmd: \"true\"\n    secrets: [LAUNCH_CHECK_TOKEN]\n";
-    const READ_ONLY: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n";
+    const READ_ONLY: &str = "version: 1\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n";
     const IN_ENVIRONMENT: &str = "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    environment: db\n    script: \"true\"\n";
     let judged =
         format!("{READ_ONLY}    criteria:\n      - {{ run: check, proves: the check passes }}\n");
@@ -2430,7 +2442,7 @@ async fn a_secret_of_a_command_the_workflow_runs_is_in_the_launch_report() {
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/scheduler.rs`
 #[tokio::test]
 async fn a_node_the_inputs_rule_out_is_left_out_of_the_launch_report() {
-    const DEEP_INPUT: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n";
+    const DEEP_INPUT: &str = "version: 1\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n";
     let unset = format!("{{ env: {UNSET_VARIABLE} }}");
     let deep = RunRequest {
         inputs: BTreeMap::from([("deep".to_string(), "true".to_string())]),
@@ -2499,17 +2511,17 @@ async fn a_node_the_inputs_rule_out_is_left_out_of_the_launch_report() {
     }
 }
 
-/// The start checks the gateway of every runner a node names, whatever the run's inputs, so a
-/// gateway the configuration gets wrong refuses the start for a runner that only a node the
+/// The start checks the gateway of every agent profile a node names, whatever the run's inputs, so a
+/// gateway the configuration gets wrong refuses the start for an agent profile that only a node the
 /// inputs rule out names. The launch report says it as that provider's issue under the rule the
 /// start refuses with, in readiness too, and `run.start` is refused as the configuration's
 /// fault: the request overrides nothing, so no override of its own is at fault. With inputs that
-/// let the node run, the launch check says the same provider once. A runner the request puts on
-/// such a node is a runner a node names too, so its gateway is never the request's own issue.
+/// let the node run, the launch check says the same provider once. An agent profile the request puts on
+/// such a node is an agent profile a node names too, so its gateway is never the request's own issue.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/config.rs`, `crates/domain/src/scheduler.rs`
 #[tokio::test]
-async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_providers_issue() {
+async fn a_gateway_fault_of_an_agent_profile_only_a_ruled_out_node_names_is_the_providers_issue() {
     let fx = launchable_fixture();
     write(
         &fx,
@@ -2519,7 +2531,7 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
     write(
         &fx,
         "repo/.yunta/workflows/needs.yaml",
-        "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n  audit:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Audit the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n  audit:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Audit the repository\n    outputs:\n      summary: text\n",
     );
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
@@ -2557,7 +2569,7 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
         &format!("{PROJECT_CONFIG}  other:\n    provider: ghost\n"),
     );
     let put_on_a_node = RunRequest {
-        runners: BTreeMap::from([("audit".to_string(), RunnerName::parse("other").unwrap())]),
+        agent_profiles: BTreeMap::from([("audit".to_string(), AgentName::parse("other").unwrap())]),
         ..named("needs")
     };
     let (_, report) = refused_alike(&fx, &put_on_a_node, "unknown_gateway_secret", |kind| {
@@ -2567,10 +2579,10 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
     assert_eq!(kinds(&report), vec![&the_providers], "{report:#?}");
 }
 
-/// A gateway fault is never the request's own while the runners the nodes use fail the start's
-/// check. A runner a node's runner falls back to is checked for that node, so the request naming
+/// A gateway fault is never the request's own while the agent profiles the nodes use fail the start's
+/// check. An agent profile a node's agent profile falls back to is checked for that node, so the request naming
 /// it in an override no node takes makes no fault of the configuration its own; and a provider a
-/// node's runner is on stays the configuration's when such an override names another runner on
+/// node's agent profile is on stays the configuration's when such an override names another agent profile on
 /// it. In both the report says the one provider issue the start refuses with, and `run.start` is
 /// refused as the configuration's fault.
 ///
@@ -2592,7 +2604,7 @@ async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
     write(
         &fx,
         "repo/.yunta/workflows/pinned.yaml",
-        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    runner: builder\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    role: builder\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
     );
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
@@ -2602,9 +2614,9 @@ async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
 
     for unused_default in ["spare", "another"] {
         let req = RunRequest {
-            runners: BTreeMap::from([(
+            agent_profiles: BTreeMap::from([(
                 "*".to_string(),
-                RunnerName::parse(unused_default).unwrap(),
+                AgentName::parse(unused_default).unwrap(),
             )]),
             ..named("pinned")
         };
@@ -2628,11 +2640,11 @@ async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
     }
 }
 
-/// A gateway fault is the request's own when the runners the nodes use pass the start's check
-/// and a runner only its override names does not, whatever the two providers share: a person's
-/// stale `providers.claude` entry leaves the bare CLI ambiguous, the node's runner is on the
+/// A gateway fault is the request's own when the agent profiles the nodes use pass the start's check
+/// and an agent profile only its override names does not, whatever the two providers share: a person's
+/// stale `providers.claude` entry leaves the bare CLI ambiguous, the node's agent profile is on the
 /// organization's profile of that CLI, and the request's `*` override, which no node takes,
-/// names a runner on the bare CLI. The report says that one issue as the request's, `run.start`
+/// names an agent profile on the bare CLI. The report says that one issue as the request's, `run.start`
 /// is refused as the request's fault, and the same request without the override passes.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
@@ -2653,15 +2665,15 @@ async fn a_gateway_fault_of_a_bare_cli_only_the_override_names_is_the_requests()
     write(
         &fx,
         PROJECT_CONFIG_PATH,
-        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  primary:\n    provider: claude-corp\n  spare:\n    provider: claude\n",
+        "version: 1\nlimits:\n  parallel_runs: 1\nagent_profiles:\n  primary:\n    provider: claude-corp\n  spare:\n    provider: claude\n",
     );
     write(
         &fx,
         "repo/.yunta/workflows/pinned.yaml",
-        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: primary\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    role: primary\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
     );
     let unused_default = RunRequest {
-        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("spare").unwrap())]),
+        agent_profiles: BTreeMap::from([("*".to_string(), AgentName::parse("spare").unwrap())]),
         ..named("pinned")
     };
     let the_requests = PreflightIssueKind::OverrideInvalid {
@@ -2685,33 +2697,33 @@ async fn a_gateway_fault_of_a_bare_cli_only_the_override_names_is_the_requests()
     assert!(without.ok(), "{without:#?}");
 }
 
-/// A runner a node names that nothing declares is one fault, said once: the start's gateway
+/// An agent profile a node names that nothing declares is one fault, said once: the start's gateway
 /// check refuses that name too, read as a provider, and the report does not say it again. The
-/// request's `*` override, which no node takes, names a declared runner on a provider nothing
-/// declares; it answers for that only once the nodes' own runners pass the check, so declaring a
-/// runner under the missing name leaves the override as the one issue, the request's.
+/// request's `*` override, which no node takes, names a declared agent profile on a provider nothing
+/// declares; it answers for that only once the nodes' own agent profiles pass the check, so declaring a
+/// agent profile under the missing name leaves the override as the one issue, the request's.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
 #[tokio::test]
-async fn a_missing_runner_is_said_once_and_the_requests_unused_override_after_it() {
+async fn a_missing_agent_profile_is_said_once_and_the_requests_unused_override_after_it() {
     let fx = launchable_fixture();
     let builder_on_ghost = PROJECT_CONFIG.replace("provider: claude", "provider: ghost");
     write(&fx, PROJECT_CONFIG_PATH, &builder_on_ghost);
     write(
         &fx,
         "repo/.yunta/workflows/ghosts.yaml",
-        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  review:\n    kind: agent\n    runner: ghost\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  review:\n    kind: agent\n    role: ghost\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
     );
     let unused_default = RunRequest {
-        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("builder").unwrap())]),
+        agent_profiles: BTreeMap::from([("*".to_string(), AgentName::parse("builder").unwrap())]),
         ..named("ghosts")
     };
 
     let (err, report) = refused_start(&fx, &unused_default).await;
     assert_eq!(
         kinds(&report),
-        vec![&PreflightIssueKind::MissingRunners {
-            runners: vec!["ghost".into()],
+        vec![&PreflightIssueKind::MissingAgentProfiles {
+            agent_profiles: vec!["ghost".into()],
         }],
         "{report:#?}"
     );
@@ -2799,7 +2811,7 @@ fn ship_with(picks: &[&str]) -> RunRequest {
 }
 
 /// A model a request picks and no session can run is in the launch report like any other
-/// refusal: a step or a runner the run does not have, a model nobody lists, one several
+/// refusal: a step or an agent profile the run does not have, a model nobody lists, one several
 /// providers list, the newest version of a provider with no list, and a level the model lacks.
 ///
 /// Reached by: `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
@@ -2809,7 +2821,7 @@ async fn every_pick_the_start_refuses_is_in_the_launch_report() {
     offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
     for (picks, rule) in [
         (&["absent=claude-opus-5-6"][..], "unknown_node"),
-        (&["@absent=claude-opus-5-6"], "unknown_runner"),
+        (&["@absent=claude-opus-5-6"], "unknown_role"),
         (&["absent/claude-opus-5-6"], "unknown_provider"),
         (&["claude-opus-5-6:max"], "effort_not_offered"),
         (&["opsu"], "unknown_model"),
@@ -2829,7 +2841,7 @@ async fn every_pick_the_start_refuses_is_in_the_launch_report() {
 ///
 /// Reached by: `crates/domain/src/policy.rs`, `crates/engine/src/model_picks.rs`, `crates/server/src/policy.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn a_remote_runner_cannot_pick_a_model_the_policy_refuses() {
+async fn a_remote_agent_profile_cannot_pick_a_model_the_policy_refuses() {
     let fx = launchable_fixture();
     offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
     save_policy(
@@ -2912,7 +2924,7 @@ async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
 
 /// Whatever a person gives a run that is already going is read against the lists as a start
 /// reads it, and the answer says what the launch report would: the model of a retry or a resume,
-/// the runner of a resume, and the definition a `rebind` applies with the runners it adds to take
+/// the agent profile of a resume, and the definition a `rebind` applies with the agent profiles it adds to take
 /// over. An answer sent again says the same as the first.
 ///
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/resolution.rs`, `crates/server/src/dispatch.rs`
@@ -2989,7 +3001,7 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
         let rebound = call_rpc(&fx.disp, "decision.resolve", rebind.clone()).await;
         let again = call_rpc(&fx.disp, "decision.resolve", rebind).await;
         for answered in [&rebound, &again] {
-            assert_eq!(answered["rebound"][0]["runner"], "builder", "{now}");
+            assert_eq!(answered["rebound"][0]["agent_profile"], "builder", "{now}");
             assert_eq!(answered["warnings"], unlisted(model), "{now}");
         }
         run = rebound["run"].clone();
@@ -2997,8 +3009,8 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
 
     let stop = answer(&run, "stop", &Value::Null);
     call_rpc(&fx.disp, "decision.resolve", stop).await;
-    let with_a_runner = json!({ "run_id": run_id, "runner_override": "spare" });
-    let resumed = call_rpc(&fx.disp, "run.resume", with_a_runner).await;
+    let with_an_agent_profile = json!({ "run_id": run_id, "agent_profile_override": "spare" });
+    let resumed = call_rpc(&fx.disp, "run.resume", with_an_agent_profile).await;
     assert_eq!(resumed["run"]["status"], "finished", "{resumed:#}");
     assert_eq!(resumed["model"]["name"], "Haiku 9.7", "{resumed:#}");
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
@@ -3040,14 +3052,14 @@ async fn a_start_says_the_warnings_of_its_own_check() {
     assert_eq!(again, started, "the key gives back its run");
 }
 
-/// The runner a person names for a resume can be of a provider nobody asked for its models. Its
+/// The agent profile a person names for a resume can be of a provider nobody asked for its models. Its
 /// CLI is asked before the run goes on, as a start asks one, so the answer warns of a model that
 /// CLI does not list. A CLI that gives no list stops nothing.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_lists.rs`
 #[cfg(unix)]
 #[tokio::test]
-async fn a_resume_asks_the_provider_of_the_runner_it_names() {
+async fn a_resume_asks_the_provider_of_the_agent_profile_it_names() {
     use yunta_testkit::models::{break_cli, plant_cli, starts, DoubleModel};
 
     let fx = served(launchable_fixture().tmp);
@@ -3075,7 +3087,7 @@ async fn a_resume_asks_the_provider_of_the_runner_it_names() {
         ..named("launch")
     };
     let run = call_rpc(&fx.disp, "run.start", json!(request)).await;
-    for (runner, warnings) in [
+    for (agent_profile, warnings) in [
         (
             "spare",
             json!(["Codex does not list `gpt-6.9-nova`. Yunta passes it as you wrote it."]),
@@ -3084,11 +3096,15 @@ async fn a_resume_asks_the_provider_of_the_runner_it_names() {
     ] {
         call_rpc(&fx.disp, "run.stop", json!({ "run_id": run["id"] })).await;
         let asked = (starts(&codex), starts(&agy));
-        let resume = json!({ "run_id": run["id"], "runner_override": runner });
+        let resume = json!({ "run_id": run["id"], "agent_profile_override": agent_profile });
         let resumed = call_rpc(&fx.disp, "run.resume", resume).await;
         assert_eq!(resumed["run"]["status"], "waiting", "{resumed:#}");
         assert_eq!(resumed["warnings"], warnings, "{resumed:#}");
-        assert_ne!((starts(&codex), starts(&agy)), asked, "{runner} was asked");
+        assert_ne!(
+            (starts(&codex), starts(&agy)),
+            asked,
+            "{agent_profile} was asked"
+        );
     }
 }
 
@@ -3103,7 +3119,7 @@ async fn a_schedule_is_judged_by_the_version_its_run_fixes() {
     write(
         &fx,
         "repo/.yunta/workflows/nightly.yaml",
-        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    role: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
     );
     offer(&fx, "claude", &["claude-sonnet-5", "claude-sonnet-4-6"]);
     let nightly = json!({

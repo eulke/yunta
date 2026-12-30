@@ -2014,7 +2014,7 @@ async fn pass_gate(
 fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
     yunta_protocol::methods::RunResumeParams {
         run_id: run_id.clone(),
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
         grant: None,
     }
@@ -2331,7 +2331,7 @@ struct LaunchRepo {
 impl LaunchRepo {
     fn new() -> Self {
         Self::with(
-            "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
             "",
         )
     }
@@ -2374,7 +2374,7 @@ impl LaunchRepo {
                 concat!(
                     "version: 1\n",
                     "defaults:\n",
-                    "  runner: builder\n",
+                    "  role: builder\n",
                     "  on_failure: {{ \"*\": ask }}\n",
                     "nodes:\n",
                     "  entry:\n",
@@ -2651,17 +2651,17 @@ async fn the_preflight_names_a_missing_binary_in_the_words_the_launch_is_refused
     the_preflight_says_what_refuses_the_launch(&fx.engine(), "provider_binary_not_found").await;
 }
 
-/// A runner whose CLI is not installed is blocked in the plan, whether or not the workflow
+/// An agent profile whose CLI is not installed is blocked in the plan, whether or not the workflow
 /// uses it, in the words its launch is refused with; a remote reader learns neither the program
-/// nor where it was looked for. A runner whose CLI is there stays free.
+/// nor where it was looked for. An agent profile whose CLI is there stays free.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_runner_whose_cli_is_missing_is_blocked_in_the_plan() {
+async fn an_agent_profile_whose_cli_is_missing_is_blocked_in_the_plan() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
-            "runners:\n",
+            "agent_profiles:\n",
             "  builder: { provider: claude, model: sonnet }\n",
             "  second: { provider: claude, model: haiku }\n",
             "  spare: { provider: codex, model: gpt-6.3-astra }\n",
@@ -2696,21 +2696,23 @@ async fn a_runner_whose_cli_is_missing_is_blocked_in_the_plan() {
         );
         assert_eq!(message.contains(&program), !remote, "{message}");
 
-        let runners: Vec<_> = report
+        let agent_profiles: Vec<_> = report
             .execution
-            .runners
+            .agent_profiles
             .iter()
-            .map(|runner| {
+            .map(|agent_profile| {
                 (
-                    runner.name.as_str(),
-                    runner.provider.as_str(),
-                    runner.cannot_launch_in(&report.execution.steps[0]).cloned(),
+                    agent_profile.name.as_str(),
+                    agent_profile.provider.as_str(),
+                    agent_profile
+                        .cannot_launch_in(&report.execution.steps[0])
+                        .cloned(),
                 )
             })
             .collect();
         let missing = Some(yunta_protocol::views::LaunchIssueView { code, message, fix });
         assert_eq!(
-            runners,
+            agent_profiles,
             vec![
                 ("builder", "claude", missing.clone()),
                 ("second", "claude", missing),
@@ -2721,16 +2723,16 @@ async fn a_runner_whose_cli_is_missing_is_blocked_in_the_plan() {
     }
 }
 
-/// A start is refused for a provider its runner only falls back to, so that runner is blocked
+/// A start is refused for a provider its agent profile only falls back to, so that agent profile is blocked
 /// in the plan too, and says that what cannot launch is its fallback.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
 #[tokio::test]
-async fn a_runner_whose_fallback_cannot_launch_is_blocked_in_the_plan() {
+async fn an_agent_profile_whose_fallback_cannot_launch_is_blocked_in_the_plan() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
-            "runners:\n",
+            "agent_profiles:\n",
             "  builder: { provider: codex, model: gpt-6.3-astra, fallback: [spare] }\n",
             "  second: { provider: codex, model: gpt-6.3-mini }\n",
             "  spare: { provider: claude, model: sonnet }\n",
@@ -2750,12 +2752,19 @@ async fn a_runner_whose_fallback_cannot_launch_is_blocked_in_the_plan() {
     let [(_, missing, _)] = said.as_slice() else {
         panic!("the start is refused for one provider: {report:#?}");
     };
-    let ExecutionPlan { steps, runners, .. } = &report.execution;
-    let stops: Vec<_> = runners
+    let ExecutionPlan {
+        steps,
+        agent_profiles,
+        ..
+    } = &report.execution;
+    let stops: Vec<_> = agent_profiles
         .iter()
-        .map(|runner| {
-            let stop = runner.cannot_launch_in(&steps[0]);
-            (runner.name.as_str(), stop.map(|stop| stop.message.clone()))
+        .map(|agent_profile| {
+            let stop = agent_profile.cannot_launch_in(&steps[0]);
+            (
+                agent_profile.name.as_str(),
+                stop.map(|stop| stop.message.clone()),
+            )
         })
         .collect();
     assert_eq!(
@@ -2771,18 +2780,19 @@ async fn a_runner_whose_fallback_cannot_launch_is_blocked_in_the_plan() {
     );
 }
 
-/// Whether a runner launches depends on whose settings a step loads, so it is blocked under
+/// Whether an agent profile launches depends on whose settings a step loads, so it is blocked under
 /// the `loads` that keep it from launching and free in the steps that load the others. Here a
 /// remote caller gets no `loads: person`.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`
 #[tokio::test]
-async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
+async fn an_agent_profile_is_blocked_only_in_the_steps_that_could_not_launch_it() {
     let shared = "  work:\n    kind: agent\n    after: [entry]\n    prompt: Summarize it\n";
     let own =
         "  own:\n    kind: agent\n    after: [entry]\n    prompt: Sum it\n    loads: person\n";
     let blocked_in = |nodes: &str| {
-        let project = "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n";
+        let project =
+            "version: 1\nagent_profiles:\n  builder: { provider: claude, model: sonnet }\n";
         let fx = LaunchRepo::with_nodes(project, nodes);
         let request = RunRequest {
             workflow: "launch".into(),
@@ -2792,9 +2802,13 @@ async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
             .engine()
             .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, true)
             .unwrap();
-        let ExecutionPlan { steps, runners, .. } = report.execution;
-        let [builder] = runners.as_slice() else {
-            panic!("the project has one runner: {runners:#?}");
+        let ExecutionPlan {
+            steps,
+            agent_profiles,
+            ..
+        } = report.execution;
+        let [builder] = agent_profiles.as_slice() else {
+            panic!("the project has one role: {agent_profiles:#?}");
         };
         steps
             .into_iter()
@@ -2815,22 +2829,22 @@ async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
     );
 }
 
-/// A step shows the runner that has it: the workflow's, or the one the request puts in its place.
+/// A step shows the agent profile that has it: the workflow's, or the one the request puts in its place.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
+async fn a_step_shows_the_agent_profile_a_request_puts_in_its_place() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
-            "runners:\n",
+            "agent_profiles:\n",
             "  builder: { provider: claude, model: sonnet }\n",
             "  spare: { provider: codex, model: gpt-6.3-astra }\n",
         ),
         "",
     );
     let engine = fx.engine();
-    for (picked, runner) in [
+    for (picked, agent_profile) in [
         (None, "builder"),
         (Some("builder"), "builder"),
         (Some("spare"), "spare"),
@@ -2838,11 +2852,11 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
         let report = engine
             .preflight(&RunRequest {
                 workflow: "launch".into(),
-                runners: picked
-                    .map(|runner| {
+                agent_profiles: picked
+                    .map(|agent_profile| {
                         (
                             "work".to_owned(),
-                            yunta_domain::id::RunnerName::parse(runner).unwrap(),
+                            yunta_domain::id::AgentName::parse(agent_profile).unwrap(),
                         )
                     })
                     .into_iter()
@@ -2853,8 +2867,15 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
         let [step] = report.execution.steps.as_slice() else {
             panic!("one step opens sessions: {report:#?}");
         };
-        let runners: Vec<_> = step.seats.iter().map(|seat| seat.runner.as_str()).collect();
-        assert_eq!((step.path.as_str(), runners), ("work", vec![runner]));
+        let agent_profiles: Vec<_> = step
+            .seats
+            .iter()
+            .map(|seat| seat.agent_profile.as_str())
+            .collect();
+        assert_eq!(
+            (step.path.as_str(), agent_profiles),
+            ("work", vec![agent_profile])
+        );
     }
 }
 
@@ -2941,7 +2962,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
 /// Reached by: `crates/domain/src/naming.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn a_project_leaves_out_the_branches_that_only_name_their_run() {
-    let config = "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n";
+    let config = "version: 1\nagent_profiles:\n  builder: { provider: claude, model: sonnet }\n";
     let named = "workspace:\n  branch: \"run/${workflow.name}-${run.short_id}\"\n";
     for (more, offered) in [("", 0), (named, 1)] {
         let fx = LaunchRepo::with(&format!("{config}{more}"), "");
@@ -2972,7 +2993,7 @@ async fn a_project_leaves_out_the_branches_that_only_name_their_run() {
 #[tokio::test]
 async fn the_preflight_names_a_linked_protected_entry_the_launch_is_refused_with() {
     let fx = LaunchRepo::with(
-        "version: 1\nrunners:\n  builder:\n    provider: antigravity\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: antigravity\n",
         "",
     );
     let home = fx.home();
@@ -3263,7 +3284,7 @@ impl JudgedRepo {
         std::fs::write(
             repo.join(".yunta/config.yaml"),
             format!(
-                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\ncommands:\n{commands}{extra}"
+                "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\ncommands:\n{commands}{extra}"
             ),
         )
         .unwrap();
@@ -3475,7 +3496,7 @@ async fn a_closing_check_that_cannot_launch_fails_the_visit_into_its_failure_dec
         concat!(
             "version: 1\n",
             "defaults:\n",
-            "  runner: builder\n",
+            "  role: builder\n",
             "  on_failure: { \"*\": ask }\n",
             "nodes:\n",
             "  entry:\n",
@@ -3521,7 +3542,7 @@ async fn a_guard_that_cannot_launch_fails_the_visit_into_its_failure_decision() 
         concat!(
             "version: 1\n",
             "defaults:\n",
-            "  runner: builder\n",
+            "  role: builder\n",
             "  on_failure: { \"*\": ask }\n",
             "nodes:\n",
             "  entry:\n",
@@ -3603,7 +3624,7 @@ async fn a_proof_that_cannot_launch_fails_into_its_failure_decision() {
         "",
         concat!(
             "version: 1\n",
-            "defaults: {runner: builder, on_failure: {\"*\": ask}}\n",
+            "defaults: {role: builder, on_failure: {\"*\": ask}}\n",
             "nodes:\n",
             "  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}\n",
             "  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}\n",
@@ -3721,7 +3742,7 @@ async fn a_session_or_command_route_never_takes_a_refused_launch() {
             concat!(
                 "version: 1\n",
                 "defaults:\n",
-                "  runner: builder\n",
+                "  role: builder\n",
                 "nodes:\n",
                 "  entry:\n",
                 "    kind: gate\n",
@@ -3800,7 +3821,7 @@ async fn a_repair_visit_reads_no_refused_launch_as_its_last_failure() {
         concat!(
             "version: 1\n",
             "defaults:\n",
-            "  runner: builder\n",
+            "  role: builder\n",
             "nodes:\n",
             "  entry:\n",
             "    kind: gate\n",
@@ -3928,7 +3949,7 @@ async fn a_ceiling_closed_mid_run_fails_the_launch_and_retries(fx: &LaunchRepo, 
 #[tokio::test]
 async fn a_network_ceiling_lowered_mid_run_fails_the_session_into_its_failure_decision() {
     let fx = LaunchRepo::with(
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n",
         concat!(
             "  later:\n",
             "    kind: agent\n",
@@ -3948,7 +3969,7 @@ async fn a_network_ceiling_lowered_mid_run_fails_the_command_into_its_failure_de
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
-            "runners:\n",
+            "agent_profiles:\n",
             "  builder:\n",
             "    provider: claude\n",
             "    model: sonnet\n",
@@ -4071,7 +4092,7 @@ async fn a_session_failing_against_an_untrusted_issuer_names_the_host_and_the_fi
     let port = tls_listener(leaf, key).await;
     for trusted in [false, true] {
         let fx = LaunchRepo::with(
-            "version: 1\nrunners:\n  builder:\n    provider: claude-corp\n    model: sonnet\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: claude-corp\n    model: sonnet\n",
             "",
         );
         let bundle = if trusted {
@@ -4146,7 +4167,7 @@ async fn a_session_that_replaces_the_login_account_fails_its_visit() {
         (codex_login("acct-person", "refresh-2"), false),
     ] {
         let fx = LaunchRepo::with(
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
             "",
         );
         let login = fx.home().join(".codex/auth.json");
@@ -4206,7 +4227,7 @@ async fn a_run_whose_session_replaces_the_login(
 /// A Codex project whose `work` step runs on the person's login.
 fn codex_login_repo() -> LaunchRepo {
     LaunchRepo::with(
-        "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         "",
     )
 }
@@ -4367,9 +4388,9 @@ fn wave_task(id: &str, path: &str, marker: &str) -> yunta_domain::plan::PlanStep
 /// The repository of a wave test: the planner `plan` and the tasks node `work`, which runs the
 /// planned tasks two at a time, each on its own tree, so its sessions stay open for
 /// integration repair.
-fn wave_repo(runner: &str) -> LaunchRepo {
+fn wave_repo(agent_profile: &str) -> LaunchRepo {
     LaunchRepo::with_nodes(
-        &format!("version: 1\nrunners:\n  builder:\n{runner}"),
+        &format!("version: 1\nagent_profiles:\n  builder:\n{agent_profile}"),
         concat!(
             "  plan:\n",
             "    kind: agent\n",

@@ -7,7 +7,7 @@ use gpui::{
     div, percentage, prelude::*, svg, AnyView, App, Context, Div, ElementId, FontWeight, Hsla,
     Render, Role, SharedString, Stateful, Svg, Transformation, Window,
 };
-use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, KnownCli};
 use yunta_domain::id::{NodePath, SessionId};
 use yunta_domain::mark::Marked;
 use yunta_domain::model::capital;
@@ -217,39 +217,43 @@ impl RenderOnce for Chevron {
     }
 }
 
-/// The face belongs to the runner even if another provider supplies its model.
-pub(crate) fn runner_face(icon: Option<RunnerIcon>, t: &DesktopTheme, size: f32) -> Svg {
-    let (image, color): (&[u8], usize) = match icon.unwrap_or(RunnerIcon::Helmet) {
-        RunnerIcon::Helmet => (
-            include_bytes!("../../../../web/src/brand/runners/helmet.svg"),
+/// The face belongs to the agent profile even if another provider supplies its model.
+pub(crate) fn agent_profile_face(
+    icon: Option<AgentProfileIcon>,
+    t: &DesktopTheme,
+    size: f32,
+) -> Svg {
+    let (image, color): (&[u8], usize) = match icon.unwrap_or(AgentProfileIcon::Helmet) {
+        AgentProfileIcon::Helmet => (
+            include_bytes!("../../../../web/src/brand/profiles/helmet.svg"),
             0,
         ),
-        RunnerIcon::Robot => (
-            include_bytes!("../../../../web/src/brand/runners/robot.svg"),
+        AgentProfileIcon::Robot => (
+            include_bytes!("../../../../web/src/brand/profiles/robot.svg"),
             1,
         ),
-        RunnerIcon::Cat => (
-            include_bytes!("../../../../web/src/brand/runners/cat.svg"),
+        AgentProfileIcon::Cat => (
+            include_bytes!("../../../../web/src/brand/profiles/cat.svg"),
             7,
         ),
-        RunnerIcon::Owl => (
-            include_bytes!("../../../../web/src/brand/runners/owl.svg"),
+        AgentProfileIcon::Owl => (
+            include_bytes!("../../../../web/src/brand/profiles/owl.svg"),
             4,
         ),
-        RunnerIcon::Fox => (
-            include_bytes!("../../../../web/src/brand/runners/fox.svg"),
+        AgentProfileIcon::Fox => (
+            include_bytes!("../../../../web/src/brand/profiles/fox.svg"),
             2,
         ),
-        RunnerIcon::Wizard => (
-            include_bytes!("../../../../web/src/brand/runners/wizard.svg"),
+        AgentProfileIcon::Wizard => (
+            include_bytes!("../../../../web/src/brand/profiles/wizard.svg"),
             6,
         ),
-        RunnerIcon::Sprout => (
-            include_bytes!("../../../../web/src/brand/runners/sprout.svg"),
+        AgentProfileIcon::Sprout => (
+            include_bytes!("../../../../web/src/brand/profiles/sprout.svg"),
             5,
         ),
-        RunnerIcon::Astronaut => (
-            include_bytes!("../../../../web/src/brand/runners/astronaut.svg"),
+        AgentProfileIcon::Astronaut => (
+            include_bytes!("../../../../web/src/brand/profiles/astronaut.svg"),
             3,
         ),
     };
@@ -260,30 +264,38 @@ pub(crate) fn runner_face(icon: Option<RunnerIcon>, t: &DesktopTheme, size: f32)
         .text_color(t.series(color))
 }
 
-/// A configured face beside a step or model, where the runner's name needs a label of its own.
+/// A configured face beside a step or model. A model pick names a role, a session names a profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunnerMark {
-    name: SharedString,
-    icon: RunnerIcon,
+pub(crate) struct AgentProfileMark {
+    label: SharedString,
+    icon: AgentProfileIcon,
 }
 
-impl RunnerMark {
-    pub(crate) fn new(name: &str, icon: Option<RunnerIcon>) -> Option<Self> {
+impl AgentProfileMark {
+    pub(crate) fn new(name: &str, icon: Option<AgentProfileIcon>) -> Option<Self> {
+        Self::named("Agent profile", name, icon)
+    }
+
+    pub(crate) fn for_role(name: &str, icon: Option<AgentProfileIcon>) -> Option<Self> {
+        Self::named("Workflow role", name, icon)
+    }
+
+    fn named(kind: &str, name: &str, icon: Option<AgentProfileIcon>) -> Option<Self> {
         let icon = icon?;
         (!name.is_empty()).then(|| Self {
-            name: name.to_owned().into(),
+            label: format!("{kind}: {name}").into(),
             icon,
         })
     }
 
     pub(crate) fn of_session(run: Option<&RunView>, id: &SessionId) -> Option<Self> {
         let session = run?.sessions.iter().find(|session| session.id == *id)?;
-        Self::new(&session.runner, session.icon)
+        Self::new(&session.agent_profile, session.icon)
     }
 
     pub(crate) fn draw(&self, of: &str, t: &DesktopTheme, size: f32) -> Stateful<Div> {
-        let label = SharedString::from(format!("Runner: {}", self.name));
-        let id = SharedString::from(format!("{of}/runner"));
+        let label = self.label.clone();
+        let id = SharedString::from(format!("{of}/agent-profile"));
         let selector = id.to_string();
         let theme = *t;
         div()
@@ -295,7 +307,7 @@ impl RunnerMark {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .child(runner_face(Some(self.icon), t, size))
+            .child(agent_profile_face(Some(self.icon), t, size))
     }
 }
 

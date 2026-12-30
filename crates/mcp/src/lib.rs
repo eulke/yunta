@@ -14,7 +14,7 @@
 
 mod config;
 
-pub use config::{review_settings, touches_runners};
+pub use config::{review_settings, touches_agent_profiles};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -134,7 +134,7 @@ const CLIENT_GUIDE: &str = "Start in the intended repository. Inspect config_get
 fn guidance(name: &str) -> Option<&'static str> {
     Some(match name {
         "config_get" => "Omit scope for effective settings. For editing, specify project or person scope and retain the exact source, project and revision. Keep secrets private.",
-        "config_edit" => "Use the scoped config_get source with edits=[] to discover fields, options, rules.blocked, limits and the resolved catalog. For permissions.outside_plan, leeway lists each way with its value and what it does. A runner's model is a rule: unset for the CLI's own default, a family such as opus for its newest version, or one exact ID to stay on it. Read provider_models for the families, IDs and effort levels. Preview op=set with a typed value or op=unset to inherit. A path is an array of keys. Keep source and secrets private.",
+        "config_edit" => "Use the scoped config_get source with edits=[] to discover fields, options, rules.blocked, limits and the resolved catalog. For permissions.outside_plan, leeway lists each way with its value and what it does. An agent profile's model is a rule: unset for the CLI's own default, a family such as opus for its newest version, or one exact ID to stay on it. Read provider_models for the families, IDs and effort levels. Preview op=set with a typed value or op=unset to inherit. A path is an array of keys. Keep source and secrets private.",
         "config_save" => "Preview a scoped config_edit source with the original expected revision or kind=absent. Show the target and changed fields. After explicit approval repeat identical arguments with the single-use confirmation_token from -32002. Reread conflicts.",
         "provider_models" => "List the exact models each provider offers, with the effort levels each one takes, the provider's default and the models the organization refuses. A model without efforts takes the levels of its CLI, and an empty list means it takes none. Use it before offering a model, and show exact versions grouped by provider. refresh=never answers at once with the lists the daemon has. The default asks the CLIs whose list is missing or old. refresh=now asks every CLI for new models.",
         "provider_probe" => "Omit turn for a setup check. A turn uses tokens, and provider_quotas says what is left of a plan. For turn=true wait for explicit approval before repeating the request with confirmation_token from -32002.",
@@ -148,7 +148,7 @@ fn guidance(name: &str) -> Option<&'static str> {
         "workflow_usage" => "What the last runs of a workflow used, in dollars and tokens, and what each session of its steps does. Use it when a person asks what a run may cost or which limit to set. Never set a limit nobody asked for.",
         "workspace_workflows" => "Inspect available workflows in the requested workspace. Use work_diagnose to check routing before launch.",
         "work_diagnose" => "Inspect routing for a request without starting work. Confirm project and workspace with the user.",
-        "run_preflight" => "Check the exact run_start request, including project, workspace, follows, inputs and models. With follows, say whether follows.includes names a run: the new one starts from its change and delivers it as well. Show execution.steps with the exact model of each session, its fallbacks, blocks and recent warnings. Show execution.limit, and each of execution.low_quotas: a plan that is nearly used. When the person asks for another model, offer the versions of provider_models and put their choice in models, with a step or runner to narrow it. Never choose a model nobody asked for. A check asks no CLI for its models, so on models_not_listed or unknown_model call provider_models and check again. Recheck the exact selection in launch mode.",
+        "run_preflight" => "Check the exact run_start request, including project, workspace, follows, inputs and models. With follows, say whether follows.includes names a run: the new one starts from its change and delivers it as well. Show execution.steps with the exact model of each session, its fallbacks, blocks and recent warnings. Show execution.limit, and each of execution.low_quotas: a plan that is nearly used. When the person asks for another model, offer the versions of provider_models and put their choice in models, with a step or agent profile to narrow it. Never choose a model nobody asked for. A check asks no CLI for its models, so on models_not_listed or unknown_model call provider_models and check again. Recheck the exact selection in launch mode.",
         "run_start" => "Launch the checked request after approval. Each session runs the exact model run_preflight shows, or the person's choice in models. limit is what the whole run may use, as text: cost in dollars, as $25, tokens, as 40M, or both, and the first one it reaches stops it. none lifts a limit that is configured. Without it, the configured limits hold. Set one only when the person asks. To correct a stopped run or ask for the next change after a finished one, pass its run ID in follows and keep its workflow, project and target.workspace. Without base, the new run starts from the change that run delivered, or the one it started from when it delivered none, until the project has it. Omit work_item for a new one.",
         "run_list" => "Find the run ID and status. Use run_get for its target, evidence and open decisions.",
         "run_get" => "Inspect target, status, failures and visits, open decisions and usage. usage.meter says what the run used against its limit, in the words to show. usage.models has the tokens and dollars of each model and where each price comes from, and usage.steps those of each step. can_resolve=false means that an approver must answer. Tool success can still describe a failed step.",
@@ -158,7 +158,7 @@ fn guidance(name: &str) -> Option<&'static str> {
         "side_chat_stop" => "Stop the answer this user waits for. What it said stays.",
         "run_events" => "Inspect ordered run history for visits, automatic retries and decisions. Use run_get for current state.",
         "run_stop" => "Stop an active run after approval and keep its history. Read run_get to check the result.",
-        "run_resume" => "Continue a stopped run on its existing base after approval. When a model stopped it, offer the versions of provider_models and pass the person's choice in model. It covers the runner of the stopped session. Leave runner_override out, because the two are refused together. For committed changes use run_start with follows.",
+        "run_resume" => "Continue a stopped run on its existing base after approval. When a model stopped it, offer the versions of provider_models and pass the person's choice in model. It covers the agent profile of the stopped session. Leave agent_profile_override out, because the two are refused together. For committed changes use run_start with follows.",
         "run_grant" => "Raise one limit of a run after approval. Offer the amounts of run_grant_preview and pass the one the person chooses. cap=cost takes dollars, as $7, and cap=tokens takes tokens, as 10M. Those two and cap=visits are the limits of the whole run and take no node. session_cost, session_tokens, wall_time, memory, processes and disk raise the limit of the step in node. A limit nobody set cannot rise.",
         "run_grant_preview" => "What raising a limit of a run gives, before anyone signs it. Nothing is granted. choices are the amounts to offer, each with the new limit and what is left. With text, written says what that amount gives, or why it is none.",
         "run_stats" => "What the runs of a project used: dollars, tokens, sessions and time, and the part of each model.",
@@ -303,9 +303,9 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
         Method::WorkflowCheck => "Review the diagnostics and check the corrected source again before saving.",
         Method::WorkflowSave => "Keep the returned revision. Check the launch with `run_preflight`.",
         Method::ConfigGet if result.get("source").is_some() => "Retain the revision. Call `config_edit` with the same source, scope, project and an empty edits array to discover choices. Keep the source private.",
-        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and runner names, provider IDs or `<provider>/<model>[:<effort>]` for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
+        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and agent profile names, provider IDs or `<provider>/<model>[:<effort>]` for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
         Method::ConfigSave => "Reread `config_get` and check any intended launch with `run_preflight`.",
-        Method::ProviderProbe => "Review the verdict. `provider_quotas` says what is left of a plan. Recheck the selected runner with `run_preflight`.",
+        Method::ProviderProbe => "Review the verdict. `provider_quotas` says what is left of a plan. Recheck the selected agent profile with `run_preflight`.",
         Method::RunPreflight => {
             let report: PreflightReport = serde_json::from_value(result.clone()).ok()?;
             let next = if report.lacks_a_list() { "Launch blocked. Call `provider_models`, which asks the CLIs whose list is missing, then repeat `run_preflight` with the same request." }
@@ -2321,15 +2321,15 @@ mod tests {
         }
     }
 
-    /// The markdown an answer returns says what the engine applied, each runner `rebind` applied
+    /// The markdown an answer returns says what the engine applied, each agent profile `rebind` applied
     /// and the sentence of a `grant`, then the run, never a JSON fence.
     #[test]
     fn decision_resolve_renders_what_it_applied_and_the_run_as_markdown() {
         let run = a_running_run();
         let rebound = yunta_protocol::methods::DecisionResolveResult {
             run: run.clone(),
-            rebound: vec![yunta_protocol::views::RunnerChangeView {
-                runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+            rebound: vec![yunta_protocol::views::AgentProfileChangeView {
+                agent_profile: yunta_domain::id::AgentName::parse("builder").unwrap(),
                 from: Some("Latest Opus on Claude Code".into()),
                 to: "GPT 6.3 Astra on Codex".into(),
             }],
@@ -2347,7 +2347,7 @@ mod tests {
         for (result, applied) in [
             (
                 rebound,
-                "Applied runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex",
+                "Applied agent_profiles.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex",
             ),
             (granted, "Granted sort 7m 30s more of wall time"),
         ] {
@@ -2599,7 +2599,7 @@ mod tests {
             assert!(described(&schema["properties"][key]), "{name}.{key}");
             let definitions = schema.get("$defs").or(schema.get("definitions")).unwrap();
             let parts = &definitions["ModelPick"]["properties"];
-            for part in ["step", "runner", "provider", "model", "effort"] {
+            for part in ["step", "role", "provider", "model", "effort"] {
                 assert!(described(&parts[part]), "{name}: {part} in {parts}");
             }
             let says = tool(name)["description"].as_str().unwrap();

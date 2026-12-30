@@ -40,7 +40,7 @@ const MINUTE_MS: i64 = 60 * 1_000;
 
 /// A run of one session.
 const WORKFLOW: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   build:
     kind: agent
@@ -319,7 +319,7 @@ async fn a_cli_that_does_not_answer_says_why() {
     let machine = Machine::new();
     machine.configure(
         "person",
-        "runners: { builder: { provider: claude, model: claude-haiku-5-5 } }\n",
+        "agent_profiles: { builder: { provider: claude, model: claude-haiku-5-5 } }\n",
     );
     let claude = machine.install(KnownCli::Claude, &[week(50)]);
     let engine = machine.daemon();
@@ -382,7 +382,7 @@ async fn two_accounts_of_one_cli_have_a_plan_each() {
     let providers = "providers:
   claude: { cli: claude }
   work: { cli: claude, env: { ACCOUNT_OF: work } }
-runners: { builder: { provider: work, model: claude-haiku-5-5 } }
+agent_profiles: { builder: { provider: work, model: claude-haiku-5-5 } }
 ";
     machine.configure("person", providers);
     let engine = machine.daemon();
@@ -411,7 +411,7 @@ async fn a_session_that_names_one_window_leaves_the_others() {
     let machine = Machine::new();
     machine.configure(
         "person",
-        "runners: { builder: { provider: codex, model: gpt-6.2-sol } }\n",
+        "agent_profiles: { builder: { provider: codex, model: gpt-6.2-sol } }\n",
     );
     let codex = machine.install(
         KnownCli::Codex,
@@ -449,8 +449,9 @@ async fn a_session_that_names_one_window_leaves_the_others() {
 async fn a_window_that_is_nearly_used_warns_for_the_models_it_limits() {
     let machine = Machine::new();
     let on = |model: &str| {
-        let runner = format!("runners: {{ builder: {{ provider: claude, model: {model} }} }}\n");
-        machine.configure("person", &runner);
+        let agent_profile =
+            format!("agent_profiles: {{ builder: {{ provider: claude, model: {model} }} }}\n");
+        machine.configure("person", &agent_profile);
     };
     let engine = machine.daemon();
     on("claude-haiku-5-5");
@@ -530,7 +531,7 @@ async fn a_key_wins_over_a_plan() {
         let config = format!(
             "secrets: {{ STORED: {{ exec: [echo, a-secret] }} }}
 providers: {{ mine: {{ cli: claude{launch} }} }}
-runners: {{ builder: {{ provider: mine, model: claude-haiku-5-5 }} }}
+agent_profiles: {{ builder: {{ provider: mine, model: claude-haiku-5-5 }} }}
 "
         );
         machine.configure("person", &config);

@@ -11,31 +11,33 @@ use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_term::{Ansi16, ColorDepth, GlyphSet, TermColor, TermPalette};
 use surco_tokens::{Theme, Tone};
 use yunta_domain::breakdown::counted;
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::grant::grouped;
 use yunta_domain::mark::Mark;
 use yunta_render::mark::tone_of;
 
 /// Terminals disagree on the width of pictographs. The icon's name fits the same cells in
 /// plain, ASCII and color terminals.
-pub(crate) fn with_runner_icon(label: &str, icon: Option<RunnerIcon>) -> String {
+pub(crate) fn with_agent_profile_icon(label: &str, icon: Option<AgentProfileIcon>) -> String {
     match icon {
         Some(icon) => format!("[{}] {label}", icon.label()),
         None => label.to_owned(),
     }
 }
 
-/// Names the configured runner beside its work. Where the label already gives the role,
+/// Names the configured agent profile beside its work. Where the label already gives the role,
 /// only a fallback or a reviewer working under another name needs both names.
-pub(crate) fn with_runner(
+pub(crate) fn with_agent_profile(
     words: &str,
     role: Option<&str>,
-    runner: &str,
-    icon: Option<RunnerIcon>,
+    agent_profile: &str,
+    icon: Option<AgentProfileIcon>,
 ) -> String {
     match icon {
-        Some(_) if role == Some(runner) => with_runner_icon(words, icon),
-        Some(_) if !runner.is_empty() => format!("{} · {words}", with_runner_icon(runner, icon)),
+        Some(_) if role == Some(agent_profile) => with_agent_profile_icon(words, icon),
+        Some(_) if !agent_profile.is_empty() => {
+            format!("{} · {words}", with_agent_profile_icon(agent_profile, icon))
+        }
         _ => words.to_owned(),
     }
 }

@@ -158,7 +158,7 @@ impl Driver<'_> {
             _ => None,
         });
         let start = start.expect("the window starts another run");
-        let refused = ProtocolError::new(ErrorCode::Invalid, None, "Say which runner reviews.");
+        let refused = ProtocolError::new(ErrorCode::Invalid, None, "Say which role reviews.");
         self.tell_window(stopped, start, Err(refused));
         self.press(KeyCode::Esc);
         self.paint();
@@ -238,7 +238,7 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         id: SessionId::from_parts(1_800_000_000_000, visit.into()),
         node: NodePath::parse(step).expect("the step has a path"),
         visit,
-        runner: "builder".into(),
+        agent_profile: "builder".into(),
         icon: None,
         provider: "codex".into(),
         cli: None,
@@ -714,7 +714,9 @@ fn stopped_by(remediation: RemediationAction) -> Verdict {
 }
 
 fn starter(dry_run: bool) -> ProjectInitView {
-    let runners: String = (0..40).map(|at| format!("  runner-{at}: {{}}\n")).collect();
+    let agent_profiles: String = (0..40)
+        .map(|at| format!("  agent-profile-{at}: {{}}\n"))
+        .collect();
     ProjectInitView {
         ok: true,
         dry_run,
@@ -725,7 +727,7 @@ fn starter(dry_run: bool) -> ProjectInitView {
         detected_providers: vec!["codex".into()],
         test_command: "make test".into(),
         read_allow: Vec::new(),
-        config_yaml: format!("version: 1\nrunners:\n{runners}"),
+        config_yaml: format!("version: 1\nagent_profiles:\n{agent_profiles}"),
         starter_pack: None,
         detail: None,
     }
@@ -760,11 +762,11 @@ fn setting_up_a_project_shows_the_file_first_and_then_asks_again() {
     });
     assert!(driver.shows("Initialize project config"));
     assert!(driver.shows("version: 1"), "the file is there to read");
-    assert!(!driver.shows("runner-30"));
+    assert!(!driver.shows("agent-profile-30"));
     for _ in 0..MOST_KEYS {
         driver.press(KeyCode::Down);
     }
-    assert!(driver.shows("runner-39"), "down to its last line");
+    assert!(driver.shows("agent-profile-39"), "down to its last line");
     driver.sent.clear();
 
     // Esc changes nothing, and Enter sends the one change.
@@ -867,6 +869,13 @@ fn a_place_that_settles_the_problem_comes_back_to_the_screen_as_it_was() {
             ScreenId::Providers,
         ),
         (person, "Open Person Settings", ScreenId::Settings),
+        (
+            RemediationAction::EditExecution {
+                scope: "person".into(),
+            },
+            "Open agent settings",
+            ScreenId::Settings,
+        ),
         (packs, "Open Packs", ScreenId::Packs),
     ] {
         let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
@@ -897,6 +906,12 @@ fn the_files_of_another_project_are_not_the_terminals_to_edit() {
     };
     for (way_out, label) in [
         (settings, "Open Project Settings"),
+        (
+            RemediationAction::EditExecution {
+                scope: "project".into(),
+            },
+            "Open agent settings",
+        ),
         (workflow, "Edit acme/build.yaml"),
     ] {
         let mut driver = on_screen(&script, &theme, WIDE, "acme/build");

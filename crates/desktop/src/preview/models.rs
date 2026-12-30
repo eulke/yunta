@@ -1,5 +1,5 @@
 //! The models of the sample world of `--preview`: three CLIs, one agent of the project's own that
-//! is not on this machine, and what the runners of the sample project stand for.
+//! is not on this machine, and what the agent profiles of the sample project stand for.
 //!
 //! Every version, moment and trouble is invented. Claude Code ran out of quota, which is what
 //! stopped the sample run.
@@ -8,17 +8,17 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use yunta_domain::config::{
-    parse_config, provider_name, Config, ConfigScope, KnownCli, RunnerConfig, RunnerIcon,
+    parse_config, provider_name, AgentProfile, AgentProfileIcon, Config, ConfigScope, KnownCli,
 };
-use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, ProviderId, Timestamp};
 use yunta_domain::model::{
     models, ExactModel, ListedModel, ModelPick, ModelRule, ProviderModels, OWN_EFFORT,
 };
 use yunta_protocol::views::{
-    LaunchIssueView, ModelListSource, ProviderModelsView, ProviderStatusView, RunnerModelView,
-    SeatView,
+    AgentProfileModelView, LaunchIssueView, ModelListSource, ProviderModelsView,
+    ProviderStatusView, SeatView,
 };
-use yunta_render::project_runners::ProjectRunners;
+use yunta_render::project_agent_profiles::ProjectAgentProfiles;
 
 /// The model the sample organization keeps out.
 const NOT_ALLOWED: &str = "claude-haiku-4-5";
@@ -36,7 +36,7 @@ limits:
 providers:
   acme-agent:
     acp: [acme-agent, --acp]
-runners:
+agent_profiles:
   builder:
     provider: claude
     icon: helmet
@@ -114,7 +114,7 @@ pub(crate) fn statuses() -> Vec<ProviderStatusView> {
         available: true,
         hosts: vec![host.to_owned()],
         loopback_ipc: cli == KnownCli::Codex,
-        runner_models: runners_of(cli.profile().id),
+        agent_profile_models: agent_profiles_of(cli.profile().id),
         gateway: None,
         issues: Vec::new(),
     };
@@ -124,7 +124,7 @@ pub(crate) fn statuses() -> Vec<ProviderStatusView> {
         available: false,
         hosts: Vec::new(),
         loopback_ipc: false,
-        runner_models: runners_of(OWN_AGENT),
+        agent_profile_models: agent_profiles_of(OWN_AGENT),
         gateway: None,
         issues: vec![not_installed()],
     };
@@ -154,71 +154,76 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     layer.map(|layer| layer.config).unwrap_or_default()
 });
 
-pub(super) fn icon(name: &str) -> Option<RunnerIcon> {
-    CONFIG.run.runners.get(&RunnerName::parse(name).ok()?)?.icon
+pub(super) fn icon(name: &str) -> Option<AgentProfileIcon> {
+    CONFIG
+        .run
+        .agent_profiles
+        .get(&AgentName::parse(name).ok()?)?
+        .icon
 }
 
-/// The runners of the sample project, as its configuration writes them.
-pub(crate) fn runners() -> BTreeMap<RunnerName, RunnerConfig> {
-    CONFIG.run.runners.clone()
+/// The agent profiles of the sample project, as its configuration writes them.
+pub(crate) fn agent_profiles() -> BTreeMap<AgentName, AgentProfile> {
+    CONFIG.run.agent_profiles.clone()
 }
 
-/// The runners of the sample project, for who writes a workflow.
-pub(crate) fn project_runners() -> ProjectRunners {
-    ProjectRunners::new(Some(super::new_run::PROJECT.to_owned()), CONFIG.clone())
+/// The agent profiles of the sample project, for who writes a workflow.
+pub(crate) fn project_agent_profiles() -> ProjectAgentProfiles {
+    ProjectAgentProfiles::new(Some(super::new_run::PROJECT.to_owned()), CONFIG.clone())
 }
 
-/// What the rule of `runner` reads.
-pub(crate) fn rule_of(runner: &RunnerConfig) -> String {
-    let offered = offered(&runner.provider);
-    let rule = ModelRule::read(runner.model.as_deref(), &offered);
-    rule.label(&provider_name(&runner.provider, offered.cli))
+/// What the rule of `agent_profile` reads.
+pub(crate) fn rule_of(agent_profile: &AgentProfile) -> String {
+    let offered = offered(&agent_profile.provider);
+    let rule = ModelRule::read(agent_profile.model.as_deref(), &offered);
+    rule.label(&provider_name(&agent_profile.provider, offered.cli))
 }
 
-/// The version `runner` stands for today.
-pub(crate) fn today(runner: &RunnerConfig) -> Option<ExactModel> {
-    offered(&runner.provider).exact(runner)
+/// The version `agent_profile` stands for today.
+pub(crate) fn today(agent_profile: &AgentProfile) -> Option<ExactModel> {
+    offered(&agent_profile.provider).exact(agent_profile)
 }
 
-/// What a step that asks for the runner `name` of the sample project starts with.
+/// What a step that asks for the agent profile `name` of the sample project starts with.
 pub(crate) fn seat(name: &str) -> SeatView {
-    let runner = RunnerName::parse(name).unwrap_or_else(|_| RunnerName::example());
-    let configured = CONFIG.run.runners.get(&runner);
+    let agent_profile = AgentName::parse(name).unwrap_or_else(|_| AgentName::example());
+    let configured = CONFIG.run.agent_profiles.get(&agent_profile);
     let model = configured.and_then(today);
     SeatView {
-        role: runner.clone(),
-        runner,
-        icon: configured.and_then(|runner| runner.icon),
+        binding: None,
+        role: agent_profile.clone(),
+        agent_profile,
+        icon: configured.and_then(|agent_profile| agent_profile.icon),
         cli: model.as_ref().and_then(|model| model.cli),
         model: model.map_or_else(String::new, |model| model.to_string()),
         picked: false,
     }
 }
 
-/// The model `pick` asks for in the place of `runner`.
-pub(crate) fn picked(pick: &ModelPick, runner: &RunnerConfig) -> Option<ExactModel> {
+/// The model `pick` asks for in the place of `agent_profile`.
+pub(crate) fn picked(pick: &ModelPick, agent_profile: &AgentProfile) -> Option<ExactModel> {
     let effort = match pick.effort.as_deref() {
         Some(OWN_EFFORT) => None,
         Some(level) => Some(level.to_owned()),
-        None => runner.effort.clone(),
+        None => agent_profile.effort.clone(),
     };
-    today(&RunnerConfig {
+    today(&AgentProfile {
         model: Some(pick.model.clone()),
         effort,
-        ..RunnerConfig::new(pick.provider.clone()?)
+        ..AgentProfile::new(pick.provider.clone()?)
     })
 }
 
-fn runners_of(provider: &str) -> BTreeMap<String, RunnerModelView> {
+fn agent_profiles_of(provider: &str) -> BTreeMap<String, AgentProfileModelView> {
     let offered = offered(&id(provider));
-    let of = runners().into_iter();
-    of.filter(|(_, runner)| runner.provider.as_str() == provider)
-        .map(|(name, runner)| {
-            let rule = ModelRule::read(runner.model.as_deref(), &offered);
-            let view = RunnerModelView {
-                icon: runner.icon,
-                label: rule_of(&runner),
-                today: today(&runner),
+    let of = agent_profiles().into_iter();
+    of.filter(|(_, agent_profile)| agent_profile.provider.as_str() == provider)
+        .map(|(name, agent_profile)| {
+            let rule = ModelRule::read(agent_profile.model.as_deref(), &offered);
+            let view = AgentProfileModelView {
+                icon: agent_profile.icon,
+                label: rule_of(&agent_profile),
+                today: today(&agent_profile),
                 newer: offered.newer_than(&rule).map(|model| model.name.clone()),
                 rule,
                 from_starter: false,
@@ -356,16 +361,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_runner_of_the_sample_project_but_the_absent_agent_stands_for_a_listed_model() {
-        let runners = runners();
-        assert_eq!(runners.len(), 6);
-        for (name, runner) in &runners {
-            let absent = stop_of(&runner.provider).is_some();
+    fn every_agent_profile_of_the_sample_project_but_the_absent_agent_stands_for_a_listed_model() {
+        let agent_profiles = agent_profiles();
+        assert_eq!(agent_profiles.len(), 6);
+        for (name, agent_profile) in &agent_profiles {
+            let absent = stop_of(&agent_profile.provider).is_some();
             assert_eq!(
-                today(runner).is_none(),
+                today(agent_profile).is_none(),
                 absent,
                 "{name}: {}",
-                rule_of(runner)
+                rule_of(agent_profile)
             );
         }
     }

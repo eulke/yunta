@@ -168,7 +168,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
 
     let mut config = Config::default();
     config.run.workspace.test_paths.push("tests/**".to_string());
-    for runner in [
+    for agent_profile in [
         "builder",
         "triage",
         "reviewer",
@@ -178,11 +178,11 @@ fn version_one_bundled_pack_workflows_remain_valid() {
         "worker",
         "default",
     ] {
-        config.run.runners.insert(
-            yunta_domain::id::RunnerName::parse(runner).unwrap(),
-            yunta_domain::config::RunnerConfig {
+        config.run.agent_profiles.insert(
+            yunta_domain::id::AgentName::parse(agent_profile).unwrap(),
+            yunta_domain::config::AgentProfile {
                 model: Some("gpt-5.3-codex".to_string()),
-                ..yunta_domain::config::RunnerConfig::new(
+                ..yunta_domain::config::AgentProfile::new(
                     yunta_domain::id::ProviderId::parse("codex").unwrap(),
                 )
             },
@@ -356,7 +356,7 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
 #[test]
 fn eight_assignments_and_one_report_keep_the_pre_review_shortfall_separate() {
     use yunta_domain::event::{EventBody, TurnMetrics};
-    use yunta_domain::id::{Digest, OutputName, ProviderId, RunnerName, Seq, SessionId, TaskId};
+    use yunta_domain::id::{AgentName, Digest, OutputName, ProviderId, Seq, SessionId, TaskId};
     let mut first = load_fixture_events("one_line_fix.jsonl")[0].clone();
     if let EventBody::RunCreated { config, .. } = &mut first.body {
         config.limits.run = SpendLimit::only(Measure::Tokens, 6_000_000);
@@ -367,7 +367,7 @@ fn eight_assignments_and_one_report_keep_the_pre_review_shortfall_separate() {
 nodes:
   plan: {kind: agent, prompt: Propose, outputs: {work: tasks}}
   build: {kind: tasks, plan: nodes.plan.work, prompt: Build}
-  review: {kind: agent, after: [build], runners: [logic, compatibility], permissions: read, prompt: Review}
+  review: {kind: agent, after: [build], roles: [logic, compatibility], permissions: read, prompt: Review}
 "#).unwrap();
     let push = |events: &mut Vec<Event>, body| {
         events.push(Event {
@@ -448,7 +448,7 @@ nodes:
     assert_eq!(allowed_and_used(&view(&events)), (6_000_000, 4_905_222));
     let node = NodePath::parse("review").unwrap();
     for (index, role, amount) in [(1, "logic", 602_117), (2, "compatibility", 825_370)] {
-        let role = RunnerName::parse(role).unwrap();
+        let role = AgentName::parse(role).unwrap();
         let session = SessionId::from_parts(1, index);
         push(
             &mut events,
@@ -463,7 +463,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: Some(role.clone()),
-                runner_name: Some(role.clone()),
+                agent_profile_name: Some(role.clone()),
                 provider: ProviderId::example(),
                 resume_handle: None,
                 launch: yunta_domain::launch::SessionLaunch::example(),

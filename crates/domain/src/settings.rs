@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use crate::config::{
-    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, PriceSource, RunnerIcon,
-    RunnerPersonality,
+    parse_config, resolve_layers, AgentProfileIcon, AgentProfilePersonality, Config, ConfigLayer,
+    ConfigScope, PriceSource,
 };
 use crate::limit_keys::LimitKeys;
 use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
@@ -49,7 +49,9 @@ pub struct ConfigForm {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigCatalog {
     pub providers: Vec<ConfigProviderChoice>,
-    pub runners: Vec<ConfigRunnerChoice>,
+    pub agent_profiles: Vec<ConfigAgentProfileChoice>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub assignments: std::collections::BTreeMap<crate::id::AgentName, crate::roles::RoleAssignment>,
     pub commands: Vec<String>,
     pub environments: Vec<String>,
     pub secrets: Vec<String>,
@@ -63,16 +65,16 @@ pub struct ConfigProviderChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ConfigRunnerChoice {
+pub struct ConfigAgentProfileChoice {
     pub name: String,
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fallback: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub icon: Option<AgentProfileIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personality: Option<RunnerPersonality>,
+    pub personality: Option<AgentProfilePersonality>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -895,11 +897,11 @@ fn fields(
     if scope == ConfigScope::Person {
         form.add(
             "Side chat",
-            "side_chat.runner",
-            "Runner",
+            "side_chat.agent_profile",
+            "Agent profile",
             Text,
-            "Runner that answers. Without one, the provider of the run answers.",
-            json!(side_chat.runner),
+            "Agent profile that answers. Without one, the provider of the run answers.",
+            json!(side_chat.agent_profile),
         );
     }
 
@@ -1270,16 +1272,16 @@ mod tests {
 
     #[test]
     fn choices_follow_the_draft_and_resolved_provider_not_the_saved_layer() {
-        let parent = parse_config("providers: { team: { cli: claude } }\nrunners: { peer: {provider: team, model: sonnet} }\ncommands: { check: echo }\n", ConfigScope::Person).unwrap();
+        let parent = parse_config("providers: { team: { cli: claude } }\nagent_profiles: { peer: {provider: team, model: sonnet} }\ncommands: { check: echo }\n", ConfigScope::Person).unwrap();
         let draft = layered_form(
-            "runners: { obsolete: {provider: codex} }\n",
+            "agent_profiles: { obsolete: {provider: codex} }\n",
             ConfigScope::Project,
             &[
                 ConfigEdit::Unset {
-                    path: vec!["runners".into(), "obsolete".into()],
+                    path: vec!["agent_profiles".into(), "obsolete".into()],
                 },
                 set(
-                    "runners.worker",
+                    "agent_profiles.worker",
                     json!({"provider":"team","fallback":["peer"]}),
                 ),
             ],
@@ -1291,7 +1293,7 @@ mod tests {
         let choices = draft.catalog.unwrap();
         assert_eq!(
             choices
-                .runners
+                .agent_profiles
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>(),
@@ -1308,7 +1310,7 @@ mod tests {
         assert!(choices.provider("nobody").is_none());
         for effort in &team.efforts {
             assert!(parse_config(
-                &format!("runners: {{ builder: {{provider: claude, effort: {effort} }} }}"),
+                &format!("agent_profiles: {{ builder: {{provider: claude, effort: {effort} }} }}"),
                 ConfigScope::Project
             )
             .is_ok());
@@ -1369,7 +1371,7 @@ mod tests {
         assert!(unknown.catalog.is_none());
         assert!(unknown.fields.iter().all(|f| f.effective.is_none()));
         let trusted = layered_form(
-            "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nrunners: {custom: {provider: agent, effort: custom-tier}}\n",
+            "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nagent_profiles: {custom: {provider: agent, effort: custom-tier}}\n",
             ConfigScope::Person, &[], vec![], None, |_| {}
         ).unwrap();
         let access = trusted
@@ -1415,8 +1417,8 @@ mod tests {
         assert_eq!(answers.effective.as_deref(), Some("false"));
         assert!(answers.rules.unwrap().blocked.contains_key("true"));
 
-        assert!(field(ConfigScope::Person, "side_chat.runner").is_some());
-        assert!(field(ConfigScope::Project, "side_chat.runner").is_none());
+        assert!(field(ConfigScope::Person, "side_chat.agent_profile").is_some());
+        assert!(field(ConfigScope::Project, "side_chat.agent_profile").is_none());
     }
 
     /// Reached by: `crates/domain/src/outside_plan.rs`
@@ -1945,10 +1947,10 @@ mod tests {
         let edits = [
             set("metrics.enabled", json!(false)),
             set(
-                "runners.writer",
+                "agent_profiles.writer",
                 json!({"provider":"claude", "model":"auto"}),
             ),
-            set("runners.writer.effort", json!("high")),
+            set("agent_profiles.writer.effort", json!("high")),
             set("network.hosts", json!(["example.com", "localhost"])),
             set("limits.parallel_runs", json!(2)),
             ConfigEdit::Unset {
@@ -1957,7 +1959,7 @@ mod tests {
         ];
         let after = form("# Personal", ConfigScope::Person, &edits, None).unwrap();
         assert!(after.source.starts_with("# Personal\n"));
-        assert_eq!(after.values["runners"]["writer"]["effort"], "high");
+        assert_eq!(after.values["agent_profiles"]["writer"]["effort"], "high");
         assert_eq!(after.values["limits"]["parallel_runs"], 2);
         assert_eq!(
             after.values["network"]["hosts"],
@@ -2000,9 +2002,9 @@ mod tests {
 
     #[test]
     fn setting_one_role_leaves_comments_and_unrelated_layers_alone() {
-        let src = "# owned locally\nversion: 1\nrunners:\n  builder: { provider: codex, model: old } # local\n  reviewer: { provider: claude }\n";
+        let src = "# owned locally\nversion: 1\nagent_profiles:\n  builder: { provider: codex, model: old } # local\n  reviewer: { provider: claude }\n";
         let change = ConfigEdit::Set {
-            path: vec!["runners".into(), "builder".into(), "model".into()],
+            path: vec!["agent_profiles".into(), "builder".into(), "model".into()],
             value: json!("new"),
         };
         let after = form(
@@ -2012,17 +2014,17 @@ mod tests {
             Some(&Config::default()),
         )
         .unwrap();
-        assert_eq!(after.values["runners"]["builder"]["model"], "new");
+        assert_eq!(after.values["agent_profiles"]["builder"]["model"], "new");
         assert!(after.source.contains("# local"));
         assert!(after.source.contains("# owned locally"));
         assert!(after.source.contains("  reviewer: { provider: claude }"));
         assert!(!after.source.contains("limits:"));
         let reset = ConfigEdit::Unset {
-            path: vec!["runners".into(), "builder".into(), "model".into()],
+            path: vec!["agent_profiles".into(), "builder".into(), "model".into()],
         };
         let after = form(&after.source, ConfigScope::Project, &[reset], None).unwrap();
         assert_eq!(
-            after.values["runners"]["builder"],
+            after.values["agent_profiles"]["builder"],
             json!({"provider":"codex"})
         );
     }

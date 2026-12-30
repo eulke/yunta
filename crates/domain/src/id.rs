@@ -587,8 +587,8 @@ define_kebab_id!(
     "request"
 );
 define_kebab_id!(
-    RunnerName,
-    "Identifier of a configured runner.",
+    AgentName,
+    "Name of a workflow role, a reviewer seat or a configured agent profile.",
     NOTHING_RESERVED,
     "builder"
 );

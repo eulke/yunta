@@ -7,7 +7,7 @@ import type {
   WasmWorkflowGraph,
 } from "../../lib/domainWasm";
 import type { Marked } from "../../lib/marks";
-import type { Config, RunnerIcon, RunView, VisitsSign } from "../../protocol/generated";
+import type { AgentProfileIcon, Config, RunView, VisitsSign } from "../../protocol/generated";
 import { stepStands } from "../runs/runView";
 
 export const NODE_WIDTH = 236;
@@ -21,12 +21,19 @@ const STANDBY_OFFSET_Y = 72;
 
 export interface WorkflowNodeData extends Record<string, unknown> {
   node: WasmGraphNode;
-  runnerIcon: RunnerIcon | null;
+  isRole: boolean;
+  profileIcon: AgentProfileIcon | null;
   faults: WasmDiagnostic[];
   /** How the step stands in the run laid over the graph, and its visits. */
   stands: Marked | undefined;
   visits: VisitsSign | null | undefined;
   selected: boolean;
+}
+
+/** The engine distinguishes role bindings from names that refer directly to project profiles. */
+export function roleBindings(graph?: Pick<WasmWorkflowGraph, "role_bindings">) {
+  const roles = graph?.role_bindings?.filter(({ source }) => source !== "agent_profile");
+  return new Map(roles?.map((binding) => [binding.role, binding]));
 }
 
 export interface StandbyGroupData extends Record<string, unknown> {
@@ -56,7 +63,7 @@ function estimateNodeHeight(node: WasmGraphNode): number {
 
 export interface StudioLayoutInput {
   graph: WasmWorkflowGraph | undefined;
-  runners?: Config["runners"];
+  profiles?: Config["agent_profiles"];
   diagnostics: readonly WasmDiagnostic[];
   selectedNodeId: string | null;
   overlayRun?: RunView | undefined;
@@ -66,7 +73,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
   nodes: StudioFlowNode[];
   edges: StudioFlowEdge[];
 } {
-  const { graph, runners, diagnostics, selectedNodeId, overlayRun } = args;
+  const { graph, profiles, diagnostics, selectedNodeId, overlayRun } = args;
   if (!graph || graph.nodes.length === 0) {
     return { nodes: [], edges: [] };
   }
@@ -87,11 +94,18 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     ]),
   );
 
+  const roles = roleBindings(graph);
   const dataOf = (node: WasmGraphNode): WorkflowNodeData => {
     const inRun = ofTheRun.get(node.id);
+    const binding = node.role ? roles.get(node.role) : undefined;
+    const profile =
+      binding?.source === "workflow" || binding?.problem
+        ? null
+        : (binding?.agent_profile ?? node.role);
     return {
       node,
-      runnerIcon: node.runner ? (runners?.[node.runner]?.icon ?? null) : null,
+      isRole: !!binding,
+      profileIcon: profile ? (profiles?.[profile]?.icon ?? null) : null,
       faults: faultsByNode.get(node.id) ?? [],
       stands: inRun?.stands,
       visits: inRun?.visits,

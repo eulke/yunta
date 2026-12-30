@@ -183,7 +183,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
           "  implement:",
           "    kind: agent",
           "    after: [confirm-start]",
-          "    runner: builder",
+          "    role: builder",
           "    permissions: read",
           "    network: none",
           '    prompt: "Summarize repository status."',

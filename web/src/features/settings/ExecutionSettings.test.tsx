@@ -10,7 +10,7 @@ const catalog: ConfigCatalog = {
     { id: "codex", cli: "codex", efforts: ["medium"] },
     { id: "acp", cli: null, efforts: [] },
   ],
-  runners: [],
+  agent_profiles: [],
   environments: ["dev"],
   secrets: ["TEST_KEY"],
   commands: ["lint"],

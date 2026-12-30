@@ -208,7 +208,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       }
       if ((event.metaKey || event.ctrlKey) && event.key === ",") {
         event.preventDefault();
-        void navigate({ to: "/settings/$scope", params: { scope: "person" } });
+        void navigate({ to: "/settings/$scope", params: { scope: "project" } });
         return;
       }
       if (

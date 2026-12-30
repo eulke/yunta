@@ -252,8 +252,8 @@ fn what_it_does(node: &Node) -> StepWords {
     let mut runs = None;
     let does = match &node.kind {
         NodeKind::Agent(agent) => {
-            let who = if agent.runners.len() > 1 {
-                let agents = counted(agent.runners.len(), "agent", "agents");
+            let who = if agent.roles.len() > 1 {
+                let agents = counted(agent.roles.len(), "agent", "agents");
                 format!("{agents} work on it, each apart from the others")
             } else {
                 "An agent works on it".to_string()

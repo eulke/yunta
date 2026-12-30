@@ -203,8 +203,7 @@ export function ExecutionSettings({
       <p className="text-ink-muted">{intro}</p>
       {group === "providers" && !personal ? (
         <p className="text-caption text-ink-muted">
-          Only trusted settings can define gateways and what a provider loads. Use Person for those
-          settings.
+          Gateway access and startup permissions come from trusted settings on the host.
         </p>
       ) : null}
       {adding && canEdit ? (

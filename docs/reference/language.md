@@ -8,6 +8,7 @@ A workflow file declares `version: 1`, optional `inputs`, optional `defaults`, a
 
 | Goal | YAML key | What the checker enforces |
 | --- | --- | --- |
+| Choose a [workflow role](#workflow-roles-and-agent-profiles) | `role: builder` on a step or under `defaults` | A read-only agent can use `roles: [reviewer, reviewer-alt]` for several reviews. |
 | Order steps | `after: [node_a]` | Acyclic graph; downstream nodes wait for prerequisites. Declare `context` separately for data reads. |
 | Branch conditionally | `when: '<expr>'` | Every referenced gate choice or node output must be reachable on that route. |
 | Loop back for revision | Gate option `to: fix`, `max: 2` | Target node must be reachable and return loops stay bounded. |
@@ -25,7 +26,7 @@ inputs:
   severity: { type: enum, values: [normal, urgent], default: normal }
   target_service: { type: text, required: true }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   diagnose:
@@ -242,7 +243,9 @@ nodes:
 
 ### Multi-role reviews and interrupted steps
 
-- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
+A read-only agent with `roles: [reviewer, reviewer-alt]` opens one session per role. The reports stay separate even when both roles use the same agent profile. If any role repeats, Yunta identifies the reviewers by position (`review-1`, `review-2`, …). Use these names to [pick a model for one reviewer](cli-and-config.md#pick-the-models-of-one-run).
+
+- Each reviewer tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
 - **Interrupted work:** A step with a saved edit on the same base can finish through its normal checks before spending another model turn, unless an open question, a reviewer's note or a queued message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Share the limit of the session that did the step. One that passes it follows `on_failure.cap`.
 
@@ -264,20 +267,65 @@ nodes:
 - **On Linux each step has ports of its own:** it starts servers with the word or without it, and never meets yours. Declare the word anyway, so that the workflow also runs on macOS.
 - **No port and no address:** write `localhost`, not `localhost:3000` nor `127.0.0.1`. The word opens every free port.
 
-## Runner configuration (`model` and `effort`)
+## Workflow roles and agent profiles
 
-A workflow names a runner and never a model. The same workflow then runs in projects that use other models, and nobody edits it when a version comes out. Three levels settle what a session runs:
+A **role** names a job such as `reviewer`. An **agent profile** configures the provider, model, effort, fallbacks and [identity](#agent-profile-identity) for an agent. Several roles can use one profile.
 
-1. **The workflow** asks for a runner by its name: `runner: builder`.
-2. **The configuration** maps that name to a `provider`. A runner can also specify a `model` rule, an effort level, a fallback list and a [runner identity](#runner-identity).
-3. **The run** fixes the exact version each rule stands for when it starts, and keeps it until it ends. A version that comes out meanwhile is for the next run. The person who starts a run can [pick other models for it](cli-and-config.md#pick-the-models-of-one-run).
+In the workflow, set `role` on an `agent` or `tasks` step. Steps that omit it inherit `defaults.role`. To ship a tested model with a role, add an entry under `defaults.roles`.
 
 ```yaml
-runners:
+version: 1
+defaults:
+  role: builder
+  roles:
+    reviewer: { cli: codex, model: gpt-6.3-astra, effort: high }
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Identify the riskiest part of the change.
+    outputs: { summary: text }
+  check:
+    kind: agent
+    role: reviewer
+    after: [plan]
+    context: [nodes.plan.summary]
+    prompt: Check whether the analysis covers error paths.
+    criteria:
+      - { expect: 'open("major") == 0', proves: No major finding remains open }
+```
+
+A workflow default requires a built-in `cli` and a fixed `model` ID. A family name or `auto` fails validation here. The `effort` is optional. Keep credentials, commands, provider profiles and fallbacks in the destination’s configuration. A trusted gateway for that CLI still applies. An ambiguous gateway or a different provider hiding the built-in CLI blocks the default.
+
+In your configuration, define reusable profiles under `agent_profiles`. Assign a role to a profile by name under `assignments`.
+
+```yaml
+version: 1
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high, fallback: [codex/gpt-astra, spare] }
   spare: { provider: codex }
   auditor: { provider: claude, model: claude-opus-5-6 }
+assignments:
+  reviewer: auditor
 ```
+
+Yunta resolves each role in this order.
+
+1. An explicit assignment wins. Here, `check` uses `auditor`. Other workflows that ask for `reviewer` use it too.
+2. Without an assignment, the workflow’s default for that role wins. Removing `reviewer: auditor` from this example selects `gpt-6.3-astra`, even if you also have a profile named `reviewer`.
+3. Without either, Yunta looks for an agent profile named after the role. Here, `plan` uses `builder`.
+
+Assignments apply separately to each role. The nearest [configuration layer](cli-and-config.md#configuration-layers-and-merge-order) that sets the role wins. Removing the project entry restores the inherited choice. Remote calls omit personal settings. Assignment targets and named fallbacks refer directly to profiles, so an assignment for `auditor` cannot redirect `reviewer: auditor`.
+
+An assigned profile and its named fallbacks must exist at the assigning layer or above. A nearer layer that redefines one of them or redirects its provider must also set the assignment explicitly. An invalid assignment blocks a workflow that uses the role, even if the workflow has a working default.
+
+A role must resolve consistently across [calls](#sub-workflow-calls-kind-call). If two workflows use the same unassigned role, give both the same default or omit it in both. To resolve a conflict, assign the role once in the destination’s configuration.
+
+The run records its choices when it starts. A later change to a role assignment or a workflow default applies to new runs. Use [a model pick or an explicit agent profile](cli-and-config.md#pick-the-models-of-one-run) to change one run. Organization policy applies to every choice.
+
+### Model rules
+
+A profile can follow the provider’s default, track a family or stay on one version. A run keeps the exact version it selects at the start.
 
 | `model:` | Yunta calls it | What a new run starts with |
 | --- | --- | --- |
@@ -294,7 +342,7 @@ runners:
 - **A provider's default** is the one its CLI has under `defaults.loads`. A step with another `loads:` runs the default of that one, so the run says `Codex default` for it until the session opens and names its model.
 - **A custom `acp:` agent** takes an ID as you write it. A name an agent does not list is not an error: the agent answers for it.
 
-A named profile under `providers:` follows the CLI it runs: `cli: claude` takes the families and the levels of Claude Code. A profile with a `gateway` also takes the place of that CLI, so a runner that writes `provider: claude` runs on it. `provider: agy`, after the program of Antigravity, is `antigravity`. Lists, sessions and organization policies have each provider by one name, the profile's or the CLI's ID, whichever of them a runner writes. Yunta asks a CLI for its models when a screen offers them or a start needs them, and a provider with a `command:` of its own only when a person looks for new models ([how lists are kept](cli-and-config.md#model-lists)).
+A provider profile under `providers:` follows the CLI it runs: `cli: claude` takes the families and the levels of Claude Code. A profile with a `gateway` also takes the place of that CLI, so an agent profile with `provider: claude` runs on it. `provider: agy`, after the program of Antigravity, is `antigravity`. Lists, sessions and organization policies have each provider by one name, the profile's or the CLI's ID, whichever name the agent profile uses. Yunta asks a CLI for its models when a screen offers them or a start needs them, and a provider with a `command:` of its own only when a person looks for new models ([how lists are kept](cli-and-config.md#model-lists)).
 
 ### Effort
 
@@ -303,13 +351,13 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 - `effort: adaptive` asks for low effort in narrow steps, medium in broader ones, and high for invariants, steps with several dependencies and integration repairs. It needs a model with those three levels.
 - `effort` never changes the routes of a workflow or its approvals.
 
-### Runner identity
+### Agent profile identity
 
-Give a runner an `icon` to recognize it across screens and a `personality` to guide how it works. Both are optional. Two runners can use the same model and work differently.
+Give an agent profile an `icon` to recognize it across screens and a `personality` to guide how it works. Both are optional. Two profiles can use the same model and work differently.
 
 ```yaml
 version: 1
-runners:
+agent_profiles:
   reviewer:
     provider: codex
     icon: owl
@@ -318,40 +366,40 @@ runners:
       For each finding, show how to reproduce it.
 ```
 
-Choose a built-in icon in **Settings → Runners**. The terminal shows its name in brackets. A step keeps its role when another runner takes over. The new runner brings its own icon and guidance. Switching only the model keeps the runner's identity.
+Choose a built-in icon in **Settings → Agents → Agent profiles**. The terminal shows its name in brackets. A step keeps its role when another profile takes over. The new profile brings its own icon and guidance. Switching only the model keeps the profile’s identity.
 
 Yunta trims surrounding whitespace and accepts up to 2,000 Unicode characters. Blank text clears the personality. Yunta sends the text literally at the start of a conversation and on a fresh handoff. Resuming the same conversation keeps its context. The guidance grants no permissions and changes no workflow rules. Side chat uses its own instructions.
 
-A run keeps the definition it starts with. A [rebind](../guides/recovery.md#rebind-a-runner-after-an-account-failure) can apply a new personality. If that runner is waiting for an answer, it reads the answer in a fresh conversation with the new instructions. Other runners keep their conversations. An icon change alone takes effect on the next run.
+A run keeps the definition it starts with. A [rebind](../guides/recovery.md#rebind-an-agent-profile-after-an-account-failure) can apply a new personality. If an agent using that profile is waiting for an answer, it reads the answer in a fresh conversation with the new instructions. Agents on other profiles keep their conversations. An icon change alone takes effect on the next run.
 
 Keep secrets out. The provider receives the guidance and the local run record stores it.
 
 ### Fallbacks and picks
 
-`fallback` lists what takes over, in order, when a runner cannot go on: its account is out of quota, its login is refused or it has no access to the model, or the model does not take a [request flagged as unsafe](#when-a-cli-changes-the-model). Each entry is one of these:
+`fallback` lists what takes over, in order, when an agent cannot continue because its account is out of quota, its login is refused or it has no access to the model, or the model does not take a [request flagged as unsafe](#when-a-cli-changes-the-model). Each entry is one of these:
 
 | Entry | What goes on |
 | --- | --- |
-| A runner, `spare` | That runner, with its own model and level. A name no runner has is the provider of that name, on its default |
-| A model, `<provider>/<model>[:<effort>]`, as `codex/gpt-6.3-astra:high` | That model in the place of the runner. The model is an ID, a family for its newest version, or `auto` |
+| An agent profile, `spare` | Uses that profile’s model and effort. If no profile has the name, Yunta tries the provider with that name on its default model. |
+| A model, `<provider>/<model>[:<effort>]`, as `codex/gpt-6.3-astra:high` | Uses that model in place of the profile’s model. The model is an ID, a family for its newest version, or `auto` |
 
-- **The level** of a model without one is the level of the runner whose list it is in, when the model has it, and the model's own when it does not. `:default` asks for the model's own.
-- **The version** is fixed when the run starts, as a runner's is, and under the same conditions: `codex/auto` in a step with another `loads:` follows that step. `rebind` fixes the versions of the list it applies, and a resume with a runner the ones [the run lacks](../guides/recovery.md#resume-close-delete-and-prune-runs).
-- **The order:** the whole list of a runner goes before the lists of the runners in it. A model has no list of its own. An entry that would launch what an earlier one does is left out.
-- **A level that only a custom `acp:` agent knows** cannot be written in an entry, because an ID may hold a `:`. Put a runner with that `effort` in the list.
-- **Checks:** a start checks an entry as it checks a runner. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning. What follows the last `:` of a listed model was meant as its level, so `claude/opus:hgih` is refused (`effort_not_offered`) and not sent as an ID. `yunta check --config`, `yunta config set` and MCP say it too, once the provider has listed its models.
-- **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs. The list of their runner counts only in other steps.
+- A fallback model inherits the profile’s **effort** if the model supports it. Otherwise it uses its own default. Append `:default` to request the model’s default explicitly.
+- **The version** stays fixed from the start under the same conditions as the profile’s model. For example, `codex/auto` respects the step’s `loads:`. A `rebind` fixes versions for the list it applies. Resuming with a different profile fills in [missing versions](../guides/recovery.md#resume-close-delete-and-prune-runs).
+- Yunta tries the entire list before following the fallback lists of other profiles. A model has no list of its own. Yunta skips entries that would repeat an earlier launch.
+- **A level that only a custom `acp:` agent knows** cannot be written in an entry, because an ID may hold a `:`. Define an agent profile with that `effort` and add its name to the list.
+- **Checks:** a start checks each entry as it checks an agent profile. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning. What follows the last `:` of a listed model was meant as its level, so `claude/opus:hgih` is refused (`effort_not_offered`) and not sent as an ID. `yunta check --config`, `yunta config set` and MCP say it too, once the provider has listed its models.
+- **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs. Their profile’s fallback list still applies to other steps.
 
 What a person picks, and what an organization allows:
 
-- A model a person picks takes the place of the runner the step asks for and leaves its `fallback` list as it is. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
+- A model pick replaces the profile’s model and keeps its `fallback` list. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
 - [`models_allow`](../guides/organizations.md#allow-models) judges the exact version, whether a rule or a person chose it. A start that needs a list to know the version asks the CLI for it, and is refused when the CLI gives none (`models_not_listed`). A provider's default is refused (`policy_model_pin_required`) when the provider does not say which model it is.
 
 ### When a CLI changes the model
 
 A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta tells every change it can see, and one of them it decides itself:
 
-- **A flagged request goes to the runner's fallbacks.** The next one of the list takes over the work in a session of its own, with what was done and what you said. The model the CLI would put there does not answer: Claude Code starts with its own switch for it off, and where a CLI moves all the same, Yunta stops the turn and takes nothing of it. The next step starts on its own runner again.
+- **A flagged request goes to the agent profile’s fallbacks.** The next one of the list takes over the work in a session of its own, with what was done and what you said. The model the CLI would put there does not answer: Claude Code starts with its own switch for it off, and where a CLI moves all the same, Yunta stops the turn and takes nothing of it. The next step starts with its own agent profile.
 - **With nobody left in the list,** or no list, the model the CLI chooses goes on. That is so for a reviewer under `independence` too, which has no fallbacks. When the CLI chooses none, the step stops and [asks you for another model](../guides/recovery.md#go-on-with-another-model).
 - **Every provider keeps its own controls.** Yunta turns none of them off, and the next model judges the request with those of its provider.
 
@@ -363,7 +411,7 @@ What holds for every change:
 - **Reviewers under `independence: model`** must not share a model. Every model that wrote part of a review counts, not only the one it ends on. A review that a restart cuts is made again from its start, and counts for the model that makes it again. A finding of the cut one stays open until somebody settles it. When two reviews have one in common, the step fails and says which: `review failed: both logic and compatibility ran on Haiku 5.5, and this step asks for different models.` It fails too when Yunta cannot tell which model a reviewer ran on, as with a name only a gateway knows. A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it. `on_failure.independence` routes this failure. A `"*"` route leaves it alone, and with no route of its own the step asks you.
 - **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it. Codex gives no reason there that Yunta can trust, so the model it moves to goes on. A request that the provider refuses outright as unsafe goes to the fallbacks there too.
 
-Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
+Run `yunta provider status` to see the model of each agent profile, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 
 ### Provider gateways and secrets (`providers.<id>.gateway`, `providers.<id>.secrets`)
 
@@ -400,10 +448,10 @@ providers:
 - Each `secrets` entry is a secret name, passed in the variable named like it, or `VARIABLE: SECRET` when the names differ. A secret that lands in one of the CLI's credential variables (Claude Code: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`; Codex: `OPENAI_API_KEY`) makes the provider's secrets its credential, and the session is never offered the person's own login. A secret in any other variable is only passed, and the CLI's own login stays the credential. A gateway-bound provider may name only declared secrets.
 - Every secret a provider names must resolve when a session launches: one that is undeclared or gives no value fails the launch with `secret_unavailable`, and an empty credential variable with `provider_credential_unavailable`.
 - Before a run, the preflight reads each secret a launch of the workflow may resolve (a node's, its MCP servers', its providers', and those of each command its launches run: a command node's, an agent node's `run` criteria, the seed command of a node's environment, and the guards when a node may write the tree), and `yunta provider status` a provider's: a name no trusted layer declares or an `env` or `file` source that gives no value is reported with the issue the launch would fail with, and blocks the start. Each value read is dropped. An `exec` source runs only at a launch, and so does the read of a `file` source that is a named pipe or a device: a check reads only a regular file and never waits for a pipe's writer. A command that only a task's criterion names is not known before the run, and the judgment of a delivery to a target branch reads that branch's configuration, so both resolve their secrets when they launch.
-- The preflight asks nothing of the machine for a node the request's inputs rule out for the whole run: a node whose `when:` reads only `inputs` and is false, or one that requires such a node's output, is left out of the launch report with its provider, its secrets, the read and dial of its gateway, and the workflows only it calls. A node whose `when:` waits on a gate, an output, the changed paths, or the open findings stays in the report, because the run may still launch it. What the configuration declares is checked for every node, as a start checks it: a runner or a command a node names, and the gateway its runner's provider is bound to, so a binding the configuration gets wrong blocks the start whatever the inputs.
+- The preflight asks nothing of the machine for a node the request's inputs rule out for the whole run: a node whose `when:` reads only `inputs` and is false, or one that requires such a node's output, is left out of the launch report with its provider, its secrets, the read and dial of its gateway, and the workflows only it calls. A node whose `when:` waits on a gate, an output, the changed paths, or the open findings stays in the report, because the run may still launch it. What the configuration declares is checked for every node, as a start checks it: the roles and commands a node names, the agent profiles its roles select and each provider’s gateway binding, so a binding the configuration gets wrong blocks the start whatever the inputs.
 - `loads: run | person` on a provider fixes what every session of that provider loads, in place of the step's `loads:`. Only a trusted layer sets it; the project layer is refused with `config_project_provider_loads`. A provider fixed to `person` cannot launch for a remote caller (`person_loads_from_remote`).
 - Strict four-tier precedence (`machine > organization > person > project`) locks gateway-bound provider profiles, the secrets they name, and built-in CLI bindings—project `.yunta/config.yaml` cannot set `providers.<id>.gateway`, override a trusted gateway-bound profile, alias or shadow a gateway-bound built-in CLI, or re-point a secret a higher layer's gateway-bound provider names.
-- When multiple non-equivalent gateway profiles for one built-in CLI exist at the highest trusted tier, runners must name an explicit profile id. `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations disallow `access: private` gateways on providers a `person` layer declares. The policy's network ceiling and denied hosts also apply to every gateway.
+- When multiple non-equivalent gateway profiles for one built-in CLI exist at the highest trusted tier, agent profiles must name the provider profile explicitly. `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations disallow `access: private` gateways on providers a `person` layer declares. The policy's network ceiling and denied hosts also apply to every gateway.
 - A loopback gateway's exact port is the only loopback port the sandbox opens (forwarded on Linux); a gateway on the daemon's own ports, or on a privileged port under Linux confinement, is refused.
 
 ## Fail-closed configuration keys
@@ -426,8 +474,8 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
 ## Event log, fold, and SQLite store
 
 - Every transition appends to `events` ordered strictly by `(run_id, seq)` alongside outward `public_events`.
-- `RunCreated.config` freezes what the work is (commands, guards, judges, runners, limits, network hosts, write and scope permissions, workspace) and nothing about how this machine reaches a provider, so replay never depends on a host value. The event also pins the exact raw `.yunta/config.yaml` bytes as an immutable `project_config_blob` and records whether a remote caller started the run (`remote_caller`).
-- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration (gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and the read and system permissions) from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change reaches the next launch without any event. Live edits to `.yunta/config.yaml` reach a running run only when a person applies a runner's new definition from a failure decision (`rebind`), which records it as `runner_rebound`.
+- `RunCreated.config` freezes commands, guards, judges, agent profiles, role assignments, limits, network hosts, write and scope permissions and the workspace. For roles with assignments or workflow defaults, the run also keeps the provider identity needed to check later launches. Host credentials and gateway settings stay outside that configuration. The event pins the exact raw `.yunta/config.yaml` bytes as `project_config_blob` and records whether a remote caller starts the run (`remote_caller`).
+- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration (gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and the read and system permissions) from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change takes effect at the next launch. If the provider identity for a bound role changes, Yunta refuses to continue with that provider (`role_provider_changed`). Live edits to `.yunta/config.yaml` reach a running run only when a person applies an updated agent profile from a failure decision (`rebind`), which records it as `agent_profile_rebound`.
 - When any launch of a step cannot start, the step fails before anything runs with `launch_refused` and every issue that stopped it:
   - a layer no longer parses (`config_invalid`);
   - a secret it declares is not declared or gives no value (`secret_unavailable`);
@@ -436,8 +484,8 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
   - a session's provider cannot run on this machine (a missing binary, no login, and the other provider issues).
 - A run's start refuses what the active ceiling forbids anywhere in the workflow. Once the run has started, the ceiling is read at each launch, so a policy lowered while the run lives fails the launches it forbids instead of stopping the run.
 - The rule is the same for every launch. An agent or task session, a command node, a check or guard of a closing or integration judgment, a proof, and the seed of an environment a node needs fail that node. The delivery judgment, its proofs, and its environment seeds belong to no node: they fail on the delivery point, where a red delivery is reported (`delivery` for the judgment at the end of the run).
-- A refused launch is not something the session or the command did, so a route for `session` or `command` never takes it. A workflow routes it under `on_failure.launch_refused` (or `"*"`) like any other failure; with no route, the step's failure decision asks `<node> could not launch` and shows each issue's message and fix. Retry launches again once the cause is repaired. A `retry` route runs the node's whole visit again, so a `"*"` retry of a closing check that could not launch runs the node's session again, up to the route's count. Yunta does not check the names under `on_failure`: a misspelled kind routes nothing. The runners after the one that could not launch are not tried, because the cause is this machine's, and the next visit's prompt does not present the refusal as feedback on earlier work. A base comparison of a red delivery guard that cannot launch leaves the guard red and says why in its output.
-- A session that fails records its cause in `node_failed`, and the step's failure decision asks `<node> failed: <what happened>`, followed by the fix when the source of the cause knows one. For a node that runs a session, the decision offers `rebind` beside `retry` once the configuration gives the runner another definition. It applies that definition, as [Change a live run](../guides/recovery.md#change-a-live-run) describes. The cause comes from the egress proxy (a host that was not allowed, a private address, an upstream proxy that failed, named with its fix), from two facts Yunta reads itself, or from the end of the CLI's process. A quota, a refused credential, and a rate limit are read from the words of the CLI's error. No other fragment of that text decides a cause, and none names a certificate or a sandbox denial; text nobody explains is shown as the CLI wrote it.
+- A refused launch is not something the session or the command did, so a route for `session` or `command` never takes it. A workflow routes it under `on_failure.launch_refused` (or `"*"`) like any other failure; with no route, the step's failure decision asks `<node> could not launch` and shows each issue's message and fix. Retry launches again once the cause is repaired. A `retry` route runs the node's whole visit again, so a `"*"` retry of a closing check that could not launch runs the node's session again, up to the route's count. Yunta does not check the names under `on_failure`: a misspelled kind routes nothing. Yunta skips the remaining fallbacks, because the cause is this machine's, and the next visit's prompt does not present the refusal as feedback on earlier work. A base comparison of a red delivery guard that cannot launch leaves the guard red and says why in its output.
+- A session that fails records its cause in `node_failed`, and the step's failure decision asks `<node> failed: <what happened>`, followed by the fix when the source of the cause knows one. For a node that runs a session, the decision offers `rebind` beside `retry` when the configuration changes the agent profile. It applies that definition, as [Change a live run](../guides/recovery.md#change-a-live-run) describes. The cause comes from the egress proxy (a host that was not allowed, a private address, an upstream proxy that failed, named with its fix), from two facts Yunta reads itself, or from the end of the CLI's process. A quota, a refused credential, and a rate limit are read from the words of the CLI's error. No other fragment of that text decides a cause, and none names a certificate or a sandbox denial; text nobody explains is shown as the CLI wrote it.
   - `untrusted_certificate`: after a session fails with no cause from the CLI or the proxy, Yunta makes a TLS handshake to each model host the session reached (the gateway's when it is `https`, the CLI's public hosts otherwise; a loopback gateway always) through the session's exit (`network.upstream_proxy` for a public host when set) and checks the certificate against the session's roots, the system's roots file plus `network.ca_bundle`. An issuer those roots lack fails the session with the host and the fix: point `network.ca_bundle` at a PEM file holding that issuer. The handshake never gates a launch and is bounded to 10 seconds. A remote reader sees no host a host command printed.
   - `login_account_changed`: a Codex session under a built home can replace the person's login file. Yunta reads the account the file names before the session, after each turn of a task session kept open for integration repair, and again after its process ends. When the account changed, or the file is gone or names no account, the session fails with the fix (log the CLI in as the account the run should use, or keep the session off the login with `providers.<id>.secrets`), whatever else the session did.
 - `fold(RunState, &Event) -> RunState` handles every event variant exhaustively without wildcards; `next(&RunState, &CheckedWorkflow) -> Vec<Step>` derives deterministic next steps and stable step IDs.

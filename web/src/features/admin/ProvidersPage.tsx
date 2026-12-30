@@ -355,7 +355,7 @@ export function ProvidersPage() {
           ) : !hasAnyEntries ? (
             <EmptyState
               title="No providers registered"
-              description="Configure a runner provider in your Yunta configuration to run agent sessions."
+              description="Configure a provider for agent sessions in Yunta Settings."
             />
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

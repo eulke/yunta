@@ -110,7 +110,7 @@ pub struct FactoryWorkspaceView {
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
-    runners: Entity<settings::RunnersView>,
+    agent_profiles: Entity<settings::AgentProfilesView>,
     leeway: Entity<settings::LeewayView>,
     price_form: plans_and_prices::PriceForm,
     last_settings_project: Option<String>,
@@ -152,12 +152,15 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
-        let runners =
-            cx.new(|cx| settings::RunnersView::new(store.clone(), connection.clone(), window, cx));
-        cx.subscribe(&runners, |this, _, edits, cx| this.edit_runners(edits, cx))
-            .detach();
-        // Whether the draft can be saved depends on the runner being added.
-        cx.observe(&runners, |_, _, cx| cx.notify()).detach();
+        let agent_profiles = cx.new(|cx| {
+            settings::AgentProfilesView::new(store.clone(), connection.clone(), window, cx)
+        });
+        cx.subscribe(&agent_profiles, |this, _, edits, cx| {
+            this.edit_agent_profiles(edits, cx)
+        })
+        .detach();
+        // Whether the draft can be saved depends on the agent profile being added.
+        cx.observe(&agent_profiles, |_, _, cx| cx.notify()).detach();
         let leeway = cx.new(|cx| settings::LeewayView::new(store.clone(), cx));
         cx.subscribe(&leeway, |this, _, edit, cx| this.edit_leeway(edit, cx))
             .detach();
@@ -290,7 +293,8 @@ impl FactoryWorkspaceView {
                 this.disarm_destructive();
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
-                this.runners.update(cx, |runners, cx| runners.forget(cx));
+                this.agent_profiles
+                    .update(cx, |agent_profiles, cx| agent_profiles.forget(cx));
                 this.leeway.update(cx, |leeway, cx| leeway.forget(cx));
                 this.price_form = plans_and_prices::PriceForm::new(cx);
                 this.last_settings_project = None;
@@ -337,7 +341,7 @@ impl FactoryWorkspaceView {
             knowledge_search_input,
             settings_input,
             settings: settings::Panel::new(theme, cx),
-            runners,
+            agent_profiles,
             leeway,
             price_form: plans_and_prices::PriceForm::new(cx),
             last_settings_project: None,
@@ -2267,7 +2271,7 @@ impl FactoryWorkspaceView {
                             cx,
                         ));
                     }
-                    let has_changes = self.runners.read(cx).can_save(ed.is_dirty(), cx);
+                    let has_changes = self.agent_profiles.read(cx).can_save(ed.is_dirty(), cx);
                     // The source of the layer says what it says, whatever a control lacks.
                     let is_whole =
                         self.settings.advanced || !self.leeway.read(cx).is_unfinished(cx);
@@ -2298,12 +2302,12 @@ impl FactoryWorkspaceView {
                                 },
                                 show_diff
                                     || ed.is_dirty()
-                                    || self.runners.read(cx).has_identity_edit(cx),
+                                    || self.agent_profiles.read(cx).has_identity_edit(cx),
                                 theme,
                                 cx.listener(move |this, _, window, cx| {
                                     if !show_diff
-                                        && !this.runners.update(cx, |runners, cx| {
-                                            runners.apply_identity(window, cx)
+                                        && !this.agent_profiles.update(cx, |agent_profiles, cx| {
+                                            agent_profiles.apply_identity(window, cx)
                                         })
                                     {
                                         return;
@@ -3552,9 +3556,9 @@ impl FactoryWorkspaceView {
                 .child(provider_models::models(
                     &prov.id, list, checking, now, theme,
                 ))
-                .children(provider_models::runners(
+                .children(provider_models::agent_profiles(
                     &prov.id,
-                    &prov.runner_models,
+                    &prov.agent_profile_models,
                     theme,
                 ));
             col = col.child(card);
@@ -3761,7 +3765,7 @@ impl Render for FactoryWorkspaceView {
         self.prune_stale_destructive_arm(cx);
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
-        self.place_runners(window, cx);
+        self.place_agent_profiles(window, cx);
         let body = match self.active_section {
             // The New run screen is a view of its own, which the window paints instead of this one.
             FactorySection::NewRun => div().into_any_element(),

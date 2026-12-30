@@ -298,9 +298,9 @@ pub enum Command {
         /// The limit `--grant` raises.
         #[arg(long, value_parser = CapParser, requires = "grant")]
         cap: Option<CapKind>,
-        /// Go on with another configured runner.
-        #[arg(long, value_name = "RUNNER")]
-        runner: Option<String>,
+        /// Go on with another configured agent profile.
+        #[arg(long, value_name = "PROFILE")]
+        agent_profile: Option<String>,
         /// Go on with another model, from the step that stopped: `codex/gpt-6.3-astra` or
         /// `opus:high`. What is done stays.
         #[arg(long, value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]")]

@@ -39,6 +39,10 @@
       ],
       "type": "object"
     },
+    "AgentName": {
+      "description": "Name of a workflow role, a reviewer seat or a configured agent profile.",
+      "type": "string"
+    },
     "CliHome": {
       "description": "Where the CLI finds its configuration, and how the person's own content stays out.",
       "oneOf": [
@@ -416,7 +420,7 @@
         "role": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RunnerName"
+              "$ref": "#/$defs/AgentName"
             },
             {
               "type": "null"
@@ -618,10 +622,6 @@
         "changed_paths"
       ],
       "type": "object"
-    },
-    "RunnerName": {
-      "description": "Identifier of a configured runner.",
-      "type": "string"
     },
     "SandboxBackend": {
       "description": "The sandbox that confines a launched process.",

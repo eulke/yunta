@@ -1,3 +1,4 @@
+import { yamlList } from "../../lib/yamlList";
 import type { LeewayChoice, OutsidePlan } from "../../protocol/generated";
 
 /** The cases of an option as a person has them on screen: a line can be blank, a count missing. */
@@ -53,17 +54,11 @@ export function saysTheSame(way: LeewayChoice, one: WrittenCases, other: Written
   return JSON.stringify(valueFrom(way, one)) === JSON.stringify(valueFrom(way, other));
 }
 
-/** What YAML reads as something else than text. */
-const WORDS = /^(true|false|null|yes|no|on|off|y|n)$/i;
-const BARE = /^\.?[a-z_][\w./*-]*$/i;
-
 /** `value` as a person writes it in a workflow. */
 export function textOf(value: OutsidePlan): string {
   if (typeof value === "string") return value;
-  const text = (place: string) =>
-    BARE.test(place) && !WORDS.test(place) ? place : JSON.stringify(place);
   const cases = Object.entries(value).map(
-    ([key, held]) => `${key}: ${Array.isArray(held) ? `[${held.map(text).join(", ")}]` : held}`,
+    ([key, held]) => `${key}: ${Array.isArray(held) ? yamlList(held) : held}`,
   );
   return `{ ${cases.join(", ")} }`;
 }

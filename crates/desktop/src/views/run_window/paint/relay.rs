@@ -24,7 +24,7 @@ use super::super::RunWindowView;
 use super::{chevron, LONGEST_LINE};
 use crate::theme::{eased, DesktopTheme};
 use crate::views::arrival::time_gone;
-use crate::views::components::{figure_parts, tip, Icon, RunnerMark};
+use crate::views::components::{figure_parts, tip, AgentProfileMark, Icon};
 
 /// The middle of the gutter, which is the middle of the mark of a step.
 const AXIS: f32 = 8.;
@@ -151,10 +151,10 @@ impl RunWindowView {
     ) -> AnyElement {
         let key = &row.key;
         let entry = self.coming_in(key, cx);
-        let runner = relay
-            .runner
+        let agent_profile = relay
+            .agent_profile
             .as_deref()
-            .and_then(|name| RunnerMark::new(name, relay.icon));
+            .and_then(|name| AgentProfileMark::new(name, relay.icon));
         let turn = Does::Turn {
             row: key.clone(),
             open: !open,
@@ -175,7 +175,7 @@ impl RunWindowView {
             .flex_wrap()
             .items_center()
             .gap_x(t.scaled(10.))
-            .children(runner.map(|runner| runner.draw(key, t, 18.)))
+            .children(agent_profile.map(|agent_profile| agent_profile.draw(key, t, 18.)))
             .child(
                 div()
                     .min_w_0()
@@ -227,10 +227,13 @@ impl RunWindowView {
             parts.into_iter().chain(last)
         });
         let words: Vec<_> = words.flatten().collect();
-        let link = relay.list_of.clone().map(|runner| {
+        let link = relay.list_of.clone().map(|agent_profile| {
             let id: SharedString = format!("{key}/choose").into();
             let from = id.clone();
-            let does = Does::ChooseWhoTakesOver { runner, from };
+            let does = Does::ChooseWhoTakesOver {
+                agent_profile,
+                from,
+            };
             self.control(&id, Role::Link, CHOOSE_WHO_TAKES_OVER, &does, t, cx)
                 .rounded(t.scaled(4.))
                 .font_weight(FontWeight::MEDIUM)
@@ -322,7 +325,10 @@ fn node(key: &SharedString, entry: &Entry, t: &DesktopTheme) -> Div {
 pub(super) fn who_wrote(key: &SharedString, by: &Byline, t: &DesktopTheme) -> Stateful<Div> {
     let id = SharedString::from(format!("{key}/by"));
     let selector = id.to_string();
-    let runner = by.runner.as_ref().map(|runner| runner.draw(&id, t, 18.));
+    let agent_profile = by
+        .agent_profile
+        .as_ref()
+        .map(|agent_profile| agent_profile.draw(&id, t, 18.));
     div()
         .id(id)
         .role(Role::Label)
@@ -338,7 +344,7 @@ pub(super) fn who_wrote(key: &SharedString, by: &Byline, t: &DesktopTheme) -> St
         .text_right()
         .text_size(t.scaled(12.))
         .text_color(t.ink_muted())
-        .children(runner)
+        .children(agent_profile)
         .child(div().min_w_0().child(by.model.clone()))
 }
 
@@ -347,8 +353,8 @@ pub(super) fn who_wrote(key: &SharedString, by: &Byline, t: &DesktopTheme) -> St
 pub(in crate::views::run_window) fn room_for(by: &Byline) -> String {
     /// A space no line breaks at, so a name of several words stays in one piece.
     const JOINS: &str = "\u{a0}";
-    // Six spaces in the larger body face keep the runner mark and its gap with the name.
-    let face = if by.runner.is_some() {
+    // Six spaces in the larger body face keep the agent profile mark and its gap with the name.
+    let face = if by.agent_profile.is_some() {
         JOINS.repeat(6)
     } else {
         String::new()
@@ -385,7 +391,11 @@ pub(super) fn who(key: &SharedString, who: &Who, t: &DesktopTheme) -> Stateful<D
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .text_color(t.ink_muted())
-        .children(who.runner.as_ref().map(|runner| runner.draw(key, t, 18.)))
+        .children(
+            who.agent_profile
+                .as_ref()
+                .map(|agent_profile| agent_profile.draw(key, t, 18.)),
+        )
         .children(before)
         .child(
             div()

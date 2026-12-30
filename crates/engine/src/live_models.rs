@@ -8,13 +8,13 @@
 //!
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
-//! - A runner takes the seat of that session's step ([`RunState::taken_seats`]) and brings its own
+//! - An agent profile takes the seat of that session's step ([`RunState::taken_seats`]) and brings its own
 //!   fallbacks. A run that left no step halfway has no seat to give, and a step with several
 //!   reviewers has no single one, so there a person picks a model. The run can lack the versions of
-//!   that runner and of its fallbacks, whose providers listed nothing by its start: it fixes those
+//!   that agent profile and of its fallbacks, whose providers listed nothing by its start: it fixes those
 //!   from the lists of this moment, and moves none it had ([`RunModels::fix`]).
 //! - A failed step whose question is open takes its model with the answer. A resume only goes back
-//!   to the question, so one that picks for that step is refused. One that picks for a runner is
+//!   to the question, so one that picks for that step is refused. One that picks for an agent profile is
 //!   for its other sessions too: the resume keeps it, and a later retry takes it.
 //! - A reviewer that finished opens no session. Its review stays, so a pick is for the others, and
 //!   they must differ from what it ran.
@@ -32,9 +32,9 @@ use std::collections::BTreeMap;
 use yunta_domain::config::Config;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
+use yunta_domain::id::{AgentName, NodePath, OptionId, RunId, WorkflowName};
 use yunta_domain::model::{
-    Candidate, ExactModel, ModelPick, Origin, PickedModel, RunModels, RunnerVersions,
+    AgentProfileVersions, Candidate, ExactModel, ModelPick, Origin, PickedModel, RunModels,
 };
 use yunta_domain::workflow::{Seat, Workflow};
 use yunta_protocol::error::ProtocolError;
@@ -48,7 +48,9 @@ use crate::engine::{
 use crate::execution::by_its_list;
 use crate::grants::granted_on_resume;
 use crate::launch_check::LaunchCheck;
-use crate::model_picks::{launches_judged, read, runner_warnings, what_stops, Asked, Providers};
+use crate::model_picks::{
+    agent_profile_warnings, launches_judged, read, what_stops, Asked, Providers,
+};
 use crate::model_views::{
     failures_that_wait, reviews_done, start_of, step_to_go_back_to, stopped_on, stopped_step,
 };
@@ -59,16 +61,16 @@ use crate::refusal::launch_refusal;
 #[derive(Debug, Default)]
 pub(crate) struct ToGoOn {
     pub(crate) picks: Vec<PickedModel>,
-    /// The step the runner they resume with takes, with that runner in its seat. `None` without a
-    /// runner.
+    /// The step the agent profile they resume with takes, with that agent profile in its seat. `None` without a
+    /// agent profile.
     pub(crate) place: Option<Place>,
-    /// The versions the run lacks of that runner and of everyone in its line.
-    pub(crate) versions: BTreeMap<RunnerName, RunnerVersions>,
-    /// The model they picked, or the one the runner they resume with starts on.
+    /// The versions the run lacks of that agent profile and of everyone in its line.
+    pub(crate) versions: BTreeMap<AgentName, AgentProfileVersions>,
+    /// The model they picked, or the one the agent profile they resume with starts on.
     pub(crate) model: Option<ExactModel>,
-    /// What the model or the runner they gave can launch, in order. Empty when they gave neither.
+    /// What the model or the agent profile they gave can launch, in order. Empty when they gave neither.
     pub(crate) launches: Vec<Candidate>,
-    /// What a launch report would say of the model or the runner they gave.
+    /// What a launch report would say of the model or the agent profile they gave.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -82,7 +84,7 @@ impl ToGoOn {
             node: None,
         });
         let resumed = EventBody::RunResumed {
-            runner_override: params.runner_override.clone(),
+            agent_profile_override: params.agent_profile_override.clone(),
             step: self.place.as_ref().map(|place| place.path.clone()),
             versions: self.versions.clone(),
         };
@@ -118,7 +120,7 @@ pub(crate) struct RepeatedResume<'e> {
 }
 
 /// Splits the `events` of a run before the resume that ends them, which `params` may ask for again.
-/// `None` when it cannot be that one, because it names another runner, or because it raises a
+/// `None` when it cannot be that one, because it names another agent profile, or because it raises a
 /// limit, which would count again.
 fn at_the_last_resume<'e>(
     params: &RunResumeParams,
@@ -126,7 +128,8 @@ fn at_the_last_resume<'e>(
 ) -> Option<(&'e [Event], &'e [Event])> {
     let (last, before) = events.split_last()?;
     let EventBody::RunResumed {
-        runner_override, ..
+        agent_profile_override,
+        ..
     } = &last.body
     else {
         return None;
@@ -134,7 +137,8 @@ fn at_the_last_resume<'e>(
     let model = params.model.as_ref();
     let is_its_pick = |event: &&Event| matches!(&event.body, EventBody::ModelPicked { asked, .. } if Some(asked) == model);
     let picks = before.iter().rev().take_while(is_its_pick).count();
-    let may_be_the_same = *runner_override == params.runner_override && params.grant.is_none();
+    let may_be_the_same =
+        *agent_profile_override == params.agent_profile_override && params.grant.is_none();
     may_be_the_same.then(|| events.split_at(before.len().saturating_sub(picks)))
 }
 
@@ -195,7 +199,7 @@ impl Engine {
     }
 
     /// The workflow the step at `path` is of, as the run of `state` runs it there, with the
-    /// runners its request put in a call. Whoever asks who runs a step reads it here, and not in
+    /// agent profiles its request put in a call. Whoever asks who runs a step reads it here, and not in
     /// `Engine::workflow_for_node_path`, which gives a call's workflow as it was written.
     pub(crate) fn workflow_of_step(
         &self,
@@ -211,7 +215,7 @@ impl Engine {
                 &mut BTreeMap::new(),
                 &call,
                 state.ask_always,
-                &state.runner_overrides,
+                &state.agent_profile_overrides,
                 &state.config,
             )
             .ok()?;
@@ -230,14 +234,14 @@ impl Engine {
         self.session_step_failed_on(run_id, events, state, &step)
     }
 
-    /// The step `runner` takes when a person resumes the run of `state` with it, or why it can
+    /// The step `agent_profile` takes when a person resumes the run of `state` with it, or why it can
     /// take none.
     fn seat_to_take(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
-        runner: &RunnerName,
+        agent_profile: &AgentName,
     ) -> Result<Place, ProtocolError> {
         let found = || {
             let step = step_to_go_back_to(events, state)?;
@@ -248,9 +252,9 @@ impl Engine {
         };
         let Some(mut place) = found() else {
             return Err(ProtocolError::invalid(
-                "runner_without_step",
+                "agent_profile_without_step",
                 format!(
-                    "This run left no step halfway, so {runner} has none to take. Pick a model for \
+                    "This run left no step halfway, so {agent_profile} has none to take. Pick a model for \
                      a step to come, as <step>=codex/gpt-6.3-astra."
                 ),
             ));
@@ -258,37 +262,43 @@ impl Engine {
         if let [one, _, ..] = place.seats.as_slice() {
             let step = &place.path;
             return Err(ProtocolError::invalid(
-                "runner_for_reviewers",
+                "agent_profile_for_reviewers",
                 format!(
-                    "{step} has several reviewers, each with its own runner. Pick a model for one \
+                    "{step} has several reviewers, each with its own agent profile. Pick a model for one \
                      of them, as {step}@{}=codex/gpt-6.3-astra.",
                     one.role
                 ),
             ));
         }
-        place.seats = vec![Seat::alone(runner.clone())];
+        place.seats = vec![Seat::alone(agent_profile.clone())];
         Ok(place)
     }
 
-    /// What `runner` gives the run of `state` to go on with, as the lists say it now and with
+    /// What `agent_profile` gives the run of `state` to go on with, as the lists say it now and with
     /// nothing checked: whoever has to ask for those lists first asks who they are of here.
-    pub(crate) fn runner_to_go_on(
+    pub(crate) fn agent_profile_to_go_on(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
-        runner: &RunnerName,
+        agent_profile: &AgentName,
         config: &Config,
         providers: &Providers<'_>,
     ) -> Result<ToGoOn, ProtocolError> {
-        let place = self.seat_to_take(run_id, events, state, runner)?;
+        if config.run.role_plan.workflow_role(agent_profile).is_some() {
+            return Err(ProtocolError::invalid(
+                "unknown_agent_profile",
+                "Choose a configured agent profile to resume this step.",
+            ));
+        }
+        let place = self.seat_to_take(run_id, events, state, agent_profile)?;
         let mut models = state.models.clone();
-        let versions = models.fix(providers.versions_of_a_line(&config.run, runner));
-        let seat = Seat::alone(runner.clone());
+        let versions = models.fix(providers.versions_of_a_line(&config.run, agent_profile));
+        let seat = Seat::alone(agent_profile.clone());
         let launches = place.line(config, &models, &seat);
         let start = start_of(&place.path, place.loads, &seat, &models, &config.run);
         Ok(ToGoOn {
-            warnings: runner_warnings(&launches, config, providers),
+            warnings: agent_profile_warnings(&launches, config, providers),
             model: start.map(|(model, _)| by_its_list(&config.host, &model)),
             place: Some(place),
             versions,
@@ -298,7 +308,7 @@ impl Engine {
     }
 
     /// What `params` gives the run of `events` and `state` to go on with, or why it cannot: a
-    /// model, a runner, or nothing.
+    /// model, an agent profile, or nothing.
     pub(crate) fn picks_of_a_resume(
         &self,
         params: &RunResumeParams,
@@ -307,28 +317,35 @@ impl Engine {
     ) -> Result<ToGoOn, ProtocolError> {
         let run_id = &params.run_id;
         let Some(pick) = &params.model else {
-            let Some(runner) = &params.runner_override else {
+            let Some(agent_profile) = &params.agent_profile_override else {
                 return Ok(ToGoOn::default());
             };
             let config = self.run_launch_config(state)?;
             let providers = self.providers(&config);
-            let given = self.runner_to_go_on(run_id, events, state, runner, &config, &providers)?;
+            let given = self.agent_profile_to_go_on(
+                run_id,
+                events,
+                state,
+                agent_profile,
+                &config,
+                &providers,
+            )?;
             let mut models = state.models.clone();
             models.fix(given.versions.clone());
             let (launches, places) = (&given.launches, given.place.as_slice());
             self.check_to_go_on(&config, &providers, &models, launches, places)?;
             return Ok(given);
         };
-        if params.runner_override.is_some() {
+        if params.agent_profile_override.is_some() {
             return Err(ProtocolError::invalid(
-                "model_and_runner",
-                "Pick a model or a runner, not both.",
+                "model_and_agent_profile",
+                "Pick a model or an agent profile, not both.",
             ));
         }
         let stopped = self.session_run_stopped_on(run_id, events, state);
         let is_for = |step: &&NodePath| match &pick.step {
             Some(named) => named == *step,
-            None => pick.runner.is_none() && stopped.is_none(),
+            None => pick.role.is_none() && stopped.is_none(),
         };
         if let Some(step) = failures_that_wait(state).find(is_for) {
             let takes_a_model = self
@@ -378,7 +395,7 @@ impl Engine {
 
     /// Why the run cannot go on with `launches` in the steps of `places`, under `config` and with
     /// `models`: the checks a start makes of its own launches, in its order. It is of what a
-    /// person gives a live run (a model, a runner, the definitions of a `rebind`), before
+    /// person gives a live run (a model, an agent profile, the definitions of a `rebind`), before
     /// anything of it is written.
     pub(crate) fn check_to_go_on(
         &self,
@@ -414,10 +431,22 @@ impl Engine {
     ) -> Result<ReachedWorkflows, ProtocolError> {
         let recorded = self.recorded_calls(events)?;
         let root = self.recorded_root(run_id, state, events)?;
-        let mut reach = self.reach_of_a_run(state, &recorded, !self.is_remote_mode());
+        let mut reach = self.reach_of_a_run(
+            state,
+            &recorded,
+            !state.remote_caller && !self.is_remote_mode(),
+        );
         reach.picked_steps.extend(picked);
         let name = state.workflow.as_ref().map(WorkflowName::as_str);
-        Ok(reach.from(root, name, None))
+        let reached = reach.from(root, name, None);
+        if let Some(changed) = reached
+            .refusals
+            .iter()
+            .find(|err| err.rule.as_deref() == Some("role_workflow_changed"))
+        {
+            return Err(changed.clone());
+        }
+        Ok(reached)
     }
 
     /// The steps of `reached` that open sessions, those of several reviewers with the reviews that
@@ -519,18 +548,18 @@ impl Engine {
     }
 }
 
-/// `pick` for the session a run stopped on when it names no step and no runner: its runner, or
-/// that one reviewer when the step takes several from the same runner.
+/// `pick` for the session a run stopped on when it names no step and no role: its role, or
+/// that one reviewer when the step takes several from the same role.
 fn for_the_stopped_session(pick: &ModelPick, stopped: Option<&StoppedSessionView>) -> ModelPick {
     let mut pick = pick.clone();
-    let Some(stopped) = stopped.filter(|_| pick.step.is_none() && pick.runner.is_none()) else {
+    let Some(stopped) = stopped.filter(|_| pick.step.is_none() && pick.role.is_none()) else {
         return pick;
     };
-    if let Some(role) = &stopped.role {
+    if let Some(role) = &stopped.review_role {
         pick.step = Some(stopped.step.clone());
-        pick.runner = Some(role.clone());
+        pick.role = Some(role.clone());
     } else {
-        pick.runner = Some(stopped.runner.clone());
+        pick.role = Some(stopped.role.clone());
     }
     pick
 }

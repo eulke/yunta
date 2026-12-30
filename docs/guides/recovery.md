@@ -15,14 +15,14 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Preflight, `yunta check --config`, or a failure decision reports `read_deny_hides_provider_path` | Remove or narrow the `permissions.read.deny` entry that hides the provider's binary, toolchain directory (including `~/.codex/packages`), or the login it uses. An entry may use `*` only in its last component; a layer with any other pattern does not parse, and the diagnostic names the entry. |
 | Preflight, `yunta provider status`, or a failure decision reports `codex_login_in_keyring` | Codex keeps its login in the operating system's keyring, which no confined session reaches. Set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and run `codex login`, give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_file_not_shareable` | On Linux, `bwrap` cannot let Codex replace `~/.codex/auth.json` when it refreshes the login, so a Codex session under `loads: run` cannot use that login. Give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`, which runs Codex in your own `~/.codex`. |
-| The side chat or `yunta ask` reports `codex_login_in_keyring` or `login_file_not_shareable` | A question never runs in your own `~/.codex`, so `loads: person` does not help it. Give the provider a secret in `OPENAI_API_KEY`, or name a runner of Claude Code in [`side_chat.runner`](configure.md#set-up-the-side-chat). |
+| The side chat or `yunta ask` reports `codex_login_in_keyring` or `login_file_not_shareable` | A question never runs in your own `~/.codex`, so `loads: person` does not help it. Give the provider a secret in `OPENAI_API_KEY`, or name an agent profile that uses Claude Code in [`side_chat.agent_profile`](configure.md#set-up-the-side-chat). |
 | Preflight, `yunta provider status`, or a failure decision reports `login_file_outside_cli_home`, `login_file_hard_linked`, or `login_file_not_writable` | `~/.codex/auth.json` must be Codex's own writable file with one name, directly in `~/.codex`. Replace a link to a file elsewhere with the file itself (or link `~/.codex` as a whole), remove the file's other hard links, or make it writable by the account Yunta runs as. Or give the provider a secret in `OPENAI_API_KEY`, which links no login. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_lock_not_regular` | Remove the lock the issue names (`~/.codex/auth.lock` or `~/.codex/auth.json.lock`); Codex creates it again as a regular file. |
 | Preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_undeclared` | This machine's managed settings send the CLI's model traffic to a base URL the launch does not open. A launch opens its gateway's origin (a declared gateway or Yunta's built-in one) and, on the port the egress proxy lets the scheme use (443 for `https`, 80 for `http`), each host the provider opens: its CLI's own hosts while no gateway serves it, and `providers.<id>.hosts`. A host that only `network.hosts` names does not count. Declare the URL as the provider's gateway, as the fix shows, with `access: private` for a loopback or private address. When Yunta's built-in gateway serves that CLI it takes the place of a declared gateway, and the fix says so: point the managed setting at the built-in gateway or remove it; or add the URL's host to `providers.<id>.hosts`, which the fix offers for a public URL on that port; or run the server without its built-in gateway, with neither `--gateway-upstream` nor `YUNTA_GATEWAY_UPSTREAM`, and then declare the gateway. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
 | The output of a command ends in `--- sandbox ---` | The sandbox refused what the lines below name, and each says what opens it. [How Yunta knows](../explanation/security-and-sessions.md#what-a-box-says-when-it-refuses) |
-| A runner's account runs out of quota or refuses its credential | The run waits on the node's failure decision. Restore access and answer `retry`, or change the runner in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
+| An agent profile’s provider reports exhausted quota or rejects a credential | The run waits on the node's failure decision. Restore access and answer `retry`, or update the agent profile in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
 | `The run reached its limit` | Answer with the amount to add, or stop the run ([when a run reaches its limit](costs-and-limits.md#when-a-run-reaches-its-limit)). |
 | `The project reached its daily limit` or `monthly limit` | Wait for the time the message gives, or ask an administrator to raise the [limit of the organization](organizations.md#limit-what-projects-spend). Then resume the runs you still want. |
 | A file is refused with `is not read: write …` | The key has another name. Write what the message says in its place. |
@@ -86,15 +86,15 @@ yunta resume <run-id>
 
 `yunta grant <run-id> '$10'` raises what the run may cost, and `yunta grant <run-id> 10M` the tokens it may use ([limits of a run](costs-and-limits.md#raise-a-limit-before-a-run-reaches-it)). To raise a limit and go on in one command, use `yunta resume <run-id> --grant '$10'`.
 
-`yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the steps of a plan that are done stay done.
+`yunta resume <run-id>` restarts the interrupted step with the first model its agent profile requests. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--agent-profile <name>` to select another configured agent profile for that step. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the steps of a plan that are done stay done.
 
-- **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you name another one, through a retry, a plain `yunta resume` and a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
-- **Its versions:** The runner and its fallbacks go with the versions the run fixed when it started. A run that lacks one, because the provider had not listed its models by then, asks for the list, takes the version it says now and keeps it. The name of a provider, `--runner codex`, runs its default the same way.
-- **Checks:** The runner and its fallbacks pass the checks a start makes: the gateways, the models your organization allows, a version for each rule (`models_not_listed`) and the levels of its list. A refusal changes nothing in the run and says what to do instead.
-- **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
-- **Runs with no step halfway:** `--runner` is refused with `runner_without_step` when the run waits at a gate or before a step, because no step is there to take. Pick a model for the step to come, as `--model build=codex/gpt-6.3-astra`.
+- The profile you name with `--agent-profile` takes the step directly. It stays in effect through retries, a plain `yunta resume` and a daemon restart until the step finishes or you choose another profile. Only the selected profile’s fallbacks apply.
+- The profile and its fallbacks use the versions the run fixes at the start. If the provider has no model list then, the run requests it when you resume and keeps any missing versions it resolves. A provider name, as in `--agent-profile codex`, selects that provider’s default model when no profile has that name.
+- Yunta checks the profile and its fallbacks against the gateways, allowed models, version rules and effort levels. A refusal leaves the run unchanged and tells you how to fix it. If a version cannot be resolved, the refusal names `models_not_listed`.
+- A step with several reviewers rejects `--agent-profile` with `agent_profile_for_reviewers`. Pick a model for a single reviewer with `--model review@logic=codex/gpt-6.3-astra`.
+- If the run waits at a gate or between steps, `--agent-profile` fails with `agent_profile_without_step`. Pick a model for an upcoming step with `--model build=codex/gpt-6.3-astra`.
 
-A run at work goes on as it is: `yunta resume` records nothing in it, and is refused (`run_not_stopped`) when it names another model or runner. Stop the run first.
+A run at work goes on as it is: `yunta resume` records nothing in it, and is refused (`run_not_stopped`) when it names another model or agent profile. Stop the run first.
 
 ### Multiple open decisions and binary Git conflicts
 
@@ -104,7 +104,7 @@ A run at work goes on as it is: `yunta resume` records nothing in it, and is ref
 
 ### Native session resume vs. Handover Digest
 
-A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. A step of a plan whose agent had already said that it was done is checked and closed, and its agent does not run again. Any other goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. If that session had asked you something, nobody takes it before you answer, and the next one opens with your answer. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its runner asks for.
+A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. A step of a plan whose agent had already said that it was done is checked and closed, and its agent does not run again. Any other goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. If that session had asked you something, nobody takes it before you answer, and the next one opens with your answer. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its agent profile requests.
 
 - **In the same conversation:** Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn: your answer, or that Yunta restarted. A reviewer in a step with several starts a new conversation instead, because what it read before the restart can have changed.
 - **In a new one:** If native resume is unavailable or fails on the first turn, Yunta records `capability_degraded` (`capability: "resume"`) and opens a fresh confined session over the intact worktree.
@@ -128,7 +128,7 @@ yunta gc
 
 ## Change a live run
 
-A run keeps the configuration it started with. When a node stops at a limit, or its runner's account stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
+A run keeps the configuration it started with. When a node stops at a limit, or its provider stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
 
 ### Go on with another model
 
@@ -141,32 +141,35 @@ yunta resume <run-id> --model opus:high
 
 `yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list in the box of the run.
 
-- **What it covers:** A pick is for the runner of the session that stopped, in the sessions the run has yet to open. When the step asks its reviewers to differ, it is for that one reviewer in this run. A review that finished stays as it was.
+- A pick without a selector applies to later sessions of the interrupted role. Other roles that share its agent profile keep their models. When reviewers must differ, the pick applies only to the interrupted reviewer. A completed review stays intact.
 - **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, one that did not take a flagged request of that step, nor a provider that ran out of quota within the last hour. You can still pick those.
-- **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a runner (`--model @builder=opus`) goes with either.
+- **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a role (`--model @builder=opus`) goes with either.
 - **Checks:** The pick passes the checks a start makes: the provider can launch, the organization allows the model, and reviewers that must not share a model or a provider still differ from the ones that finished. A refusal changes nothing in the run and says what to pick instead. What a start only warns about, such as a model its provider does not list, is said before the run goes on.
-- **What stays:** The configuration and what takes over from the runner stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
+- A model pick preserves the run’s configuration and fallbacks. A later pick for the same session wins. A `rebind` drops picks for the profiles it updates.
 
-### Rebind a runner after an account failure
+### Rebind an agent profile after an account failure
 
-A runner whose account runs out of quota, or refuses its credential or its model, with nothing left in its `fallback` list, fails its node. So does one whose model does not take a request flagged as unsafe when its CLI has no other model for it, and one whose CLI moved to a model your organization does not allow. The failure decision offers `retry` and `stop`. No `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. When you change the runner in your configuration after the failure, the decision shows what changed and offers `rebind` too:
+When an account runs out of quota or a provider rejects a credential or model, Yunta tries the next fallback. If none remains, the step fails. The same applies if the CLI cannot handle a flagged request or chooses a model your organization forbids.
+
+The failure decision offers `retry` and `stop`. No `on_failure` route or automatic retry takes the failure, because a retry meets the same refusal. If you change the agent profile in your configuration, the decision shows what changes and offers `rebind` too.
 
 ```text
 Claude Code ran out of quota
 The builder step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.
   Your .yunta/config.yaml changed since this run started:
-    runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex
+    agent_profiles.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex
   1. Retry as it was (retry)
-  2. Apply the new runner from here (rebind)
+  2. Apply the new agent profile from here (rebind)
   3. Stop run (stop)
 ```
 
-`yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node. A model you add to the list of a runner is part of its definition, so it takes over from there on, at the version it stands for then. A runner you add to the list keeps the version the run has of it, or takes the one listed now when the run has none.
+`yunta decide <run-id> rebind` reads your configuration again, applies the updated definitions of the failed step’s agent profile and its fallback profiles, records one `agent_profile_rebound` event per profile and retries the step. A new model in a fallback list takes the version available at that point. A profile you add to the list keeps the version the run already has, or takes the listed version if the run has none.
 
-- **What the answer prints:** Each runner the engine recorded, `from -> to`, read from the run's log. When its list changed, both sides say what takes over: `Latest Opus · High · if it can't run: the run stops -> Latest Opus · High · if it can't run: Latest GPT Astra · High`. A configuration edited again after the decision showed it prints what was applied, not what was shown.
+- **What the answer prints:** Each agent profile the engine records, `from -> to`, read from the run's log. When its list changed, both sides say what takes over: `Latest Opus · High · if it can't run: the run stops -> Latest Opus · High · if it can't run: Latest GPT Astra · High`. A configuration edited again after the decision showed it prints what was applied, not what was shown.
 - **Checks:** A new definition must pass the checks a start makes, and is refused in the same words: the organization policy, the gateways, a version for each rule, the names and the levels of its list, and reviewers that must differ. Its provider and those of the models in its list must be ones the run's start knew. The checks read the run as `rebind` leaves it, so a new definition that replaces a model the policy forbids repairs the run. With nothing to apply, or a definition the checks refuse, the decision says why instead of offering `rebind`, and stays open. A provider that has not listed its models is no reason for that: the answer asks it first, and is refused with `models_not_listed` when it gives no list.
 - **Other changes:** When other keys or the workflow changed too, the decision lists them. A live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files.
-- **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. In a step of a call that the run started with `--runner <call>/<step>=<runner>`, that is the runner you gave it. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
+- The decision covers only the configured profiles the failed step can reach. For a step in a called workflow, that includes a profile you select with `--agent-profile <call>/<step>=<profile>`. The heading names the first file with a changed profile.
+- A `rebind` preserves the role assignments and workflow defaults the run starts with. If you change an assignment the profile depends on, restore that assignment or start a new run. A changed provider binding (`role_provider_changed`) or a changed workflow source for a pending call (`role_workflow_changed`) also requires restoring the original choice or starting a new run.
 - **Edits in another window:** The web app, the desktop app and `yunta tui` read the decision again when you come back to their window, so an edit made elsewhere shows there. [What each option does](web.md#answer-a-failure-or-a-limit)
 
 ### Raise another limit

@@ -146,18 +146,18 @@ fn one_run(mut state: Value, at: usize, now: i64) -> serde_json::Result<Recorded
     });
     let mut sample: RecordedRun = serde_json::from_str(&text)?;
     for session in &mut sample.run.sessions {
-        session.icon = models::icon(&session.runner);
+        session.icon = models::icon(&session.agent_profile);
     }
     let nodes = sample.run.route.nodes.iter_mut();
     for seat in nodes.flat_map(|node| &mut node.seats) {
-        seat.icon = models::icon(seat.runner.as_str());
+        seat.icon = models::icon(seat.agent_profile.as_str());
     }
     let decision = sample
         .decision
         .as_mut()
         .and_then(|it| it.stopped_on.as_mut());
     for stopped in sample.run.stopped_on.iter_mut().chain(decision) {
-        stopped.icon = models::icon(stopped.runner.as_str());
+        stopped.icon = models::icon(stopped.role.as_str());
     }
     Ok(sample)
 }
@@ -307,7 +307,7 @@ fn an_example(
             let asks = decision.and_then(|held| held.stopped_on.as_ref());
             let step = run.stopped_on.as_ref().or(asks).map(|session| {
                 let model = session.model.as_ref().map(ToString::to_string);
-                let by = [Some(session.runner.to_string()), model];
+                let by = [Some(session.role.to_string()), model];
                 let by: Vec<String> = by.into_iter().flatten().collect();
                 let body = ThreadEntryBody::Step {
                     node: session.step.clone(),
@@ -431,7 +431,7 @@ mod tests {
     /// Reached by: `crates/testkit/data/run_thread.json`, `crates/desktop/src/preview/relays.rs`, `crates/desktop/src/preview/models.rs`
     #[test]
     fn other_models_come_in_to_a_run_at_work() {
-        use yunta_domain::config::RunnerIcon::{Helmet, Owl};
+        use yunta_domain::config::AgentProfileIcon::{Helmet, Owl};
 
         let held = read(RECORDED, 1_900_000_000_000).expect("the recording reads");
         let of_others = held.iter().find(|held| held.words() == "Another model");
@@ -449,16 +449,22 @@ mod tests {
             .filter(|it| !it.earlier_stand_ins.is_empty());
         let stays = sessions.iter().filter(|it| it.stand_in.is_some());
         let took_over = sessions.iter().filter(|it| it.took_over.is_some());
-        let last = took_over.clone().next().expect("a runner takes over");
+        let last = took_over
+            .clone()
+            .next()
+            .expect("an agent profile takes over");
         let first = sessions
             .iter()
             .find(|it| Some(&it.id) == last.goes_on_from.as_ref());
         let first = first.expect("the session that hands over");
         assert_eq!(
-            (first.runner.as_str(), first.icon),
+            (first.agent_profile.as_str(), first.icon),
             ("builder", Some(Helmet))
         );
-        assert_eq!((last.runner.as_str(), last.icon), ("reviewer", Some(Owl)));
+        assert_eq!(
+            (last.agent_profile.as_str(), last.icon),
+            ("reviewer", Some(Owl))
+        );
         assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
 
         let works = of_others.thread.entries.iter().filter_map(|entry| {

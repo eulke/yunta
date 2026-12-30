@@ -6,7 +6,7 @@ inputs:
   proof: { type: bool, default: true, description: Prepare a separate proof document }
   second: { type: bool, default: true, description: Request an additional review }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -16,7 +16,7 @@ nodes:
     outputs: { tasks: tasks }
   coordination:
     kind: agent
-    runner: reviewer
+    role: reviewer
     permissions: read
     after: [plan]
     when: 'count(nodes.plan.tasks) > 3'
@@ -50,7 +50,7 @@ nodes:
     concurrency: auto
   review:
     kind: agent
-    runner: reviewer
+    role: reviewer
     permissions: read
     after: [implement]
     context: [changes]
@@ -59,7 +59,7 @@ nodes:
       - { expect: 'open("major") == 0', proves: No major finding remains open }
   second-review:
     kind: agent
-    runner: reviewer-alt
+    role: reviewer-alt
     permissions: read
     when: 'inputs.second'
     after: [review]

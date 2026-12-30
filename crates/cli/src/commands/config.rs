@@ -10,6 +10,7 @@ use yunta_protocol::methods::{
     ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, Refresh,
 };
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
+use yunta_render::role_assignments;
 use yunta_tui::geometry::sanitize_terminal_text as clean;
 use yunta_tui::settings::{
     display_value, field_choices, local_value, readable, rule_hints, Choices,
@@ -89,7 +90,7 @@ async fn preview(
         };
         let original = local_form(&layer.source, layer_scope, &[], None).ok();
         let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
-        let lists = if yunta_mcp::touches_runners(&form, before) {
+        let lists = if yunta_mcp::touches_agent_profiles(&form, before) {
             models::lists(ctx, Refresh::Never).await
         } else {
             Vec::new()
@@ -166,7 +167,7 @@ pub(super) async fn handle_field(
     {
         return ctx.render_usage_error(
             "config_key",
-            "Use a dotted key such as runners.builder.model.\n",
+            "Use a dotted key such as agent_profiles.builder.model.\n",
             2,
         );
     }
@@ -192,7 +193,7 @@ pub(super) async fn handle_field(
         FieldAction::Unset { dry_run } => (vec![ConfigEdit::Unset { path: path.clone() }], dry_run),
     };
     let changing = !edits.is_empty();
-    let draft = match preview(
+    let mut draft = match preview(
         ctx,
         field.scope,
         field.project.as_deref(),
@@ -203,12 +204,16 @@ pub(super) async fn handle_field(
         Ok(draft) => draft,
         Err(output) => return output,
     };
-    if discover {
-        return options(ctx, &field, &path, &draft.form).await;
-    }
     if changing && !dry_run && draft.changed {
         let revision = draft.revision.clone();
         return save(ctx, field.scope, field.project, draft, revision).await;
+    }
+    if matches!(path.as_slice(), [group, _] if group == role_assignments::KEY) {
+        let roles = role_assignments::fields(&draft.form);
+        draft.form.fields.extend(roles);
+    }
+    if discover {
+        return options(ctx, &field, &path, &draft.form).await;
     }
     let Preview { form, warnings, .. } = draft;
     let value = local_value(&form, &path).map(|v| display_value(&path, v));
@@ -266,7 +271,7 @@ pub(super) async fn handle_field(
     CliOutput::ok(out)
 }
 
-/// Leaves in `choices` the levels of the model the runner `name` stands for today. Without a list
+/// Leaves in `choices` the levels of the model the agent profile `name` stands for today. Without a list
 /// that says it, they stay the ones its CLI takes.
 fn of_the_model(
     choices: &mut Choices,
@@ -274,15 +279,21 @@ fn of_the_model(
     name: &str,
     lists: &[ProviderModelsView],
 ) {
-    let runners = form.catalog.iter().flat_map(|catalog| &catalog.runners);
-    let Some(runner) = runners.into_iter().find(|runner| runner.name == name) else {
+    let agent_profiles = form
+        .catalog
+        .iter()
+        .flat_map(|catalog| &catalog.agent_profiles);
+    let Some(agent_profile) = agent_profiles
+        .into_iter()
+        .find(|agent_profile| agent_profile.name == name)
+    else {
         return;
     };
     let mut lists = lists.iter();
-    let Some(list) = lists.find(|list| list.answers_to(&runner.provider)) else {
+    let Some(list) = lists.find(|list| list.answers_to(&agent_profile.provider)) else {
         return;
     };
-    let Some((rule, model)) = models::stands_for(list, runner.model.as_deref()) else {
+    let Some((rule, model)) = models::stands_for(list, agent_profile.model.as_deref()) else {
         return;
     };
     let Some(levels) = &model.efforts else {
@@ -350,7 +361,7 @@ async fn options(
     form: &ConfigForm,
 ) -> CliOutput {
     let of_a_model = matches!(path, [group, _, key]
-        if group == "runners" && matches!(key.as_str(), "model" | "effort" | "fallback"));
+        if group == "agent_profiles" && matches!(key.as_str(), "model" | "effort" | "fallback"));
     let lists = if of_a_model {
         models::lists(ctx, Refresh::WhenOld).await
     } else {

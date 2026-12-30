@@ -21,7 +21,7 @@ use super::page::words;
 use super::{control_of, NewRunView, OpenList, Picker, StartsAt, Stop};
 use crate::actions::DismissOverlay;
 use crate::theme::DesktopTheme;
-use crate::views::components::{agent_mark, Icon, RunnerMark};
+use crate::views::components::{agent_mark, AgentProfileMark, Icon};
 use crate::views::model_picker::{
     least_height, model_panel, reach, text_link, Head, HoldsModelPicker, Shown,
 };
@@ -577,20 +577,23 @@ impl NewRunView {
             ModelPicker::Models(models) => {
                 let RowModels {
                     title,
-                    runner,
+                    role,
                     icon,
                     goes_back,
                     by_step,
                     models,
                 } = *models;
-                let runner = runner.and_then(|name| RunnerMark::new(name.as_str(), icon));
+                let agent_profile =
+                    role.and_then(|name| AgentProfileMark::for_role(name.as_str(), icon));
                 let shown = Shown {
-                    head: (goes_back || by_step || runner.is_some()).then_some(Head::Steps {
-                        title,
-                        runner,
-                        goes_back,
-                        by_step,
-                    }),
+                    head: (goes_back || by_step || agent_profile.is_some()).then_some(
+                        Head::Steps {
+                            title,
+                            agent_profile,
+                            goes_back,
+                            by_step,
+                        },
+                    ),
                     ..Shown::models(PANEL, models)
                 };
                 return Models::Painted(model_panel(self, shown, room, t, window, cx));
@@ -658,10 +661,10 @@ impl NewRunView {
         let selector = id.to_string();
         let sessions = row.sessions.clone();
         let entered = id.clone();
-        let runner = row
-            .runner
+        let agent_profile = row
+            .role
             .as_ref()
-            .and_then(|name| RunnerMark::new(name.as_str(), row.icon));
+            .and_then(|name| AgentProfileMark::for_role(name.as_str(), row.icon));
         let said = [row.changed.then(|| "Changed".to_string()), row.stop.clone()];
         let said = said.into_iter().flatten().collect::<Vec<_>>().join(". ");
         let ink = match (&row.model, row.changed) {
@@ -690,7 +693,7 @@ impl NewRunView {
             .cursor_pointer()
             .hover(|line| line.bg(t.control_active()))
             .focus_visible(|line| line.shadow(focus_ring(t)))
-            .children(runner.map(|runner| runner.draw(&entered, t, 18.)))
+            .children(agent_profile.map(|agent_profile| agent_profile.draw(&entered, t, 18.)))
             .child(
                 div()
                     .flex_1()

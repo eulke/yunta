@@ -334,7 +334,7 @@ pub enum Step {
     /// `run.resume` leaves the run at `to`.
     Resumed {
         to: String,
-        /// The model it goes on with, when the person gave it one or a runner.
+        /// The model it goes on with, when the person gave it one or an agent profile.
         #[serde(default)]
         model: Option<ExactModel>,
         #[serde(default)]
@@ -974,7 +974,7 @@ pub enum ShownSaid {
         label: String,
         /// What it opens on.
         sentence: String,
-        /// The runner whose list `Choose who takes over` opens, where it is offered.
+        /// The agent profile whose list `Choose who takes over` opens, where it is offered.
         #[serde(default)]
         choose: Option<String>,
         along: ShownAlong,

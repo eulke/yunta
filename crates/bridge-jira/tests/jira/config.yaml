@@ -1,5 +1,5 @@
 version: 1
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex

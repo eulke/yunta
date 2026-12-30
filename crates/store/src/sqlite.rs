@@ -5073,7 +5073,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
-        | EventBody::RunnerRebound { .. }
+        | EventBody::AgentProfileRebound { .. }
         | EventBody::ModelPicked { .. }
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
@@ -5279,7 +5279,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -5492,7 +5492,7 @@ mod tests {
                 effective_level: Some(1),
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -5758,7 +5758,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -5828,7 +5828,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -5944,7 +5944,7 @@ mod tests {
                     effective_level: None,
                     spend_project: Some("alpha-spend".to_string()),
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -5977,7 +5977,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -6110,7 +6110,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -6199,7 +6199,7 @@ mod tests {
                     effective_level: None,
                     spend_project: None,
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,

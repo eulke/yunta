@@ -164,6 +164,49 @@ afterEach(() => {
   offScreen();
 });
 
+it("identifies the requested role when no assignment is recorded for a stopped session", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new RunDaemon("stopped");
+  const stopped = daemon.at.run.stopped_on;
+  if (!stopped) throw new Error("expected a stopped step");
+  stopped.role = "reviewer";
+  stopped.icon = "owl";
+  renderRunApp(daemon, RUN_ADDRESS);
+  await settle();
+  const pill = screen.getByRole("button", { name: /^Model: / });
+  expect(pill.getAttribute("aria-description")).toBe("Workflow role: reviewer · owl");
+});
+
+it("names the requested role and its assignment when a reviewer retries", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new RunDaemon("stopped");
+  const stopped = daemon.at.run.stopped_on;
+  const step = daemon.at.run.route.nodes.find(({ path }) => path === stopped?.step);
+  if (!stopped || !step) throw new Error("expected a stopped step");
+  stopped.role = "reviewer";
+  stopped.review_role = "review-2";
+  step.seats = ["review-1", "review-2"].map((role) => ({
+    role,
+    agent_profile: "auditor",
+    binding: { role: "reviewer", source: "machine" },
+    model: "Opus 5.6",
+    picked: false,
+  }));
+  renderRunApp(daemon, RUN_ADDRESS);
+  await settle();
+  const pill = screen.getByRole("button", { name: /^Model: / });
+  expect(pill.getAttribute("aria-description")).toMatch(
+    /review-2.*reviewer.*auditor.*server assignment/,
+  );
+  await userEvent.setup({ delay: null }).click(pill);
+  await settle();
+  const picker = screen.getByRole("dialog", { name: "Model" });
+  expect(picker.textContent).toMatch(/review-2.*reviewer.*auditor.*server assignment/);
+  expect(picker.textContent).not.toContain("review-1");
+});
+
 describe.each(WAYS)("a stopped run goes on by the script, on $name", ({ byHand }) => {
   it.each(CASES)("%s", async (_name, scriptCase, place) => {
     onScreen({ byHand });
