@@ -86,7 +86,7 @@ yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" mcp
 
 ## Remote workflow edits
 
-Remote servers do not maintain a personal workflow layer (`scope: "person"` fails with `refused`). Saving a workflow to `project` checks compare-and-swap revisions and opens or updates a draft pull request against the repository's default base branch instead of writing directly to it.
+Remote servers refuse edits to the personal workflow layer. Saving to `project` checks the expected revision and opens or updates a draft pull request against the repository's default branch. The draft and its Git branch belong to the selected connector, repository and project. If you switch connectors or repositories, reload the workflow before saving. Restore the original selection to resume its draft.
 
 ## Schedules, webhooks, proxies, and diagnostics
 

@@ -3761,3 +3761,84 @@ forge:
     assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
     assert_eq!(config.forge.remote, "<redacted>");
 }
+
+/// Two repositories can both have a PR #1. A workflow edit belongs to the
+/// project, program and repository that opened its draft.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/forge/src/program.rs`
+#[tokio::test]
+async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
+    use yunta_forge::program::ProgramForge;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("checkout");
+    init_git_repo(&repo, "version: 1\ncommands:\n  ok-a: \"true\"\n", &[]);
+    let backend = InMemoryForge::new();
+    let open = |name: &str, repository: &str, service: InMemoryForge| {
+        let program = ProgramForge::new(
+            BridgeName::parse(name).unwrap(),
+            repository.into(),
+            || Ok(()),
+            move |call| Ok(call.execute(&service)),
+        );
+        let engine = Engine::open(
+            repo.clone(),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(program),
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        Dispatcher::new(
+            Arc::new(engine),
+            tmp.path().join("daemon.sock"),
+            "alice".into(),
+        )
+        .unwrap()
+    };
+    let auth = AuthContext::remote_principal("alice".into(), Role::Admin, None);
+    let get = || RpcRequest::new(RpcId::Number(1), "workflow.get", json!({"name": "ship"}));
+    let save = |expected: Value| {
+        RpcRequest::new(
+            RpcId::Number(2),
+            "workflow.save",
+            json!({
+                "name": "ship", "place": {"kind": "project"},
+                "source": FAST_WF_A, "expected": expected
+            }),
+        )
+    };
+    let first = open("forest", "acme/shop", backend.clone());
+    let saved = first
+        .handle_with_auth(save(json!({"kind": "absent"})), Surface::Web, &auth)
+        .await;
+    let revision = saved.result.as_ref().expect("opens draft")["revision"].clone();
+    drop(first);
+    for (name, repo) in [("meadow", "acme/shop"), ("forest", "acme/other")] {
+        let alternate = InMemoryForge::new();
+        let other = open(name, repo, alternate.clone());
+        let read = other.handle_with_auth(get(), Surface::Web, &auth).await;
+        assert_eq!(
+            read.error.expect("no draft here").data.code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(alternate.get_pull_request_calls(1), 0);
+        let created = other
+            .handle_with_auth(save(json!({"kind": "absent"})), Surface::Web, &auth)
+            .await;
+        assert_ne!(created.result.unwrap()["revision"], revision);
+        assert_ne!(
+            backend.get_pull_request(1).unwrap().head_branch,
+            alternate.get_pull_request(1).unwrap().head_branch
+        );
+        let stale = save(json!({"kind": "revision", "sha256": revision}));
+        let write = other.handle_with_auth(stale, Surface::Web, &auth).await;
+        assert_eq!(
+            write.error.expect("unknown revision").data.rule.as_deref(),
+            Some("stale_revision")
+        );
+    }
+    let original = open("forest", "acme/shop", backend.clone());
+    let read = original.handle_with_auth(get(), Surface::Web, &auth).await;
+    assert_eq!(read.result.unwrap()["revision"], revision);
+}

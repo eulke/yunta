@@ -6333,6 +6333,8 @@ impl Dispatcher {
         workflow_name: &str,
     ) -> Result<Option<yunta_protocol::views::WorkflowSourceView>, ProtocolError> {
         let store = self.engine.store_arc();
+        let scope = workflow_draft_scope(target_engine, project_id);
+        let project_id = scope.as_deref().unwrap_or(project_id);
         let Some(draft) = store
             .get_workflow_draft_pr(project_id, workflow_name)
             .map_err(store_err)?
@@ -6374,6 +6376,8 @@ impl Dispatcher {
         /// Renewal cadence fraction (`1/3` of lock TTL) for background draft lock heartbeats.
         const WORKFLOW_DRAFT_RENEWAL_DIVISOR: i64 = 3;
 
+        let scope = workflow_draft_scope(target_engine, project_id);
+        let project_id = scope.as_deref().unwrap_or(project_id);
         let lock_key = (project_id.to_string(), workflow_name.to_string());
         let lock_arc = {
             let mut locks = self.workflow_draft_locks.lock().map_err(|_| {
@@ -6591,7 +6595,10 @@ impl Dispatcher {
 
         check_draft_lock()?;
         let branch = existing_draft.as_ref().map_or_else(
-            || format!("yunta/workflow/{workflow_name}"),
+            || match &scope {
+                Some(scope) => format!("yunta/workflow/{scope}/{workflow_name}"),
+                None => format!("yunta/workflow/{workflow_name}"),
+            },
             |d| d.branch_name.clone(),
         );
         let expected_draft_head_sha = existing_draft
@@ -6632,7 +6639,11 @@ impl Dispatcher {
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
         let content_digest = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
-        let short_sha: String = content_digest.chars().take(12).collect();
+        let revision = format!("{project_id}\0{workflow_name}\0{content_digest}");
+        let short_sha: String = yunta_engine::engine::Engine::digest_hex(revision.as_bytes())
+            .chars()
+            .take(12)
+            .collect();
         let persisted_head_sha = published_commit_sha.clone().unwrap_or_default();
         let head_sha = published_commit_sha.unwrap_or(content_digest);
         let existing_num = existing_draft.as_ref().map(|d| d.pr_number);
@@ -9507,6 +9518,14 @@ fn canonical_config_lock_key(path: &Path) -> PathBuf {
             None => dir,
         })
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The same project can change connectors or repositories. Namespace both the
+/// stored draft and its Git branch so a PR number never crosses that boundary.
+fn workflow_draft_scope(engine: &yunta_engine::engine::Engine, project: &str) -> Option<String> {
+    let (program, repository) = engine.forge_port().connector()?;
+    let binding = format!("{program}\0{repository}\0{project}");
+    Some(yunta_engine::engine::Engine::digest_hex(binding.as_bytes()))
 }
 
 fn random_draft_lease_holder_id() -> Result<String, ProtocolError> {
