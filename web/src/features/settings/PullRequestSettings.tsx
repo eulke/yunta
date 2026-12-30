@@ -128,7 +128,7 @@ export function PullRequestSettings({ group }: { group: SettingsGroup }) {
             </Link>
           ))}
       </div>
-      {active && (
+      {editor.projects.length > 0 && source !== "unset" && (
         <Link
           to="/settings/$scope"
           params={{ scope: "projects" }}

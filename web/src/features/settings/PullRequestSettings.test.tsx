@@ -229,6 +229,15 @@ describe("Pull request settings", () => {
     );
   });
 
+  it.each(["disabled", "trusted_disabled"] as const)(
+    "keeps project permissions reachable while publication is %s",
+    async (source) => {
+      start({ ...control, source, provider: null });
+      const access = await screen.findByRole("link", { name: "Manage project access" });
+      expect(access.getAttribute("href")).toBe("/settings/projects?owner=organization%3Aacme");
+    },
+  );
+
   it.each([
     ["trusted", /host configuration controls/],
     ["trusted_disabled", /host configuration controls/],

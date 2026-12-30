@@ -241,6 +241,9 @@ nodes:
   const pausedAt = host.tools.forge.observations;
   expect((await sync()).error.data.rule).toBe("forge_binding_changed");
   expect(host.tools.forge.observations).toBe(pausedAt);
+  await openProject(page, "default", "Manage project access");
+  await expect(page.getByRole("button", { name: "Remove saved access" })).toBeVisible();
+  await page.goto(new URL("/settings/delivery", page.url()).href);
   await page.getByRole("button", { name: "Choose provider" }).click();
   await review.getByRole("radio", { name: /^GitHub/ }).check();
   await review.getByRole("button", { name: "Save provider" }).click();

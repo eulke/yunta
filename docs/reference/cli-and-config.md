@@ -115,7 +115,7 @@ Yunta reads settings in this order. Later layers can replace defaults and tighte
 Yunta reads each repository from Git. Connecting an account, choosing a provider and enabling publication are separate actions. Local work needs none of them.
 
 1. In **Settings → Connectors**, [install and authorize a connector](../guides/bridges.md#install-a-connector-in-settings) for the intended owner. Refresh the account’s repositories if the checkout is missing.
-2. Open **Delivery** for that owner and choose the provider. Review the affected projects and open runs before confirming. **Off** pauses publication and follow-up for this owner, even if you add another account.
+2. Open **Delivery** for that owner and choose the provider. Review the affected projects and open runs before confirming. **Off** pauses publication and follow-up for this owner. You can still manage saved project permissions while publication is off.
 3. Choose **Manage project access** and open a project. Under **Pull requests**, choose **Enable pull requests**, check the detected repository and select a matching account. Confirm access or request approval. Even a single match needs confirmation. A provider change never transfers permission to a different account.
 
 New runs use the choice immediately. Changing providers keeps the permissions you confirmed for each one. Changing accounts replaces access for that provider alone. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
