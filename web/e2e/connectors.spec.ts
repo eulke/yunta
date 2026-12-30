@@ -7,6 +7,7 @@ import type { ConnectorListResult, ConnectorScope, ConnectorView } from "../src/
 import { type ConnectorHost, githubEvent, rpc, slackRequest, test } from "./connectorHost";
 import { consentRedirect, jira, slack, slackScope } from "./connectorProviders";
 import { YUNTA_BIN } from "./daemon";
+import { switchProject } from "./projectSwitcher";
 import { accessible } from "./runWindow";
 
 function checkout(root: string, url: string) {
@@ -60,6 +61,28 @@ async function capture(page: Page, project: string, step: string) {
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
   ).toBeLessThanOrEqual(1);
+}
+
+async function incomingRequests(page: Page) {
+  const section = page
+    .locator("details")
+    .filter({ has: page.getByText("Incoming requests", { exact: true }) });
+  const toggle = section.locator("summary");
+  await expect(toggle).toBeVisible();
+  if ((await section.getAttribute("open")) === null) await toggle.click();
+  return section;
+}
+
+async function confirmDelivery(page: Page, repository: string, captureIn?: string) {
+  const section = page.getByRole("region", { name: "Pull requests", exact: true });
+  await expect(section.getByText(repository, { exact: true })).toBeVisible();
+  await section.getByRole("button", { name: "Enable pull requests" }).click();
+  const dialog = page.getByRole("dialog", { name: "Enable pull requests?" });
+  await expect(dialog.getByText(repository, { exact: true })).toBeVisible();
+  if (captureIn) await capture(page, captureIn, "project-confirm");
+  await dialog.getByRole("button", { name: "Enable pull requests" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(section.getByText("Enabled", { exact: true })).toBeVisible();
 }
 
 test("a run follows CI only while its repository is connected in Settings", async ({
@@ -120,14 +143,23 @@ nodes:
     });
     expect(saved).toMatchObject({ result: { ok: true } });
   };
-  await link(true);
   const delivery = async () =>
     (await rpc(page, "connector.delivery", { project: "default" })).result;
+  await link(true);
   expect(await delivery()).toMatchObject({
-    source: "automatic",
+    source: "unset",
+    connection: { kind: "available" },
+    editor: { project: { granted: false } },
+  });
+  await link(false);
+  await page.goto(new URL("/settings/project", page.url()).href);
+  await confirmDelivery(page, "acme/shop");
+  expect(await delivery()).toMatchObject({
+    source: "selected",
     provider: { name },
     connection: { kind: "connected" },
   });
+  expect((await connection(page)).policy.routes).toEqual({});
   // A local CLI can register the same folder under a different project name.
   expect((await rpc(page, "project.add", { name: "shop", path: repo })).error).toBeUndefined();
   const start = await rpc(page, "run.start", { workflow: "track" });
@@ -196,13 +228,33 @@ nodes:
   await expect(review).toHaveCount(0);
   expect((await delivery()).source).toBe("selected");
   expect((await sync()).result.status).toBe("waiting");
+  // Receiving work can change independently from permission to publish and follow.
+  await link(true);
+  await expect.poll(host.tools.githubScopes).toEqual(["acme", "acme/shop"]);
   await link(false);
+  await expect.poll(host.tools.githubScopes).toEqual(["acme"]);
+  expect((await sync()).result.status).toBe("waiting");
+  const permission = await delivery();
+  expect(
+    await rpc(page, "connector.set_delivery", {
+      project: "default",
+      expected: permission.editor.revision,
+      choice: { kind: "disable_project" },
+    }),
+  ).toMatchObject({ result: { ok: true } });
   host.tools.forge.ci = "SUCCESS";
   const reads = host.tools.forge.observations;
   expect((await sync()).error.data.rule).toBe("forge_auth_refused");
   expect(host.tools.forge.observations).toBe(reads);
   expect((await get()).status).toBe("waiting");
-  await link(true);
+  const again = await delivery();
+  expect(
+    await rpc(page, "connector.set_delivery", {
+      project: "default",
+      expected: again.editor.revision,
+      choice: { kind: "enable_project", connection: (await connection(page)).id },
+    }),
+  ).toMatchObject({ result: { ok: true } });
   await notify("all-checks-pass");
   await expect.poll(get, { timeout: 20_000 }).toMatchObject({
     status: "finished",
@@ -210,13 +262,14 @@ nodes:
   });
   expect(host.tools.forge.observations).toBeGreaterThan(reads);
 
-  // Only default has a link. A named run cannot borrow the default engine's grant.
+  // Only default has permission. A named run cannot borrow the default engine's grant.
   const unlinked = await rpc(page, "run.start", { project: "shop", workflow: "track" });
   expect(unlinked.result).toMatchObject({
     failures: [{ node: "publish", kind: "forge" }],
   });
   expect(unlinked.result.pull_request).toBeUndefined();
-  expect(host.tools.githubScopes()).toEqual(["acme", "acme/shop"]);
+  // The notices-only process holds no repository token.
+  expect(host.tools.githubScopes()).toEqual(["acme"]);
 
   expect(
     await rpc(page, "connector.set_delivery", {
@@ -264,10 +317,11 @@ test("Delivery opens the active project, which offers account setup when needed"
   await expect(page.getByRole("heading", { name: "Pull request provider" })).toBeVisible();
   await expect(page.getByText("No provider connected", { exact: true })).toBeVisible();
   await capture(page, info.project.name, "delivery-empty");
-  await page.getByRole("link", { name: "Set up project links" }).click();
-  await expect(page.getByRole("heading", { name: "Project connections" })).toBeVisible();
+  await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  const consent = page.getByRole("region", { name: "Pull requests", exact: true });
+  await expect(consent.getByText("acme/shop", { exact: true })).toBeVisible();
   await capture(page, info.project.name, "project-no-account");
-  await page.getByRole("link", { name: "Connect an account" }).click();
+  await consent.getByRole("link", { name: "Connect an account" }).click();
   await expect(page.getByRole("heading", { name: "Connectors", exact: true })).toBeVisible();
   const name = "github";
   expect(await rpc(page, "connector.install", { name, revision: 0 })).toMatchObject({
@@ -278,28 +332,30 @@ test("Delivery opens the active project, which offers account setup when needed"
     await rpc(page, "connector.authorize", { name, revision, credentials: host.tools.github }),
   ).toMatchObject({ result: { kind: "connected" } });
   const account = await connection(page);
-  expect(
-    await rpc(page, "connector.configure", {
-      connection: account.id,
-      revision: account.revision,
-      routes: {
-        "123": { kind: "projects", items: [{ project }] },
-        "124": { kind: "projects", items: [{ project: "mobile" }] },
-      },
-    }),
-  ).toMatchObject({ result: { ok: true } });
   await page.getByRole("link", { name: "Pull request settings" }).click();
   const panel = page.getByRole("region", { name: "Pull request provider" });
+  await expect(panel.getByText("No provider selected")).toBeVisible();
+  await panel.getByRole("link", { name: "Project settings" }).click();
+  await expect(consent.getByText(/GitHub/)).toBeVisible();
+  await capture(page, info.project.name, "project-before-consent");
+  await consent.getByRole("button", { name: "Enable pull requests" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+  expect((await rpc(page, "connector.delivery", { project })).result.source).toBe("unset");
+  await confirmDelivery(page, "acme/shop", info.project.name);
+  expect((await connection(page)).policy.routes).toEqual({});
+  const settings = page.getByRole("button", { name: "Settings", exact: true });
+  if (await settings.isVisible()) await settings.click();
+  await page
+    .getByRole("navigation", { name: "Settings" })
+    .getByRole("link", { name: "Delivery", exact: true })
+    .click();
   await expect(panel.getByText("GitHub", { exact: true })).toBeVisible();
   await expect(panel.getByText("acme/shop", { exact: true })).toBeVisible();
   await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Git and merge settings" })).toBeVisible();
   await expect(page.getByLabel("Pull request title", { exact: true })).toBeVisible();
   await expect(page.getByRole("textbox", { name: /repository|git remote/i })).toHaveCount(0);
-  await expect(page.getByLabel("Active project", { exact: true })).toHaveAttribute(
-    "title",
-    "Default project",
-  );
+  await expect(page.getByRole("button", { name: /^Switch project, / })).toBeVisible();
   await capture(page, info.project.name, "delivery-linked");
   await page.emulateMedia({ colorScheme: "dark" });
   await capture(page, info.project.name, "delivery-dark");
@@ -308,19 +364,17 @@ test("Delivery opens the active project, which offers account setup when needed"
   await capture(page, info.project.name, "delivery-picker");
   await page.keyboard.press("Escape");
   await expect(panel.getByRole("button", { name: "Change provider" })).toBeFocused();
-  await page.getByLabel("Active project", { exact: true }).selectOption("mobile");
-  await expect(page.getByLabel("Active project", { exact: true })).toHaveAttribute(
-    "title",
-    "mobile",
-  );
+  await switchProject(page, "mobile");
   await expect(panel.getByText("acme/tools", { exact: true })).toBeVisible();
   await expect(panel.getByText("acme/shop", { exact: true })).toHaveCount(0);
-  await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
+  await expect(panel.getByText(account.account, { exact: true })).toHaveCount(0);
   await capture(page, info.project.name, "delivery-second-project");
-  await panel.getByRole("link", { name: "Project connections" }).click();
-  const projectLinks = page.getByRole("region", { name: "Project connections" });
-  await expect(projectLinks.getByText("acme/tools", { exact: true })).toBeVisible();
-  await expect(projectLinks.getByText("acme/shop", { exact: true })).toHaveCount(0);
+  await panel.getByRole("link", { name: "Project settings" }).click();
+  await expect(consent.getByText("acme/shop", { exact: true })).toHaveCount(0);
+  await confirmDelivery(page, "acme/tools");
+  expect((await rpc(page, "connector.delivery", { project })).result.connection.kind).toBe(
+    "connected",
+  );
   await capture(page, info.project.name, "project-linked-dark");
 });
 
@@ -440,17 +494,17 @@ test("Delivery follows the active project's organization and keeps personal choi
   await expect(panel.getByText("No provider connected")).toBeVisible();
   await expect(panel.getByText("No repository detected")).toBeVisible();
   await capture(page, info.project.name, "delivery-no-remote");
-  await page.getByLabel("Active project", { exact: true }).selectOption(project);
+  await switchProject(page, project);
   await expect(panel.getByText(/Acme manages this setting/)).toBeVisible();
   await expect(panel.getByText("Acme/Tools", { exact: true })).toBeVisible();
-  await expect(panel.getByText(account.account, { exact: true })).toBeVisible();
+  await expect(panel.getByText(account.account, { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Settings for", { exact: true })).toHaveCount(0);
   await capture(page, info.project.name, "delivery-organization");
-  await panel.getByRole("link", { name: "Project connections" }).click();
-  await expect(
-    page.getByRole("region", { name: "Project connections" }).getByText(account.account),
-  ).toBeVisible();
-  await page.getByRole("link", { name: "Manage accounts" }).click();
+  await panel.getByRole("link", { name: "Project settings" }).click();
+  await confirmDelivery(page, "Acme/Tools");
+  const incoming = await incomingRequests(page);
+  await expect(incoming.getByText(account.account, { exact: true })).toBeVisible();
+  await incoming.getByRole("link", { name: "Manage accounts" }).click();
   await expect(page).toHaveURL(/\/settings\/connectors\?organization=acme$/);
   await expect(page.getByRole("combobox", { name: "Organization", exact: true })).toHaveValue(
     organization,
@@ -723,7 +777,7 @@ test("authorize an account, link sources from two projects, reopen and uninstall
   await expect(page.getByText("0 of 2 repositories linked", { exact: true })).toBeVisible();
   await capture(page, info.project.name, "available-repositories");
   await page.getByRole("link", { name: "Project settings", exact: true }).click();
-  const projectLinks = page.getByRole("region", { name: "Project connections" });
+  const projectLinks = await incomingRequests(page);
   const choose = (name: string) =>
     page.getByRole("dialog").getByRole("checkbox", { name, exact: true }).check();
   const first = page.getByRole("dialog").getByRole("checkbox").first();
@@ -738,7 +792,8 @@ test("authorize an account, link sources from two projects, reopen and uninstall
     timeout: 20_000,
   });
   await expect(projectLinks.getByText("acme/shop", { exact: true })).toBeVisible();
-  await page.getByLabel("Active project", { exact: true }).selectOption("mobile");
+  await switchProject(page, "mobile");
+  await incomingRequests(page);
   await button("Link repositories").click();
   await expect(first).toHaveAccessibleName("acme/tools");
   await expect(first).toHaveAccessibleDescription("Git remote");
@@ -752,6 +807,7 @@ test("authorize an account, link sources from two projects, reopen and uninstall
     timeout: 20_000,
   });
   await page.reload();
+  await incomingRequests(page);
   await expect(projectLinks.getByText("acme/shop · acme/tools", { exact: true })).toBeVisible();
   await capture(page, info.project.name, "project-multiple");
   await projectLinks.getByRole("link", { name: "Manage accounts" }).click();
@@ -829,6 +885,7 @@ test("authorize an account, link sources from two projects, reopen and uninstall
     timeout: 20_000,
   });
   await page.getByRole("link", { name: "Project settings", exact: true }).click();
+  await incomingRequests(page);
   const other = projectLinks.getByRole("listitem").filter({ hasText: second });
   await other.getByRole("button", { name: "Link repositories" }).click();
   await choose("north/site");
@@ -1321,10 +1378,7 @@ test("the host admits a reviewed external package without a new web build", asyn
     timeout: 20_000,
   });
   await page.getByRole("link", { name: "Project settings", exact: true }).click();
-  await page
-    .getByRole("region", { name: "Project connections" })
-    .getByRole("button", { name: /^Link / })
-    .click();
+  await (await incomingRequests(page)).getByRole("button", { name: /^Link / }).click();
   await page.getByRole("checkbox", { name: "Harbor", exact: true }).check();
   await button("Save links").click();
   await expect(page.getByText("Links saved.", { exact: true })).toBeVisible({ timeout: 20_000 });

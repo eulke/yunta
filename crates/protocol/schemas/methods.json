@@ -84562,6 +84562,16 @@
                   }
                 ]
               },
+              "proposed_delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProposedDelivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "requested_by": {
                 "type": [
                   "string",
@@ -84753,6 +84763,21 @@
               "url",
               "scope",
               "client_field"
+            ],
+            "type": "object"
+          },
+          "ProposedDelivery": {
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "repository": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project",
+              "repository"
             ],
             "type": "object"
           }
@@ -85193,6 +85218,21 @@
             ],
             "type": "object"
           },
+          "DeliveryAccount": {
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "connection": {
+                "$ref": "#/$defs/BridgeName"
+              }
+            },
+            "required": [
+              "connection",
+              "account"
+            ],
+            "type": "object"
+          },
           "DeliveryCandidate": {
             "properties": {
               "connection": {
@@ -85248,6 +85288,30 @@
               },
               {
                 "properties": {
+                  "kind": {
+                    "const": "available",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "pending_approval",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
                   "account": {
                     "type": [
                       "string",
@@ -85285,6 +85349,16 @@
                 "type": [
                   "string",
                   "null"
+                ]
+              },
+              "project": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DeliveryProject"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "projects": {
@@ -85349,6 +85423,40 @@
               }
             ]
           },
+          "DeliveryProject": {
+            "properties": {
+              "accounts": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryAccount"
+                },
+                "type": "array"
+              },
+              "granted": {
+                "description": "A pending or unusable grant can still be withdrawn.",
+                "type": "boolean"
+              },
+              "provider": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ConnectorProgram"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A single eligible provider is a suggestion until the owner confirms it."
+              },
+              "requires_approval": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "accounts",
+              "requires_approval",
+              "granted"
+            ],
+            "type": "object"
+          },
           "DeliveryRun": {
             "properties": {
               "number": {
@@ -85371,10 +85479,9 @@
             "type": "object"
           },
           "DeliverySource": {
-            "description": "A missing choice can activate on first link. An explicit refusal survives relinking.",
+            "description": "The owner's provider choice is independent of the project's account consent.",
             "enum": [
               "unset",
-              "automatic",
               "selected",
               "disabled",
               "trusted",
@@ -85466,7 +85573,7 @@
             "type": "string"
           },
           "DeliveryChoice": {
-            "description": "Disabling publishing leaves existing connections and their permissions intact.",
+            "description": "Disabling an owner's provider pauses its projects. Withdrawing project consent\nremoves that project's grants and leaves incoming requests alone.",
             "oneOf": [
               {
                 "additionalProperties": false,
@@ -85490,6 +85597,36 @@
                 "properties": {
                   "kind": {
                     "const": "disable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "connection": {
+                    "$ref": "#/$defs/BridgeName"
+                  },
+                  "kind": {
+                    "const": "enable_project",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "connection"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "disable_project",
                     "type": "string"
                   }
                 },

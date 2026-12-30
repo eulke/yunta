@@ -13,6 +13,7 @@ use yunta_protocol::connectors::{
 use yunta_protocol::error::ProtocolError;
 use zeroize::Zeroizing;
 
+use super::selection::{DeliveryProposal, ProjectGrant};
 use super::storage::Binding;
 use super::vault::Reference;
 use super::{blocked, conflict, random_id, storage_error, Connectors};
@@ -25,7 +26,7 @@ pub(crate) struct Registry {
     #[serde(skip)]
     revision: i64,
     #[serde(default)]
-    pub(super) delivery: Option<super::selection::DeliveryChoices>,
+    pub(super) delivery: super::selection::DeliveryChoices,
     pub entries: BTreeMap<BridgeName, Connection>,
     pub staged: BTreeMap<BridgeName, Stage>,
     pub retired: Vec<Retirement>,
@@ -58,6 +59,8 @@ pub(crate) struct Connection {
     pub policy: ConnectorPolicy,
     pub options: ConnectorOptions,
     pub access: ConnectorAccess,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectGrant>,
     pub bindings: BTreeMap<String, Binding>,
     pub status: Status,
     pub review: Review,
@@ -73,6 +76,8 @@ pub(crate) enum Review {
     Pending {
         by: String,
         access: Option<Box<ConnectorAccess>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<Box<DeliveryProposal>>,
     },
     Approved {
         by: String,
@@ -164,11 +169,20 @@ impl Connection {
                     "Review the pending changes before editing this connection.",
                 ));
             }
+            if let Review::Pending {
+                delivery: Some(proposed),
+                ..
+            } = &mut self.review
+            {
+                // Withdrawing the project proposal cannot approve a separate edit.
+                proposed.previous_approval = None;
+            }
         } else {
             self.review = if limits.require_approval {
                 Review::Pending {
                     by: actor.to_owned(),
                     access: None,
+                    delivery: None,
                 }
             } else {
                 Review::Unreviewed
@@ -194,7 +208,6 @@ impl Connection {
 
     pub fn active(&self, limits: &ConnectorLimits, now: u64) -> bool {
         self.status == Status::Active
-            && !self.bindings.is_empty()
             && self.within_limits(limits, now)
             && now < self.expires_at_ms
             && !self.requires_review(limits)
@@ -296,14 +309,8 @@ impl Connectors {
     ) -> Result<T, ProtocolError> {
         let _writer = self.changes.lock().map_err(|_| storage_error())?;
         let mut registry = self.registry()?;
-        let daemon = self.require_leader()?;
-        if registry.delivery.is_none() {
-            // Consider pre-existing grants before an edit can remove one.
-            daemon.select_initial_delivery(&mut registry, &BTreeMap::new());
-        }
-        let previous = self.undecided_links(&registry);
+        self.require_leader()?;
         let result = edit(&mut registry)?;
-        daemon.select_initial_delivery(&mut registry, &previous);
         let body = serde_json::to_string(&registry).map_err(|_| storage_error())?;
         let revision = registry.revision.checked_add(1).ok_or_else(storage_error)?;
         let status = self.require_leader()?.cluster_status();

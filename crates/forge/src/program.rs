@@ -3,7 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::id::{BridgeName, ProjectId};
+use yunta_domain::id::{BridgeName, Digest, ProjectId};
 use yunta_domain::pull_request::PullRequestSettings;
 use zeroize::Zeroize;
 
@@ -290,6 +290,7 @@ pub struct ProgramForge {
     provider: BridgeName,
     organization: Option<String>,
     repository_id: Option<ProjectId>,
+    grant_id: Option<Digest>,
     repository: String,
     check_publication: Box<dyn Fn() -> Result<(), ForgeError> + Send + Sync>,
     call: Box<dyn Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync>,
@@ -307,6 +308,7 @@ impl ProgramForge {
             provider,
             organization: None,
             repository_id: None,
+            grant_id: None,
             repository,
             check_publication: Box::new(check_publication),
             call: Box::new(call),
@@ -324,6 +326,13 @@ impl ProgramForge {
     #[must_use]
     pub fn with_repository_id(mut self, id: ProjectId) -> Self {
         self.repository_id = Some(id);
+        self
+    }
+
+    /// The host can replace a grant without changing the provider or repository.
+    #[must_use]
+    pub fn with_grant_id(mut self, id: Option<Digest>) -> Self {
+        self.grant_id = id;
         self
     }
 
@@ -392,6 +401,10 @@ impl ForgePort for ProgramForge {
 
     fn repository_id(&self) -> Option<&ProjectId> {
         self.repository_id.as_ref()
+    }
+
+    fn grant_id(&self) -> Option<&Digest> {
+        self.grant_id.as_ref()
     }
 
     fn open_pull_request(

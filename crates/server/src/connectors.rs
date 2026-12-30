@@ -44,7 +44,7 @@ use storage::Saved;
 
 pub(crate) use consent::Completion;
 pub(crate) use records::{Connection, Registry, Review, Status};
-pub(crate) use selection::{DeliveryLink, DeliverySelection};
+pub(crate) use selection::{DeliveryLink, DeliverySelection, ProjectRepository};
 pub(crate) use supervision::supervise;
 
 pub use catalog::{catalog_from_directories, ApprovedPackage};
@@ -200,9 +200,12 @@ impl Connectors {
 
     pub(crate) fn active(&self) -> bool {
         self.enabled()
-            && self
-                .registry()
-                .is_ok_and(|r| r.entries.values().any(|entry| self.permits(entry)))
+            && self.registry().is_ok_and(|r| {
+                r.entries.values().any(|entry| {
+                    (!entry.bindings.is_empty() || !entry.projects.is_empty())
+                        && self.permits_account(entry)
+                })
+            })
     }
 
     pub(crate) fn require_leader(&self) -> Result<Arc<Dispatcher>, ProtocolError> {
@@ -281,6 +284,10 @@ impl Connectors {
     }
 
     fn permits(&self, entry: &Connection) -> bool {
+        !entry.bindings.is_empty() && self.permits_account(entry)
+    }
+
+    fn permits_account(&self, entry: &Connection) -> bool {
         entry.active(&self.limits(), now_ms())
             && self.allowed(&entry.provider, entry.organization.as_deref())
             && self
@@ -378,7 +385,15 @@ impl Connectors {
         }
         let registry = self.registry()?;
         let entry = registry.get(name)?;
-        if !self.permits(entry) {
+        if !self.permits(entry)
+            || !entry.bindings.keys().any(|source| {
+                if source.is_empty() {
+                    !entry.policy.routes.is_empty()
+                } else {
+                    entry.policy.routes.contains_key(source)
+                }
+            })
+        {
             return Err(blocked());
         }
         Ok(Some(Routing {
@@ -442,13 +457,20 @@ impl Connectors {
                 Ok(())
             };
         };
-        if method == Method::ConnectorPullRequestChanged
-            && (!self.program(&entry.provider)?.manifest.forge || entry.access.users.is_some())
-        {
-            return Err(blocked());
-        }
         if !entry.bindings.contains_key(id) {
             return Err(blocked());
+        }
+        let purpose = self
+            .program(&entry.provider)?
+            .listener_purpose(entry, id)
+            .ok_or_else(blocked)?;
+        match method {
+            Method::Initialize | Method::BridgeRegister => return Ok(()),
+            Method::ConnectorPullRequestChanged => {
+                return purpose.sends_notices().then_some(()).ok_or_else(blocked)
+            }
+            _ if !purpose.accepts_work() => return Err(blocked()),
+            _ => {}
         }
         let facts = match method {
             Method::IngestionSubmit => params.pointer("/envelope/payload/facts"),

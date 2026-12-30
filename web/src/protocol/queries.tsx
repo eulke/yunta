@@ -132,6 +132,7 @@ export const queryKeys = {
   grantPreview: (params: RunGrantPreviewParams) => ["grantPreview", params] as const,
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
+  projectSources: ["projectSources"] as const,
   pullRequestDelivery: ["pullRequestDelivery"] as const,
   config: (scope?: string, project?: string | null) =>
     project && scope !== "person"
@@ -1054,9 +1055,12 @@ export function useSetPullRequestDelivery() {
       yuntaClient.call("connector.set_delivery", params),
     onSuccess: async () => {
       await Promise.all(
-        [queryKeys.pullRequestDelivery, ["preflight"], ["mergeQueue"]].map((queryKey) =>
-          qc.invalidateQueries({ queryKey }),
-        ),
+        [
+          queryKeys.pullRequestDelivery,
+          queryKeys.projectSources,
+          ["preflight"],
+          ["mergeQueue"],
+        ].map((queryKey) => qc.invalidateQueries({ queryKey })),
       );
     },
     onError: () => qc.invalidateQueries({ queryKey: queryKeys.pullRequestDelivery }),

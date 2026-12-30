@@ -41,6 +41,7 @@ async function open(at: string, person: Partial<InitializeResult> = {}) {
   vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN, ...person });
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
     if (method === "daemon.status") return { version: "0.1.0", live_runs: 0 } as never;
+    if (method === "project.list") return { items: ["default=/code/payments-api"] } as never;
     if (method === "policy.status") return { policy: {} } as never;
     if (method === "provider.status") return [] as never;
     return { items: [] } as never;

@@ -5,8 +5,8 @@
 
 use super::workspaces::{denied, storage_error};
 use super::*;
-use crate::connectors::{DeliveryLink, DeliverySelection, Registry};
-use yunta_domain::id::ProjectId;
+use crate::connectors::{DeliveryLink, DeliverySelection, ProjectRepository, Registry};
+use yunta_domain::id::BridgeName;
 use yunta_domain::workspaces::Access;
 use yunta_engine::engine::ProjectForge;
 use yunta_protocol::connectors::*;
@@ -16,7 +16,7 @@ struct Target {
     project: String,
     root: PathBuf,
     config: ProjectForge,
-    repository: Option<(ProjectId, String)>,
+    repository: Option<ProjectRepository>,
     catalog_revision: i64,
     open_runs: Vec<DeliveryRun>,
 }
@@ -26,6 +26,8 @@ fn connection(link: DeliveryLink, can_manage: bool) -> DeliveryConnection {
         DeliveryLink::NoRepository => DeliveryConnection::NoRepository,
         DeliveryLink::Unlinked => DeliveryConnection::Unlinked,
         DeliveryLink::Ambiguous => DeliveryConnection::Ambiguous,
+        DeliveryLink::Available => DeliveryConnection::Available,
+        DeliveryLink::PendingApproval => DeliveryConnection::PendingApproval,
         DeliveryLink::Connected { account } => DeliveryConnection::Connected {
             account: can_manage.then_some(account),
         },
@@ -49,9 +51,17 @@ impl Dispatcher {
     }
 
     pub(super) fn delivery_root(&self, project: &str) -> Result<PathBuf, ProtocolError> {
-        Ok(self
-            .peer_project_root(project)?
-            .unwrap_or_else(|| self.engine.project_root().to_owned()))
+        let path = match self.peer_project_root(project) {
+            Ok(Some(path)) => path,
+            Ok(None) => self.engine.project_root().to_owned(),
+            // Project lookup diagnostics can include the host checkout path.
+            Err(error) if error.code == ErrorCode::NotFound => {
+                return Err(ProtocolError::not_found("project", project))
+            }
+            Err(error) => return Err(error),
+        };
+        path.canonicalize()
+            .map_err(|_| ProtocolError::not_found("project", project))
     }
 
     fn delivery_target(
@@ -79,7 +89,9 @@ impl Dispatcher {
                 "Check the project and host configuration before choosing a provider.",
             )
         })?;
-        let repository = config.repository_origin(&root, &self.engine.host_paths().path_var);
+        let repository = config
+            .repository_origin(&root, &self.engine.host_paths().path_var)
+            .map(|origin| ProjectRepository::new(&root, origin));
         let mut open_runs = Vec::new();
         if can_manage {
             for summary in self.engine.store_arc().list_runs().map_err(store_err)? {
@@ -153,23 +165,21 @@ impl Dispatcher {
             source,
             choices,
             link,
+            project: consent,
         } = self.delivery_selection(
             book,
             project,
             organization,
             &target.config,
-            target
-                .repository
-                .as_ref()
-                .map(|(id, name)| (id, name.as_str())),
-        )?;
+            target.repository.as_ref(),
+        );
         let provider = provider.map(|name| self.connectors.connector_program(name));
         let mut view = PullRequestDelivery {
             project: project.clone(),
             owner,
             source,
             provider,
-            repository: target.repository.as_ref().map(|(_, name)| name.clone()),
+            repository: target.repository.as_ref().map(|repo| repo.name.clone()),
             connection: connection(link, can_manage),
             editor: None,
         };
@@ -194,6 +204,7 @@ impl Dispatcher {
                 book.revision(),
                 &projects,
                 &choices,
+                &consent,
                 &target.open_runs,
             );
             let revision = Digest::of_bytes(&serde_json::to_vec(&review).map_err(storage_error)?);
@@ -203,6 +214,7 @@ impl Dispatcher {
                 choices,
                 projects,
                 open_runs: target.open_runs.clone(),
+                project: Some(consent),
             });
         }
         Ok(view)
@@ -217,11 +229,11 @@ impl Dispatcher {
         to_val(self.delivery_view(auth, &self.connectors.registry()?, &target)?)
     }
 
-    pub(super) fn set_delivery(
+    fn save_delivery(
         &self,
         auth: &AuthContext,
         params: SetDeliveryParams,
-    ) -> Result<Answer, ProtocolError> {
+    ) -> Result<Vec<BridgeName>, ProtocolError> {
         let target = self.delivery_target(auth, params.project, true)?;
         self.write_connectors(|book| {
             let view = self.delivery_view(auth, book, &target)?;
@@ -229,34 +241,75 @@ impl Dispatcher {
             if editor.revision != params.expected {
                 return Err(changed());
             }
-            if matches!(
-                view.source,
-                DeliverySource::Trusted
-                    | DeliverySource::TrustedDisabled
-                    | DeliverySource::ProjectDisabled
-            ) {
-                return Err(ProtocolError::refused(
-                    "delivery_config",
-                    "A configuration file controls pull requests for this project.",
-                ));
-            }
-            let provider = match params.choice {
-                DeliveryChoice::Disable => None,
+            let owner = editor.organization.as_deref();
+            match params.choice {
+                DeliveryChoice::DisableProject => {
+                    return self.connectors.set_project_grant(
+                        book,
+                        owner,
+                        &target.project,
+                        &auth.actor_id,
+                        None,
+                    );
+                }
+                DeliveryChoice::EnableProject { connection } => {
+                    let consent = editor.project.ok_or_else(denied)?;
+                    let provider = consent.provider.ok_or_else(denied)?.name;
+                    if !consent.accounts.iter().any(|a| a.connection == connection) {
+                        return Err(denied());
+                    }
+                    let repository = target.repository.as_ref().ok_or_else(changed)?;
+                    let grant = self
+                        .connectors
+                        .project_grant(book.get(&connection)?, repository)
+                        .ok_or_else(changed)?;
+                    if view.source == DeliverySource::Unset {
+                        book.set_delivery(owner, Some(provider));
+                    }
+                    return self.connectors.set_project_grant(
+                        book,
+                        owner,
+                        &target.project,
+                        &auth.actor_id,
+                        Some((&connection, grant)),
+                    );
+                }
+                _ if matches!(
+                    view.source,
+                    DeliverySource::Trusted
+                        | DeliverySource::TrustedDisabled
+                        | DeliverySource::ProjectDisabled
+                ) =>
+                {
+                    return Err(ProtocolError::refused(
+                        "delivery_config",
+                        "A configuration file controls pull requests for this project.",
+                    ));
+                }
+                DeliveryChoice::Disable => book.set_delivery(owner, None),
                 DeliveryChoice::Use { provider }
                     if editor.choices.iter().any(|p| p.provider.name == provider) =>
                 {
-                    Some(provider)
+                    book.set_delivery(owner, Some(provider));
                 }
                 DeliveryChoice::Use { .. } => {
                     return Err(ProtocolError::refused(
                         "delivery_provider",
-                        "Choose a provider with a repository linked in Project settings.",
+                        "Choose a provider with an authorized repository account.",
                     ))
                 }
-            };
-            book.set_delivery(editor.organization.as_deref(), provider);
-            Ok(())
-        })?;
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    pub(super) async fn set_delivery(
+        &self,
+        auth: &AuthContext,
+        params: SetDeliveryParams,
+    ) -> Result<Answer, ProtocolError> {
+        let listeners = yunta_blocking::run(|| self.save_delivery(auth, params))?;
+        self.connectors.refresh_delivery_listeners(listeners).await;
         to_val(AckResult {
             ok: true,
             detail: None,

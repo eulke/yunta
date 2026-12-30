@@ -28,7 +28,7 @@ An existing daemon keeps its startup configuration. [Start it with the approved 
 
 1. Open **Settings → Connectors**. Look for **Beacon** and the publisher **Example Labs**. Choose **Install**.
 2. Use only the public demo values. Enter `beacon-demo` for **Client ID**, `demo-client-secret` for **Client secret** and `demo-webhook-secret` for **Webhook secret**. Choose **Connect demo account**.
-3. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then choose **Project settings**. Under **Project connections**, choose **Link Beacon projects**, select **Harbor** and save the link. Reopen the connection in **Manage accounts** to check the preferences and link.
+3. Under **Preferences**, choose **Alerts only** and **Require a project**. Save, then choose **Project settings**. Under **Incoming requests**, choose **Link Beacon projects**, select **Harbor** and save the link. Reopen the connection in **Manage accounts** to check the preferences and link.
 4. Under **Webhooks**, find the local listener port. Replace `PORT` below with that number. Run this command on the host.
 
 ```sh
@@ -82,6 +82,8 @@ Declare `forge: true`, `per_source: true` and a binding whose fact names the rep
 The [owner’s choice in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector) selects the installed program. The host checks the project link before publishing a Git branch and again for each operation. A connector receives no Git transport credentials. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
 
 In forge mode, verify that the stable source ID still names the requested repository. Use the supplied token only for this operation. Report observations at one head and base. Leave unavailable facts unknown. Check the target before every change, leave matching values alone, and read back the result. The workflow decides which facts count as ready. Keep credentials, private errors and provider payloads out of the reply. The host asks the program to release the grant when the operation ends.
+
+The host sets `YUNTA_CONNECTOR_LISTENER` from the source’s grants. In `pull_requests` mode, verify notices without a repository API token. This listener cannot read runs or accept work. In `work` mode, accept incoming requests only. In `both` mode, keep the two paths separate. The host checks the project grant when it receives a notice and again when it processes the refresh.
 
 A managed repository listener can ask the host to refresh a pull request even when the run starts outside that connection. After verifying the delivery, call `connector.pull_request_changed` on the listener's private RPC connection. Send the published web address and number for each pull request in the delivery.
 

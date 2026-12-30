@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use url::{Host, Url};
+use yunta_protocol::connectors::manifest::ListenerPurpose;
 use yunta_protocol::connectors::ConnectorDiscovery;
 
 use crate::program::{self, BridgeOptions, NotStarted};
@@ -56,6 +57,7 @@ pub struct Installation {
     pub bridge: BridgeOptions,
     pub listen: SocketAddr,
     pub account: String,
+    pub purpose: ListenerPurpose,
 }
 
 fn invalid() -> NotStarted {
@@ -147,6 +149,11 @@ pub async fn launch<O: Parser, C: DeserializeOwned>(
                     bridge: BridgeOptions::managed(listener.server, token, listener.reader),
                     listen: listener.listen,
                     account: listener.account,
+                    purpose: match std::env::var(ListenerPurpose::VARIABLE) {
+                        Ok(value) => ListenerPurpose::parse(&value).ok_or_else(invalid)?,
+                        Err(std::env::VarError::NotPresent) => ListenerPurpose::Work,
+                        Err(_) => return Err(invalid()),
+                    },
                 };
                 let options = configure(settings, host)?;
                 let closed = pipe_closed()?;

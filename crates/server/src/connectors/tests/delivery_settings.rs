@@ -14,13 +14,13 @@ pub(super) fn person(id: &str) -> AuthContext {
     }
 }
 
-async fn settings(d: &Dispatcher, user: &AuthContext, project: &str) -> Value {
+pub(super) async fn settings(d: &Dispatcher, user: &AuthContext, project: &str) -> Value {
     call(d, user, "connector.delivery", json!({"project":project}))
         .await
         .unwrap()
 }
 
-async fn change(
+pub(super) async fn change(
     d: &Dispatcher,
     user: &AuthContext,
     view: &Value,
@@ -37,28 +37,59 @@ async fn change(
     .await
 }
 
+pub(super) async fn enable(d: &Dispatcher, project: &str, id: &str) {
+    let admin = operator();
+    let view = settings(d, &admin, project).await;
+    change(
+        d,
+        &admin,
+        &view,
+        json!({"kind":"enable_project","connection":id}),
+    )
+    .await
+    .unwrap();
+}
+
 /// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/selection.rs`, `crates/protocol/src/methods.rs`
 #[tokio::test]
-async fn first_link_activates_once_and_off_survives_a_second_link() {
+async fn incoming_links_only_suggest_a_provider_and_disabling_it_survives_another_link() {
     let (_tmp, d) = installed(Installation).await;
     checkout(d.engine().project_root(), "org/alpha");
     let admin = operator();
     let initial = settings(&d, &admin, "default").await;
     assert_eq!(initial["source"], "unset");
     let entry = create_entry(&d, FIRST, None).await;
+    call(
+        &d,
+        &admin,
+        "connector.configure",
+        json!({"connection":FIRST,"revision":entry.revision,"routes":{}}),
+    )
+    .await
+    .unwrap();
+    call(
+        &d, &admin, "connector.set_project_sources",
+        json!({"connection":FIRST,"revision":entry.revision + 1,"target":{"project":"default"},"sources":["alpha"]}),
+    ).await.unwrap();
     let linked = settings(&d, &admin, "default").await;
-    assert_eq!(linked["source"], "automatic");
-    assert_eq!(linked["provider"]["name"], entry.provider.as_str());
+    assert_eq!(linked["source"], "unset");
+    assert!(linked.get("provider").is_none());
+    let project = &linked["editor"]["project"];
+    assert_eq!(project["provider"]["name"], entry.provider.as_str());
     let description = &program(&d).manifest.description;
-    assert_eq!(linked["provider"]["title"], description.title);
-    assert_eq!(linked["provider"]["icon_png"], json!(description.icon_png));
+    assert_eq!(project["provider"]["title"], description.title);
+    assert_eq!(project["provider"]["icon_png"], json!(description.icon_png));
     assert_eq!(
         linked["editor"]["choices"][0]["provider"],
-        linked["provider"]
+        project["provider"]
     );
     assert_eq!(linked["repository"], "org/alpha");
-    assert_eq!(linked["connection"]["kind"], "connected");
-    assert!(linked["connection"]["account"].is_string());
+    assert_eq!(linked["connection"]["kind"], "available");
+    assert_eq!(
+        project["accounts"],
+        json!([{"connection":FIRST, "account":"Acme"}])
+    );
+    assert_eq!(project["granted"], false);
     assert_eq!(linked["editor"]["projects"], json!(["default"]));
     let disable = json!({"kind":"disable"});
     assert!(change(&d, &admin, &initial, disable.clone()).await.is_err());
@@ -75,6 +106,8 @@ async fn first_link_activates_once_and_off_survives_a_second_link() {
     let off = settings(&d, &admin, "default").await;
     assert_eq!(off["source"], "disabled");
     assert!(off.get("provider").is_none());
+    let consent = json!({"kind":"enable_project","connection":FIRST});
+    assert!(change(&d, &admin, &off, consent.clone()).await.is_err());
     change(
         &d,
         &admin,
@@ -86,6 +119,44 @@ async fn first_link_activates_once_and_off_survives_a_second_link() {
     let restored = settings(&d, &admin, "default").await;
     assert_eq!(restored["source"], "selected");
     assert_eq!(restored["connection"]["kind"], "ambiguous");
+    assert_eq!(
+        restored["editor"]["project"]["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    change(&d, &admin, &restored, consent.clone())
+        .await
+        .unwrap();
+    assert!(change(&d, &admin, &restored, consent).await.is_err());
+    let confirmed = settings(&d, &admin, "default").await;
+    assert_eq!(
+        confirmed["connection"],
+        json!({"kind":"connected","account":"Acme"})
+    );
+    assert_eq!(confirmed["editor"]["project"]["granted"], true);
+}
+
+/// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/selection.rs`, `crates/server/src/connectors/forge.rs`
+#[tokio::test]
+async fn choosing_a_provider_does_not_grant_project_access() {
+    let (_tmp, d) = installed(Installation).await;
+    checkout(d.engine().project_root(), "org/alpha");
+    let admin = operator();
+    let entry = create_entry(&d, FIRST, None).await;
+    let initial = settings(&d, &admin, "default").await;
+    change(
+        &d,
+        &admin,
+        &initial,
+        json!({"kind":"use","provider":entry.provider}),
+    )
+    .await
+    .unwrap();
+    let selected = settings(&d, &admin, "default").await;
+    assert_eq!(selected["connection"]["kind"], "available");
+    assert_eq!(selected["editor"]["project"]["granted"], false);
 }
 
 /// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/protocol/src/connectors.rs`
@@ -95,12 +166,23 @@ async fn members_can_see_the_provider_but_not_accounts_or_other_choices() {
     checkout(d.engine().project_root(), "org/alpha");
     create_entry(&d, FIRST, None).await;
     let admin = operator();
+    enable(&d, "default", FIRST).await;
     let full = settings(&d, &admin, "default").await;
     let viewer = person("reader");
     let limited = settings(&d, &viewer, "default").await;
     assert_eq!(limited["provider"], full["provider"]);
     assert_eq!(limited["connection"], json!({"kind":"connected"}));
     assert!(limited.get("editor").is_none());
+    assert!(!limited.to_string().contains("Acme"));
+    assert!(!limited.to_string().contains(FIRST));
+    assert!(!full
+        .to_string()
+        .contains(d.engine().project_root().to_str().unwrap()));
+    assert!(
+        change(&d, &viewer, &full, json!({"kind":"disable_project"}))
+            .await
+            .is_err()
+    );
     assert!(change(&d, &viewer, &full, json!({"kind":"disable"}))
         .await
         .is_err());
@@ -139,6 +221,14 @@ async fn project_opt_out_cannot_be_overridden_by_the_picker() {
     let admin = operator();
     let view = settings(&d, &admin, "default").await;
     assert_eq!(view["source"], "project_disabled");
+    assert!(change(
+        &d,
+        &admin,
+        &view,
+        json!({"kind":"enable_project","connection":FIRST})
+    )
+    .await
+    .is_err());
     assert!(change(
         &d,
         &admin,
@@ -202,6 +292,20 @@ async fn organization_owners_control_only_their_own_projects() {
     let nora = person("nora");
     let sam = person("sam");
     let north = settings(&d, &nora, "shop").await;
+    assert!(!north.to_string().contains(SECOND));
+    let wrong = json!({"kind":"enable_project","connection":SECOND});
+    assert!(change(&d, &nora, &north, wrong.clone()).await.is_err());
+    change(
+        &d,
+        &nora,
+        &north,
+        json!({"kind":"enable_project","connection":FIRST}),
+    )
+    .await
+    .unwrap();
+    let south = settings(&d, &sam, "store").await;
+    change(&d, &sam, &south, wrong).await.unwrap();
+    let north = settings(&d, &nora, "shop").await;
     let south = settings(&d, &sam, "store").await;
     assert_eq!(
         north["owner"],
@@ -230,7 +334,7 @@ async fn organization_owners_control_only_their_own_projects() {
     })).await.is_err());
     change(&d, &nora, &north, off).await.unwrap();
     assert_eq!(settings(&d, &nora, "shop").await["source"], "disabled");
-    assert_eq!(settings(&d, &sam, "store").await["source"], "automatic");
+    assert_eq!(settings(&d, &sam, "store").await["source"], "selected");
 }
 
 /// Reached by: `crates/server/src/dispatch/organizations.rs`, `crates/server/src/connectors/selection.rs`
@@ -334,7 +438,15 @@ async fn delivery_follows_the_git_alias_and_confirms_the_exact_repository() {
     .unwrap();
     let upstream = settings(&d, &admin, "default").await;
     assert_eq!(upstream["repository"], "org/beta");
-    assert_eq!(upstream["connection"]["kind"], "connected");
+    assert_eq!(upstream["connection"]["kind"], "available");
+    assert!(change(
+        &d,
+        &admin,
+        &initial,
+        json!({"kind":"enable_project","connection":FIRST})
+    )
+    .await
+    .is_err());
     assert!(change(&d, &admin, &initial, json!({"kind":"disable"}))
         .await
         .is_err());
@@ -361,5 +473,307 @@ async fn delivery_follows_the_git_alias_and_confirms_the_exact_repository() {
     assert_ne!(first["editor"]["revision"], second["editor"]["revision"]);
     assert!(change(&d, &admin, &first, json!({"kind":"disable"}))
         .await
+        .is_err());
+}
+
+/// Withdrawing a proposal must not approve other changes or revive a rejected grant.
+/// Reached by: `crates/server/src/connectors/lifecycle.rs`, `crates/server/src/connectors/records.rs`, `crates/server/src/dispatch/delivery.rs`
+#[tokio::test]
+async fn only_a_current_project_proposal_can_receive_approval() {
+    let (_tmp, d) = installed(Installation).await;
+    checkout(d.engine().project_root(), "org/alpha");
+    let entry = create_entry(&d, FIRST, None).await;
+    access::policy(
+        &d,
+        ConnectorLimits {
+            require_approval: true,
+            ..Default::default()
+        },
+    );
+    let admin = operator();
+    let reviewer = AuthContext::local_admin("reviewer".into());
+    let current = || {
+        d.connectors
+            .registry()
+            .unwrap()
+            .get(&entry.id)
+            .unwrap()
+            .clone()
+    };
+    let act = async |actor: &AuthContext, action: &str| {
+        call(
+            &d,
+            actor,
+            "connector.control",
+            json!({"connection":FIRST,"revision":current().revision,"action":action}),
+        )
+        .await
+        .unwrap();
+    };
+    act(&admin, "resume").await;
+    act(&reviewer, "approve").await;
+    for action in ["reject", "suspend"] {
+        enable(&d, "default", FIRST).await;
+        assert_eq!(default_delivery(&d).link, DeliveryLink::PendingApproval);
+        act(&reviewer, action).await;
+        act(&admin, "resume").await;
+        act(&reviewer, "approve").await;
+        assert!(!default_delivery(&d).project.granted);
+        assert_eq!(default_delivery(&d).link, DeliveryLink::Available);
+        assert!(current().projects.is_empty());
+    }
+    let withdraw = async || {
+        let view = settings(&d, &admin, "default").await;
+        change(&d, &admin, &view, json!({"kind":"disable_project"}))
+            .await
+            .unwrap();
+    };
+    enable(&d, "default", FIRST).await;
+    let pending = current();
+    withdraw().await;
+    assert!(d.connectors.routing(&entry.id).is_ok());
+    assert!(call(
+        &d,
+        &reviewer,
+        "connector.control",
+        json!({"connection":FIRST,"revision":pending.revision,"action":"approve"})
+    )
+    .await
+    .is_err());
+    enable(&d, "default", FIRST).await;
+    call(
+        &d,
+        &admin,
+        "connector.configure",
+        json!({"connection":FIRST,"revision":current().revision,"routes":{}}),
+    )
+    .await
+    .unwrap();
+    withdraw().await;
+    assert!(current().requester().is_some());
+    act(&reviewer, "approve").await;
+    assert!(!default_delivery(&d).project.granted);
+    assert!(current().policy.routes.is_empty());
+    program(&d).stop_all().await;
+}
+
+/// A host can select or disable a provider but cannot grant consent to an account.
+/// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/selection.rs`
+#[tokio::test]
+async fn trusted_selection_still_needs_project_consent_and_allows_withdrawal() {
+    let (tmp, d) = installed(Installation).await;
+    let root = d.engine().project_root();
+    let git = checkout(root, "org/alpha");
+    let entry = create_entry(&d, FIRST, None).await;
+    let trusted = tmp.path().join("data/org-config.yaml");
+    fs::write(
+        &trusted,
+        format!("version: 1\nforge:\n  connector: {}\n", entry.provider),
+    )
+    .unwrap();
+    assert_eq!(default_delivery(&d).source, DeliverySource::Trusted);
+    assert_eq!(default_delivery(&d).link, DeliveryLink::Available);
+    enable(&d, "default", FIRST).await;
+    assert!(matches!(
+        default_delivery(&d).link,
+        DeliveryLink::Connected { .. }
+    ));
+    fs::remove_file(&trusted).unwrap();
+    let dormant = default_delivery(&d);
+    assert_eq!(dormant.source, DeliverySource::Unset);
+    assert!(dormant.project.granted);
+    assert_eq!(dormant.link, DeliveryLink::Available);
+    fs::write(&trusted, "version: 1\nforge:\n  connector: null\n").unwrap();
+    let admin = operator();
+    let off = settings(&d, &admin, "default").await;
+    assert_eq!(off["source"], "trusted_disabled");
+    assert!(change(
+        &d,
+        &admin,
+        &off,
+        json!({"kind":"enable_project","connection":FIRST})
+    )
+    .await
+    .is_err());
+    git.run(root, &["remote", "remove", "origin"]).unwrap();
+    let missing = settings(&d, &admin, "default").await;
+    assert_eq!(missing["connection"]["kind"], "no_repository");
+    assert_eq!(missing["editor"]["project"]["granted"], true);
+    change(&d, &admin, &missing, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    fs::remove_file(trusted).unwrap();
+    let view = default_delivery(&d);
+    assert_eq!(view.source, DeliverySource::Unset);
+    assert!(!view.project.granted);
+    assert!(d.connectors.routing(&entry.id).is_ok());
+}
+
+/// A dormant grant can outlive the package in the connector catalog.
+/// Reached by: `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/lifecycle.rs`
+#[tokio::test]
+async fn withdrawing_a_project_does_not_need_the_provider_to_be_available() {
+    let (_tmp, d) = installed(Installation).await;
+    checkout(d.engine().project_root(), "org/alpha");
+    let entry = create_entry(&d, FIRST, None).await;
+    enable(&d, "default", FIRST).await;
+    program(&d).stop_all().await;
+    d.write_connectors(|book| {
+        let account = book.entries.get_mut(&entry.id).unwrap();
+        account.provider = name("absent");
+        account.policy.routes.remove("alpha");
+        Ok(())
+    })
+    .unwrap();
+    let admin = operator();
+    let view = settings(&d, &admin, "default").await;
+    assert_eq!(view["editor"]["project"]["granted"], true);
+    change(&d, &admin, &view, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    let book = d.connectors.registry().unwrap();
+    let account = book.get(&entry.id).unwrap();
+    assert!(account.projects.is_empty());
+    assert!(!account.bindings.contains_key("alpha"));
+    assert!(account.bindings.contains_key("beta"));
+}
+
+/// A project decision changes the account revision. A running listener has to
+/// present that revision as soon as the manager can send it another request.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/delivery.rs`, `crates/server/src/connectors/lifecycle.rs`, `crates/server/src/connectors/runtime.rs`
+#[tokio::test]
+async fn changing_project_consent_keeps_incoming_listeners_current() {
+    let (_tmp, d) = installed(Installation).await;
+    checkout(d.engine().project_root(), "org/alpha");
+    let entry = create_entry(&d, FIRST, None).await;
+    d.connectors.changed(&entry.id).await.unwrap();
+    let live = async || {
+        let book = d.connectors.registry().unwrap();
+        let current = book.get(&entry.id).unwrap();
+        assert_eq!(current.policy, entry.policy);
+        let (listeners, _) = program(&d).listeners(current).await;
+        assert_eq!(listeners.len(), 2);
+        assert!(listeners.iter().all(|listener| listener.running));
+    };
+    live().await;
+    enable(&d, "default", FIRST).await;
+    live().await;
+    let admin = operator();
+    let view = settings(&d, &admin, "default").await;
+    change(&d, &admin, &view, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    live().await;
+    program(&d).stop_all().await;
+}
+
+/// Each source has one callback. Consent changes its authority even if the port stays put.
+/// Reached by: `crates/server/src/connectors.rs`, `crates/server/src/connectors/program.rs`, `crates/server/src/connectors/lifecycle.rs`, `crates/server/src/connectors/runtime.rs`, `crates/server/src/dispatch/connectors.rs`
+#[tokio::test]
+async fn a_pull_request_grant_without_routes_neither_reads_runs_nor_receives_work() {
+    let (_tmp, d) = installed(Installation).await;
+    checkout(d.engine().project_root(), "org/alpha");
+    let initial = create_entry(&d, FIRST, None).await;
+    let service = &d.connectors;
+    let current = || {
+        service
+            .registry()
+            .unwrap()
+            .get(&initial.id)
+            .unwrap()
+            .clone()
+    };
+    let admin = operator();
+    let configure = async |sources: Vec<&str>| {
+        call(
+            &d, &admin, "connector.set_project_sources",
+            json!({"connection":FIRST, "revision":current().revision, "target":{"project":"default"}, "sources":sources}),
+        ).await.unwrap();
+    };
+    call(
+        &d,
+        &admin,
+        "connector.configure",
+        json!({"connection":FIRST,"revision":initial.revision,"routes":{}}),
+    )
+    .await
+    .unwrap();
+    let paused = current();
+    assert!(paused.bindings.is_empty());
+    let provider = program(&d);
+    enable(&d, "default", FIRST).await;
+    let entry = current();
+    assert!(entry.policy.routes.is_empty());
+    assert!(service.routing(&entry.id).is_err());
+    // A supervisor can finish an earlier pass just after the project enables pull requests.
+    provider.reconcile(&d, &paused).await;
+    let (listeners, _) = provider.listeners(&entry).await;
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0].source.as_deref(), Some("alpha"));
+    assert!(listeners[0].running);
+    assert!(!provider.root.join("calls").exists());
+    let port = listeners[0].port;
+    let auth = |source: &str| AuthContext {
+        transport: Transport::Connector {
+            revision: current().revision,
+            source: Some(source.into()),
+        },
+        ..AuthContext::remote_principal(FIRST.into(), Role::BridgeRelay, None)
+    };
+    let check_notices_only = |actor: &AuthContext| {
+        let facts = json!({"repository":"org/alpha"});
+        let params = json!({"facts":facts,"envelope":{"payload":{"facts":facts}}});
+        for &method in Method::ALL {
+            let allowed = matches!(
+                method,
+                Method::Initialize | Method::BridgeRegister | Method::ConnectorPullRequestChanged
+            );
+            assert_eq!(
+                service.admit(actor, method, &params).is_ok(),
+                allowed,
+                "{method:?}"
+            );
+        }
+    };
+    let original = auth("alpha");
+    check_notices_only(&original);
+    configure(vec!["beta"]).await;
+    assert!(service
+        .admit(&original, Method::ConnectorPullRequestChanged, &Value::Null)
+        .is_err());
+    check_notices_only(&auth("alpha"));
+    assert!(service
+        .admit(&auth("beta"), Method::RunList, &Value::Null)
+        .is_ok());
+    assert!(service
+        .admit(
+            &auth("beta"),
+            Method::ConnectorPullRequestChanged,
+            &Value::Null
+        )
+        .is_err());
+    configure(vec!["alpha"]).await;
+    let both = current();
+    assert_eq!(both.bindings.len(), 1);
+    assert_eq!(both.bindings["alpha"].port, port);
+    for method in [Method::RunList, Method::ConnectorPullRequestChanged] {
+        service.admit(&auth("alpha"), method, &Value::Null).unwrap();
+    }
+    configure(vec![]).await;
+    assert!(provider.root.join("released-alpha").is_file());
+    check_notices_only(&auth("alpha"));
+    assert_eq!(current().bindings["alpha"].port, port);
+    let view = settings(&d, &admin, "default").await;
+    change(&d, &admin, &view, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    assert!(current().bindings.is_empty());
+    assert!(!provider.children.lock().await.contains_key(&entry.id));
+    assert!(service
+        .admit(
+            &auth("alpha"),
+            Method::ConnectorPullRequestChanged,
+            &Value::Null
+        )
         .is_err());
 }

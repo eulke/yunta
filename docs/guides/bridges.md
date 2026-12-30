@@ -32,15 +32,15 @@ Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/abou
 
 The connection lists the repositories the installation can access. **Connected** with zero links means the account is authorized and no project receives requests yet. Search by owner or repository name in a long list. If one is missing, check the installation’s repository access and choose **Refresh repositories**.
 
-Open **Workspaces → Projects** and choose **Project settings** on the project. You can also open **Settings → Project** with that project active. Under **Project connections**, choose **Link repositories** next to the account. If no account is available, **Connect an account** opens Connectors for the same owner. After authorization, choose **Project settings** to return.
+Open **Workspaces → Projects** and choose **Project settings** on the project. You can also open **Settings → Project** with that project active. Under **Incoming requests**, choose **Link repositories** next to the account. If no account is available, **Connect an account** opens Connectors for the same owner. After authorization, choose **Project settings** to return.
 
 Search by owner or name and check one or more repositories. The **Git remote** hint puts a matching repository first without selecting it. Selections stay checked across searches. Choose **Show selected** to review them together, then **Save links**. To remove links, choose **Edit links** and clear the corresponding checkboxes. If the project belongs to several workspaces, choose the workspace the link applies to.
 
-Each link lets the project receive requests from that repository. Pull requests use the linked repository that matches the project’s Git remote. Another linked repository can send requests without becoming a publishing destination. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+Each link lets the project receive requests from that repository. To publish from this project, separately confirm its Git remote and account under **Settings → Project → Pull requests**. You can publish and follow changes without accepting any incoming requests. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
 
 For [pull request gates](../reference/language.md#follow-a-pull-request), [check the provider in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Grant read access to contents, checks and commit statuses for CI and base comparisons. Publishing a verification check needs write access to checks. Updating a branch or controlling automatic merge and queue membership needs write access to contents and pull requests. Yunta requests only the permissions for the operation on the linked repository.
 
-Subscribe to pull requests, issue comments, pull request reviews, review comments, review threads, check runs and check suites for prompt updates. Events that identify a linked pull request ask the daemon to check it again. Polling also covers updates without a matching delivery. On GitHub, `wip` recognizes a leading `WIP:` or `[WIP]` in the title. Draft status remains independent.
+Subscribe to pull requests, issue comments, pull request reviews, review comments, review threads, check runs and check suites for prompt updates. A signed event that identifies a tracked pull request asks the daemon to check it again. A listener that only sends these notices receives no repository API token. Polling also covers updates without a matching delivery. On GitHub, `wip` recognizes a leading `WIP:` or `[WIP]` in the title. Draft status remains independent.
 
 ### Slack
 

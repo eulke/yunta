@@ -356,6 +356,7 @@ impl GitHub {
         let handled = async {
             let name = name.as_deref();
             match kind {
+                "issues" if !self.purpose().accepts_work() => Ok(ignored("no_incoming_work")),
                 "issues" => self.issue_changed(&repository, event, name).await,
                 "issue_comment" => self.commented(&repository, event, name).await,
                 "check_run" => self.checked(event.repository, event.check_run).await,
@@ -501,6 +502,9 @@ impl GitHub {
                 )
                 .await;
         };
+        if !self.purpose().accepts_work() {
+            return Ok(ignored("no_incoming_work"));
+        }
         let name = name.ok_or_else(without_a_name)?;
         let account = Account::name(comment.user.as_ref().or(event.sender.as_ref()));
         let by = Commander {
@@ -593,37 +597,34 @@ impl GitHub {
         self.wake(requests.collect(), Origin::Here).await
     }
 
-    /// Look up the whole delivery once. A run that mentions an address without opening that
-    /// pull request cannot be woken by it, even when it belongs to this connection.
+    /// The host matches notices to published PRs under the current project grant.
+    /// An independent bridge finds its own runs and asks for a sync.
     async fn wake(
         &self,
         requests: BTreeMap<String, u64>,
         origin: Origin,
     ) -> Result<Value, ProtocolError> {
+        if let Some(app) = &self.config.installation {
+            if !app.purpose.sends_notices() || requests.is_empty() {
+                return Ok(ignored("untracked_pr"));
+            }
+            let params = ConnectorPullRequestChangedParams {
+                pull_requests: requests,
+            };
+            let _: AckResult = self
+                .bridge
+                .call("connector.pull_request_changed", &params)
+                .await?;
+            return Ok(json!({"ok":true, "notified":true}));
+        }
         let runs = self.bridge.runs_of(requests.keys().cloned()).await?;
         let mut opened = BTreeMap::<_, Vec<_>>::new();
         for run in runs {
             let Some(pr) = &run.pull_request else {
                 continue;
             };
-            if requests.get(&pr.url) == Some(&pr.number) && self.handles(&run) {
+            if requests.get(&pr.url) == Some(&pr.number) {
                 opened.entry(pr.number).or_default().push(run);
-            }
-        }
-        let mut notified = false;
-        if yunta_bridge::managed::is_running() {
-            let pull_requests = requests
-                .iter()
-                .filter(|(_, number)| !opened.contains_key(*number))
-                .map(|(url, number)| (url.clone(), *number))
-                .collect::<BTreeMap<_, _>>();
-            if !pull_requests.is_empty() {
-                let params = ConnectorPullRequestChangedParams { pull_requests };
-                let _: AckResult = self
-                    .bridge
-                    .call("connector.pull_request_changed", &params)
-                    .await?;
-                notified = true;
             }
         }
         let mut synced = Vec::new();
@@ -645,7 +646,6 @@ impl GitHub {
             synced.push(sync.run_id);
         }
         Ok(match synced.as_slice() {
-            [] if notified => json!({"ok":true, "notified":true}),
             [] => ignored("untracked_pr"),
             [run] => json!({ "ok": true, "synced": true, "run_id": run }),
             _ => json!({ "ok": true, "synced": true, "run_ids": synced }),

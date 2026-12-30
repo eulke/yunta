@@ -317,19 +317,6 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
             );
             json!({"ok":true})
         }
-        "run.list" => {
-            let run = json!({
-                "id":"01ARZ3NDEKTSV4RRFFQ69G5FH0","revision":1,"workflow":"fix","status":"running",
-                "base_sha":"abc1234","head_commit":"def5678","route":{"nodes":[]},
-                "tasks":[],"decisions":[],"findings":[],"sessions":[],"trees":[],
-                "usage":yunta_protocol::usage::UsageView::default(),
-                "repeat_visits":yunta_domain::visits::RepeatVisits::default(),
-                "pull_request":{"number":9,"url":"https://github.com/acme/shop/pull/9",
-                    "head_branch":"feature","base_branch":"main","state":"open"},
-                "delivery":[],"external_refs":["yc-other:acme/shop#12","https://github.com/acme/shop/pull/9"]
-            });
-            json!({"items":[run]})
-        }
         "ingestion.submit" => {
             let item = &request["params"]["envelope"];
             assert!(item["asked"].is_null());
@@ -342,9 +329,75 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
     Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":result}))
 }
 
+async fn app_listener(
+    server: &str,
+    data: &std::path::Path,
+    purpose: &str,
+) -> (tokio::process::Child, std::net::SocketAddr) {
+    let address = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut child = program("run")
+        .env("YUNTA_CONNECTOR_LISTENER", purpose)
+        .args(["--listen", &address.to_string(), "--reader", "managed-shop"])
+        .env("YUNTA_DATA_DIR", data)
+        .env("YUNTA_SERVER", server)
+        .env("GITHUB_API_URL", server)
+        .env("YUNTA_CONNECTOR_ACCOUNT", "yunta-sandbox[bot]")
+        .env("YUNTA_CONNECTOR_SOURCE", "123")
+        .env("YUNTA_GITHUB_REPOSITORY", "acme/shop")
+        .spawn()
+        .unwrap();
+    let mut input = installation();
+    if purpose != "pull_requests" {
+        input["GITHUB_TOKEN"] = json!("token-value");
+    }
+    input["YUNTA_GITHUB_WEBHOOK_SECRET"] = json!("secret-value");
+    input["YUNTA_TOKEN"] = json!("relay-token");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{input}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        timeout(Duration::from_secs(15), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("ready")
+    );
+    (child, address)
+}
+
+async fn signed_event(
+    address: std::net::SocketAddr,
+    secret: &str,
+    kind: &str,
+    event: Value,
+) -> reqwest::Response {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body = event.to_string();
+    let signature = yunta_bridge::webhook::hmac_sha256_hex(secret, body.as_bytes());
+    client
+        .post(format!("http://{address}/github/webhook"))
+        .header("x-github-event", kind)
+        .header("x-github-delivery", format!("event-{kind}"))
+        .header("x-hub-signature-256", format!("sha256={signature}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
 /// GitHub signs all installations of the app with one secret. Both IDs have to match
 /// before the bridge records a delivery, and the reply rechecks the repository name.
-/// For a run owned elsewhere the listener sends only the PR address and number.
+/// The host alone looks up runs for a signed PR change, even when this listener accepts work.
 ///
 /// Reached by: `crates/bridge-github/src/discover.rs`, `crates/bridge-github/src/webhook.rs`, `crates/bridge-github/src/lib.rs`, `crates/bridge-github/src/main.rs`
 #[tokio::test]
@@ -376,55 +429,8 @@ async fn only_the_bound_installation_and_repository_can_get_a_reply() {
         );
     tokio::spawn(async move { axum::serve(rpc, router).await.unwrap() });
     let data = tempfile::tempdir().unwrap();
-    let address = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let mut child = program("run")
-        .args(["--listen", &address.to_string(), "--reader", "managed-shop"])
-        .env("YUNTA_DATA_DIR", data.path())
-        .env("YUNTA_SERVER", &server)
-        .env("GITHUB_API_URL", &server)
-        .env("YUNTA_CONNECTOR_ACCOUNT", "yunta-sandbox[bot]")
-        .env("YUNTA_CONNECTOR_SOURCE", "123")
-        .env("YUNTA_GITHUB_REPOSITORY", "acme/shop")
-        .spawn()
-        .unwrap();
-    let mut input = installation();
-    input["GITHUB_TOKEN"] = json!("token-value");
-    input["YUNTA_GITHUB_WEBHOOK_SECRET"] = json!("secret-value");
-    input["YUNTA_TOKEN"] = json!("relay-token");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(format!("{input}\n").as_bytes())
-        .await
-        .unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    assert_eq!(
-        timeout(Duration::from_secs(15), output.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .as_deref(),
-        Some("ready")
-    );
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let signed = async |kind: &str, event: Value| {
-        let body = event.to_string();
-        let signature = yunta_bridge::webhook::hmac_sha256_hex("secret-value", body.as_bytes());
-        client
-            .post(format!("http://{address}/github/webhook"))
-            .header("x-github-event", kind)
-            .header("x-github-delivery", format!("event-{kind}"))
-            .header("x-hub-signature-256", format!("sha256={signature}"))
-            .body(body)
-            .send()
-            .await
-            .unwrap()
-    };
+    let (_child, address) = app_listener(&server, data.path(), "both").await;
+    let signed = |kind, event| signed_event(address, "secret-value", kind, event);
     let send = async |installation: Value, id: u64, name: &str| {
         signed("issue_comment", json!({
             "action":"created", "sender":{"login":"alice"},
@@ -475,12 +481,95 @@ async fn only_the_bound_installation_and_repository_can_get_a_reply() {
         "repository":{"id":123,"full_name":"Acme/Shop","html_url":"https://github.com/acme/shop"},
         "check_run":{"pull_requests":[{"number":9,"head":branch,"base":branch}]}
     });
-    let answer = signed("check_run", check)
+    let answer = signed("check_run", check.clone())
         .await
         .json::<Value>()
         .await
         .unwrap();
     assert_eq!(answer, json!({"ok":true, "notified":true}));
+    let data = tempfile::tempdir().unwrap();
+    let (_work, address) = app_listener(&server, data.path(), "work").await;
+    let reply = signed_event(address, "secret-value", "check_run", check).await;
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["ignored"],
+        "untracked_pr"
+    );
+}
+
+/// A project can follow an existing PR without granting incoming work or GitHub API access.
+/// Reached by: `crates/bridge/src/managed.rs`, `crates/bridge-github/src/main.rs`, `crates/bridge-github/src/discover.rs`, `crates/bridge-github/src/webhook.rs`, `crates/bridge-github/src/lib.rs`
+#[tokio::test]
+async fn a_pull_request_listener_only_forwards_signed_notices_for_its_repository() {
+    let rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", rpc.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/rpc",
+        post(move |headers: HeaderMap, request: Json<Value>| {
+            sent.send(request.0["method"].as_str().unwrap().to_owned())
+                .unwrap();
+            relay(headers, request)
+        }),
+    );
+    tokio::spawn(async move { axum::serve(rpc, router).await.unwrap() });
+
+    let data = tempfile::tempdir().unwrap();
+    let (_child, address) = app_listener(&server, data.path(), "pull_requests").await;
+    let signed = |kind, event| signed_event(address, "secret-value", kind, event);
+    let mut event = json!({
+        "installation":{"id":73}, "repository":{"id":123,"full_name":"Acme/Shop","html_url":"https://github.com/acme/shop"},
+        "action":"opened", "sender":{"login":"alice"}, "issue":{"number":9},
+    });
+    assert_eq!(
+        signed_event(address, "wrong", "issues", event.clone())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (key, id) in [("installation", 74), ("repository", 124)] {
+        let mut other = event.clone();
+        other[key]["id"] = json!(id);
+        assert_eq!(
+            signed("issues", other).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert!(!data.path().join("signed-delivery").exists());
+    let ignored = async |kind: &str, event: Value| {
+        let reply = signed_event(address, "secret-value", kind, event).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply.json::<Value>().await.unwrap()["ignored"].is_string());
+    };
+    ignored("issues", event.clone()).await;
+    event["action"] = json!("created");
+    event["issue"]["pull_request"] = json!({"html_url":"https://github.com/acme/shop/pull/9"});
+    event["comment"] = json!({"id":7,"body":"/yunta run"});
+    ignored("issue_comment", event.clone()).await;
+    event["comment"] = json!({"id":8,"body":"Please check this."});
+    let notified = async |kind: &str, event: Value| {
+        let reply = signed_event(address, "secret-value", kind, event).await;
+        assert_eq!(
+            reply.json::<Value>().await.unwrap(),
+            json!({"ok":true,"notified":true})
+        );
+    };
+    notified("issue_comment", event.clone()).await;
+    event["pull_request"] = json!({"number":9,"html_url":"https://github.com/acme/shop/pull/9",
+        "head":{"repo":{"id":123,"full_name":"Acme/Shop"}}});
+    notified("pull_request_review", event.clone()).await;
+    let branch = json!({"repo":{"id":123}});
+    event["check_run"] = json!({"pull_requests":[{"number":9,"head":branch,"base":branch}]});
+    notified("check_run", event).await;
+    assert!(data.path().join("signed-delivery").is_file());
+    assert_eq!(received.try_recv().unwrap(), "initialize");
+    assert_eq!(received.try_recv().unwrap(), "bridge.register");
+    for _ in 0..3 {
+        assert_eq!(
+            received.try_recv().unwrap(),
+            "connector.pull_request_changed"
+        );
+    }
+    assert!(received.try_recv().is_err());
 }
 
 /// A plain server gets a signed issue for its own rules, without an explicit work request.

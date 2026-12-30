@@ -19,7 +19,7 @@ import { targetKey, targetLabel } from "../connectors/routes";
 import { Status } from "../connectors/Status";
 import { FORM_FIELD_CLASS } from "../workspace/workspaceForms";
 
-const projectSources = ["projectSources"];
+const projectSources = queryKeys.projectSources;
 
 function linkedHere(account: ProjectSourceAccount, target: ConnectorTarget) {
   const key = targetKey(target);
@@ -117,7 +117,7 @@ function EditSources({
         />
         <p className="text-label text-ink-muted">
           {account.source === "repository"
-            ? "Linked repositories can send requests here. Pull requests use the linked repository that matches the project’s Git remote."
+            ? "Issues from these repositories can start work in this project. This keeps pull request permissions unchanged."
             : `Linked ${account.sources} can send requests to this project.`}
         </p>
         {approval && (
@@ -220,26 +220,36 @@ function SourceList({ view, workspace }: { view: View; workspace: string | null 
     </Link>
   );
   return (
-    <section
-      aria-labelledby="project-connections"
-      className="space-y-2 border-b border-border-subtle pb-4"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-x-3">
-        <h2 id="project-connections" className="text-title2 text-ink-primary">
-          Project connections
-        </h2>
-        {accounts.length > 0 && connect}
+    <details className="group/sources border-b border-border-subtle pb-3">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 text-ink-primary [&::-webkit-details-marker]:hidden">
+        <span className="text-title3">Incoming requests</span>
+        <span className="inline-flex min-w-0 items-center gap-2 text-label text-ink-muted">
+          {!hasAccess
+            ? "Restricted"
+            : target && accounts.some((account) => linkedHere(account, target).length)
+              ? counted(
+                  accounts.reduce(
+                    (total, account) => total + linkedHere(account, target).length,
+                    0,
+                  ),
+                  "source",
+                  "sources",
+                )
+              : target || !accounts.length
+                ? "None"
+                : "Choose workspace"}
+          <ChevronDown aria-hidden className="size-4 shrink-0 group-open/sources:rotate-180" />
+        </span>
+      </summary>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2 text-label text-ink-muted">
+        <p className="min-w-0 flex-1 basis-60">
+          {hasAccess
+            ? "Choose which repositories and issue trackers can send work here. This keeps the project’s Git remote and pull request access unchanged."
+            : "A connection editor manages incoming requests for this project."}
+        </p>
+        {connect}
       </div>
-      {!accounts.length ? (
-        <div className="flex flex-wrap items-center justify-between gap-x-3 text-body text-ink-muted">
-          <p className="min-w-0 flex-1 basis-52">
-            {can_connect
-              ? "Choose which repositories or issue trackers can send requests to this project."
-              : "A connection editor manages links for this project."}
-          </p>
-          {connect}
-        </div>
-      ) : (
+      {accounts.length > 0 && (
         <>
           {!workspace && targets.length > 1 && (
             <label className="flex flex-wrap items-center gap-2 text-label text-ink-muted">
@@ -308,7 +318,7 @@ function SourceList({ view, workspace }: { view: View; workspace: string | null 
           }}
         />
       )}
-    </section>
+    </details>
   );
 }
 

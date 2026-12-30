@@ -8,6 +8,7 @@ use reqwest::header::{ACCEPT, LINK};
 use serde::Deserialize;
 use yunta_bridge::managed::{self, Installation};
 use yunta_bridge::program::NotStarted;
+use yunta_bridge::protocol::connectors::manifest::ListenerPurpose;
 use yunta_bridge::protocol::connectors::{ConnectorDiscovery, ConnectorSource};
 use yunta_bridge_github::Repository;
 use yunta_connector_github::github::DEFAULT_GITHUB_API_URL;
@@ -18,7 +19,7 @@ use super::Options;
 #[serde(deny_unknown_fields)]
 pub(super) struct Credentials {
     #[serde(rename = "GITHUB_TOKEN")]
-    token: String,
+    token: Option<String>,
     #[serde(rename = "YUNTA_GITHUB_WEBHOOK_SECRET")]
     secret: String,
     #[serde(rename = "GITHUB_INSTALLATION_ID")]
@@ -68,6 +69,7 @@ pub(super) fn repository(full_name: &str, owner: Option<&str>) -> Result<String,
 pub(super) struct Binding {
     pub installation: NonZeroU64,
     pub repository: NonZeroU64,
+    pub purpose: ListenerPurpose,
 }
 
 impl Credentials {
@@ -83,6 +85,11 @@ impl Credentials {
 
     pub(super) fn configure(self, host: Installation) -> Result<Options, NotStarted> {
         let base = self.api()?;
+        if self.token.is_some() != host.purpose.accepts_work()
+            || host.purpose.sends_notices() && self.installation.is_none()
+        {
+            return Err(invalid());
+        }
         let source = std::env::var("YUNTA_CONNECTOR_SOURCE").map_err(|_| invalid())?;
         let (repo, binding) = if let Some(installation) = self.installation {
             if self.bot.as_ref() != Some(&host.account) {
@@ -92,6 +99,7 @@ impl Credentials {
             let binding = Binding {
                 installation: installation.parse().map_err(|_| invalid())?,
                 repository: source.parse().map_err(|_| invalid())?,
+                purpose: host.purpose,
             };
             (repository(&name, self.owner.as_deref())?, Some(binding))
         } else {
@@ -102,7 +110,7 @@ impl Credentials {
             bridge: host.bridge,
             listen: host.listen,
             webhook_secret: self.secret,
-            github_token: Some(self.token),
+            github_token: self.token,
             github_api_url: Some(base),
             repo: Some(repo),
             bot_account: host.account,
@@ -112,12 +120,13 @@ impl Credentials {
 
     pub(super) async fn discover(self) -> Result<ConnectorDiscovery, NotStarted> {
         let base = self.api()?;
+        let token = self.token.ok_or_else(invalid)?;
         let client = managed::client().await?;
         let get = |path: &str| {
             client
                 .get(format!("{base}/{path}"))
                 .header(ACCEPT, "application/vnd.github+json")
-                .bearer_auth(&self.token)
+                .bearer_auth(&token)
         };
         let (account, account_label) = match (self.bot, self.owner.as_ref()) {
             (Some(bot), Some(owner)) => (bot.clone(), Some(format!("{owner} ({bot})"))),

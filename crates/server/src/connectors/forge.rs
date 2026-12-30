@@ -6,13 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 
-use yunta_domain::id::{BridgeName, ProjectId};
+use yunta_domain::id::{BridgeName, Digest, ProjectId};
 use yunta_engine::engine::ProjectForge;
 use yunta_forge::port::{ForgeError, ForgePort, UnconfiguredForge};
 use yunta_forge::program::{Operation, ProgramForge, Reply, Request};
 use yunta_protocol::connectors::exchange::ForgeAccess;
 
-use super::{runtime::capture, selection::RepositoryTarget, Connection, Dispatcher, Registry};
+use super::{runtime::capture, Connection, Dispatcher, ProjectRepository, Registry};
 
 /// A connector can return a pull request body and paged review excerpts, within a bounded pipe.
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
@@ -73,6 +73,7 @@ impl ForgeRegistry {
         let Some(provider) = book.delivery_provider(organization.as_deref(), config) else {
             return unconfigured();
         };
+        let grant_id = book.grant_id(organization.as_deref(), &provider, project);
         let (repository_id, repository) = origin;
         let registry = self.clone();
         // A link can outlive a symlink to the checkout. Bind this port to the
@@ -82,6 +83,7 @@ impl ForgeRegistry {
                 provider: provider.clone(),
                 organization: organization.clone(),
                 project: project.to_owned(),
+                grant_id: grant_id.clone(),
                 root,
                 repository_id: repository_id.clone(),
                 repository: repository.clone(),
@@ -133,6 +135,7 @@ impl ForgeRegistry {
                 },
             )
             .with_organization(organization)
+            .with_grant_id(grant_id)
             .with_repository_id(repository_id),
         )
     }
@@ -185,15 +188,18 @@ impl ForgeListener {
             provider: provider.clone(),
             organization: port.organization().map(str::to_owned),
             project: project.into(),
+            grant_id: port.grant_id().cloned(),
             root: checkout,
             repository_id: id.clone(),
             repository: repository.into(),
         };
-        link.resolve(daemon).is_ok_and(|grant| {
-            grant.entry.id == self.connection
-                && grant.entry.revision == self.revision
-                && grant.source == self.source
-        })
+        let Ok(grant) = link.resolve(daemon) else {
+            return false;
+        };
+        grant.entry.id == self.connection
+            && grant.entry.revision == self.revision
+            && grant.source == self.source
+            && grant.entry.bindings.contains_key(&self.source)
     }
 }
 
@@ -201,6 +207,7 @@ struct Link {
     provider: BridgeName,
     organization: Option<String>,
     project: String,
+    grant_id: Option<Digest>,
     root: PathBuf,
     repository_id: ProjectId,
     repository: String,
@@ -263,24 +270,28 @@ impl Link {
         {
             return Err(refused());
         }
-        let catalog = daemon
-            .connector_catalog(owner.as_deref())
-            .map_err(|_| refused())?;
-        let target = RepositoryTarget {
-            provider: Some(&self.provider),
-            project: &self.project,
-            id: &self.repository_id,
-            name: &self.repository,
-        };
-        let grants = daemon.delivery_grants(&registry, owner.as_deref(), &catalog, Some(target));
-        match grants.as_slice() {
-            [grant] if grant.matches => Ok(ResolvedLink {
-                entry: grant.entry.clone(),
-                source: grant.source.to_owned(),
-                repository: grant.repository.to_owned(),
-            }),
-            _ => Err(refused()),
+        let grant_id = registry
+            .grant_id(owner.as_deref(), &self.provider, &self.project)
+            .ok_or_else(refused)?;
+        if self.grant_id.as_ref() != Some(&grant_id) {
+            return Err(refused());
         }
+        let target = ProjectRepository::new(&self.root, (id, name));
+        let grant = daemon
+            .connectors
+            .granted_source(
+                &registry,
+                owner.as_deref(),
+                &self.provider,
+                &self.project,
+                &target,
+            )
+            .ok_or_else(refused)?;
+        Ok(ResolvedLink {
+            entry: grant.entry.clone(),
+            source: grant.source.to_owned(),
+            repository: grant.repository.to_owned(),
+        })
     }
 }
 

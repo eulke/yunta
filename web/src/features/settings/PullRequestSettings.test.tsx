@@ -13,6 +13,7 @@ import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { DeliveryEditor, PullRequestDelivery } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import { ProjectDelivery } from "./ProjectDelivery";
 import { PullRequestSettings } from "./PullRequestSettings";
 
 const forge = { name: "forge", title: "Forge" };
@@ -33,7 +34,7 @@ const linked: PullRequestDelivery = {
   owner: { kind: "organization", name: "Acme" },
   repository: "acme/shop",
   provider: forge,
-  source: "automatic",
+  source: "selected",
   connection: account,
   editor,
 };
@@ -45,19 +46,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function Project() {
-  const { setActiveProject } = useActiveProject();
+function Project({ consent }: { consent: boolean }) {
+  const { activeProject, setActiveProject } = useActiveProject();
   return (
     <>
       <button type="button" onClick={() => setActiveProject("other")}>
         Switch project
       </button>
-      <PullRequestSettings />
+      {consent ? <ProjectDelivery project={activeProject ?? "default"} /> : <PullRequestSettings />}
     </>
   );
 }
 
-function start(view: PullRequestDelivery, onSave?: () => PullRequestDelivery) {
+function start(view: PullRequestDelivery, onSave?: () => PullRequestDelivery, consent = false) {
   window.localStorage.setItem("yunta.web.activeProject", view.project);
   let current = view;
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
@@ -80,7 +81,7 @@ function start(view: PullRequestDelivery, onSave?: () => PullRequestDelivery) {
     }
     throw new Error(`Unexpected request for ${method}`);
   });
-  const root = createRootRoute({ component: Project });
+  const root = createRootRoute({ component: () => <Project consent={consent} /> });
   const settings = createRoute({ getParentRoute: () => root, path: "/settings/$scope" });
   const run = createRoute({ getParentRoute: () => root, path: "/runs/$runId" });
   const router = createRouter({
@@ -125,12 +126,12 @@ describe("Pull request settings", () => {
     }));
     expect(await screen.findByText(/Acme manages this setting/)).toBeTruthy();
     expect(screen.getByText("Acme engineering")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Project connections" }).getAttribute("href")).toBe(
+    expect(screen.getByRole("link", { name: "Project settings" }).getAttribute("href")).toBe(
       "/settings/project",
     );
     const dialog = await picker();
     expect(dialog.getByText("app, api")).toBeTruthy();
-    expect(dialog.getByText(/No authorized link for acme\/shop/)).toBeTruthy();
+    expect(dialog.getByText(/No matching account for acme\/shop/)).toBeTruthy();
     expect(dialog.getByText(/api #72/).getAttribute("href")).toBe(
       "/runs/01JRUN0000000000000000STOP",
     );
@@ -144,7 +145,7 @@ describe("Pull request settings", () => {
       expected: editor.revision,
       choice: { kind: "use", provider: "hub" },
     });
-    expect(screen.getByText(/No authorized connection matches/)).toBeTruthy();
+    expect(screen.getByText(/No authorized account matches/)).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -213,7 +214,7 @@ describe("Pull request settings", () => {
     expect(panel.getByText("No repository detected")).toBeTruthy();
     expect(panel.getByText(/has a Git remote/)).toBeTruthy();
     expect(panel.queryByRole("textbox")).toBeNull();
-    expect(panel.getByRole("link", { name: "Set up project links" }).getAttribute("href")).toBe(
+    expect(panel.getByRole("link", { name: "Project settings" }).getAttribute("href")).toBe(
       "/settings/project",
     );
   });
@@ -251,5 +252,122 @@ describe("Pull request settings", () => {
     fireEvent.click(off);
     await dialog.findByText("This connection needs approval.");
     expect(screen.queryByText("Pull request settings saved.")).toBeNull();
+  });
+});
+
+const option = { account: "Acme engineering", connection: "app-installation" };
+const proposed = {
+  accounts: [option],
+  provider: forge,
+  granted: false,
+  requires_approval: false,
+};
+const suggestion: PullRequestDelivery = {
+  ...linked,
+  provider: null,
+  source: "unset",
+  connection: { kind: "available" },
+  editor: { ...editor, project: proposed },
+};
+const enabled: PullRequestDelivery = {
+  ...linked,
+  editor: { ...editor, project: { ...proposed, granted: true } },
+};
+
+describe("Project pull requests", () => {
+  it("confirms a single matching account with the remote and scope before granting access", async () => {
+    const { call } = start(suggestion, () => enabled, true);
+    const dialog = await picker("Enable pull requests");
+    expect(dialog.getByText("acme/shop")).toBeTruthy();
+    expect(dialog.getByText("Acme engineering")).toBeTruthy();
+    expect(dialog.getByText(/Acme.*provider|provider.*Acme/)).toBeTruthy();
+    expect(call.mock.calls.every(([method]) => method === "connector.delivery")).toBe(true);
+    const enable = dialog.getByRole("button", { name: "Enable pull requests" });
+    await waitFor(() => expect(enable.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(enable);
+    await screen.findByRole("button", { name: "Disable pull requests" });
+    expect(call).toHaveBeenCalledWith("connector.set_delivery", {
+      expected: editor.revision,
+      project: "app",
+      choice: { kind: "enable_project", connection: option.connection },
+    });
+    expect(call.mock.calls.some(([name]) => name === "connector.set_project_sources")).toBe(false);
+  });
+
+  it("requires an account choice and invalidates it when the checkout changes", async () => {
+    const accounts = [option, { account: "Acme releases", connection: "releases" }];
+    const { call, refresh } = start(
+      {
+        ...linked,
+        source: "trusted",
+        connection: { kind: "ambiguous" },
+        editor: { ...editor, project: { ...proposed, accounts } },
+      },
+      undefined,
+      true,
+    );
+    const dialog = await picker("Choose account");
+    expect(dialog.queryByRole("radio", { checked: true })).toBeNull();
+    const confirm = dialog.getByRole("button", { name: "Enable pull requests" });
+    fireEvent.click(dialog.getByRole("radio", { name: /Acme releases/ }));
+    await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
+    await refresh({
+      ...suggestion,
+      repository: "acme/other",
+      editor: { ...editor, project: proposed, revision: "new" },
+    });
+    expect(await dialog.findByRole("alert")).toBeTruthy();
+    expect(confirm.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(confirm);
+    expect(call.mock.calls.some(([m]) => m === "connector.set_delivery")).toBe(false);
+  });
+
+  it("permits withdrawal even after losing the Git match and limits the edit to this project", async () => {
+    const { call } = start(
+      { ...enabled, repository: null, connection: { kind: "no_repository" } },
+      () => suggestion,
+      true,
+    );
+    const dialog = await picker("Disable pull requests");
+    const button = dialog.getByRole("button", { name: "Disable pull requests" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    await screen.findByRole("button", { name: "Enable pull requests" });
+    expect(call).toHaveBeenCalledWith("connector.set_delivery", {
+      expected: editor.revision,
+      project: "app",
+      choice: { kind: "disable_project" },
+    });
+  });
+
+  it("keeps pending approval distinct from permission to publish", async () => {
+    start({ ...enabled, connection: { kind: "pending_approval" } }, undefined, true);
+    expect(await screen.findByText("Awaiting approval")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Enable pull requests" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Withdraw request" })).toBeTruthy();
+  });
+
+  it("sends managers to the right organization's setup and never asks for a repository", async () => {
+    start(
+      {
+        ...suggestion,
+        connection: { kind: "unlinked" },
+        editor: { ...editor, choices: [], project: { ...proposed, provider: null, accounts: [] } },
+      },
+      undefined,
+      true,
+    );
+    expect(
+      (await screen.findByRole("link", { name: "Connect an account" })).getAttribute("href"),
+    ).toBe("/settings/connectors?organization=acme");
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("does not show managers' choices or account names to members", async () => {
+    start({ ...suggestion, editor: null }, undefined, true);
+    const region = within(await screen.findByRole("region", { name: "Pull requests" }));
+    expect(region.queryByRole("button")).toBeNull();
+    expect(region.queryByRole("link")).toBeNull();
+    expect(region.queryByText(option.account)).toBeNull();
   });
 });

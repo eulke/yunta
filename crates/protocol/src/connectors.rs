@@ -419,11 +419,19 @@ pub struct ConnectorSettings {
     pub access: Option<ConnectorAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed_access: Option<ConnectorAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_delivery: Option<ProposedDelivery>,
     pub authentication: ConnectorAuthentication,
     pub authorized_at_ms: u64,
     pub expires_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProposedDelivery {
+    pub project: String,
+    pub repository: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -523,12 +531,11 @@ pub enum DeliveryOwner {
     Organization { name: String },
 }
 
-/// A missing choice can activate on first link. An explicit refusal survives relinking.
+/// The owner's provider choice is independent of the project's account consent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliverySource {
     Unset,
-    Automatic,
     Selected,
     Disabled,
     Trusted,
@@ -542,6 +549,8 @@ pub enum DeliveryConnection {
     NoRepository,
     Unlinked,
     Ambiguous,
+    Available,
+    PendingApproval,
     Connected {
         #[serde(skip_serializing_if = "Option::is_none")]
         account: Option<String>,
@@ -571,6 +580,23 @@ pub struct DeliveryRun {
     pub number: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryAccount {
+    pub connection: BridgeName,
+    pub account: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryProject {
+    /// A single eligible provider is a suggestion until the owner confirms it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ConnectorProgram>,
+    pub accounts: Vec<DeliveryAccount>,
+    pub requires_approval: bool,
+    /// A pending or unusable grant can still be withdrawn.
+    pub granted: bool,
+}
+
 /// Only a manager receives the scope's other choices and the cost of switching.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DeliveryEditor {
@@ -580,6 +606,8 @@ pub struct DeliveryEditor {
     pub choices: Vec<DeliveryCandidate>,
     pub projects: Vec<String>,
     pub open_runs: Vec<DeliveryRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<DeliveryProject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -596,12 +624,15 @@ pub struct PullRequestDelivery {
     pub editor: Option<DeliveryEditor>,
 }
 
-/// Disabling publishing leaves existing connections and their permissions intact.
+/// Disabling an owner's provider pauses its projects. Withdrawing project consent
+/// removes that project's grants and leaves incoming requests alone.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeliveryChoice {
     Use { provider: BridgeName },
     Disable,
+    EnableProject { connection: BridgeName },
+    DisableProject,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

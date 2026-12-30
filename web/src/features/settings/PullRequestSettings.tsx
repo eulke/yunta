@@ -14,7 +14,6 @@ import { shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
 import { counted } from "../../lib/words";
 import type {
-  DeliveryChoice,
   DeliveryConnection,
   DeliveryEditor,
   DeliveryOwner,
@@ -39,9 +38,13 @@ function connectionProblem(connection: DeliveryConnection) {
     case "no_repository":
       return "Check that this project has a Git remote pointing to a hosted repository.";
     case "ambiguous":
-      return "Multiple accounts have access. Keep one matching link in Project settings.";
+      return "Choose the account for this repository in Project settings.";
     case "unlinked":
-      return "No authorized connection matches this repository. Check the links in Project settings.";
+      return "No authorized account matches this repository.";
+    case "available":
+      return "Confirm access in Project settings before workflows can publish here.";
+    case "pending_approval":
+      return "An administrator needs to approve pull request access for this project.";
     case "connected":
       return null;
   }
@@ -56,19 +59,14 @@ function providerNote(view: PullRequestDelivery) {
     case "trusted":
       return "The host configuration sets the provider.";
     case "disabled":
-      return view.editor && !view.editor.choices.length
-        ? "Link a repository, then choose a provider here to turn on pull requests."
-        : "New runs cannot open pull requests. Existing connections stay in place.";
+      return "Pull requests are off. Existing project permissions stay in place.";
     case "unset":
-      if (!view.editor)
-        return view.owner.kind === "organization"
-          ? "An organization owner can select a provider for this project."
-          : "Ask the administrator to link this repository.";
-      if (view.editor.choices.length)
-        return "Choose a provider for publishing and tracking pull requests.";
-      return "Yunta uses the only authorized provider automatically. If several qualify, you choose.";
-    case "automatic":
-      return "Selected automatically";
+      if (!view.editor) return "An administrator can select a provider.";
+      if (view.editor.project?.provider)
+        return "Confirm the matching account in Project settings or choose a provider here.";
+      return view.editor.choices.length
+        ? "Choose a provider, then confirm access in each project."
+        : "Connect an account to publish and track pull requests.";
     case "selected":
       return null;
   }
@@ -79,9 +77,13 @@ function candidateNote(link: DeliveryConnection, view: PullRequestDelivery) {
     case "connected":
       return link.account;
     case "ambiguous":
-      return `Multiple connections match ${view.repository}.`;
+      return `More than one match for ${view.repository}.`;
+    case "available":
+      return `Confirm access to ${view.repository} in Project settings.`;
+    case "pending_approval":
+      return "Waiting for account approval.";
     case "unlinked":
-      return `No authorized link for ${view.repository}.`;
+      return `No matching account for ${view.repository}.`;
     case "no_repository":
       return `No Git repository detected for ${view.project}.`;
   }
@@ -120,8 +122,8 @@ function Impact({ editor }: { editor: DeliveryEditor }) {
         </details>
       )}
       <p className="text-label text-ink-muted">
-        New runs use this setting immediately unless the project turns off pull requests. Existing
-        runs keep their provider and wait if you switch or turn it off.
+        Projects need their own confirmation to use this provider. Existing runs keep their provider
+        and wait if you switch or turn it off.
       </p>
     </div>
   );
@@ -131,7 +133,9 @@ function Provider({ project }: { project: string }) {
   const query = usePullRequestDelivery(project);
   const save = useSetPullRequestDelivery();
   const [reviewing, setReviewing] = useState<string | null>(null);
-  const [choice, setChoice] = useState<DeliveryChoice | null>(null);
+  const [choice, setChoice] = useState<
+    { kind: "use"; provider: string } | { kind: "disable" } | null
+  >(null);
   if (query.isError)
     return <ErrorBanner error={query.error} onRetry={() => void query.refetch()} />;
   if (!query.data) return <LoadingSkeleton label="Loading pull request provider" />;
@@ -145,42 +149,10 @@ function Provider({ project }: { project: string }) {
   const note = providerNote(view);
   const problem =
     active || (!off && connection.kind === "no_repository") ? connectionProblem(connection) : null;
-  const canChoose = editor && !locked && (editor.choices.length > 0 || !off);
+  const canChoose = editor && !locked && (editor.choices.length > 0 || active);
   const unchanged = choice?.kind === "disable" ? off : choice?.provider === provider?.name;
   const firstLink = source === "unset" && editor?.choices.length === 0;
-  const action = active
-    ? "Change provider"
-    : editor?.choices.length
-      ? "Choose provider"
-      : "Turn off automatic setup";
-  const linkText = firstLink ? "Set up project links" : "Project connections";
-  const changeProvider = canChoose && (
-    <Button
-      variant={firstLink ? "ghost" : active ? "secondary" : "primary"}
-      disabled={save.isPending}
-      onClick={() => {
-        save.reset();
-        setChoice(editor.choices.length ? null : { kind: "disable" });
-        setReviewing(editor.revision);
-        void query.refetch();
-      }}
-    >
-      {action}
-    </Button>
-  );
-  const connections = editor && (
-    <Link
-      to="/settings/$scope"
-      params={{ scope: "project" }}
-      className={
-        firstLink
-          ? "inline-flex min-h-11 items-center gap-2 rounded-sm bg-ctrl-primary-bg px-3 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight sm:min-h-10 pointer-coarse:min-h-11"
-          : "inline-flex min-h-11 items-center gap-1 font-medium text-tone-accent-fg hover:underline sm:min-h-8 pointer-coarse:min-h-11"
-      }
-    >
-      {linkText} <ArrowRight aria-hidden className="size-4" />
-    </Link>
-  );
+  const action = active ? "Change provider" : "Choose provider";
   return (
     <section
       aria-labelledby="pr-provider"
@@ -228,10 +200,31 @@ function Provider({ project }: { project: string }) {
             )}
           </div>
         </div>
-        {canChoose && (
-          <div className="flex shrink-0 flex-wrap items-center gap-x-2">
-            {firstLink ? connections : changeProvider}
-          </div>
+        {canChoose ? (
+          <Button
+            variant={active ? "secondary" : "primary"}
+            disabled={save.isPending}
+            onClick={() => {
+              save.reset();
+              setChoice(null);
+              setReviewing(editor.revision);
+              void query.refetch();
+            }}
+          >
+            {action}
+          </Button>
+        ) : (
+          editor &&
+          !locked && (
+            <Link
+              to="/settings/$scope"
+              params={{ scope: "connectors" }}
+              search={editor.organization ? { organization: editor.organization } : {}}
+              className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+            >
+              Connect an account <ArrowRight aria-hidden className="size-4" />
+            </Link>
+          )
         )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1 border-t border-border-subtle pt-4 text-label">
@@ -249,7 +242,15 @@ function Provider({ project }: { project: string }) {
             </div>
           )}
         </dl>
-        {firstLink ? changeProvider : connections}
+        {editor && (
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "project" }}
+            className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+          >
+            Project settings <ArrowRight aria-hidden className="size-4" />
+          </Link>
+        )}
       </div>
       {problem && (
         <p className="mt-2 flex max-w-prose items-start gap-2 text-label">
@@ -270,13 +271,7 @@ function Provider({ project }: { project: string }) {
           onOpenChange={(open) => {
             if (!open) setReviewing(null);
           }}
-          title={
-            firstLink
-              ? "Turn off automatic setup?"
-              : active
-                ? "Change pull request provider"
-                : "Set up pull requests"
-          }
+          title={active ? "Change pull request provider" : "Choose pull request provider"}
           description={scope(view.owner)}
           confirmLabel={choice?.kind === "disable" ? "Turn off" : "Save provider"}
           confirmTone={choice?.kind === "disable" ? "danger" : "primary"}
@@ -299,61 +294,54 @@ function Provider({ project }: { project: string }) {
             );
           }}
         >
-          {editor.choices.length === 0 ? (
-            <p>
-              Pull requests stay off when you link a repository. You can choose a provider here
-              later.
-            </p>
-          ) : (
-            <fieldset
-              className="divide-y divide-border-subtle border-y border-border-subtle"
-              disabled={save.isPending || reviewing !== editor.revision}
-            >
-              <legend className="sr-only">Provider for new runs</legend>
-              {editor.choices.map(({ provider: option, connection: link }) => (
-                <label
-                  key={option.name}
-                  className="flex min-h-11 cursor-pointer items-start gap-3 py-3 [overflow-wrap:anywhere]"
-                >
-                  <input
-                    type="radio"
-                    name="pr-provider"
-                    className="mt-1 size-4 shrink-0 accent-ctrl-primary-bg"
-                    checked={
-                      choice
-                        ? choice.kind === "use" && choice.provider === option.name
-                        : provider?.name === option.name
-                    }
-                    onChange={() => setChoice({ kind: "use", provider: option.name })}
-                  />
-                  <ConnectorMark {...option} size="compact" />
-                  <span>
-                    <span className="block font-medium text-ink-primary">{option.title}</span>
-                    {option.publisher && (
-                      <span className="block text-label">Published by {option.publisher}</span>
-                    )}
-                    <span className="text-label text-ink-muted">{candidateNote(link, view)}</span>
-                  </span>
-                </label>
-              ))}
-              <label className="flex min-h-11 cursor-pointer items-start gap-3 py-3">
+          <fieldset
+            className="divide-y divide-border-subtle border-y border-border-subtle"
+            disabled={save.isPending || reviewing !== editor.revision}
+          >
+            <legend className="sr-only">Provider for new runs</legend>
+            {editor.choices.map(({ provider: option, connection: link }) => (
+              <label
+                key={option.name}
+                className="flex min-h-11 cursor-pointer items-start gap-3 py-3 [overflow-wrap:anywhere]"
+              >
                 <input
                   type="radio"
                   name="pr-provider"
                   className="mt-1 size-4 shrink-0 accent-ctrl-primary-bg"
-                  checked={choice ? choice.kind === "disable" : off}
-                  onChange={() => setChoice({ kind: "disable" })}
+                  checked={
+                    choice
+                      ? choice.kind === "use" && choice.provider === option.name
+                      : provider?.name === option.name
+                  }
+                  onChange={() => setChoice({ kind: "use", provider: option.name })}
                 />
-                <GitPullRequestClosed className="size-7 shrink-0 p-1 text-ink-muted" aria-hidden />
+                <ConnectorMark {...option} size="compact" />
                 <span>
-                  <span className="block font-medium text-ink-primary">Off</span>
-                  <span className="text-label text-ink-muted">
-                    Keep pull requests off even when you link another repository.
-                  </span>
+                  <span className="block font-medium text-ink-primary">{option.title}</span>
+                  {option.publisher && (
+                    <span className="block text-label">Published by {option.publisher}</span>
+                  )}
+                  <span className="text-label text-ink-muted">{candidateNote(link, view)}</span>
                 </span>
               </label>
-            </fieldset>
-          )}
+            ))}
+            <label className="flex min-h-11 cursor-pointer items-start gap-3 py-3">
+              <input
+                type="radio"
+                name="pr-provider"
+                className="mt-1 size-4 shrink-0 accent-ctrl-primary-bg"
+                checked={choice ? choice.kind === "disable" : off}
+                onChange={() => setChoice({ kind: "disable" })}
+              />
+              <GitPullRequestClosed className="size-7 shrink-0 p-1 text-ink-muted" aria-hidden />
+              <span>
+                <span className="block font-medium text-ink-primary">Off</span>
+                <span className="text-label text-ink-muted">
+                  Pause pull requests for all projects in this scope.
+                </span>
+              </span>
+            </label>
+          </fieldset>
           <Impact editor={editor} />
           {save.isError && <ErrorBanner error={save.error} />}
         </ConfirmModal>

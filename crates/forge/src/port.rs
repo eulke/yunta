@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yunta_domain::id::{BridgeName, ProjectId, Timestamp};
+use yunta_domain::id::{BridgeName, Digest, ProjectId, Timestamp};
 use yunta_domain::pull_request::{PullRequestFacts, PullRequestSettings, ReviewState};
 
 /// Error returned by a [`ForgePort`] implementation.
@@ -190,6 +190,11 @@ pub trait ForgePort: Send + Sync {
 
     /// The Git origin pins the host as well as the path, even across a connector change.
     fn repository_id(&self) -> Option<&ProjectId> {
+        None
+    }
+
+    /// A retained port stays with the same account and source across token renewals.
+    fn grant_id(&self) -> Option<&Digest> {
         None
     }
 

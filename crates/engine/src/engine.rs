@@ -376,7 +376,7 @@ fn read_trusted_layers_at(
 }
 
 /// Layered repository settings and the source of an explicit connector choice.
-/// An absent choice permits automatic selection. An explicit null does not.
+/// An absent choice follows the owner’s selection. An explicit null turns delivery off.
 #[derive(Debug, Clone)]
 pub struct ProjectForge {
     pub config: ForgeConfig,

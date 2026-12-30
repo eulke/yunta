@@ -63,7 +63,7 @@ async function start(data: View, workspace: string | null = "west") {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  await screen.findByRole("heading", { name: "Project connections" });
+  fireEvent.click(await screen.findByText("Incoming requests"));
   return rpc;
 }
 

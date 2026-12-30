@@ -2019,7 +2019,7 @@ impl Dispatcher {
                 return yunta_blocking::run(|| self.delivery_settings(auth, parse_params(params)?))
             }
             "connector.set_delivery" => {
-                return yunta_blocking::run(|| self.set_delivery(auth, parse_params(params)?))
+                return Box::pin(self.set_delivery(auth, parse_params(params)?)).await
             }
             "connector.pull_request_changed" => {
                 return self.queue_forge_reads(auth, parse_params(params)?)

@@ -81,15 +81,16 @@ fn checkout(root: &Path, repository: &str) -> HermeticGit {
 fn default_delivery(d: &Dispatcher) -> DeliverySelection {
     let root = d.engine().project_root();
     let config = d.engine().read_project_forge_at(root).unwrap();
-    let origin = config.repository_origin(root, &d.engine().host_paths().path_var);
+    let origin = config
+        .repository_origin(root, &d.engine().host_paths().path_var)
+        .map(|origin| ProjectRepository::new(&root.canonicalize().unwrap(), origin));
     d.delivery_selection(
         &d.connectors.registry().unwrap(),
         "default",
         None,
         &config,
-        origin.as_ref().map(|(id, repo)| (id, repo.as_str())),
+        origin.as_ref(),
     )
-    .unwrap()
 }
 
 fn stores(root: &Path) -> PathBuf {
@@ -231,11 +232,12 @@ async fn create_entry(d: &Dispatcher, id: &str, org: Option<&str>) -> Connection
             .into(),
         },
         access: ConnectorAccess::default(),
+        projects: BTreeMap::new(),
         bindings: BTreeMap::new(),
         status: Status::Active,
         review: Review::default(),
     };
-    entry.bindings = program.bindings(&entry, &entry.policy, true).unwrap();
+    entry.bindings = program.bindings(&entry, true).unwrap();
     all.update(|book| book.publish(entry.clone())).unwrap();
     entry
 }

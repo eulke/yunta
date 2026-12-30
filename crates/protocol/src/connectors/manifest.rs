@@ -46,6 +46,45 @@ pub struct SourceBinding {
     pub variable: String,
 }
 
+/// The host derives a listener's purpose from the grants for this source.
+/// Only a listener that accepts work gets a provider API token or a run reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerPurpose {
+    Work,
+    PullRequests,
+    Both,
+}
+
+impl ListenerPurpose {
+    pub const VARIABLE: &str = "YUNTA_CONNECTOR_LISTENER";
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::PullRequests => "pull_requests",
+            Self::Both => "both",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Work, Self::PullRequests, Self::Both]
+            .into_iter()
+            .find(|purpose| purpose.name() == value)
+    }
+
+    #[must_use]
+    pub const fn accepts_work(self) -> bool {
+        matches!(self, Self::Work | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn sends_notices(self) -> bool {
+        matches!(self, Self::PullRequests | Self::Both)
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CallbackSelector {

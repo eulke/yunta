@@ -1124,6 +1124,7 @@ export type ConnectorSettings = {
   permissions: ConnectorPermissions;
   policy: ConnectorPolicy;
   proposed_access?: ConnectorAccess | null | undefined;
+  proposed_delivery?: ProposedDelivery | null | undefined;
   requested_by?: string | null | undefined;
   revision: number;
   state: ConnectorState;
@@ -1420,6 +1421,11 @@ export type DecisionView = {
 
 export type Degrees = number;
 
+export type DeliveryAccount = {
+  account: string;
+  connection: BridgeName;
+};
+
 export type DeliveryCandidate = {
   connection: DeliveryConnection;
   provider: ConnectorProgram;
@@ -1430,6 +1436,11 @@ export type DeliveryChoice = {
   provider: BridgeName;
 } | {
   kind: "disable";
+} | {
+  connection: BridgeName;
+  kind: "enable_project";
+} | {
+  kind: "disable_project";
 };
 
 export type DeliveryConnection = {
@@ -1439,6 +1450,10 @@ export type DeliveryConnection = {
 } | {
   kind: "ambiguous";
 } | {
+  kind: "available";
+} | {
+  kind: "pending_approval";
+} | {
   account?: string | null | undefined;
   kind: "connected";
 };
@@ -1447,6 +1462,7 @@ export type DeliveryEditor = {
   choices: Array<DeliveryCandidate>;
   open_runs: Array<DeliveryRun>;
   organization?: string | null | undefined;
+  project?: DeliveryProject | null | undefined;
   projects: Array<string>;
   revision: Digest;
 };
@@ -1460,13 +1476,20 @@ export type DeliveryOwner = {
   name: string;
 };
 
+export type DeliveryProject = {
+  accounts: Array<DeliveryAccount>;
+  granted: boolean;
+  provider?: ConnectorProgram | null | undefined;
+  requires_approval: boolean;
+};
+
 export type DeliveryRun = {
   number: number;
   project: string;
   run_id: RunId;
 };
 
-export type DeliverySource = "unset" | "automatic" | "selected" | "disabled" | "trusted" | "trusted_disabled" | "project_disabled";
+export type DeliverySource = "unset" | "selected" | "disabled" | "trusted" | "trusted_disabled" | "project_disabled";
 
 export type DeliveryView = {
   clone_ms: number;
@@ -4429,6 +4452,11 @@ export type ProjectView = {
   name: string;
   path?: string | null | undefined;
   uncommitted_files: number;
+};
+
+export type ProposedDelivery = {
+  project: string;
+  repository: string;
 };
 
 export type ProposedFileChange = {

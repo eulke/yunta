@@ -388,6 +388,14 @@ export function ConnectorDetails({
                         ? `Requested by ${account.requested_by}.`
                         : "An approver needs to review this connection."}
                     </p>
+                    {account.proposed_delivery && (
+                      <p className="[overflow-wrap:anywhere]">
+                        Allow <strong>{account.proposed_delivery.project}</strong> to publish, track
+                        and merge pull requests for{" "}
+                        <strong>{account.proposed_delivery.repository}</strong> with this account,
+                        subject to workflow permissions.
+                      </p>
+                    )}
                     {account.proposed_access ? (
                       account.access ? (
                         <AccessReview current={account.access} proposed={account.proposed_access} />

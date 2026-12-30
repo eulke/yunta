@@ -143,7 +143,11 @@ impl Dispatcher {
                 .connector_permissions(auth, entry)
                 .ok_or_else(denied)?;
             entry.at(revision)?;
-            edit(entry, permissions, &directory)
+            edit(entry, permissions, &directory)?;
+            if entry.revision != revision {
+                self.connectors.rebind(entry)?;
+            }
+            Ok(())
         })
     }
 
@@ -258,10 +262,6 @@ impl Dispatcher {
                         if entry.policy.sources != found.sources {
                             entry.account_label = found.account_label;
                             entry.policy.sources = found.sources;
-                            entry.bindings.retain(|s, _| {
-                                s.is_empty()
-                                    || entry.policy.sources.iter().any(|source| source.id == *s)
-                            });
                             entry.propose(&auth.actor_id, &service.limits())?;
                             entry.bump()?;
                         }

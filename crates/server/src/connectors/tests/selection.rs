@@ -1,11 +1,15 @@
 //! Some hosts start with authorized repositories and no delivery choice.
 //! Construct that persisted state directly, before the leader loads it.
 
+use super::delivery_settings::{change, enable, operator, settings};
 use super::*;
 
 fn existing_links(d: &Dispatcher, registry: &Registry) {
     let mut body = serde_json::to_value(registry).unwrap();
     body.as_object_mut().unwrap().remove("delivery");
+    for entry in body["entries"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("projects");
+    }
     let leader = d.cluster_status();
     assert!(d
         .connectors
@@ -20,29 +24,28 @@ fn existing_links(d: &Dispatcher, registry: &Registry) {
         .unwrap());
 }
 
-/// A leader that has no edits to make still records the initial decision once.
+/// A leader cannot infer permission from existing incoming links.
 /// Reached by: `crates/server/src/connectors/records.rs`, `crates/server/src/connectors/supervision.rs`, `crates/server/src/connectors/selection.rs`
 #[tokio::test]
-async fn an_existing_unambiguous_link_is_selected_once_on_startup() {
+async fn startup_never_selects_a_provider_from_an_existing_link() {
     let (_tmp, d) = installed(Installation).await;
     checkout(d.engine().project_root(), "org/alpha");
-    let first = create_entry(&d, FIRST, None).await;
+    create_entry(&d, FIRST, None).await;
     existing_links(&d, &d.connectors.registry().unwrap());
     assert_eq!(default_delivery(&d).source, DeliverySource::Unset);
-    d.connectors.reconcile_all(&d, now_ms()).await.unwrap();
-    let selected = default_delivery(&d);
-    assert_eq!(selected.source, DeliverySource::Automatic);
-    assert_eq!(selected.provider, Some(first.provider));
     let revision = d.connectors.registry().unwrap().revision();
     d.connectors.reconcile_all(&d, now_ms()).await.unwrap();
+    let selected = default_delivery(&d);
+    assert_eq!(selected.source, DeliverySource::Unset);
+    assert!(selected.provider.is_none());
     assert_eq!(d.connectors.registry().unwrap().revision(), revision);
     program(&d).stop_all().await;
 }
 
-/// Ambiguity is owner-wide, even if only one provider covers this repository.
+/// The owner must choose between matching providers before naming an account.
 /// Reached by: `crates/server/src/connectors/selection.rs`, `crates/server/src/connectors/records.rs`
 #[tokio::test]
-async fn a_second_provider_needs_a_choice_even_for_disjoint_repositories() {
+async fn a_second_matching_provider_requires_a_separate_owner_choice() {
     let (tmp, d) = installed(Installation).await;
     checkout(d.engine().project_root(), "org/alpha");
     let first = create_entry(&d, FIRST, None).await;
@@ -54,8 +57,7 @@ async fn a_second_provider_needs_a_choice_even_for_disjoint_repositories() {
         .unwrap()
         .clone();
     drop(d);
-    // Give a second fixture program the same repository capability. Its
-    // grant covers beta exclusively and never goes through the operation pipe.
+    // Give a second fixture program the same repository capability.
     let d = open_with(tmp.path(), |service| {
         let original = &service.program(&first.provider).unwrap().manifest;
         let mut copy: Manifest =
@@ -83,41 +85,53 @@ async fn a_second_provider_needs_a_choice_even_for_disjoint_repositories() {
     existing_links(&d, &book);
     let undecided = default_delivery(&d);
     assert_eq!(undecided.choices.len(), 2);
-    assert_eq!(undecided.choices[&other], DeliveryLink::Unlinked);
-    assert_eq!(
-        undecided.choices[&first.provider],
-        DeliveryLink::Connected {
-            account: "Acme".into()
-        }
-    );
-
-    // The first registry edit can itself be the revocation. Looking only at
-    // the surviving connections here would silently pick a provider.
-    d.write_connectors(|book| {
-        book.entries.remove(&name(SECOND));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(default_delivery(&d).source, DeliverySource::Unset);
-    d.write_connectors(|book| book.entries.get_mut(&first.id).unwrap().bump())
-        .unwrap();
-    assert_eq!(default_delivery(&d).source, DeliverySource::Unset);
-    call(
+    assert_eq!(undecided.choices[&other], DeliveryLink::Available);
+    assert_eq!(undecided.choices[&first.provider], DeliveryLink::Available);
+    assert_eq!(undecided.link, DeliveryLink::Ambiguous);
+    let admin = operator();
+    let view = settings(&d, &admin, "default").await;
+    assert!(view["editor"]["project"].get("provider").is_none());
+    assert!(view["editor"]["project"]["accounts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(change(
         &d,
-        &AuthContext::local_admin("operator".into()),
-        "connector.configure",
-        json!({"connection": FIRST, "revision": 2, "routes": {
-            "alpha": {"kind": "projects", "items": [{"project": "default"}]}
-        }}),
+        &admin,
+        &view,
+        json!({"kind":"enable_project","connection":FIRST})
     )
     .await
-    .unwrap();
-    assert_eq!(default_delivery(&d).source, DeliverySource::Automatic);
-    d.connectors
-        .program(&first.provider)
-        .unwrap()
-        .stop_all()
-        .await;
+    .is_err());
+    let choose = async |provider: &BridgeName| {
+        let current = settings(&d, &admin, "default").await;
+        change(
+            &d,
+            &admin,
+            &current,
+            json!({"kind":"use", "provider":provider}),
+        )
+        .await
+        .unwrap();
+    };
+    choose(&first.provider).await;
+    enable(&d, "default", FIRST).await;
+    choose(&other).await;
+    assert_eq!(default_delivery(&d).link, DeliveryLink::Available);
+    enable(&d, "default", SECOND).await;
+    choose(&first.provider).await;
+    assert!(matches!(
+        default_delivery(&d).link,
+        DeliveryLink::Connected { .. }
+    ));
+    let current = settings(&d, &admin, "default").await;
+    change(&d, &admin, &current, json!({"kind":"disable_project"}))
+        .await
+        .unwrap();
+    assert_eq!(default_delivery(&d).link, DeliveryLink::Available);
+    choose(&other).await;
+    assert_eq!(default_delivery(&d).link, DeliveryLink::Available);
+    assert!(!default_delivery(&d).project.granted);
 }
 
 /// Older discovery data can route incoming work. Only a matching Git host
@@ -148,13 +162,40 @@ async fn intake_does_not_need_a_repository_host_but_delivery_does() {
     fs::remove_file(&omit).unwrap();
     refresh(1).await;
     let restored = default_delivery(&d);
-    assert_eq!(restored.source, DeliverySource::Automatic);
-    assert!(matches!(restored.link, DeliveryLink::Connected { .. }));
+    assert_eq!(restored.source, DeliverySource::Unset);
+    assert_eq!(restored.link, DeliveryLink::Available);
+    enable(&d, "default", FIRST).await;
+    assert!(matches!(
+        default_delivery(&d).link,
+        DeliveryLink::Connected { .. }
+    ));
     fs::write(&omit, []).unwrap();
-    refresh(2).await;
+    refresh(3).await;
     let missing = default_delivery(&d);
     assert_eq!(missing.provider, Some(link.provider));
     assert_eq!(missing.link, DeliveryLink::Unlinked);
     assert!(d.connectors.routing(&link.id).unwrap().is_some());
-    program(&d).stop_all().await;
+
+    // With only the PR grant left, discovery controls whether this source can send notices.
+    call(
+        &d,
+        &operator(),
+        "connector.configure",
+        json!({"connection":FIRST,"revision":4,"routes":{}}),
+    )
+    .await
+    .unwrap();
+    let live = async || {
+        let book = d.connectors.registry().unwrap();
+        program(&d).listeners(book.get(&link.id).unwrap()).await.0
+    };
+    assert!(live().await.is_empty());
+    fs::remove_file(&omit).unwrap();
+    refresh(5).await;
+    let listeners = live().await;
+    assert_eq!(listeners.len(), 1);
+    assert!(listeners[0].running);
+    fs::write(&omit, []).unwrap();
+    refresh(6).await;
+    assert!(live().await.is_empty());
 }

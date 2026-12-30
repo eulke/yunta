@@ -1,7 +1,7 @@
 //! A repository listener can request a fresh read of a published PR without acquiring
 //! read access to its run. The reply carries no run identity or matching count.
-//! Coalesce by run while the worker is busy. The issuer has to own the active project
-//! link both when queuing the request and when the daemon acts on it.
+//! Coalesce by run while the worker is busy. Check the project's pull request grant
+//! both when queuing the request and when the daemon acts on it.
 
 use super::*;
 use crate::connectors::ForgeListener;

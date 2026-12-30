@@ -33,6 +33,7 @@ import type {
   OrgPolicy,
   OutsidePlan,
   ProjectInitView,
+  PullRequestDelivery,
 } from "../../protocol/generated";
 import { editedRunners, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
 import {
@@ -74,6 +75,13 @@ function renderSettings(scope: SettingsScope, queryClient: QueryClient, search =
     </ThemeProvider>,
   );
 }
+
+const NO_DELIVERY: PullRequestDelivery = {
+  project: "default",
+  owner: { kind: "personal" },
+  connection: { kind: "no_repository" },
+  source: "unset",
+};
 
 const EMPTY_SOURCES = { can_connect: false, requires_approval: false, targets: [], accounts: [] };
 
@@ -176,7 +184,7 @@ function mountFields(
         owner: { kind: "personal" },
         repository: "team/shop",
         provider: { name: "forge", title: "Forge" },
-        source: "automatic",
+        source: "selected",
         connection: { kind: "connected" },
       } as never;
     if (method === "identity.list" || method === "bridge.list") return { items: [] } as never;
@@ -1460,6 +1468,7 @@ describe("SettingsPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
+      if (method === "connector.delivery") return NO_DELIVERY as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1532,6 +1541,7 @@ describe("SettingsPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(runnerInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
+      if (method === "connector.delivery") return NO_DELIVERY as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1602,6 +1612,7 @@ describe("SettingsPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
+      if (method === "connector.delivery") return NO_DELIVERY as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1726,6 +1737,7 @@ describe("SettingsPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
+      if (method === "connector.delivery") return NO_DELIVERY as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return { active: false, gateway_enabled: false, policy: {} } as never;
@@ -1811,6 +1823,7 @@ describe("SettingsPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "connector.project_sources") return EMPTY_SOURCES as never;
+      if (method === "connector.delivery") return NO_DELIVERY as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "policy.status") {
         return {

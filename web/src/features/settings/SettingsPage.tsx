@@ -75,6 +75,7 @@ import {
   type WrittenLimits,
 } from "./OrganizationLimits";
 import { OrganizationModels } from "./OrganizationModels";
+import { ProjectDelivery } from "./ProjectDelivery";
 import { ProjectSources } from "./ProjectSources";
 import { PullRequestSettings } from "./PullRequestSettings";
 import { SettingsFields } from "./SettingsFields";
@@ -554,7 +555,10 @@ function ConfigurationEditor({
         </div>
       )}
       {!personal && !deliveryOnly && (
-        <ProjectSources project={project ?? "default"} workspace={activeWorkspace} />
+        <>
+          <ProjectDelivery project={project ?? "default"} />
+          <ProjectSources project={project ?? "default"} workspace={activeWorkspace} />
+        </>
       )}
       <div
         hidden={deliveryOnly && !isDirty && !savedNotice && !conflictActive}

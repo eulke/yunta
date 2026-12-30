@@ -164,11 +164,6 @@ impl Connectors {
         self.consent.expire(now);
         self.require_leader()?;
         let registry = self.registry()?;
-        // An existing host can have links but no persisted choice yet. Initialize
-        // once on the leader, even if nobody edits those links after startup.
-        if registry.delivery.is_none() && !registry.entries.is_empty() {
-            daemon.write_connectors(|_| Ok(()))?;
-        }
         for stage in registry.staged.values() {
             if let Err(error) = self.recover(stage).await {
                 let event = ConnectorAudit {
@@ -192,7 +187,7 @@ impl Connectors {
         for entry in registry.entries.values() {
             let program = self.program(&entry.provider)?;
             if entry.removing() {
-                program.stop(&entry.id).await;
+                program.stop(entry).await;
                 let result = self.finish_removal(entry).await;
                 self.system_audit(entry.audit("retire"), result.as_ref().err())
                     .await;

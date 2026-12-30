@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use yunta_protocol::connectors::exchange::{Fields, Reply, Request};
+use yunta_protocol::connectors::manifest::ListenerPurpose;
 
 use super::*;
 
@@ -268,14 +269,18 @@ fn connector() {
         return;
     }
     let mut fields: Fields = serde_json::from_str(&line).unwrap();
-    let token = fields.remove(&manifest.access_key).unwrap();
-    if token.starts_with(BEARER) {
+    let token = fields.remove(&manifest.access_key);
+    if token
+        .as_ref()
+        .is_some_and(|token| token.starts_with(BEARER))
+    {
         assert_eq!(
             fields.remove(&manifest.signature_key).as_deref(),
             Some(SIGNING_SECRET)
         );
     }
     if mode == "discover" {
+        let token = token.unwrap();
         assert!(fields.is_empty());
         assert!(token == "synthetic-secret" || token.starts_with(BEARER));
         let fact = manifest
@@ -303,9 +308,15 @@ fn connector() {
     assert_eq!(mode, "run");
     assert!(fields.remove("YUNTA_TOKEN").is_some());
     assert!(fields.is_empty());
+    let purpose =
+        ListenerPurpose::parse(&std::env::var(ListenerPurpose::VARIABLE).unwrap()).unwrap();
+    assert_eq!(purpose.accepts_work(), token.is_some());
+    assert!(manifest.forge || !purpose.sends_notices());
     if manifest.per_source {
         let source = std::env::var("YUNTA_CONNECTOR_SOURCE").unwrap();
-        assert_eq!(token, format!("scoped-{source}"));
+        if let Some(token) = token {
+            assert_eq!(token, format!("scoped-{source}"));
+        }
         assert_eq!(
             std::env::var(&manifest.binding.unwrap().variable).unwrap(),
             if manifest.forge {
