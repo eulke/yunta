@@ -65,6 +65,16 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     ("crates/forge/", "/api/v1/", "external HTTP API route path"),
     (
+        "crates/bridge-slack/src/authorization",
+        "/oauth.v2.access",
+        "Slack token exchange method",
+    ),
+    (
+        "crates/bridge-slack/connector.json",
+        "https://slack.com/oauth/v2/authorize",
+        "Slack consent endpoint",
+    ),
+    (
         "crates/bridge-jira/",
         "/rest/api/",
         "Jira external REST API route path",

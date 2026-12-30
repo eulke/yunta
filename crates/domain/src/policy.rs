@@ -66,10 +66,42 @@ pub enum NetworkCeiling {
     Open,
 }
 
+/// Limits for connections that Yunta runs. An empty list permits every bundled provider.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectorLimits {
+    pub providers_allow: Vec<String>,
+    pub stores_allow: Vec<String>,
+    pub require_approval: bool,
+    pub forbid_all_projects: bool,
+    pub max_credential_age_days: Option<u32>,
+}
+
+impl ConnectorLimits {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn clamp_lower(&self, lower: &Self) -> Self {
+        Self {
+            providers_allow: intersect_allowlist(&self.providers_allow, &lower.providers_allow),
+            stores_allow: intersect_allowlist(&self.stores_allow, &lower.stores_allow),
+            require_approval: self.require_approval || lower.require_approval,
+            forbid_all_projects: self.forbid_all_projects || lower.forbid_all_projects,
+            max_credential_age_days: min_opt_u32(
+                self.max_credential_age_days,
+                lower.max_credential_age_days,
+            ),
+        }
+    }
+}
+
 /// Organization policy ceilings enforced across config resolution, preflight,
 /// run start, gate resolution, redaction, and gateway routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OrgPolicy {
+    #[serde(default, skip_serializing_if = "ConnectorLimits::is_default")]
+    pub connectors: ConnectorLimits,
     /// Allowed provider ids (empty means all providers permitted).
     #[serde(default)]
     pub providers_allow: Vec<String>,
@@ -263,6 +295,7 @@ const fn default_retention_days() -> u32 {
 impl Default for OrgPolicy {
     fn default() -> Self {
         Self {
+            connectors: ConnectorLimits::default(),
             providers_allow: Vec::new(),
             models_allow: Vec::new(),
             packs_publishers_allow: Vec::new(),
@@ -309,6 +342,7 @@ impl OrgPolicy {
     #[must_use]
     pub fn clamp_lower(&self, lower: &Self) -> Self {
         Self {
+            connectors: self.connectors.clamp_lower(&lower.connectors),
             providers_allow: intersect_allowlist(&self.providers_allow, &lower.providers_allow),
             models_allow: intersect_allowlist(&self.models_allow, &lower.models_allow),
             packs_publishers_allow: intersect_allowlist(
@@ -1422,6 +1456,48 @@ mod tests {
         assert!(host_matches_deny_pattern("::1", "[::1]"));
         assert!(host_matches_deny_pattern("[::1]", "::1"));
         assert!(host_matches_deny_pattern("[::1]", "[::1]"));
+    }
+
+    #[test]
+    fn connector_limits_only_change_the_signed_policy_when_set_and_only_tighten() {
+        assert!(serde_json::to_value(OrgPolicy::default())
+            .unwrap()
+            .get("connectors")
+            .is_none());
+        let parent = OrgPolicy {
+            connectors: ConnectorLimits {
+                providers_allow: vec!["first".into()],
+                stores_allow: vec!["shared".into(), "private".into()],
+                require_approval: true,
+                max_credential_age_days: Some(7),
+                ..ConnectorLimits::default()
+            },
+            ..OrgPolicy::default()
+        };
+        let encoded = serde_json::to_vec(&parent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<OrgPolicy>(&encoded).unwrap(),
+            parent
+        );
+        let child = OrgPolicy {
+            connectors: ConnectorLimits {
+                providers_allow: vec!["second".into()],
+                stores_allow: vec!["private".into()],
+                forbid_all_projects: true,
+                max_credential_age_days: Some(30),
+                ..ConnectorLimits::default()
+            },
+            ..OrgPolicy::default()
+        };
+        let effective = parent.clamp_lower(&child).connectors;
+        assert!(!effective.providers_allow.is_empty());
+        assert!(effective
+            .providers_allow
+            .iter()
+            .all(|id| id != "first" && id != "second"));
+        assert_eq!(effective.stores_allow, ["private"]);
+        assert!(effective.require_approval && effective.forbid_all_projects);
+        assert_eq!(effective.max_credential_age_days, Some(7));
     }
 
     #[test]

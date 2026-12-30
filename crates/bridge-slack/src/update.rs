@@ -128,10 +128,16 @@ impl SlackServerState {
     /// thread any more, so its end is all that is told of it.
     fn place_for(&self, news: News, run: &RunView) -> Option<Place> {
         let own = Place::of_run(&self.bridge, run);
-        match news {
+        let place = match news {
             News::Started => own.filter(|own| own.thread().is_none() && !run.status.is_final()),
             _ => own.or_else(|| self.config.default_channel.clone()),
-        }
+        }?;
+        // Slack posts by channel ID alone. Check the team before dropping that part.
+        self.config
+            .workspace
+            .as_ref()
+            .is_none_or(|workspace| workspace.team_id == place.team())
+            .then_some(place)
     }
 
     /// Ties `run` to the `thread` that its message began, so that a reply there finds it. The message

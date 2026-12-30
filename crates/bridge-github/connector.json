@@ -1,0 +1,65 @@
+{
+  "format": "yunta.connector/1",
+  "name": "github",
+  "title": "GitHub",
+  "authentication": "installation",
+  "action": "Connect with GitHub",
+  "access_key": "GITHUB_TOKEN",
+  "signature_key": "YUNTA_GITHUB_WEBHOOK_SECRET",
+  "binding": {
+    "fact": "repository",
+    "variable": "YUNTA_GITHUB_REPOSITORY"
+  },
+  "callback": {
+    "identity": "/installation/id",
+    "source": "/repository/id"
+  },
+  "description": "Start runs from issues and post progress in comments.",
+  "help": "https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app",
+  "permission": "Read issues and pull requests, and post comments in repositories you grant to this GitHub App.",
+  "source": "repository",
+  "sources": "repositories",
+  "mode": "links",
+  "per_source": true,
+  "api_env": "GITHUB_API_URL",
+  "headers": [
+    "x-hub-signature-256",
+    "x-github-delivery",
+    "x-github-event"
+  ],
+  "fields": [
+    {
+      "key": "GITHUB_APP_ID",
+      "label": "App ID",
+      "kind": "identifier",
+      "hint": "Find the app ID in the GitHub App settings.",
+      "reusable": true
+    },
+    {
+      "key": "GITHUB_PRIVATE_KEY",
+      "label": "Private key",
+      "kind": "private_key",
+      "hint": "Choose the PEM file from your GitHub App.",
+      "reusable": true
+    },
+    {
+      "key": "YUNTA_GITHUB_WEBHOOK_SECRET",
+      "label": "Webhook secret",
+      "kind": "secret",
+      "hint": "Use the same secret in the GitHub App webhook settings.",
+      "reusable": true
+    },
+    {
+      "key": "GITHUB_INSTALLATION_ID",
+      "label": "Installation ID",
+      "kind": "identifier",
+      "hint": "Open the installed app in GitHub. Copy the number at the end of its settings URL."
+    }
+  ],
+  "endpoints": [
+    {
+      "label": "App webhook",
+      "path": "/github/webhook"
+    }
+  ]
+}

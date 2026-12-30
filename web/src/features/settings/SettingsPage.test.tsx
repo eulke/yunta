@@ -40,7 +40,8 @@ import {
   layerSaying,
   OUTSIDE_PLAN_PATH,
 } from "../outside-plan/layerScript";
-import { SettingsPage, type SettingsScope } from "./SettingsPage";
+import { SettingsPage } from "./SettingsPage";
+import { type SettingsScope, settingsScope } from "./sections";
 
 afterEach(() => {
   cleanup();
@@ -49,13 +50,13 @@ afterEach(() => {
 });
 
 function renderSettings(scope: SettingsScope, queryClient: QueryClient, search = "") {
-  const rootRoute = createRootRoute({
-    component: () => <SettingsPage scope={scope} />,
-  });
+  const rootRoute = createRootRoute();
   const settingsRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/$scope",
-    component: () => null,
+    component: function View() {
+      return <SettingsPage scope={settingsScope(settingsRoute.useParams().scope)} />;
+    },
   });
   const router = createRouter({
     routeTree: rootRoute.addChildren([settingsRoute]),
@@ -133,7 +134,7 @@ const VISITS: ConfigField = {
 };
 function mountFields(
   preview: (request: ConfigEditParams) => ConfigForm | Promise<ConfigForm>,
-  role: "admin" | "runner" = "admin",
+  role: "admin" | "runner" | "project admin" = "admin",
   scope: SettingsScope = "project",
   signed: OrgPolicy = {
     max_tokens_per_run: 40_000_000,
@@ -149,11 +150,22 @@ function mountFields(
     protocol_version: PROTOCOL_VERSION,
     server_version: "0.1.0",
     capabilities: ["web"],
-    role,
+    role: role === "project admin" ? "admin" : role,
+    can_link_accounts: role === "admin",
     actor_id: "alice",
   });
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "organization.list")
+      return { can_manage: true, can_create: role === "admin", items: [] } as never;
+    if (method === "identity.list" || method === "bridge.list") return { items: [] } as never;
+    if (method === "connector.list")
+      return {
+        items: [
+          { description: { name: "chat", title: "Team chat" } },
+          { description: { name: "tracker", title: "Issue tracker" } },
+        ],
+      } as never;
     if (method === "policy.status" && scope === "organization")
       return {
         active: false,
@@ -190,6 +202,156 @@ async function sign(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("SettingsPage", () => {
+  it("checks connector limits as the admin edits and signs only the chosen providers and stores", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
+    expect(save.disabled).toBe(true);
+    await user.click(screen.getByRole("switch", { name: "Require approval from another person" }));
+    const days = screen.getByLabelText<HTMLInputElement>("Reconnect after (days)");
+    for (const value of ["0", "-1", "1.5", "1e2", "4294967296"]) {
+      fireEvent.change(days, { target: { value } });
+      expect(days.value).toBe(value);
+      expect(days.getAttribute("aria-invalid")).toBe("true");
+      expect(save.disabled).toBe(true);
+    }
+    fireEvent.change(days, { target: { value: "30" } });
+    expect(save.disabled).toBe(false);
+    expect(screen.queryByRole("button", { name: /validate/i })).toBeNull();
+    for (const [name, item] of [
+      ["Allowed connectors", "Team chat"],
+      ["Allowed credential stores", "AWS Secrets Manager"],
+    ] as const) {
+      const group = within(await screen.findByRole("group", { name }));
+      await user.click(group.getByRole("radio", { name: "Selected" }));
+      const checkbox = group.getByRole("checkbox", { name: item });
+      await user.click(checkbox);
+      expect(save.disabled).toBe(false);
+      await user.click(checkbox);
+      expect(group.getByRole("alert")).toBeTruthy();
+      expect(save.disabled).toBe(true);
+      await user.click(checkbox);
+      expect(save.disabled).toBe(false);
+    }
+    await user.click(screen.getByRole("switch", { name: "Require specific projects or teams" }));
+    expect(call).not.toHaveBeenCalledWith("policy.save", expect.anything());
+    await user.click(save);
+    expect(await screen.findByText(/Connections outside its limits pause/)).toBeTruthy();
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          max_tokens_per_run: 40_000_000,
+          max_cost_per_day: "50",
+          adoption_max_level: 3,
+          providers_allow: ["claude"],
+          connectors: {
+            require_approval: true,
+            forbid_all_projects: true,
+            max_credential_age_days: 30,
+            providers_allow: ["chat"],
+            stores_allow: ["aws_secrets_manager"],
+          },
+        },
+      }),
+    );
+    expect(await screen.findByText("Signed organization policy activated.")).toBeTruthy();
+    expect(save.disabled).toBe(true);
+    expect(screen.getByRole("checkbox", { name: "Team chat", checked: true })).toBeTruthy();
+    expect(days.value).toBe("30");
+  });
+  it("removes connector limits only by choice and preserves other signed restrictions", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      {
+        connectors: {
+          providers_allow: ["tracker", "chat"],
+          stores_allow: ["vault", "additional_store"],
+          max_credential_age_days: 90,
+          require_approval: true,
+        },
+        models_allow: ["claude/*"],
+      },
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    const days = screen.getByLabelText<HTMLInputElement>("Reconnect after (days)");
+    expect(days.value).toBe("90");
+    await user.clear(days);
+    const providers = within(await screen.findByRole("group", { name: "Allowed connectors" }));
+    expect(providers.getByRole("checkbox", { name: "Issue tracker", checked: true })).toBeTruthy();
+    await user.click(providers.getByRole("radio", { name: "All" }));
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          models_allow: ["claude/*"],
+          connectors: {
+            require_approval: true,
+            providers_allow: [],
+            stores_allow: ["vault", "additional_store"],
+            max_credential_age_days: null,
+          },
+        },
+      }),
+    );
+  });
+  it("loads connector names on demand and keeps entries missing from the host after a retry", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { connectors: { providers_allow: ["other", "tracker"] } },
+    );
+    const answer = call.getMockImplementation();
+    let unavailable = true;
+    call.mockImplementation(async (method, params) => {
+      if (method === "connector.list" && unavailable) {
+        unavailable = false;
+        throw new Error("Host unavailable");
+      }
+      return answer?.(method, params) as never;
+    });
+    const summary = await screen.findByText("Connector policy");
+    expect(call.mock.calls.some(([method]) => method === "connector.list")).toBe(false);
+    await user.click(summary);
+    await user.click(await screen.findByRole("button", { name: "Retry loading connectors" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Team chat" }));
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: { connectors: { providers_allow: ["other", "tracker", "chat"] } },
+      }),
+    );
+  });
+  it("adds a reconnect schedule without setting limits on providers or stores", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { connectors: { require_approval: true } },
+    );
+    await user.click(await screen.findByText("Connector policy"));
+    await user.type(screen.getByLabelText("Reconnect after (days)"), "7");
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: { connectors: { require_approval: true, max_credential_age_days: 7 } },
+      }),
+    );
+  });
   it("signs limits in dollars and in tokens, and no limit for an empty one", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
@@ -389,13 +551,13 @@ describe("SettingsPage", () => {
       expect(input.value).toBe(raw);
       expect(input.getAttribute("aria-invalid")).toBe("true");
       expect(screen.getByText("unsaved")).toBeTruthy();
-      for (const name of ["Save", "Validate", "Advanced YAML", "Preview diff"]) {
+      for (const name of ["Save", "Advanced YAML", "Review changes"]) {
         expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled).toBe(true);
       }
     }
     fireEvent.change(input, { target: { value: "-" } });
     fireEvent.click(screen.getByRole("button", { name: "General" }));
-    await userEvent.click(screen.getByRole("tab", { name: "Person" }));
+    await userEvent.click(screen.getByRole("link", { name: "Person" }));
     await screen.findByRole("dialog", { name: /Discard unsaved/ });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(await screen.findByRole("button", { name: "Fix Step visits" }));
@@ -466,25 +628,92 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Undo pending edits" }));
     expect(input.getAttribute("aria-invalid")).not.toBe("true");
   });
-  it("moves tab focus without discarding or activating a different scope", async () => {
-    mountFields(({ source }) => ({ source, fields: [BASE], values: {} }));
-    const user = userEvent.setup();
-    const tab = await screen.findByRole("tab", { name: "Project" });
-    expect(tab.getAttribute("aria-controls")).toBe(
-      screen.getByRole("tabpanel", { name: "Project" }).id,
+  it("groups settings links and switches pages only when a link is activated", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [BASE], values: {} }),
+      "admin",
+      "access",
     );
-    tab.focus();
-    for (const [key, label] of [
-      ["ArrowRight", "Organization"],
-      ["ArrowRight", "Person"],
-      ["End", "Organization"],
-      ["Home", "Person"],
-      ["ArrowLeft", "Organization"],
-    ] as const) {
-      await user.keyboard(`{${key}}`);
-      expect(document.activeElement).toBe(screen.getByRole("tab", { name: label }));
-      expect(tab.getAttribute("aria-selected")).toBe("true");
-    }
+    const user = userEvent.setup();
+    const navigation = within(await screen.findByRole("navigation", { name: "Settings" }));
+    await navigation.findByRole("link", { name: "Linked accounts" });
+    expect(navigation.getAllByRole("heading").map((heading) => heading.textContent)).toEqual([
+      "General",
+      "Configuration",
+      "Integrations",
+    ]);
+    expect(navigation.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/access",
+      "/settings/appearance",
+      "/settings/person",
+      "/settings/project",
+      "/settings/organization",
+      "/settings/connectors",
+      "/settings/accounts",
+    ]);
+    const current = navigation.getByRole("link", { name: "Connection & access" });
+    current.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(navigation.getByRole("link", { name: "Appearance" }));
+    expect(current.getAttribute("aria-current")).toBe("page");
+    expect(screen.getByText("alice")).toBeTruthy();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("heading", { name: "Appearance" })).toBeTruthy();
+    expect(screen.getByLabelText("Theme")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("config.get", expect.anything());
+    expect(call).not.toHaveBeenCalledWith("organization.list", expect.anything());
+    expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
+    await user.click(navigation.getByRole("link", { name: "Person" }));
+    await screen.findByLabelText("Base branch");
+    expect(screen.queryByLabelText("Theme")).toBeNull();
+    expect(current.getAttribute("aria-current")).toBeNull();
+  });
+  it("opens linked accounts from organization settings without loading accounts there", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+    );
+    const link = await screen.findByRole("link", { name: "Manage linked accounts" });
+    expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
+    expect(screen.queryByRole("region", { name: "Linked accounts" })).toBeNull();
+    await userEvent.click(link);
+    expect(await screen.findByRole("button", { name: "Link account" })).toBeTruthy();
+    expect(call).toHaveBeenCalledWith("identity.list", {});
+    expect(screen.queryByRole("region", { name: "Organizations" })).toBeNull();
+  });
+  it.each(["runner", "project admin"] as const)(
+    "keeps linked accounts private for a %s, even through a direct link",
+    async (role) => {
+      const { call } = mountFields(
+        ({ source }) => ({ source, fields: [], values: {} }),
+        role,
+        "accounts",
+      );
+      await screen.findByText("A server admin can link an account for you.");
+      expect(screen.queryByRole("link", { name: "Linked accounts" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Link account" })).toBeNull();
+      expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
+    },
+  );
+  it("keeps browser preferences available while maintenance blocks changes on the host", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "accounts",
+    );
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) => {
+      if (method === "daemon.status")
+        return { ...READY_STATUS, maintenance_reason: "Applying migrations" } as never;
+      return (await respond?.(method, params)) as never;
+    });
+    await screen.findByText("Applying migrations");
+    expect(call).not.toHaveBeenCalledWith("identity.list", expect.anything());
+    await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
+    expect(await screen.findByLabelText("Density")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
   it("edits the workspace template, previews it and saves the exact source with its original revision", async () => {
     const updated = `${SOURCE}workspace:\n  branch: fix\n`;
@@ -509,6 +738,16 @@ describe("SettingsPage", () => {
       "workspace.preview",
       expect.objectContaining({ config: expect.objectContaining({ branch: { template: "fix" } }) }),
     );
+    expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
+    const review = within(await screen.findByRole("dialog", { name: "Review changes" }));
+    expect(review.getByText("Branch template")).toBeTruthy();
+    expect(review.getByText("Inherited")).toBeTruthy();
+    expect(review.getByText("fix")).toBeTruthy();
+    expect(review.queryByText(/branch: fix/)).toBeNull();
+    fireEvent.click(review.getByRole("button", { name: "Show YAML changes" }));
+    expect(await review.findByText(/branch: fix/)).toBeTruthy();
+    fireEvent.click(review.getByRole("button", { name: "Back to settings" }));
     expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
     fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
     expect(
@@ -609,7 +848,7 @@ describe("SettingsPage", () => {
       screen.getByRole<HTMLButtonElement>("button", { name });
     const openRunners = async () =>
       userEvent.click(await screen.findByRole("button", { name: "Runners" }));
-    const takingTheDraft = ["Save", "Validate", "Preview diff", "Advanced YAML"];
+    const takingTheDraft = ["Save", "Review changes", "Advanced YAML"];
 
     it("change with one edit for each key, whatever their name has in it", async () => {
       const { call } = mountRunners({ "code.review": { provider: "claude", model: "sonnet" } });
@@ -822,6 +1061,65 @@ describe("SettingsPage", () => {
     ).toBe(true);
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
+  it("shows diagnostics as YAML changes and keeps the draft and original revision after a rejected save", async () => {
+    const { call } = mountFields(({ source }) => ({ source, fields: [BASE], values: {} }));
+    const respond = call.getMockImplementation();
+    call.mockImplementation(async (method, params) => {
+      if (method === "config.check")
+        return {
+          ok: false,
+          diagnostics: [
+            {
+              rule: "yaml",
+              message: "Missing closing bracket.",
+              fix: "Add ].",
+              line: 2,
+              column: 4,
+            },
+          ],
+        } as never;
+      if (method === "config.save" && (params as { source: string }).source === "bad")
+        throw new YuntaRpcError({
+          code: "invalid",
+          rule: "config_parse",
+          problem: "Invalid configuration.",
+          fix: "Use a mapping.",
+        });
+      return (await respond?.(method, params)) as never;
+    });
+    await screen.findByLabelText("Base branch");
+    expect(screen.queryByRole("button", { name: "Validate" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    const yaml = () => screen.getByLabelText<HTMLTextAreaElement>("project configuration YAML");
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save" });
+    fireEvent.change(yaml(), { target: { value: "project:\n  [" } });
+    expect((await screen.findByRole("alert")).textContent).toContain("Missing closing bracket.");
+    expect(screen.getByRole("alert").textContent).toContain("Line 2, column 4");
+    expect(screen.getByRole("alert").textContent).toContain("Add ].");
+    expect(yaml().getAttribute("aria-invalid")).toBe("true");
+    expect(save.disabled).toBe(true);
+    expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Fields" }));
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    expect(yaml().value).toBe("project:\n  [");
+    fireEvent.change(yaml(), { target: { value: "bad" } });
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain("Use a mapping.");
+    expect(yaml().value).toBe("bad");
+    expect(yaml().getAttribute("aria-invalid")).toBe("true");
+    expect(save.disabled).toBe(true);
+    fireEvent.change(yaml(), { target: { value: "project: {}" } });
+    fireEvent.click(save);
+    await screen.findByText("Configuration saved.");
+    expect(call).toHaveBeenCalledWith("config.save", {
+      scope: "project",
+      source: "project: {}",
+      expected: { kind: "revision", sha256: "rev-a" },
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
   it("shows inline starter initialization for Admin when project config revision is null and initializes cleanly", async () => {
     let projectConfig: ConfigSourceView = {
       scope: "project",
@@ -953,7 +1251,7 @@ describe("SettingsPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/ask a project admin to initialize or edit/i)).toBeTruthy();
-      expect(screen.getByText("yunta migrate --apply --include-advisory")).toBeTruthy();
+      expect(screen.getByText("A project admin can apply this migration.")).toBeTruthy();
     });
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Initialize starter config" })).toBeNull();
@@ -1256,8 +1554,10 @@ describe("SettingsPage", () => {
       expect(screen.getByText("acme-payments-api/01arz3nd")).toBeTruthy();
     });
 
-    // config.check RPC error is surfaced cleanly.
-    fireEvent.click(screen.getByRole("button", { name: /^validate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    fireEvent.change(screen.getByLabelText("project configuration YAML"), {
+      target: { value: "bogus: true" },
+    });
     await waitFor(() => {
       expect(screen.getByText("Unknown key `bogus` in config.yaml.")).toBeTruthy();
     });
@@ -1404,6 +1704,7 @@ describe("Resolved settings controls", () => {
     const field: ConfigField = {
       ...BASE,
       path: ["env", "pass"],
+      section: "Environment",
       kind: "list",
       label: "Environment variables",
       effective: "",
@@ -1415,6 +1716,11 @@ describe("Resolved settings controls", () => {
       values: { env: { pass: ["RESTRICTED"] } },
     }));
     const variable = await screen.findByLabelText<HTMLInputElement>("Environment variables 1");
+    expect(
+      within(screen.getByRole("region", { name: "Environment settings" }))
+        .getByRole("link", { name: "Person" })
+        .getAttribute("href"),
+    ).toBe("/settings/person");
     expect(variable.value).toBe("RESTRICTED");
     expect(Array.from(variable.list?.options ?? [], (option) => option.value)).toEqual(["ALLOWED"]);
     expect(screen.getByText(/Effective None/)).toBeTruthy();
@@ -1676,9 +1982,16 @@ describe("Settings access and recovery", () => {
     const field = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     expect(field.matches(":disabled")).toBe(true);
     expect(screen.getByRole("radio", { name: /Level 2/ }).matches(":disabled")).toBe(true);
+    await userEvent.click(screen.getByText("Connector policy"));
+    expect(screen.getByLabelText("Reconnect after (days)").matches(":disabled")).toBe(true);
+    expect(
+      screen.getByRole("switch", { name: /approval from another person/ }).matches(":disabled"),
+    ).toBe(true);
+    const stores = within(screen.getByRole("group", { name: "Allowed credential stores" }));
+    expect(stores.getByRole("radio", { name: "Selected" }).matches(":disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: /Save signed policy/ })).toBeNull();
-    fireEvent.click(screen.getByText("Appearance & preferences"));
-    const motion = screen.getByRole("switch", { name: "Reduce motion" });
+    await userEvent.click(screen.getByRole("link", { name: "Appearance" }));
+    const motion = await screen.findByRole("switch", { name: "Reduce motion" });
     const previous = motion.getAttribute("aria-checked");
     fireEvent.click(motion);
     expect(motion.getAttribute("aria-checked")).not.toBe(previous);

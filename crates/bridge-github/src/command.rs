@@ -114,7 +114,9 @@ impl GitHub {
             command.issue.html_url.clone(),
         ];
         let known_by = known_by.into_iter().filter(|name| !name.is_empty());
-        let choice = by.person.choose_run(&written, known_by).await?;
+        let mut runs = by.person.runs_of(known_by).await?;
+        runs.retain(|run| self.handles(run));
+        let choice = by.person.choose_among(&written, &runs).await?;
         let choice = choice.ok_or_else(|| {
             ProtocolError::new(
                 yunta_bridge::protocol::error::ErrorCode::NotFound,

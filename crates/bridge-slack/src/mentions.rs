@@ -1,4 +1,4 @@
-//! Natural Slack `@yunta` mentions in managed workspaces.
+//! Private Slack `@yunta` mentions for managed listeners and workspace servers.
 //!
 //! A mention asks for work in the thread it is written in, for the person who wrote it. Replies are
 //! delivered strictly via `chat.postEphemeral` to that person and never post public channel
@@ -22,7 +22,7 @@ use super::workspaces::{
     action_error_text, clamp_private_text, item_of, receipt_text, refusal_text, unavailable_text,
     work_from,
 };
-use super::{check_allowed_slack_user, SlackServerState};
+use super::{check_allowed_slack_user, tell_in_thread, SlackServerState, Told};
 
 /// Formats the caller's authorized workspace workflow catalog as plain private text.
 pub(super) fn format_workflows_private(result: &WorkspaceWorkflowsResult) -> String {
@@ -116,24 +116,42 @@ pub(super) async fn handle_workspace_mention(
     event: &str,
     text: &str,
 ) -> Response {
-    let reply_text = if check_allowed_slack_user(&state.config, user).is_err() {
-        unavailable_text().to_string()
+    let told: Told = if check_allowed_slack_user(&state.config, user).is_err() {
+        vec![unavailable_text().to_owned()].into()
     } else {
         let person = place.person(&state.bridge, user, event);
-        let key = format!("mention/{}/{user}/{event}", place.channel_fact());
-        let served = &state.config.place;
-        let wanted = WorkSubmitParams {
-            project: served.project.clone(),
-            workflow: served.workflow.clone().unwrap_or_default(),
-            request: strip_slack_mentions(text, &state.config.bot_user),
-            ..work_from(&state.bridge, place, event, &key)
-        };
-        evaluate_mention_request(&person, place, wanted).await
+        let request = strip_slack_mentions(text, &state.config.bot_user);
+        if let Some(answer) = query(&person, place, &request, state.picker.is_some()).await {
+            vec![answer].into()
+        } else if let Some(picker) = &state.picker {
+            let delivery = format!("mention:{event}");
+            picker.offer(state, place, user, &delivery, &request).await
+        } else {
+            let key = format!("mention/{}/{user}/{event}", place.channel_fact());
+            let served = &state.config.place;
+            let wanted = WorkSubmitParams {
+                project: served.project.clone(),
+                workflow: served.workflow.clone().unwrap_or_default(),
+                request,
+                ..work_from(&state.bridge, place, event, &key)
+            };
+            vec![evaluate_mention_request(&person, place, wanted).await].into()
+        }
     };
+    if state.picker.is_some() {
+        tell_in_thread(state, place.clone(), user.into(), told);
+        return Json(json!({"ok": true})).into_response();
+    }
 
     let delivered = if let Some(ref api) = state.api {
         match api
-            .post_ephemeral(place.channel(), user, place.thread(), &reply_text, &[])
+            .post_ephemeral(
+                place.channel(),
+                user,
+                place.thread(),
+                &told.text,
+                &told.blocks,
+            )
             .await
         {
             Ok(_) => true,
@@ -157,6 +175,36 @@ pub(super) async fn handle_workspace_mention(
         .into_response()
 }
 
+/// Questions stay read-only. An empty managed request opens a form for the missing text.
+async fn query(person: &Person, place: &Place, text: &str, managed: bool) -> Option<String> {
+    if (!managed && text.is_empty()) || text.eq_ignore_ascii_case("status") {
+        return Some(resolve_thread_status(person, place, None).await);
+    }
+    if let Some(target) = strip_prefix_ignore_ascii_case(text, "status ") {
+        return Some(resolve_thread_status(person, place, Some(target.trim().to_owned())).await);
+    }
+    if text.eq_ignore_ascii_case("workflows") || text.eq_ignore_ascii_case("catalog") {
+        let params = WorkspaceWorkflowsParams {
+            workspace: None,
+            facts: place.facts(),
+        };
+        let listed: Result<WorkspaceWorkflowsResult, _> =
+            person.call("workspace.workflows", &params).await;
+        return Some(match listed {
+            Ok(listed) => format_workflows_private(&listed),
+            Err(error) => refused("/yunta workflows", place, &error),
+        });
+    }
+    if managed && text.eq_ignore_ascii_case("diagnose") {
+        return Some(
+            "Include a request after diagnose, such as @yunta diagnose checkout retries fail."
+                .into(),
+        );
+    }
+    let request = strip_prefix_ignore_ascii_case(text, "diagnose ")?;
+    Some(diagnose_private(person, place, request.trim()).await)
+}
+
 /// What `person` reads of what they wrote, which `wanted` has as a request for work.
 async fn evaluate_mention_request(
     person: &Person,
@@ -164,36 +212,6 @@ async fn evaluate_mention_request(
     wanted: WorkSubmitParams,
 ) -> String {
     let trimmed = wanted.request.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
-        return resolve_thread_status(person, place, None).await;
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "status ") {
-        let target = rest.trim();
-        if !target.is_empty() {
-            return resolve_thread_status(person, place, Some(target.to_string())).await;
-        }
-    }
-    if trimmed.eq_ignore_ascii_case("workflows") || trimmed.eq_ignore_ascii_case("catalog") {
-        let params = WorkspaceWorkflowsParams {
-            workspace: None,
-            facts: place.facts(),
-        };
-        let listed: Result<WorkspaceWorkflowsResult, _> =
-            person.call("workspace.workflows", &params).await;
-        return match listed {
-            Ok(listed) => format_workflows_private(&listed),
-            Err(error) => refused("/yunta workflows", place, &error),
-        };
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "diagnose ") {
-        let request = rest.trim();
-        if request.is_empty() {
-            return "Include a request after diagnose, for example: @yunta diagnose checkout retries fail."
-                .to_string();
-        }
-        return diagnose_private(person, place, request).await;
-    }
-
     // Natural request: first reuse `work.submit` so workspace automation rules resolve
     // centrally under live grants while still requiring human confirmation to start.
     match person.call::<_, WorkItem>("work.submit", &wanted).await {

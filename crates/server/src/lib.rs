@@ -8,6 +8,7 @@
 //! - `audit`: Durable protocol command [`audit::AuditLog`] with JSON Lines export.
 //! - `auth`: Durable SHA-256 hashed [`auth::TokenStore`], [`auth::WebSessionStore`], and [`auth::AuthContext`] RBAC enforcement.
 //! - `cluster_runtime`: PostgreSQL Active-Passive leader election, `LISTEN` / `NOTIFY` cross-pod fan-out, stale-worker lease reaper, `pg_dump` executor, and HMAC-signed local blob transfer URLs.
+//! - `connectors`: Host-owned installations, their permitted sources and supervised processes.
 //! - `cron`: Pure-Rust five-field UTC cron expression parser and schedule slot matcher ([`cron::CronSchedule`]).
 //! - `dispatch`: [`dispatch::Dispatcher`] mapping every protocol method to `yunta-engine`.
 //! - `gateway`: Included key-through-gateway proxy, signed run tokens, and JWKS ([`gateway::GatewayState`]).
@@ -29,6 +30,7 @@
 pub mod audit;
 pub mod auth;
 pub mod cluster_runtime;
+pub mod connectors;
 pub mod cron;
 pub mod dispatch;
 pub mod gateway;

@@ -1129,7 +1129,7 @@ fn fields(
         json!(w.warm),
     );
     form.add(
-        "Integrations",
+        "Environment",
         "network.hosts",
         "Network hosts",
         List,
@@ -1137,7 +1137,7 @@ fn fields(
         json!(run.network_hosts),
     );
     form.add(
-        "Integrations",
+        "Environment",
         "env.pass",
         "Environment variables",
         List,
@@ -1145,7 +1145,7 @@ fn fields(
         json!(c.host.env_pass),
     );
     form.add(
-        "Integrations",
+        "Environment",
         "skills.paths",
         "Skill paths",
         List,
@@ -1154,7 +1154,7 @@ fn fields(
     );
     if scope == ConfigScope::Person {
         form.add(
-            "Integrations",
+            "Environment",
             "network.upstream_proxy",
             "Upstream proxy",
             Text,
@@ -1162,7 +1162,7 @@ fn fields(
             Value::Null,
         );
         form.add(
-            "Integrations",
+            "Environment",
             "network.ca_bundle",
             "CA bundle",
             Text,

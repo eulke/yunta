@@ -1,7 +1,7 @@
 //! What a bridge between Yunta and another tool is built from.
 //!
 //! A bridge is a program of its own that listens to a tool, such as a chat or a tracker, and speaks
-//! with a Yunta server as any other client does. Yunta knows none of them. What the tool has, what
+//! with a Yunta server as any other client does. Settings can install its program. What the tool has, what
 //! is said in it, where and to whom, is for the bridge alone. The server offers every bridge the same
 //! five things, and this crate is the short way to them:
 //!
@@ -25,6 +25,7 @@
 //! - [`webhook`], [`deliveries`]: how a tool signs, repeats and slows down its requests.
 //! - [`links`]: addresses of a run and a decision in Yunta, safe to write where anybody reads.
 //! - [`program`]: the options, the start and the end of the program.
+//! - [`managed`]: how the host checks a connection and runs a bridge through a private pipe.
 //!
 //! A bridge kept outside Yunta needs no other crate of it: [`domain`], [`protocol`] and [`render`]
 //! are those of this version. This one brings the items of a tracker and says how their runs end:
@@ -124,6 +125,7 @@ mod connection;
 pub mod deliveries;
 mod events;
 pub mod links;
+pub mod managed;
 pub mod program;
 pub mod refusal;
 mod running;

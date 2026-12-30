@@ -49,6 +49,7 @@ use crate::bridges::{
     BridgeListResult, BridgeNameParams, BridgeUse, IdentityListParams, IdentityListResult,
     IdentityUnlinkParams, OnBehalfOf,
 };
+use crate::connectors::*;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
@@ -326,6 +327,16 @@ method_table! {
     // Bridges, in their own words, and whose accounts in their tools are whose
     BridgeList => "bridge.list",
     BridgeForget => "bridge.forget",
+    ConnectorList => "connector.list",
+    ConnectorInstall => "connector.install",
+    ConnectorAuthorize => "connector.authorize",
+    ConnectorComplete => "connector.complete",
+    ConnectorConfigure => "connector.configure",
+    ConnectorControl => "connector.control",
+    ConnectorAccess => "connector.access",
+    ConnectorPreview => "connector.preview",
+    ConnectorRemove => "connector.remove",
+    ConnectorChoices => "connector.choices",
     IdentityLink => "identity.link",
     IdentityUnlink => "identity.unlink",
     IdentityList => "identity.list",
@@ -412,6 +423,16 @@ impl Method {
                 | Self::Unsubscribe
                 | Self::DeliveryClaim
                 | Self::BridgeRegister
+                | Self::ConnectorList
+                | Self::ConnectorInstall
+                | Self::ConnectorAuthorize
+                | Self::ConnectorComplete
+                | Self::ConnectorConfigure
+                | Self::ConnectorControl
+                | Self::ConnectorAccess
+                | Self::ConnectorPreview
+                | Self::ConnectorRemove
+                | Self::ConnectorChoices
                 | Self::RunLink
                 | Self::WorkerRegister
                 | Self::WorkerClaim
@@ -487,6 +508,13 @@ impl Method {
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
             | Self::BridgeList
+            | Self::ConnectorList
+            | Self::ConnectorAuthorize
+            | Self::ConnectorComplete
+            | Self::ConnectorConfigure
+            | Self::ConnectorControl
+            | Self::ConnectorAccess
+            | Self::ConnectorPreview
             | Self::DeliveryClaim
             | Self::AdoptionStatus
             | Self::MetricsSummary
@@ -517,6 +545,7 @@ impl Method {
             | Self::IngestionSubmit
             | Self::WorkRespond
             | Self::WorkSubmit
+            | Self::ConnectorChoices
             | Self::MergeQueueEnqueue
             | Self::MergeQueuePause
             | Self::MergeQueueResume
@@ -564,6 +593,8 @@ impl Method {
             | Self::AuditExport
             | Self::KnowledgeSync
             | Self::BridgeForget
+            | Self::ConnectorInstall
+            | Self::ConnectorRemove
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -616,6 +647,14 @@ impl Method {
             | Self::PolicySave
             | Self::AuditExport
             | Self::BridgeForget
+            | Self::ConnectorInstall
+            | Self::ConnectorAuthorize
+            | Self::ConnectorComplete
+            | Self::ConnectorConfigure
+            | Self::ConnectorControl
+            | Self::ConnectorAccess
+            | Self::ConnectorPreview
+            | Self::ConnectorRemove
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -709,6 +748,8 @@ impl Method {
             | Self::KnowledgeGet
             | Self::KnowledgeSync
             | Self::BridgeList
+            | Self::ConnectorList
+            | Self::ConnectorChoices
             | Self::BridgeRegister
             | Self::IngestionSubmit
             | Self::WorkRespond
@@ -783,6 +824,9 @@ pub struct InitializeResult {
     /// Advertise separately so clients with a closed capability enum can still initialize.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_criterion_scopes: bool,
+    /// A project administrator can edit a project without controlling account links for the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_link_accounts: bool,
     pub actor_id: String,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2384,6 +2428,41 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<BridgeListResult>(),
         ),
         Method::BridgeForget => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
+        Method::ConnectorList => (
+            schema_val::<ConnectorListParams>(),
+            schema_val::<ConnectorListResult>(),
+        ),
+        Method::ConnectorInstall | Method::ConnectorRemove => {
+            (schema_val::<ConnectorChange>(), schema_val::<AckResult>())
+        }
+        Method::ConnectorAuthorize => (
+            schema_val::<ConnectorAuthorizeParams>(),
+            schema_val::<ConnectorAuthorization>(),
+        ),
+        Method::ConnectorComplete => (
+            schema_val::<ConnectorCompleteParams>(),
+            schema_val::<ConnectorAuthorization>(),
+        ),
+        Method::ConnectorConfigure => (
+            schema_val::<ConnectorConfigureParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorControl => (
+            schema_val::<ConnectorControlParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorAccess => (
+            schema_val::<ConnectorAccessParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorPreview => (
+            schema_val::<ConnectorPreviewParams>(),
+            schema_val::<ConnectorPreviewResult>(),
+        ),
+        Method::ConnectorChoices => (
+            schema_val::<ConnectorChoicesParams>(),
+            schema_val::<ConnectorChoicesResult>(),
+        ),
         Method::IdentityLink => (schema_val::<AccountLink>(), schema_val::<AccountLink>()),
         Method::IdentityUnlink => (
             schema_val::<IdentityUnlinkParams>(),
@@ -2851,6 +2930,8 @@ pub struct PolicySaveParams {
 /// sends work to several places leaves one for each, which names the place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<ConnectorAudit>,
     pub seq: u64,
     pub timestamp_ms: i64,
     pub actor_id: String,

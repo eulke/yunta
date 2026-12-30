@@ -285,6 +285,7 @@ impl AuditLog {
                         "audit row JSON failed deserialization; preserving fallback record"
                     );
                     records.push(AuditRecord {
+                        connector: None,
                         seq: row.seq,
                         timestamp_ms: row.at_ms,
                         actor_id: row.actor_id,
@@ -658,6 +659,7 @@ mod tests {
     /// The record of a call that was let through.
     fn called(timestamp_ms: i64, actor_id: &str, role: Role, method: &str) -> AuditRecord {
         AuditRecord {
+            connector: None,
             seq: 0,
             timestamp_ms,
             actor_id: actor_id.to_owned(),

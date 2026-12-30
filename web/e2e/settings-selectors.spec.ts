@@ -10,10 +10,18 @@ import {
   startLocalDaemon,
   stopLocalDaemon,
 } from "./daemon";
+import { accessible } from "./runWindow";
+
+function unobscured(element: Element) {
+  const rect = element.getBoundingClientRect();
+  return element.contains(
+    document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
+  );
+}
 
 async function category(page: Page, name: string) {
   const picker = page.getByLabel("Configuration category");
-  await expect(page.getByRole("heading", { name: "Configuration", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Project", exact: true })).toBeVisible();
   await expect(picker).toBeAttached();
   if (await picker.isVisible()) await picker.selectOption({ label: name });
   else await page.getByRole("button", { name, exact: true }).first().click();
@@ -76,7 +84,31 @@ runners:
     await page.goto(new URL("/settings/project", page.url()).toString(), {
       waitUntil: "networkidle",
     });
+    const menu = page.getByRole("button", { name: "Settings", exact: true });
+    const choose = async (name: string) => {
+      if (await menu.isVisible()) await menu.click();
+      await page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name }).click();
+    };
+    await choose("Appearance");
+    await expect(page.getByLabel("Theme", { exact: true })).toBeVisible();
+    await choose("Linked accounts");
+    await expect(page.getByRole("button", { name: "Link account" })).toBeVisible();
+    await choose("Connectors");
+    await expect(page.getByRole("button", { name: "Refresh connectors" })).toBeVisible();
+    await choose("Project");
     const save = page.getByRole("button", { name: "Save", exact: true });
+    await page.getByRole("button", { name: "Advanced YAML" }).click();
+    const yaml = page.getByLabel("project configuration YAML");
+    const before = fs.readFileSync(config, "utf8");
+    await expect(yaml).toHaveValue(before);
+    await yaml.fill("project: [");
+    await expect(yaml).toHaveAttribute("aria-invalid", "true");
+    await accessible(page);
+    await expect(save).toBeDisabled();
+    expect(fs.readFileSync(config, "utf8")).toBe(before);
+    await yaml.fill(before);
+    await expect(yaml).toHaveAttribute("aria-invalid", "false");
+    await page.getByRole("button", { name: "Fields", exact: true }).click();
     await category(page, "Commands");
     await page.getByRole("button", { name: /lint.*echo/ }).click();
     const cmd = page.getByLabel("Command", { exact: true });
@@ -84,6 +116,13 @@ runners:
     await cmd.fill("");
     await expect(cmd).toHaveAttribute("aria-invalid", "true");
     await expect(save).toBeDisabled();
+    await choose("Connectors");
+    await page
+      .getByRole("dialog", { name: "Discard unsaved changes?" })
+      .getByRole("button", { name: "Cancel" })
+      .click();
+    if (await menu.isVisible()) await expect(menu).toBeFocused();
+    await expect(cmd).toHaveValue("");
     await category(page, "Limits");
     await page.getByRole("button", { name: "Fix command · lint" }).click();
     await expect(cmd).toBeFocused();
@@ -123,28 +162,31 @@ runners:
     await expect(visits).toHaveAttribute("aria-invalid", "true");
     await expect(save).toBeDisabled();
     await capture(page, info.project.name, "invalid-limit");
+    const problem = page.getByText("Enter a whole number using digits only.", { exact: true });
+    await expect.poll(() => problem.evaluate(unobscured)).toBe(true);
+    await expect(visits).toBeFocused();
     await visits.fill("4");
     await expect(save).toBeEnabled();
     await visits.evaluate((input) => input.scrollIntoView({ block: "start" }));
-    await expect
-      .poll(() =>
-        save.evaluate((el) => {
-          const rect = el.getBoundingClientRect();
-          return el.contains(
-            document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
-          );
-        }),
-      )
-      .toBe(true);
+    await expect.poll(() => save.evaluate(unobscured)).toBe(true);
     await capture(page, info.project.name, "limits");
-    await page.getByRole("button", { name: "Preview diff" }).click();
-    const diff = page.getByRole("dialog", { name: "Diff preview before save" });
+    await page.getByRole("button", { name: "Review changes" }).click();
+    const diff = page.getByRole("dialog", { name: "Review changes" });
     await expect(diff).toBeInViewport();
+    const settings = diff.getByRole("list", { name: "Changed settings" });
+    await expect(settings.getByText("Step visits")).toBeVisible();
+    await expect(settings.getByText("lint", { exact: true })).toBeVisible();
+    await expect(settings.getByText("builder", { exact: true })).toBeVisible();
+    await expect(settings).toContainText("Icon · Personality · Fallback runners");
+    await expect(settings.getByText("Command text", { exact: true })).toBeVisible();
+    await expect(settings).not.toContainText("echo first");
+    await expect(diff.getByText(/Keep the project note/)).toHaveCount(0);
+    await capture(page, info.project.name, "review");
+    await diff.getByRole("button", { name: "Show YAML changes" }).click();
     await expect(diff).toContainText("visits");
     await capture(page, info.project.name, "diff");
     await diff.getByRole("button", { name: "Back to settings" }).click();
-    await page.getByRole("button", { name: "Validate", exact: true }).click();
-    await expect(page.getByText("Configuration YAML is valid.", { exact: true })).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Validate", exact: true })).toHaveCount(0);
     await save.click({ timeout: 5000 });
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeInViewport();
     expect(fs.readFileSync(config, "utf8")).toContain("# Keep the project note");

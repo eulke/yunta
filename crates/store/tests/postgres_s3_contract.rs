@@ -3102,6 +3102,95 @@ fn postgres_workspace_revisions_are_contiguous_across_connections() {
     });
 }
 
+/// Reached by: `crates/store/src/backend.rs`, `crates/store/src/server_state.rs`
+#[test]
+fn sqlite_leader_workspace_append_checks_only_the_revision() {
+    let store = ControlStore::open_in_memory().unwrap();
+    let stream = "connector-grants";
+    assert!(store
+        .append_leader_workspace_event(stream, 1, "first", "", 0)
+        .unwrap());
+    assert!(!store
+        .append_leader_workspace_event(stream, 1, "duplicate", "", 0)
+        .unwrap());
+    assert_eq!(
+        store.workspace_head(stream).unwrap(),
+        Some((1, "first".into()))
+    );
+}
+
+/// The next revision belongs to the elected replica while it holds a live lease.
+/// Reached by: `crates/store/src/backend.rs`, `crates/store/src/postgres/server_state.rs`, `crates/store/src/postgres/leader.rs`
+#[tokio::test]
+async fn postgres_workspace_append_requires_the_current_leader() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn,
+        schema: unique_test_schema("workspace_leader"),
+        ..PostgresConfig::default()
+    };
+    let store = ControlStore::connect_postgres(config.clone()).unwrap();
+    let first = PostgresLeaderElector::with_default_key(config.clone());
+    let stream = "connector-grants";
+    let append = |revision, body: &str, id: &str, term| {
+        store
+            .append_leader_workspace_event(stream, revision, body, id, term)
+            .unwrap()
+    };
+    assert!(!append(1, "no lease", "a", 1));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let (role, lease) = first.try_acquire("a", "", now, 60_000).await.unwrap();
+    assert_eq!(role, LeaderRole::Active);
+    assert!(!append(1, "wrong replica", "b", lease.term));
+    assert!(!append(1, "wrong term", "a", lease.term + 1));
+    assert!(!append(1, "invalid term", "a", u64::MAX));
+    assert!(!append(2, "gap", "a", lease.term));
+    assert!(append(1, "first", "a", lease.term));
+    assert!(!append(1, "duplicate", "a", lease.term));
+
+    // Release the leader while its append waits for the same revision on another connection.
+    let writer = ControlStore::connect_postgres(config.clone()).unwrap();
+    let (mut client, connection) = tokio_postgres::connect(&config.dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let tx = client.transaction().await.unwrap();
+    let pending = format!(
+        "INSERT INTO {}.workspace_events (stream, revision, body) VALUES ($1, 2, 'pending')",
+        config.schema
+    );
+    tx.execute(&pending, &[&stream]).await.unwrap();
+    let writing = tokio::task::spawn_blocking(move || {
+        writer.append_leader_workspace_event(stream, 2, "released", "a", lease.term)
+    });
+    let waits = "SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while tx.query(waits, &[]).await.unwrap().is_empty() {}
+    })
+    .await
+    .expect("the append waits for the competing revision");
+    assert!(first.release().await.unwrap());
+    tx.rollback().await.unwrap();
+    assert!(!writing.await.unwrap().unwrap());
+
+    let second = PostgresLeaderElector::with_default_key(config);
+    let (role, next) = second.try_acquire("b", "", now, 60_000).await.unwrap();
+    assert_eq!(role, LeaderRole::Active);
+    assert!(!append(2, "superseded", "a", lease.term));
+    assert!(!append(2, "old term", "b", lease.term));
+    assert!(append(2, "second", "b", next.term));
+    let (_, expired) = second.try_acquire("b", "", 0, 1).await.unwrap();
+    assert!(!append(3, "expired", "b", expired.term));
+    assert!(second.release().await.unwrap());
+    assert_eq!(
+        store.workspace_head(stream).unwrap(),
+        Some((2, "second".into()))
+    );
+}
+
 /// Rows come back oldest first, a page at a time from the end, the latest state of a row in its
 /// place, and one session never in the page of another. They survive a restart and a rebuild of
 /// what the log derives. They go with their run, and a turn that outlives it writes nothing back.

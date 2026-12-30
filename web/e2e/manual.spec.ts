@@ -112,8 +112,14 @@ test("the project site keeps links, assets, and search under its Pages prefix", 
   await expect(page.getByRole("banner").getByRole("img", { name: "Yunta" })).toBeVisible();
   await page.getByRole("button", { name: "Bounded 30s cap" }).click();
   await expect(page.locator("#outcome")).toContainText("Accept");
-  await page.locator("main").getByRole("link", { name: "GitHub, Jira, and Slack bridges" }).click();
+  await page
+    .locator("main")
+    .getByRole("link", { name: "Connect GitHub, Jira, and Slack", exact: true })
+    .click();
   await expect(page).toHaveURL(new URL("guides/bridges.html", site).href);
+  await expect(
+    page.getByRole("heading", { name: "Install a connector in Settings" }),
+  ).toBeVisible();
   await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", page.url());
   const images = await page.evaluate(() => [
     ...Array.from(

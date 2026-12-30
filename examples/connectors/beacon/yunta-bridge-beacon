@@ -1,0 +1,141 @@
+#!/usr/bin/python3 -I
+"""Offline demo. These public values only simulate a provider and its grants."""
+
+import hmac
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from socketserver import TCPServer
+
+
+REGISTRATION = {
+    "BEACON_CLIENT_ID": "beacon-demo",
+    "BEACON_CLIENT_SECRET": "demo-client-secret",
+    "BEACON_WEBHOOK_SECRET": "demo-webhook-secret",
+}
+RUNTIME = {
+    "BEACON_TOKEN": "demo-access-token",
+    "BEACON_WEBHOOK_SECRET": REGISTRATION["BEACON_WEBHOOK_SECRET"],
+}
+DISCOVERY = {
+    "account": REGISTRATION["BEACON_CLIENT_ID"],
+    "account_label": "Beacon demo",
+    "sources": [
+        {"id": "harbor", "title": "Harbor", "facts": {"project": "HARBOR"}},
+        {"id": "summit", "title": "Summit", "facts": {"project": "SUMMIT"}},
+    ],
+}
+
+
+def exchange(request):
+    action = request["action"]
+    if action == "scope":
+        return {"kind": "refused", "reason": "permissions"}
+    if action == "revoke" and request.get("token") == RUNTIME["BEACON_TOKEN"]:
+        return {"kind": "revoked"}
+    if (action != "issue" or request.get("fields") != REGISTRATION
+            or request.get("refresh_token") is not None):
+        return {"kind": "refused", "reason": "credentials"}
+    grant = {
+        "fields": REGISTRATION,
+        "runtime": RUNTIME,
+        "identity": DISCOVERY["account"],
+        "expires_at_ms": request["now_ms"] + 3_600_000,
+    }
+    return {"kind": "issued", "grant": grant}
+
+
+class Webhook(BaseHTTPRequestHandler):
+    timeout = 5
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status):
+        self.send_response_only(status)
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/beacon/events":
+            return self.reply(404)
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not lengths[0].isdecimal() or len(lengths[0]) > 7):
+            return self.reply(400)
+        size = int(lengths[0])
+        if size > 4 * 1024 * 1024:
+            return self.reply(413)
+        body = self.rfile.read(size)
+        expected = "sha256=" + hmac.new(self.server.secret, body, "sha256").hexdigest()
+        signatures = self.headers.get_all("x-beacon-signature", [])
+        if (len(body) != size or len(signatures) != 1
+                or not hmac.compare_digest(signatures[0].encode(), expected.encode())):
+            return self.reply(401)
+        try:
+            event = json.loads(body)
+        except (ValueError, RecursionError):
+            return self.reply(400)
+        if not isinstance(event, dict):
+            return self.reply(400)
+        settings = self.server.settings
+        if settings["events"] == "alerts" and event.get("kind") != "alert":
+            return self.reply(204)
+        if settings["require_project"] and event.get("project") not in ("HARBOR", "SUMMIT"):
+            return self.reply(422)
+        try:
+            self.server.marker.open("xb").close()
+        except FileExistsError:
+            pass
+        self.reply(202)
+
+
+class Listener(TCPServer):
+    allow_reuse_address = True
+
+
+def run(fields):
+    listen, address, reader, name = sys.argv[1:]
+    host, port = address.split(":")
+    if (listen != "--listen" or host != "127.0.0.1" or reader != "--reader" or not name
+            or os.environ["YUNTA_CONNECTOR_ACCOUNT"] != DISCOVERY["account"]
+            or not fields.pop("YUNTA_TOKEN", None) or fields != RUNTIME):
+        sys.exit(1)
+    receipt = int(os.environ["YUNTA_CONNECTOR_RECEIPT"])
+    directory = Path(os.environ["YUNTA_DATA_DIR"])
+    with Listener((host, int(port)), Webhook) as server:
+        server.settings = json.loads(os.environ["YUNTA_CONNECTOR_SETTINGS"])
+        server.marker = directory / f"signed-delivery-{receipt}"
+        server.secret = fields["BEACON_WEBHOOK_SECRET"].encode()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        print("ready", flush=True)
+        # Closing the host's pipe stops the listener even during an incomplete POST.
+        sys.stdin.buffer.read(1)
+
+
+def main():
+    mode = os.environ["YUNTA_CONNECTOR_MODE"]
+    if mode == "support":
+        print("managed yunta-bridge-beacon 1.0.0")
+        return
+    line = sys.stdin.buffer.readline(64 * 1024)
+    if not line.endswith(b"\n"):
+        sys.exit(1)
+    fields = json.loads(line)
+    if mode == "exchange":
+        print(json.dumps(exchange(fields)))
+    elif mode == "discover" and fields == RUNTIME:
+        print(json.dumps(DISCOVERY))
+    elif mode == "run":
+        run(fields)
+    else:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, TypeError, ValueError):
+        sys.exit(1)

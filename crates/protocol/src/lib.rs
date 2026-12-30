@@ -13,9 +13,11 @@
 //! - `side_chat`: A person's own questions about a run, [`side_chat::SideChat`], and what they cite.
 //! - `mark`: Which sign each state of this crate has on every screen.
 //! - `bridges`: What a bridge can call and for whom, [`bridges::OnBehalfOf`] and [`bridges::BridgeUse`].
+//! - `connectors`: Settings for programs managed by the host and the projects each source can reach.
 //! - `methods`: Closed [`methods::Method`] enum, [`methods::Role`], [`methods::Capability`], and [`methods::methods_document`].
 
 pub mod bridges;
+pub mod connectors;
 pub mod error;
 mod mark;
 pub mod methods;

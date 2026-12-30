@@ -21,6 +21,15 @@ pub fn run(mode: Mode) -> Result<(), String> {
             (format!("schemas/{file}"), rendered)
         })
         .collect();
+    for (file, schema) in yunta_protocol::connectors::manifest::schemas() {
+        let mut value = serde_json::Value::from(schema);
+        value.sort_all_objects();
+        let json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+        owned.push((
+            format!("crates/protocol/schemas/{file}"),
+            format!("{json}\n"),
+        ));
+    }
     let mut methods_doc = yunta_protocol::methods::methods_document();
     for spec in &mut methods_doc.methods {
         spec.params_schema.sort_all_objects();

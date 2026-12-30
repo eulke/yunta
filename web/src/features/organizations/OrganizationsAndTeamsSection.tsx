@@ -24,7 +24,6 @@ import {
   slugifyId,
   TagListInput,
 } from "../workspace/workspaceForms";
-import { LinkedAccounts } from "./LinkedAccounts";
 
 export function OrganizationsAndTeamsSection({ workspaceReady }: { workspaceReady: boolean }) {
   const orgsQuery = useOrganizations(workspaceReady);
@@ -313,8 +312,6 @@ export function OrganizationsAndTeamsSection({ workspaceReady }: { workspaceRead
           </ul>
         ) : null}
       </section>
-
-      {orgPerms.canCreate ? <LinkedAccounts /> : null}
 
       {editingOrg &&
       (editingOrg === "new" ? orgPerms.canCreate : orgPerms.canManageOrg(editingOrg.id)) ? (

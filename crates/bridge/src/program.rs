@@ -6,6 +6,7 @@
 //!
 //! [`run`] keeps the bridge at work until the system asks it to end. It writes what happens to the
 //! standard error, for whoever runs it to keep: `YUNTA_LOG` says how much, as `debug` or `warn`.
+//! [`crate::managed`] uses the same listener with a private pipe for credentials and shutdown.
 
 use std::error::Error;
 use std::fmt;
@@ -29,6 +30,9 @@ use crate::work::DefaultPlace;
 /// nobody anything sooner.
 const SHORTEST_POLL_MS: u64 = 50;
 
+/// Two seconds keeps the event stream current without polling an idle server continuously.
+const DEFAULT_POLL_MS: u64 = 2_000;
+
 /// The options every bridge has beside its own.
 #[derive(Debug, Clone, clap::Args)]
 pub struct BridgeOptions {
@@ -48,11 +52,22 @@ pub struct BridgeOptions {
     #[arg(long, env = "YUNTA_PUBLIC_URL", value_name = "URL")]
     public_url: Option<String>,
     /// Milliseconds between two questions to the server for what happened.
-    #[arg(long, default_value_t = 2_000, value_name = "MS")]
+    #[arg(long, default_value_t = DEFAULT_POLL_MS, value_name = "MS")]
     poll_interval_ms: u64,
 }
 
 impl BridgeOptions {
+    pub(crate) fn managed(server: String, token: String, reader: String) -> Self {
+        Self {
+            server,
+            token,
+            reader: Some(reader),
+            place: DefaultPlace::default(),
+            public_url: std::env::var("YUNTA_PUBLIC_URL").ok(),
+            poll_interval_ms: DEFAULT_POLL_MS,
+        }
+    }
+
     /// Connects to the server and presents the bridge there.
     pub async fn connect(&self, description: &BridgeDescription) -> Result<Bridge, NotStarted> {
         let Self { server, token, .. } = self;
@@ -75,7 +90,8 @@ impl BridgeOptions {
     /// they shared.
     #[must_use]
     pub fn file(&self, bridge: &Bridge, name: &str) -> PathBuf {
-        default_data_dir().join(format!("{}-{name}", self.reader(bridge)))
+        let dir = crate::managed::data_dir().unwrap_or_else(default_data_dir);
+        dir.join(format!("{}-{name}", self.reader(bridge)))
     }
 
     /// Where people open Yunta, when somebody said.
@@ -150,23 +166,27 @@ impl From<ProtocolError> for NotStarted {
 /// exit code of its program: 2 for an option that makes no sense, 1 for what fails.
 pub async fn run(starting: impl Future<Output = Result<RunningBridge, NotStarted>>) -> ExitCode {
     log_to_standard_error();
-    let mut asked_to_end = std::pin::pin!(asked_to_end());
-    let started = tokio::select! {
-        started = starting => started,
-        () = &mut asked_to_end => return ExitCode::SUCCESS,
-    };
-    match started {
-        Ok(bridge) => {
-            tracing::info!("the bridge is at work");
-            asked_to_end.await;
-            bridge.stop().await;
-            ExitCode::SUCCESS
-        }
+    match serve(starting).await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(NotStarted { exit, why }) => {
             tracing::error!("{why}");
             ExitCode::from(exit)
         }
     }
+}
+
+pub(crate) async fn serve(
+    starting: impl Future<Output = Result<RunningBridge, NotStarted>>,
+) -> Result<(), NotStarted> {
+    let mut asked_to_end = std::pin::pin!(asked_to_end());
+    let bridge = tokio::select! {
+        started = starting => started?,
+        () = &mut asked_to_end => return Ok(()),
+    };
+    tracing::info!("the bridge is at work");
+    asked_to_end.await;
+    bridge.stop().await;
+    Ok(())
 }
 
 fn log_to_standard_error() {

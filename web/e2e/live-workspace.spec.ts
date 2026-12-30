@@ -293,11 +293,9 @@ test.describe("Live Yunta Web Workspace", () => {
       await expect(page.getByRole("heading", { name: "Daemon" })).toBeVisible();
     }
 
-    // Settings (3 scopes: Person theme switch, Project CAS YAML diff preview, Organization ceilings)
-    await page.goto(`${BASE_URL}/settings/person`, { waitUntil: "networkidle" });
-    await page.getByText("Connection and access", { exact: true }).click();
+    await page.goto(`${BASE_URL}/settings/access`, { waitUntil: "networkidle" });
     await expect(page.getByRole("link", { name: "Workspace permissions" })).toBeVisible();
-    await page.getByText("Appearance & preferences", { exact: true }).click();
+    await page.goto(`${BASE_URL}/settings/appearance`, { waitUntil: "networkidle" });
     await page.getByLabel("Theme", { exact: true }).selectOption("dark");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     if (testInfo.project.name === "chromium-desktop") {
@@ -305,7 +303,7 @@ test.describe("Live Yunta Web Workspace", () => {
         () =>
           new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
       );
-      await capture(page, "settings-person-dark");
+      await capture(page, "settings-appearance-dark");
     }
     await page.getByLabel("Theme", { exact: true }).selectOption("light");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -636,8 +634,8 @@ nodes:
     await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
     await capture(page, "workspace-naming");
 
-    await page.getByRole("button", { name: "Preview diff" }).click();
-    const review = page.getByRole("dialog", { name: "Diff preview before save" });
+    await page.getByRole("button", { name: "Review changes" }).click();
+    const review = page.getByRole("dialog", { name: "Review changes" });
     await expect(review.getByText(marker).first()).toBeVisible();
     await review.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: /configuration saved/i })).toBeVisible({

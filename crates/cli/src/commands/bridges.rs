@@ -17,6 +17,22 @@ use crate::bridges::{self, Installed, Release};
 use crate::cli::GlobalFlags;
 use crate::cli::{BridgeAction, IdentityAction};
 
+#[cfg(unix)]
+pub fn connector_catalog(
+    directories: &[std::path::PathBuf],
+    publisher: &str,
+    flags: &GlobalFlags,
+) -> CliOutput {
+    let rendered = yunta_server::connectors::catalog_from_directories(directories, publisher)
+        .and_then(|catalog| {
+            serde_json::to_string_pretty(&catalog).map_err(|error| error.to_string())
+        });
+    match rendered {
+        Ok(json) => CliOutput::ok(format!("{json}\n")),
+        Err(why) => refused(&why, flags),
+    }
+}
+
 /// Installs `bridge` on this computer, which asks nothing of a server.
 #[cfg(unix)]
 pub async fn install_bridge(
@@ -82,12 +98,14 @@ pub(super) async fn handle_bridge(
                 .await
         }
         #[cfg(unix)]
-        BridgeAction::Install { .. } | BridgeAction::Remove { .. } | BridgeAction::Run(_) => ctx
-            .render_usage_error(
-                "bridge_binary_required",
-                "Bridges are installed, removed, and run by the `yunta` binary.",
-                2,
-            ),
+        BridgeAction::Catalog { .. }
+        | BridgeAction::Install { .. }
+        | BridgeAction::Remove { .. }
+        | BridgeAction::Run(_) => ctx.render_usage_error(
+            "bridge_binary_required",
+            "Bridges are installed, removed, and run by the `yunta` binary.",
+            2,
+        ),
     }
 }
 

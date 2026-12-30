@@ -10,7 +10,7 @@ use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
 use yunta_domain::project_limit::LimitPeriod;
 use yunta_domain::spend::Used;
 
-use crate::postgres::{get_client, pg_err, PostgresStore};
+use crate::postgres::{get_client, pg_err, PostgresStore, DEFAULT_LEADER_ADVISORY_LOCK_KEY};
 use crate::server_state::{account_link, APPEND_WORKSPACE_EVENT, WORKSPACE_HEAD, WORKSPACE_ITEMS};
 use crate::spend::{used_in_pg_row, used_to_columns};
 use crate::sqlite::deserialize_event_body;
@@ -55,6 +55,55 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             Ok(inserted == 1)
+        })
+    }
+
+    pub(crate) fn append_leader_workspace_event(
+        &self,
+        stream: &str,
+        revision: i64,
+        body: &str,
+        leader_id: &str,
+        term: u64,
+    ) -> Result<bool, StoreError> {
+        let Ok(term) = i64::try_from(term) else {
+            return Ok(false);
+        };
+        let pool = self.pool();
+        let stream = stream.to_owned();
+        let body = body.to_owned();
+        let leader_id = leader_id.to_owned();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let inserted = tx
+                .execute(APPEND_WORKSPACE_EVENT, &[&stream, &revision, &body])
+                .await
+                .map_err(pg_err)?;
+            if inserted == 0 {
+                return Ok(false);
+            }
+            // Check after any wait for the revision. FOR SHARE blocks a term change until commit.
+            // A shared lock succeeds only when the elector's exclusive session lock is gone.
+            let lease = tx
+                .query_opt(
+                    "WITH lease AS (
+                         SELECT expires_at_ms FROM leader_leases
+                         WHERE lock_key = $1 AND leader_id = $2 AND term = $3 AND term > 0
+                         FOR SHARE
+                     )
+                     SELECT 1 FROM lease
+                     WHERE expires_at_ms > EXTRACT(EPOCH FROM clock_timestamp()) * 1000
+                       AND NOT pg_try_advisory_xact_lock_shared($1)",
+                    &[&DEFAULT_LEADER_ADVISORY_LOCK_KEY, &leader_id, &term],
+                )
+                .await
+                .map_err(pg_err)?;
+            if lease.is_none() {
+                return Ok(false);
+            }
+            tx.commit().await.map_err(pg_err)?;
+            Ok(true)
         })
     }
 

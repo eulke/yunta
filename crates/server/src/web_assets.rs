@@ -2,6 +2,7 @@
 //! (`mime_guess`), and W3C CSP3 HTML5/header Content-Security-Policy rewriting (`lol_html`)
 //! for local and remote web hosts.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use lol_html::{element, rewrite_str, RewriteStrSettings};
@@ -325,7 +326,11 @@ fn load_raw_asset(dist_dir: Option<&Path>, rel: &str) -> Option<Vec<u8>> {
         }
     }
     if let Some(embedded) = EmbeddedWebDist::get(rel) {
-        return Some(embedded.data.into_owned());
+        let mut data = Vec::new();
+        flate2::read::DeflateDecoder::new(embedded.data.as_ref())
+            .read_to_end(&mut data)
+            .ok()?;
+        return Some(data);
     }
     // Development fallback: check `<cwd>/target/web-dist` or `<exe-grandparent>/web-dist`.
     for candidate in dev_dist_candidates() {

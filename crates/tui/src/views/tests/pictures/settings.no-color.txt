@@ -226,7 +226,7 @@
 ^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Test paths                   ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Warm directories             ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
-^[[0;1m│Integrations^[[0m                                                                                                                              ^[[0;1m│^[[0m
+^[[0;1m│Environment^[[0m                                                                                                                               ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Network hosts                ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Environment variables        ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Skill paths                  ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m

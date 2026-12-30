@@ -3866,6 +3866,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "pkcs8"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
+dependencies = [
+ "der",
+ "spki",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7075,15 +7085,22 @@ dependencies = [
  "yunta-render",
  "yunta-server",
  "yunta-testkit",
+ "zeroize",
 ]
 
 [[package]]
 name = "yunta-bridge-github"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "clap",
+ "jiff 1.1.1",
+ "jsonwebtoken",
+ "pkcs8",
  "reqwest",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "surco-markdown",
@@ -7099,6 +7116,7 @@ dependencies = [
  "yunta-protocol",
  "yunta-server",
  "yunta-testkit",
+ "zeroize",
 ]
 
 [[package]]
@@ -7371,6 +7389,7 @@ dependencies = [
  "serde",
  "serde_json",
  "yunta-domain",
+ "zeroize",
 ]
 
 [[package]]
@@ -7480,6 +7499,7 @@ dependencies = [
  "cookie",
  "croner",
  "eventsource-stream",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "governor",
@@ -7498,6 +7518,7 @@ dependencies = [
  "rust-embed",
  "rustls",
  "rustls-pki-types",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

@@ -7,7 +7,7 @@ Choose a starting point based on the work you want to hand over. Each row names 
 | A [local check](tutorial.md) | Runs a command, waits for your decision and records a receipt | A Git repository, a shell and a meaningful check |
 | An [agent task](guides/configure.md) | Limits the edit scope, invokes the runner and judges the declared criteria | An authenticated provider, allowed tools and tests that cover the requirement |
 | A [pull request](gallery.md) | Follows the workflow's route to review and publication | A forge connection, permissions and the approval policy |
-| An [issue or conversation](guides/bridges.md) | Carries the request to a project and routes updates back | An installed bridge, linked accounts and rules for where work goes |
+| An [issue or conversation](guides/bridges.md) | Sends work to one or more projects and returns updates | A connector, linked accounts and a choice of projects |
 | A [team playbook](guides/knowledge-sources.md) | Resolves permitted guidance and records Git pins | Registered sources and access rules |
 | A [recurring problem](guides/learning.md) | Groups outcome signals and can propose a change | A person to verify the cause, refine the draft and check later results |
 | A [queue](guides/environments-and-merge-queue.md) | Checks a PR against its integration baseline and can route a repair | A protected branch, required checks and review of code repairs |

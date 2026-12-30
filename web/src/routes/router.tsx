@@ -25,7 +25,8 @@ import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/
 import type { NewRunSearch } from "../features/new-run/NewRunPage";
 import { type EvidenceSearch, RECORD_SECTIONS } from "../features/runs/evidence/evidence";
 import { RunPage } from "../features/runs/runPage";
-import type { SettingsScope, SettingsSearchParams } from "../features/settings/SettingsPage";
+import type { SettingsSearchParams } from "../features/settings/SettingsPage";
+import { settingsScope } from "../features/settings/sections";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
 import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/WorkspacePage";
 
@@ -427,10 +428,9 @@ const settingsScopeRoute = createRoute({
   },
   component: function SettingsScopeRouteView() {
     const { scope } = settingsScopeRoute.useParams();
-    const valid: SettingsScope = scope === "project" || scope === "organization" ? scope : "person";
     return (
       <Suspense fallback={<RouteFallback label="Loading settings" />}>
-        <LazySettingsPage scope={valid} />
+        <LazySettingsPage scope={settingsScope(scope)} />
       </Suspense>
     );
   },

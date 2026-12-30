@@ -68,6 +68,7 @@ export async function startLocalDaemon(opts: {
   sockPath: string;
   logPath: string;
   extraPathDir?: string;
+  providers?: Record<string, string>;
 }): Promise<{ handle: DaemonHandle; status: Record<string, unknown> }> {
   // Unless this says no, the daemon asks the network for the public price list.
   const ownConfig = path.join(opts.homeDir, ".yunta/config.yaml");
@@ -78,7 +79,7 @@ export async function startLocalDaemon(opts: {
   const logFd = fs.openSync(opts.logPath, "w");
   const child = spawn(YUNTA_BIN, ["daemon", "start", "--socket", opts.sockPath], {
     cwd: opts.repoDir,
-    env: buildIsolatedEnv(opts),
+    env: { ...buildIsolatedEnv(opts), ...opts.providers },
     stdio: ["ignore", logFd, logFd],
   });
   fs.closeSync(logFd);

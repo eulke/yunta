@@ -33,6 +33,7 @@ mod issue;
 mod update;
 mod webhook;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +78,8 @@ pub struct JiraTransitions {
 /// How the bridge is set up.
 #[derive(Debug, Clone)]
 pub struct JiraBridgeConfig {
+    /// The only projects whose signed issues and replies this managed listener handles.
+    pub projects: Option<BTreeSet<String>>,
     /// Where Jira sends its events.
     pub listen: SocketAddr,
     /// What Jira signs its events and its tokens with.
@@ -89,8 +92,8 @@ pub struct JiraBridgeConfig {
     pub expected_jwt_iss: Option<String>,
     /// Who the token of an event has to be for.
     pub expected_jwt_aud: Option<String>,
-    /// The label that brings an issue to Yunta. When it is empty and there is no status either, every
-    /// issue comes in on a server with workspaces, whose rules choose, and none on another.
+    /// The label that brings an issue to Yunta. Without a label or status, server rules choose
+    /// for a managed connector or a server with workspaces. Otherwise only commands ask for work.
     pub trigger_label: String,
     /// The status that brings an issue to Yunta.
     pub trigger_status: Option<String>,
@@ -203,6 +206,7 @@ mod tests {
     /// A bridge of the site `acme` that `ai-ready` brings issues to.
     pub(crate) fn config() -> JiraBridgeConfig {
         JiraBridgeConfig {
+            projects: None,
             listen: ([127, 0, 0, 1], 0).into(),
             webhook_secret: "secret".into(),
             site_id: "acme".into(),
