@@ -51,11 +51,12 @@ const CODEX_MODELS: DoubleModel[] = [
 /** What a session does: hands in `summary`, or ends because the quota is spent. */
 type Session = "hands in" | "out of quota";
 
-const handsIn = (output: string, value: unknown) => ({
+export const calls = (tool: string, args: unknown) => ({
   action: "call_bridge_tool",
-  tool: "submit",
-  arg: JSON.stringify({ output, value }),
+  tool,
+  arg: JSON.stringify(args),
 });
+export const handsIn = (output: string, value: unknown) => calls("submit", { output, value });
 const HANDS_IN = handsIn("summary", "Done.");
 
 const TURNS: Record<Session, unknown[]> = {
