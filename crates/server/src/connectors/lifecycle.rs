@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use yunta_domain::id::BridgeName;
 use yunta_protocol::connectors::exchange::Grant;
 use yunta_protocol::connectors::{
-    ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorMode,
-    ConnectorOptions, ConnectorPermissions, ConnectorScope, ConnectorSettings, ConnectorState,
+    ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorListener,
+    ConnectorMode, ConnectorOptions, ConnectorPermissions, ConnectorScope, ConnectorSettings,
+    ConnectorState,
 };
 use yunta_protocol::error::ProtocolError;
 
@@ -16,25 +17,17 @@ use super::{blocked, invalid, now_ms, Connection, Connectors, Review, Status};
 use crate::dispatch::connector_routes::resolve_scope;
 
 impl Connectors {
-    pub(crate) async fn settings(
+    pub(crate) async fn state_and_listeners(
         &self,
         entry: &Connection,
-        permissions: ConnectorPermissions,
-    ) -> Result<ConnectorSettings, ProtocolError> {
+    ) -> Result<(ConnectorState, Vec<ConnectorListener>), ProtocolError> {
         let program = self.program(&entry.provider)?;
         let (listeners, locked) = program.listeners(entry).await;
         let now = now_ms();
         let limits = self.limits();
-        let requested_by = entry.requester().map(str::to_owned);
-        let proposed_access = match &entry.review {
-            Review::Pending { access, .. } if permissions.delegate || permissions.approve => {
-                access.as_deref().cloned()
-            }
-            _ => None,
-        };
         let state = match &entry.status {
             Status::Revoking | Status::Retiring => ConnectorState::Revoking,
-            _ if requested_by.is_some() => ConnectorState::AwaitingApproval,
+            _ if entry.requester().is_some() => ConnectorState::AwaitingApproval,
             Status::Suspended => ConnectorState::Suspended,
             Status::Reconnect => ConnectorState::Reconnect,
             Status::Active
@@ -52,14 +45,25 @@ impl Connectors {
             }
             Status::Active => ConnectorState::Stopped,
         };
+        Ok((state, listeners))
+    }
+
+    pub(crate) async fn settings(
+        &self,
+        entry: &Connection,
+        permissions: ConnectorPermissions,
+    ) -> Result<ConnectorSettings, ProtocolError> {
+        let (state, listeners) = self.state_and_listeners(entry).await?;
+        let proposed_access = match &entry.review {
+            Review::Pending { access, .. } if permissions.delegate || permissions.approve => {
+                access.as_deref().cloned()
+            }
+            _ => None,
+        };
         Ok(ConnectorSettings {
             id: entry.id.clone(),
             revision: entry.revision,
-            account: entry
-                .account_label
-                .as_ref()
-                .unwrap_or(&entry.account)
-                .clone(),
+            account: entry.display_account().to_owned(),
             state,
             policy: entry.policy.clone(),
             options: entry.options.clone(),
@@ -71,7 +75,7 @@ impl Connectors {
             authentication: entry.authentication,
             authorized_at_ms: entry.authorized_at_ms,
             expires_at_ms: entry.expires_at_ms,
-            requested_by,
+            requested_by: entry.requester().map(str::to_owned),
         })
     }
 

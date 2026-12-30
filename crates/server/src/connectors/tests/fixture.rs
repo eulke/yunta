@@ -247,14 +247,14 @@ fn connector() {
         use yunta_forge::program::{Operation, Request};
         let request: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(request.token, format!("scoped-{}", request.source));
-        assert_eq!(request.repository, request.source);
-        assert_eq!(request.repository, "alpha");
+        assert_eq!(request.repository, format!("org/{}", request.source));
+        let repository = request.repository.clone();
         let response = match request.into_operation() {
             Operation::DefaultBranch => json!({"kind":"default_branch","branch":"trunk"}),
             Operation::ObservePullRequest { number, .. } => json!({
                 "kind":"observed",
                 "observation":{
-                    "record":{"number":number,"url":"https://other.example/alpha/changes/5",
+                    "record":{"number":number,"url":format!("https://example.test/{repository}/changes/{number}"),
                         "head_branch":"work","base_branch":"trunk","head_sha":"abc",
                         "title":"Change","body":"","state":"open","draft":false},
                     "facts":{"head_sha":"abc","auto_merge":false,"unresolved_threads":2,"mergeable":true,
@@ -282,7 +282,18 @@ fn connector() {
             .binding
             .as_ref()
             .map_or("project", |b| b.fact.as_str());
-        let sources = ["alpha", "beta"].map(|id| json!({"id":id,"title":id,"facts":{(fact):id}}));
+        let sources = ["alpha", "beta"].map(|id| {
+            let value = if manifest.forge {
+                format!("org/{id}")
+            } else {
+                id.to_owned()
+            };
+            let mut source = json!({"id":id,"title":id,"facts":{(fact):value}});
+            if manifest.forge && !Path::new("omit-host").exists() {
+                source["repository_host"] = json!("example.test");
+            }
+            source
+        });
         eprintln!(
             "{}",
             json!({"account":"bot","account_label":"Acme","sources":sources})
@@ -297,7 +308,11 @@ fn connector() {
         assert_eq!(token, format!("scoped-{source}"));
         assert_eq!(
             std::env::var(&manifest.binding.unwrap().variable).unwrap(),
-            source
+            if manifest.forge {
+                format!("org/{source}")
+            } else {
+                source
+            }
         );
     }
     eprintln!("ready");

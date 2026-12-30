@@ -1,18 +1,18 @@
-//! Trusted configuration selects a program. Settings authorizes the repository for
-//! a project. A port can live longer than either a grant or a link, so each operation
-//! checks both again, including after the program limits its access to one source.
+//! A port belongs to one project, owner, program and Git origin. It can outlive
+//! an owner change or a revoked grant, so each operation verifies the binding
+//! again, including after the program limits its access to one source.
 //! Only the short-lived credential crosses the operation pipe.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 
-use yunta_domain::id::BridgeName;
-use yunta_forge::port::{ForgeError, ForgePort};
+use yunta_domain::id::{BridgeName, ProjectId};
+use yunta_engine::engine::ProjectForge;
+use yunta_forge::port::{ForgeError, ForgePort, UnconfiguredForge};
 use yunta_forge::program::{Operation, ProgramForge, Reply, Request};
 use yunta_protocol::connectors::exchange::ForgeAccess;
 
-use super::{runtime::capture, Connection, Dispatcher};
-use crate::dispatch::connector_routes::resolve_scope;
+use super::{runtime::capture, selection::RepositoryTarget, Connection, Dispatcher, Registry};
 
 /// A connector can return a pull request body and paged review excerpts, within a bounded pipe.
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
@@ -24,7 +24,7 @@ pub struct ForgeRegistry(Arc<RwLock<Weak<Dispatcher>>>);
 
 fn refused() -> ForgeError {
     ForgeError::AuthRefused(
-        "Select one active repository connection for this project in Settings.".into(),
+        "Check this project's Git remote and repository connection in Settings → Delivery.".into(),
     )
 }
 
@@ -42,21 +42,48 @@ impl ForgeRegistry {
 
     /// Resolves the link on each call. A changed, ambiguous or missing binding
     /// never falls back to a different credential from the daemon's environment.
-    pub fn for_project(
+    pub fn select_for_project(
         &self,
-        provider: BridgeName,
-        project: String,
+        project: &str,
         root: &Path,
-        repository: String,
+        config: &ProjectForge,
+        origin: (ProjectId, String),
     ) -> Arc<dyn ForgePort> {
+        let unconfigured = || {
+            Arc::new(UnconfiguredForge::new(
+                "Check the pull request provider in Settings → Delivery and the project's connector setting.",
+            ))
+        };
+        let Ok(daemon) = self.0.read().map(|dispatcher| dispatcher.upgrade()) else {
+            return unconfigured();
+        };
+        let (organization, book) = match daemon {
+            Some(daemon) => {
+                let (Ok(owner), Ok(book)) =
+                    (daemon.delivery_owner(project), daemon.connectors.registry())
+                else {
+                    return unconfigured();
+                };
+                (owner, book)
+            }
+            // The default engine starts before the dispatcher. It cannot use
+            // any grant until attachment and a fresh check of catalog ownership.
+            None => (None, Registry::default()),
+        };
+        let Some(provider) = book.delivery_provider(organization.as_deref(), config) else {
+            return unconfigured();
+        };
+        let (repository_id, repository) = origin;
         let registry = self.clone();
         // A link can outlive a symlink to the checkout. Bind this port to the
         // folder the factory selected, even if the alias later moves with the project.
         let link = root.canonicalize().ok().map(|root| {
             Arc::new(Link {
                 provider: provider.clone(),
-                project,
+                organization: organization.clone(),
+                project: project.to_owned(),
                 root,
+                repository_id: repository_id.clone(),
                 repository: repository.clone(),
             })
         });
@@ -70,40 +97,44 @@ impl ForgeRegistry {
             Ok((daemon, link.clone().ok_or_else(refused)?))
         };
         let check = active.clone();
-        Arc::new(ProgramForge::new(
-            provider,
-            repository,
-            move || {
-                let (daemon, link) = check()?;
-                link.resolve(&daemon).map(drop)
-            },
-            move |operation| {
-                let (daemon, link) = active()?;
-                yunta_blocking::run(|| {
-                    let run = || runtime(&daemon, &link, operation);
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle)
-                            if handle.runtime_flavor()
-                                == tokio::runtime::RuntimeFlavor::MultiThread =>
-                        {
-                            handle.block_on(run())
+        Arc::new(
+            ProgramForge::new(
+                provider,
+                repository,
+                move || {
+                    let (daemon, link) = check()?;
+                    link.resolve(&daemon).map(drop)
+                },
+                move |operation| {
+                    let (daemon, link) = active()?;
+                    yunta_blocking::run(|| {
+                        let run = || runtime(&daemon, &link, operation);
+                        match tokio::runtime::Handle::try_current() {
+                            Ok(handle)
+                                if handle.runtime_flavor()
+                                    == tokio::runtime::RuntimeFlavor::MultiThread =>
+                            {
+                                handle.block_on(run())
+                            }
+                            _ => std::thread::scope(|scope| {
+                                scope
+                                    .spawn(|| {
+                                        tokio::runtime::Builder::new_current_thread()
+                                            .enable_all()
+                                            .build()
+                                            .map_err(|_| unavailable())?
+                                            .block_on(run())
+                                    })
+                                    .join()
+                                    .map_err(|_| unavailable())?
+                            }),
                         }
-                        _ => std::thread::scope(|scope| {
-                            scope
-                                .spawn(|| {
-                                    tokio::runtime::Builder::new_current_thread()
-                                        .enable_all()
-                                        .build()
-                                        .map_err(|_| unavailable())?
-                                        .block_on(run())
-                                })
-                                .join()
-                                .map_err(|_| unavailable())?
-                        }),
-                    }
-                })
-            },
-        ))
+                    })
+                },
+            )
+            .with_organization(organization)
+            .with_repository_id(repository_id),
+        )
     }
 }
 
@@ -143,7 +174,8 @@ impl ForgeListener {
         root: &Path,
         port: &dyn ForgePort,
     ) -> bool {
-        let Some((provider, repository)) = port.connector() else {
+        let (Some((provider, repository)), Some(id)) = (port.connector(), port.repository_id())
+        else {
             return false;
         };
         let Ok(checkout) = root.canonicalize() else {
@@ -151,20 +183,33 @@ impl ForgeListener {
         };
         let link = Link {
             provider: provider.clone(),
+            organization: port.organization().map(str::to_owned),
             project: project.into(),
             root: checkout,
+            repository_id: id.clone(),
             repository: repository.into(),
         };
-        link.resolve(daemon).is_ok_and(|(entry, source)| {
-            entry.id == self.connection && entry.revision == self.revision && source == self.source
+        link.resolve(daemon).is_ok_and(|grant| {
+            grant.entry.id == self.connection
+                && grant.entry.revision == self.revision
+                && grant.source == self.source
         })
     }
 }
 
 struct Link {
     provider: BridgeName,
+    organization: Option<String>,
     project: String,
     root: PathBuf,
+    repository_id: ProjectId,
+    repository: String,
+}
+
+struct ResolvedLink {
+    entry: Connection,
+    source: String,
+    /// The connector receives its discovered spelling, while the port keeps Git's.
     repository: String,
 }
 
@@ -189,51 +234,53 @@ impl Link {
         Ok(())
     }
 
-    fn resolve(&self, daemon: &Dispatcher) -> Result<(Connection, String), ForgeError> {
+    fn resolve(&self, daemon: &Dispatcher) -> Result<ResolvedLink, ForgeError> {
         if daemon.is_shutting_down() || !daemon.is_active_leader() {
             return Err(unavailable());
         }
-        let service = &daemon.connectors;
-        let program = service.program(&self.provider).map_err(|_| refused())?;
-        let manifest = &program.manifest;
-        let binding = manifest
-            .binding
-            .as_ref()
-            .filter(|_| manifest.forge && manifest.per_source)
-            .ok_or_else(refused)?;
         self.check_project(daemon)?;
-        let mut selected = None;
-        let registry = service.registry().map_err(|_| unavailable())?;
-        for entry in registry.entries.into_values().filter(|entry| {
-            // A daemon poll has no human identity with which to satisfy an individual grant.
-            entry.provider == self.provider
-                && entry.access.users.is_none()
-                && service.permits(entry)
-        }) {
-            for source in &entry.policy.sources {
-                if source.facts.get(&binding.fact).map(String::as_str)
-                    != Some(self.repository.as_str())
-                    || !entry.bindings.contains_key(&source.id)
-                {
-                    continue;
-                }
-                let Some(scope) = entry.policy.routes.get(&source.id) else {
-                    continue;
-                };
-                let catalog = daemon
-                    .connector_catalog(entry.organization.as_deref())
-                    .map_err(|_| refused())?;
-                let targets = resolve_scope(&catalog, scope).map_err(|_| refused())?;
-                if !targets.iter().any(|target| target.project == self.project) {
-                    continue;
-                }
-                if selected.is_some() {
-                    return Err(refused());
-                }
-                selected = Some((entry.clone(), source.id.clone()));
-            }
+        let owner = daemon
+            .delivery_owner(&self.project)
+            .map_err(|_| refused())?;
+        if self.organization != owner {
+            return Err(refused());
         }
-        selected.ok_or_else(refused)
+        let config = daemon
+            .engine()
+            .read_project_forge_at(&self.root)
+            .map_err(|_| refused())?;
+        let (id, name) = config
+            .repository_origin(&self.root, &daemon.engine().host_paths().path_var)
+            .ok_or_else(refused)?;
+        if self.repository_id != id || self.repository != name {
+            return Err(refused());
+        }
+        let registry = daemon.connectors.registry().map_err(|_| unavailable())?;
+        if registry
+            .delivery_provider(owner.as_deref(), &config)
+            .as_ref()
+            != Some(&self.provider)
+        {
+            return Err(refused());
+        }
+        let catalog = daemon
+            .connector_catalog(owner.as_deref())
+            .map_err(|_| refused())?;
+        let target = RepositoryTarget {
+            provider: Some(&self.provider),
+            project: &self.project,
+            id: &self.repository_id,
+            name: &self.repository,
+        };
+        let grants = daemon.delivery_grants(&registry, owner.as_deref(), &catalog, Some(target));
+        match grants.as_slice() {
+            [grant] if grant.matches => Ok(ResolvedLink {
+                entry: grant.entry.clone(),
+                source: grant.source.to_owned(),
+                repository: grant.repository.to_owned(),
+            }),
+            _ => Err(refused()),
+        }
     }
 }
 
@@ -282,7 +329,11 @@ async fn runtime(
     link: &Link,
     mut operation: Operation,
 ) -> Result<Reply, ForgeError> {
-    let (entry, source) = link.resolve(daemon)?;
+    let ResolvedLink {
+        entry,
+        source,
+        repository,
+    } = link.resolve(daemon)?;
     let service = &daemon.connectors;
     let program = service.program(&entry.provider).map_err(|_| refused())?;
     let file = program.verified().await.map_err(|_| refused())?;
@@ -291,8 +342,12 @@ async fn runtime(
         .await
         .map_err(|_| refused())?;
     let current = || {
-        let (now, id) = link.resolve(daemon)?;
-        if entry.id != now.id || entry.revision != now.revision || source != id {
+        let now = link.resolve(daemon)?;
+        if entry.id != now.entry.id
+            || entry.revision != now.entry.revision
+            || source != now.source
+            || repository != now.repository
+        {
             return Err(refused());
         }
         Ok(())
@@ -319,7 +374,7 @@ async fn runtime(
         let request = Request {
             token: scoped.token.to_string(),
             source: source.clone(),
-            repository: link.repository.to_owned(),
+            repository: repository.clone(),
             operation,
         };
         let reply = capture(program.command(&file, "forge"), &request, MAX_REPLY)

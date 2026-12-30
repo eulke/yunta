@@ -819,16 +819,29 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// The repository and its installed connector. Account grants stay with the host.
+/// Pull request settings. Only Git supplies the project's repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ForgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector: Option<BridgeName>,
+    /// The host records the project owner with the selected connector. YAML cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    /// A Git remote alias in this checkout. URLs and paths belong to Git.
     pub remote: String,
-    #[serde(default)]
-    pub repo: Option<String>,
+    /// Receipt verification reserializes stored events byte for byte. Preserve a
+    /// recorded name or null in its original position, without adding the field
+    /// to a new run. No configuration layer or delivery path uses this value.
+    #[serde(
+        default,
+        rename = "repo",
+        with = "serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(skip)]
+    recorded_repository: Option<Option<String>>,
     pub poll: DurationSpec,
 }
 
@@ -836,34 +849,62 @@ impl Default for ForgeConfig {
     fn default() -> Self {
         Self {
             connector: None,
+            organization: None,
             title: None,
             remote: "origin".to_string(),
-            repo: None,
+            recorded_repository: None,
             poll: DurationSpec(DEFAULT_FORGE_POLL_SECS),
         }
     }
 }
 
 impl ForgeConfig {
-    /// Only an explicit repository setting accepts a bare name. A Git remote
-    /// without an authority can be a local path.
-    pub fn repository_origin(&self, remote_url: Option<&str>) -> Option<(ProjectId, String)> {
-        let raw = self.repo.as_deref().or(remote_url)?.trim();
-        if self.repo.is_some() && raw.contains('/') && safe_repository_path(raw) {
-            let name = raw.strip_suffix(".git").unwrap_or(raw);
-            if !safe_repository_path(name) {
+    /// Git accepts a URL or path in many positions that also accept a remote alias.
+    /// Limit the setting to a single name, including when read from older events.
+    pub fn valid_remote_alias(remote: &str) -> bool {
+        !remote.is_empty()
+            && !remote.starts_with(['-', '.'])
+            && !remote.ends_with('.')
+            && !remote.ends_with(".lock")
+            && !remote.contains("..")
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    /// Identifies a connector source from its canonical authority and repository path.
+    /// A host must exclude URLs, user information and path components.
+    pub fn repository_id(host: &str, name: &str) -> Option<ProjectId> {
+        if !name.contains('/') || !safe_repository_path(name) {
+            return None;
+        }
+        let authority = url::Url::parse(&format!("git://{host}")).ok()?;
+        let mut canonical = authority.host_str()?.to_ascii_lowercase();
+        if let Some(port) = authority.port() {
+            if port == 0 {
                 return None;
             }
-            let origin = match &self.connector {
-                Some(provider) => format!("connector:{provider}/{name}"),
-                None => format!("repository:{name}"),
-            };
-            return Some((ProjectId::from_origin(&origin), name.to_owned()));
+            canonical.push_str(&format!(":{port}"));
         }
+        if !canonical.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        Some(ProjectId::from_origin(&format!("{canonical}/{name}")))
+    }
+
+    /// Identifies an authority-bearing URL returned by Git. Only the origin digest and
+    /// repository path survive. A bare path can name a local directory.
+    pub fn repository_origin(remote_url: &str) -> Option<(ProjectId, String)> {
+        let raw = remote_url.trim();
         let parsed = if raw.contains("://") {
             url::Url::parse(raw).ok()?
         } else if let Some((authority, path)) = raw.split_once(':') {
-            if !authority.contains('@') || authority.contains('/') {
+            // SCP syntax accepts a host without a user. Require a DNS name in
+            // that case to keep drive letters and local URI schemes out.
+            if !authority.contains(['@', '.'])
+                || authority.contains(['/', '\\'])
+                || path.starts_with(':')
+            {
                 return None;
             }
             url::Url::parse(&format!("ssh://{authority}/{path}")).ok()?
@@ -875,16 +916,12 @@ impl ForgeConfig {
         }
         let path = parsed.path().trim_matches('/');
         let name = path.strip_suffix(".git").unwrap_or(path);
-        if !name.contains('/') || !safe_repository_path(name) {
-            return None;
-        }
         let mut host = parsed.host_str()?.to_ascii_lowercase();
         match (parsed.scheme(), parsed.port()) {
             ("ssh", Some(22)) | ("git", Some(9418)) | (_, None) => {}
             (_, Some(port)) => host.push_str(&format!(":{port}")),
         }
-        let origin = format!("{host}/{name}");
-        Some((ProjectId::from_origin(&origin), name.to_owned()))
+        Some((Self::repository_id(&host, name)?, name.to_owned()))
     }
 }
 
@@ -1026,13 +1063,12 @@ impl RunConfig {
         out
     }
 
-    /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
-    /// embedded credentials or local paths in repository URLs and remote names.
+    /// Keeps paths and credentials in a stored remote field out of RPC responses.
     #[must_use]
     pub fn redacted_for_wire(&self) -> Self {
         let mut out = self.clone();
-        out.forge.repo = self.forge.repository_origin(None).map(|(_, name)| name);
-        if !safe_repository_path(&out.forge.remote) {
+        out.forge.recorded_repository = None;
+        if !ForgeConfig::valid_remote_alias(&out.forge.remote) {
             out.forge.remote = "<redacted>".to_owned();
         }
         out
@@ -3580,11 +3616,7 @@ fn parse_forge(
     layer: &mut ConfigLayer,
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("forge")?;
-    reject_unknown_keys(
-        map,
-        &["connector", "title", "remote", "repo", "poll"],
-        "forge",
-    )?;
+    reject_unknown_keys(map, &["connector", "title", "remote", "poll"], "forge")?;
     if let Some((span, connector)) = map.get("connector") {
         layer.config.run.forge.connector = match &connector.value {
             YamlValue::Null => None,
@@ -3593,7 +3625,7 @@ fn parse_forge(
                     "config_untrusted_forge_connector",
                     *span,
                     "only trusted configuration can select a pull request connector",
-                    Some("Set `forge.connector` in machine, organization, or person configuration. A project can set it to null to disable it.".into()),
+                    Some("Choose the provider in Settings → Delivery. A project can set `forge.connector` to null to turn off pull requests.".into()),
                 ));
             }
             _ => Some(
@@ -3609,12 +3641,20 @@ fn parse_forge(
         layer.explicit_forge_fields.insert("title".to_string());
     }
     if let Some((_, r)) = map.get("remote") {
-        layer.config.run.forge.remote = r.as_str("forge.remote")?.to_string();
+        let alias = r.as_str("forge.remote")?;
+        if !ForgeConfig::valid_remote_alias(alias) {
+            return Err(YamlError::at(
+                "invalid-value",
+                r.span,
+                "forge.remote must name a Git remote alias",
+                Some(
+                    "Use an alias such as origin or upstream. Configure the remote URL in Git."
+                        .into(),
+                ),
+            ));
+        }
+        layer.config.run.forge.remote = alias.to_owned();
         layer.explicit_forge_fields.insert("remote".to_string());
-    }
-    if let Some((_, r)) = map.get("repo") {
-        layer.config.run.forge.repo = Some(r.as_str("forge.repo")?.to_string());
-        layer.explicit_forge_fields.insert("repo".to_string());
     }
     if let Some((_, p)) = map.get("poll") {
         layer.config.run.forge.poll = parse_duration_node(p, "forge.poll")?;
@@ -4931,9 +4971,6 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if layer.explicit_forge_fields.contains("remote") {
             out.run.forge.remote = c.run.forge.remote.clone();
         }
-        if layer.explicit_forge_fields.contains("repo") {
-            out.run.forge.repo = c.run.forge.repo.clone();
-        }
         if layer.explicit_forge_fields.contains("poll") {
             out.run.forge.poll = c.run.forge.poll;
         }
@@ -5446,66 +5483,143 @@ mod tests {
         assert!(empty.get("kind").is_none() && empty.get("token").is_none());
     }
 
+    /// A receipt keeps the exact stored event, but readers never receive a repository
+    /// override from the log. A new run has no slot for that setting on the wire.
+    /// Reached by: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
     #[test]
-    fn installed_connectors_scope_repository_names_and_allow_nested_groups() {
-        let mut forge = ForgeConfig {
-            connector: Some(BridgeName::parse("team").unwrap()),
-            repo: Some("org/platform/app.git".into()),
-            ..Default::default()
-        };
-        let (project, name) = forge.repository_origin(None).unwrap();
-        assert_eq!(name, "org/platform/app");
-        forge.connector = Some(BridgeName::parse("other").unwrap());
-        assert_ne!(forge.repository_origin(None).unwrap().0, project);
-        forge.repo = Some("org/../app".into());
-        assert!(forge.repository_origin(None).is_none());
-        forge.repo = None;
-        assert!(forge.repository_origin(Some("org/platform/app")).is_none());
+    fn a_recorded_repository_survives_only_inside_the_log() {
+        let mut config = RunConfig::default();
+        let fresh = serde_json::to_value(&config.forge).unwrap();
+        assert!(fresh.get("repo").is_none());
+        for value in ["null", r#""https://example.test/team/app?private""#] {
+            let stored = format!(r#"{{"title":null,"remote":"origin","repo":{value},"poll":60}}"#);
+            config.forge = serde_json::from_str(&stored).unwrap();
+            assert_eq!(serde_json::to_string(&config.forge).unwrap(), stored);
+            for safe in [
+                config.redacted_for_wire(),
+                config.redacted_for_remote_wire(),
+            ] {
+                assert_eq!(serde_json::to_value(safe.forge).unwrap(), fresh);
+            }
+        }
+    }
+
+    #[test]
+    fn only_git_can_name_the_repository_in_every_layer() {
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Person,
+            ConfigScope::Project,
+            ConfigScope::RunFlags,
+        ] {
+            for repo in ["org/app", "https://example.test/org/app", "null"] {
+                let source = format!("version: 1\nforge: {{repo: {repo}}}\n");
+                assert!(parse_config(&source, scope).is_err());
+            }
+            for remote in [
+                "",
+                ".",
+                "..",
+                ".hidden",
+                "-p",
+                "two names",
+                "app.lock",
+                "a..b",
+                "a.",
+                "org/app",
+                "/tmp/repo",
+                "../app",
+                r"c:\repo",
+                "ssh://example.test/org/repo",
+                "git@example.test:org/app",
+            ] {
+                let source = format!("version: 1\nforge: {{remote: '{remote}'}}\n");
+                assert!(
+                    parse_config(&source, scope).is_err(),
+                    "{scope:?} {remote:?}"
+                );
+            }
+            for remote in ["origin", "upstream", "team-work_2.mirror"] {
+                let source = format!("version: 1\nforge: {{remote: {remote}}}\n");
+                assert_eq!(
+                    parse_config(&source, scope)
+                        .unwrap()
+                        .config
+                        .run
+                        .forge
+                        .remote,
+                    remote
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_identity_includes_the_git_authority_and_nested_groups() {
+        let name = "org/platform/app";
+        let expected = ForgeConfig::repository_id("git.example", name).unwrap();
+        for remote in [
+            "https://alice:secret@GIT.EXAMPLE/org/platform/app.git?token=sensitive#ref",
+            "git@git.example:org/platform/app.git",
+            "git.example:org/platform/app.git",
+            "ssh://git@git.example:22/org/platform/app.git",
+            "git://git.example:9418/org/platform/app",
+        ] {
+            let (id, path) = ForgeConfig::repository_origin(remote).unwrap();
+            assert_eq!(path, name);
+            assert_eq!(id, expected);
+        }
+        let (custom, _) =
+            ForgeConfig::repository_origin("ssh://git@git.example:2022/org/platform/app.git")
+                .unwrap();
+        assert_ne!(custom, expected);
         assert_eq!(
-            forge
-                .repository_origin(Some("git@git.example:org/platform/app.git"))
-                .unwrap()
-                .1,
-            name
+            Some(custom),
+            ForgeConfig::repository_id("git.example:2022", name)
         );
+        assert_ne!(
+            Some(expected),
+            ForgeConfig::repository_id("other.example", name)
+        );
+        for host in [
+            "",
+            "git.example:bad",
+            "git.example:0",
+            "git.example/user",
+            "git@git.example",
+            "https://git.example",
+            "git.example?hint",
+            "git.example#hint",
+        ] {
+            assert!(ForgeConfig::repository_id(host, name).is_none(), "{host}");
+        }
+        for path in ["", "../app", "org/../app", "org/app?hint", "org/app#hint"] {
+            assert!(
+                ForgeConfig::repository_id("git.example", path).is_none(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
     fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {
-        let mut cfg = Config::default();
         for local in [
             "/Users/private",
             "file:///home/private",
             "../repo",
             "org/repo",
+            "git.example::org/repo",
+            "file:/home/private",
+            "C:/Users/private",
             r"C:\Users\private",
         ] {
-            assert!(cfg.run.forge.repository_origin(Some(local)).is_none());
+            assert!(ForgeConfig::repository_origin(local).is_none());
         }
-        cfg.run.forge.repo =
-            Some("https://alice:secret@git.example/team/service.git?token=sensitive#ref".into());
-        let expected = cfg.run.forge.repository_origin(None).unwrap();
-        let wire = cfg.redacted_for_remote_wire();
-        assert_eq!(wire.run.forge.repo.as_deref(), Some("team/service"));
-        let (bare, name) = wire.run.forge.repository_origin(None).unwrap();
-        assert_eq!(name, expected.1);
-        assert_eq!(bare, ProjectId::from_origin("repository:team/service"));
-        assert_ne!(bare, expected.0);
-        cfg.run.forge.repo = None;
-        assert_eq!(
-            cfg.run
-                .forge
-                .repository_origin(Some("git@git.example:team/service.git")),
-            Some(expected)
-        );
-        cfg.run.forge.repo = Some("/Users/private".into());
+        let mut cfg = Config::default();
         cfg.run.forge.remote = "/Users/private".into();
-        let wire = cfg.redacted_for_wire();
-        assert!(wire.run.forge.repo.is_none());
-        assert!(!wire.run.forge.remote.contains("/Users/"));
-        let run_wire = cfg.run.redacted_for_wire();
-        assert!(run_wire.forge.repo.is_none());
-        assert!(!run_wire.forge.remote.contains("/Users/"));
+        assert_eq!(cfg.redacted_for_wire().run.forge.remote, "<redacted>");
+        assert_eq!(cfg.run.redacted_for_wire().forge.remote, "<redacted>");
     }
 
     #[test]
@@ -5758,7 +5872,6 @@ network:
 forge:
   connector: team
   remote: upstream
-  repo: acme/yunta
   poll: 30s
 permissions:
   read:
@@ -5794,7 +5907,6 @@ permissions:
             Some("http://proxy.corp:8080")
         );
         assert_eq!(resolved.run.forge.remote, "upstream");
-        assert_eq!(resolved.run.forge.repo.as_deref(), Some("acme/yunta"));
         assert_eq!(resolved.run.forge.poll, DurationSpec(30));
         assert_eq!(
             resolved.run.forge.title.as_deref(),

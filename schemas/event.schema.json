@@ -4075,7 +4075,7 @@
       "type": "string"
     },
     "ForgeConfig": {
-      "description": "The repository and its installed connector. Account grants stay with the host.",
+      "description": "Pull request settings. Only Git supplies the project's repository.",
       "properties": {
         "connector": {
           "anyOf": [
@@ -4087,18 +4087,19 @@
             }
           ]
         },
-        "poll": {
-          "$ref": "#/$defs/DurationSpec"
-        },
-        "remote": {
-          "type": "string"
-        },
-        "repo": {
-          "default": null,
+        "organization": {
+          "description": "The host records the project owner with the selected connector. YAML cannot set it.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "poll": {
+          "$ref": "#/$defs/DurationSpec"
+        },
+        "remote": {
+          "description": "A Git remote alias in this checkout. URLs and paths belong to Git.",
+          "type": "string"
         },
         "title": {
           "default": null,

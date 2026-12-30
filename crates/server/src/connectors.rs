@@ -13,6 +13,7 @@ mod lifecycle;
 mod program;
 mod records;
 mod runtime;
+mod selection;
 mod storage;
 mod supervision;
 mod vault;
@@ -43,6 +44,7 @@ use storage::Saved;
 
 pub(crate) use consent::Completion;
 pub(crate) use records::{Connection, Registry, Review, Status};
+pub(crate) use selection::{DeliveryLink, DeliverySelection};
 pub(crate) use supervision::supervise;
 
 pub use catalog::{catalog_from_directories, ApprovedPackage};
@@ -215,6 +217,27 @@ impl Connectors {
                     "Open Settings on the active Yunta server and try again.",
                 )
             })
+    }
+
+    pub(crate) fn connector_program(&self, name: BridgeName) -> ConnectorProgram {
+        let program = self.programs.get(&name);
+        let description = program.map(|p| &p.manifest.description);
+        ConnectorProgram {
+            title: description.map_or_else(|| name.as_str().to_owned(), |d| d.title.clone()),
+            icon_png: description.and_then(|d| d.icon_png.clone()),
+            publisher: program
+                .and_then(|p| p.package.as_ref())
+                .map(|p| p.publisher.clone()),
+            name,
+        }
+    }
+
+    pub(crate) fn link_description(&self, entry: &Connection) -> Option<&ConnectorDescription> {
+        let description = &self.program(&entry.provider).ok()?.manifest.description;
+        (description.mode == ConnectorMode::Links
+            && !entry.removing()
+            && self.allowed(&entry.provider, entry.organization.as_deref()))
+        .then_some(description)
     }
 
     fn program(&self, name: &BridgeName) -> Result<&Program, ProtocolError> {

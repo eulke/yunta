@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
+use yunta_domain::config::ForgeConfig;
 use yunta_domain::event::Surface;
 use yunta_protocol::connectors::{ConnectorDiscovery, ConnectorFieldKind, ConnectorListener};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -169,6 +170,16 @@ impl Program {
                     || source.facts.is_empty()
                     || echoes_secret(&source.id)
                     || echoes_secret(&source.title)
+                    || source.repository_host.as_deref().is_some_and(|host| {
+                        echoes_secret(host)
+                            || self
+                                .manifest
+                                .binding
+                                .as_ref()
+                                .and_then(|binding| source.facts.get(&binding.fact))
+                                .and_then(|repo| ForgeConfig::repository_id(host, repo))
+                                .is_none()
+                    })
                     || source
                         .facts
                         .iter()

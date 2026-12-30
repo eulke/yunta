@@ -31753,7 +31753,7 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "The repository and its installed connector. Account grants stay with the host.",
+            "description": "Pull request settings. Only Git supplies the project's repository.",
             "properties": {
               "connector": {
                 "anyOf": [
@@ -31765,18 +31765,19 @@
                   }
                 ]
               },
-              "poll": {
-                "$ref": "#/$defs/DurationSpec"
-              },
-              "remote": {
-                "type": "string"
-              },
-              "repo": {
-                "default": null,
+              "organization": {
+                "description": "The host records the project owner with the selected connector. YAML cannot set it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "poll": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "remote": {
+                "description": "A Git remote alias in this checkout. URLs and paths belong to Git.",
+                "type": "string"
               },
               "title": {
                 "default": null,
@@ -73604,7 +73605,7 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "The repository and its installed connector. Account grants stay with the host.",
+            "description": "Pull request settings. Only Git supplies the project's repository.",
             "properties": {
               "connector": {
                 "anyOf": [
@@ -73616,18 +73617,19 @@
                   }
                 ]
               },
-              "poll": {
-                "$ref": "#/$defs/DurationSpec"
-              },
-              "remote": {
-                "type": "string"
-              },
-              "repo": {
-                "default": null,
+              "organization": {
+                "description": "The host records the project owner with the selected connector. YAML cannot set it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "poll": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "remote": {
+                "description": "A Git remote alias in this checkout. URLs and paths belong to Git.",
+                "type": "string"
               },
               "title": {
                 "default": null,
@@ -84344,7 +84346,7 @@
             "oneOf": [
               {
                 "const": "links",
-                "description": "One set of pairs, editable from either side.",
+                "description": "Each project chooses sources from an authorized account.",
                 "type": "string"
               },
               {
@@ -84600,6 +84602,17 @@
               "id": {
                 "type": "string"
               },
+              "repository_case_insensitive": {
+                "description": "Allow ASCII case differences in the path only when the provider treats\nthose names as the same repository. Hosts always compare canonically.",
+                "type": "boolean"
+              },
+              "repository_host": {
+                "description": "Canonical Git host and optional non-default port for repository grants.\nUnlike routing facts, this comes from discovery alone.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -84808,6 +84821,729 @@
           "allows_all"
         ],
         "title": "ConnectorListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.project_sources",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The project chooses the scope. A client cannot name another owner on save.",
+        "properties": {
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "title": "ConnectorProjectParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorProgram": {
+            "properties": {
+              "icon_png": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "publisher": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title"
+            ],
+            "type": "object"
+          },
+          "ConnectorState": {
+            "enum": [
+              "available",
+              "unavailable",
+              "external",
+              "installed",
+              "paused",
+              "running",
+              "stopped",
+              "needs_update",
+              "suspended",
+              "awaiting_approval",
+              "reconnect",
+              "locked",
+              "revoking"
+            ],
+            "type": "string"
+          },
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          },
+          "ProjectSourceAccount": {
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/ProjectSourceChoice"
+                },
+                "type": "array"
+              },
+              "connection": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "provider": {
+                "$ref": "#/$defs/ConnectorProgram"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "source": {
+                "type": "string"
+              },
+              "sources": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/ConnectorState"
+              }
+            },
+            "required": [
+              "connection",
+              "revision",
+              "provider",
+              "account",
+              "source",
+              "sources",
+              "state",
+              "choices"
+            ],
+            "type": "object"
+          },
+          "ProjectSourceChoice": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "linked": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorTarget"
+                },
+                "type": "array"
+              },
+              "matches_remote": {
+                "description": "Git identifies a likely choice independently of any granted links.",
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "linked"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "The account grants a catalog. This view only associates sources with targets\nin the current project, even if the account serves many other projects.",
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/$defs/ProjectSourceAccount"
+            },
+            "type": "array"
+          },
+          "can_connect": {
+            "type": "boolean"
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requires_approval": {
+            "type": "boolean"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/$defs/ConnectorTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "can_connect",
+          "requires_approval",
+          "targets",
+          "accounts"
+        ],
+        "title": "ProjectSources",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.set_project_sources",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Replace just this destination's sources in one connection. An empty set\nunlinks this destination without removing other projects or their settings.",
+        "properties": {
+          "connection": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "target": {
+            "$ref": "#/$defs/ConnectorTarget"
+          }
+        },
+        "required": [
+          "target",
+          "connection",
+          "revision",
+          "sources"
+        ],
+        "title": "SetProjectSourcesParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.delivery",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The project chooses the scope. A client cannot name another owner on save.",
+        "properties": {
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "title": "ConnectorProjectParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorProgram": {
+            "properties": {
+              "icon_png": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "publisher": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title"
+            ],
+            "type": "object"
+          },
+          "DeliveryCandidate": {
+            "properties": {
+              "connection": {
+                "$ref": "#/$defs/DeliveryConnection"
+              },
+              "provider": {
+                "$ref": "#/$defs/ConnectorProgram"
+              }
+            },
+            "required": [
+              "provider",
+              "connection"
+            ],
+            "type": "object"
+          },
+          "DeliveryConnection": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "no_repository",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "unlinked",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "ambiguous",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "account": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "connected",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "DeliveryEditor": {
+            "description": "Only a manager receives the scope's other choices and the cost of switching.",
+            "properties": {
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryCandidate"
+                },
+                "type": "array"
+              },
+              "open_runs": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryRun"
+                },
+                "type": "array"
+              },
+              "organization": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "$ref": "#/$defs/Digest"
+              }
+            },
+            "required": [
+              "revision",
+              "choices",
+              "projects",
+              "open_runs"
+            ],
+            "type": "object"
+          },
+          "DeliveryOwner": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "personal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "server",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "organization",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "DeliveryRun": {
+            "properties": {
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project": {
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "number"
+            ],
+            "type": "object"
+          },
+          "DeliverySource": {
+            "description": "A missing choice can activate on first link. An explicit refusal survives relinking.",
+            "enum": [
+              "unset",
+              "automatic",
+              "selected",
+              "disabled",
+              "trusted",
+              "trusted_disabled",
+              "project_disabled"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "connection": {
+            "$ref": "#/$defs/DeliveryConnection"
+          },
+          "editor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DeliveryEditor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "owner": {
+            "$ref": "#/$defs/DeliveryOwner"
+          },
+          "project": {
+            "type": "string"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConnectorProgram"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/DeliverySource"
+          }
+        },
+        "required": [
+          "project",
+          "owner",
+          "source",
+          "connection"
+        ],
+        "title": "PullRequestDelivery",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.set_delivery",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "DeliveryChoice": {
+            "description": "Disabling publishing leaves existing connections and their permissions intact.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "use",
+                    "type": "string"
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/BridgeName"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "provider"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "disable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/$defs/DeliveryChoice"
+          },
+          "expected": {
+            "$ref": "#/$defs/Digest"
+          },
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "expected",
+          "choice"
+        ],
+        "title": "SetDeliveryParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
         "type": "object"
       }
     },
@@ -98582,7 +99318,7 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "The repository and its installed connector. Account grants stay with the host.",
+            "description": "Pull request settings. Only Git supplies the project's repository.",
             "properties": {
               "connector": {
                 "anyOf": [
@@ -98594,18 +99330,19 @@
                   }
                 ]
               },
-              "poll": {
-                "$ref": "#/$defs/DurationSpec"
-              },
-              "remote": {
-                "type": "string"
-              },
-              "repo": {
-                "default": null,
+              "organization": {
+                "description": "The host records the project owner with the selected connector. YAML cannot set it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "poll": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "remote": {
+                "description": "A Git remote alias in this checkout. URLs and paths belong to Git.",
+                "type": "string"
               },
               "title": {
                 "default": null,

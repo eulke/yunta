@@ -1170,29 +1170,13 @@ fn fields(
             Value::Null,
         );
     }
-    let f = run.redacted_for_wire().forge;
-    form.add(
-        "Delivery",
-        "forge.remote",
-        "Git remote",
-        Text,
-        "Remote for pull requests.",
-        json!(f.remote),
-    );
-    form.add(
-        "Delivery",
-        "forge.repo",
-        "Repository",
-        Text,
-        "Repository on the selected remote.",
-        json!(f.repo),
-    );
+    let f = &run.forge;
     form.add(
         "Delivery",
         "forge.title",
         "Pull request title",
         Text,
-        "Template for the pull request title.",
+        "Default title when the workflow leaves it open.",
         json!(f.title),
     );
     form.add(
@@ -1200,7 +1184,7 @@ fn fields(
         "forge.poll",
         "Polling interval",
         Quantity(ConfigQuantity::Duration),
-        "Time between checks, such as 30s.",
+        "How often Yunta checks for pull request updates.",
         json!(format!("{}s", f.poll.0)),
     );
     form.add(
@@ -1355,6 +1339,11 @@ mod tests {
             Some(ConfigQuantity::Bytes)
         );
         assert_eq!(rules("limits.judgment_timeout").min, Some(1));
+        assert_eq!(rules("forge.poll").min, Some(0));
+        assert_eq!(
+            rules("forge.poll").zero.as_deref(),
+            Some("Zero turns off periodic checks.")
+        );
         for field in draft.fields.iter().filter(|f| f.section == "Limits") {
             if let Some(rules) = &field.rules {
                 if rules.min == Some(0) {
@@ -1840,6 +1829,17 @@ mod tests {
         };
         assert!(offers(ConfigScope::Person));
         assert!(!offers(ConfigScope::Project));
+    }
+
+    #[test]
+    fn forms_leave_the_git_remote_and_repository_to_each_checkout() {
+        for scope in [ConfigScope::Project, ConfigScope::Person] {
+            let editor = form("", scope, &[], Some(&Config::default())).unwrap();
+            assert!(!editor.fields.iter().any(|field| matches!(
+                field.path.join(".").as_str(),
+                "forge.remote" | "forge.repo"
+            )));
+        }
     }
 
     #[test]

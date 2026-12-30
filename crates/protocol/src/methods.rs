@@ -329,6 +329,10 @@ method_table! {
     BridgeList => "bridge.list",
     BridgeForget => "bridge.forget",
     ConnectorList => "connector.list",
+    ConnectorProjectSources => "connector.project_sources",
+    ConnectorSetProjectSources => "connector.set_project_sources",
+    ConnectorDelivery => "connector.delivery",
+    ConnectorSetDelivery => "connector.set_delivery",
     ConnectorInstall => "connector.install",
     ConnectorAuthorize => "connector.authorize",
     ConnectorComplete => "connector.complete",
@@ -426,6 +430,10 @@ impl Method {
                 | Self::DeliveryClaim
                 | Self::BridgeRegister
                 | Self::ConnectorList
+                | Self::ConnectorProjectSources
+                | Self::ConnectorDelivery
+                | Self::ConnectorSetProjectSources
+                | Self::ConnectorSetDelivery
                 | Self::ConnectorInstall
                 | Self::ConnectorAuthorize
                 | Self::ConnectorComplete
@@ -512,6 +520,10 @@ impl Method {
             | Self::KnowledgeGet
             | Self::BridgeList
             | Self::ConnectorList
+            | Self::ConnectorProjectSources
+            | Self::ConnectorDelivery
+            | Self::ConnectorSetProjectSources
+            | Self::ConnectorSetDelivery
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
             | Self::ConnectorConfigure
@@ -653,6 +665,8 @@ impl Method {
             | Self::AuditExport
             | Self::BridgeForget
             | Self::ConnectorInstall
+            | Self::ConnectorSetProjectSources
+            | Self::ConnectorSetDelivery
             | Self::ConnectorAuthorize
             | Self::ConnectorComplete
             | Self::ConnectorConfigure
@@ -754,6 +768,8 @@ impl Method {
             | Self::KnowledgeSync
             | Self::BridgeList
             | Self::ConnectorList
+            | Self::ConnectorProjectSources
+            | Self::ConnectorDelivery
             | Self::ConnectorChoices
             | Self::ConnectorPullRequestChanged
             | Self::BridgeRegister
@@ -2438,6 +2454,21 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<ConnectorListParams>(),
             schema_val::<ConnectorListResult>(),
         ),
+        Method::ConnectorProjectSources => (
+            schema_val::<ConnectorProjectParams>(),
+            schema_val::<ProjectSources>(),
+        ),
+        Method::ConnectorSetProjectSources => (
+            schema_val::<SetProjectSourcesParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorDelivery => (
+            schema_val::<ConnectorProjectParams>(),
+            schema_val::<PullRequestDelivery>(),
+        ),
+        Method::ConnectorSetDelivery => {
+            (schema_val::<SetDeliveryParams>(), schema_val::<AckResult>())
+        }
         Method::ConnectorInstall | Method::ConnectorRemove => {
             (schema_val::<ConnectorChange>(), schema_val::<AckResult>())
         }

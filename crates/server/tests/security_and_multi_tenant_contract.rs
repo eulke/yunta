@@ -215,7 +215,7 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     assert_eq!(env_err.rule, "config_project_secret_source");
 
     let forge_err = parse_config(
-        "version: 1\nforge: {repo: org/repo, connector: team}\n",
+        "version: 1\nforge: {connector: team}\n",
         ConfigScope::Project,
     )
     .expect_err("a project must not select a connector");
@@ -227,7 +227,7 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     )
     .unwrap();
     let project = parse_config(
-        "version: 1\nforge: {repo: org/repo}\n",
+        "version: 1\nforge: {remote: upstream}\n",
         ConfigScope::Project,
     )
     .unwrap();
@@ -236,7 +236,16 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
         inherited.connector,
         Some(BridgeName::parse("team").unwrap())
     );
-    assert_eq!(inherited.repo.as_deref(), Some("org/repo"));
+    assert_eq!(inherited.remote, "upstream");
+    for scope in [
+        ConfigScope::Project,
+        ConfigScope::Person,
+        ConfigScope::Organization,
+        ConfigScope::Machine,
+    ] {
+        parse_config("version: 1\nforge: {repo: org/repo}\n", scope)
+            .expect_err("only Git identifies a project's repository");
+    }
     let opt_out = parse_config(
         "version: 1\nforge: {connector: null}\n",
         ConfigScope::Project,

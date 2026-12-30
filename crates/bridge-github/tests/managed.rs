@@ -210,7 +210,7 @@ async fn an_installation_lists_repositories_by_id_and_checks_their_owner() {
         json!({
             "account":"yunta-sandbox[bot]",
             "account_label":"Acme (yunta-sandbox[bot])",
-            "sources":[{"id":"123","title":"Acme/Shop","facts":{"repository":"acme/shop"}}]
+            "sources":[{"id":"123","title":"Acme/Shop","repository_host":"github.com","repository_case_insensitive":true,"facts":{"repository":"acme/shop"}}]
         })
     );
     for repo in [

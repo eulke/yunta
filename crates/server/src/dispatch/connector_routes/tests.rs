@@ -56,6 +56,8 @@ fn target(workspace: Option<&str>, project: &str) -> ConnectorTarget {
 
 fn policy(scope: ConnectorScope) -> ConnectorPolicy {
     let source = ConnectorSource {
+        repository_host: None,
+        repository_case_insensitive: false,
         id: "acme/SHOP".into(),
         title: "Shop".into(),
         facts: [
@@ -616,6 +618,8 @@ async fn only_one_exact_source_can_offer_or_admit_a_project() {
     }
     let mut ambiguous = policy(ConnectorScope::All);
     ambiguous.sources.push(ConnectorSource {
+        repository_host: None,
+        repository_case_insensitive: false,
         id: "acme".into(),
         title: "All issues".into(),
         facts: [("site".into(), "acme".into())].into(),

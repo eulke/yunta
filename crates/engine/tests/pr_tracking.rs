@@ -541,35 +541,149 @@ async fn a_human_approval_cannot_enable_automatic_merge_of_a_different_commit() 
             if node.as_str() == "enable")));
 }
 
-/// A restarted daemon cannot follow a different provider's PR with the same number.
-/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/config.rs`, `crates/engine/src/target.rs`
+/// One repository can use HTTPS for reads and SSH for pushes. A second push
+/// destination cannot silently receive the same code.
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/config.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/server/src/dispatch.rs`
+#[test]
+fn publication_checks_the_git_push_destination_only_for_a_bound_repository() {
+    use yunta_domain::config::ForgeConfig;
+    use yunta_domain::id::BridgeName;
+    use yunta_forge::program::ProgramForge;
+
+    let f = Fixture::new();
+    let repo = f.dir.path().join("repo");
+    let git = HermeticGit::new(
+        f.dir.path().join("git-remote"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    let url = "https://git.example/org/app.git";
+    git.run(&repo, &["remote", "add", "origin", url]).unwrap();
+    let (id, name) = ForgeConfig::repository_origin(url).unwrap();
+    let port = ProgramForge::new(
+        BridgeName::parse("office").unwrap(),
+        name,
+        || Ok(()),
+        |_| panic!("checking a push must not publish"),
+    )
+    .with_repository_id(id);
+    let engine = f.engine_with(Arc::new(port));
+    let push_to = |url: &str| {
+        git.run(
+            &repo,
+            &["config", "--replace-all", "remote.origin.pushurl", url],
+        )
+        .unwrap();
+    };
+    let refused = || {
+        let error = engine.check_forge_publication().unwrap_err();
+        assert_eq!(error.rule.as_deref(), Some("forge_push_target"));
+        assert!(!error.problem.contains("PRIVATE"));
+    };
+    engine.check_forge_publication().unwrap();
+    push_to("git@git.example:org/app.git");
+    engine.check_forge_publication().unwrap();
+    git.run(&repo, &["config", "--add", "remote.origin.pushurl", url])
+        .unwrap();
+    refused();
+    for other in [
+        "git@git.example:org/other.git",
+        "https://alice:PRIVATE@elsewhere.example/org/app.git",
+        "ssh://git@git.example:2222/org/app.git",
+        "ext::PRIVATE",
+    ] {
+        push_to(other);
+        refused();
+    }
+    push_to(repo.to_str().unwrap());
+    refused();
+    let sink = f.dir.path().join("mirror.git");
+    git.run(&repo, &["init", "--bare", sink.to_str().unwrap()])
+        .unwrap();
+    push_to(sink.to_str().unwrap());
+    engine.check_forge_publication().unwrap();
+    let file = url::Url::from_file_path(&sink).unwrap();
+    push_to(file.as_str());
+    engine.check_forge_publication().unwrap();
+    push_to(&format!("{file}?other"));
+    refused();
+    push_to(&format!("/{}", sink.display()));
+    refused();
+}
+
+/// A restarted daemon cannot follow another owner's PR, even through the same provider.
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/config.rs`, `crates/engine/src/target.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/follow.rs`
 #[tokio::test]
 async fn the_connector_and_repository_stay_with_the_run_after_a_restart() {
     use yunta_domain::id::BridgeName;
     use yunta_forge::program::ProgramForge;
 
     let f = Fixture::new();
-    let person = f.dir.path().join("person");
-    std::fs::create_dir_all(&person).unwrap();
-    let open = |provider: &str, repo: &str| {
-        std::fs::write(
-            person.join("config.yaml"),
-            format!("version: 1\nforge: {{ connector: {provider}, repo: {repo} }}\n"),
-        )
+    let person_root = f.dir.path().join("person");
+    std::fs::create_dir_all(&person_root).unwrap();
+    std::fs::write(
+        person_root.join("config.yaml"),
+        "version: 1\nforge: {connector: personal}\n",
+    )
+    .unwrap();
+    let repo = f.dir.path().join("repo");
+    let sink = f.dir.path().join("push.git");
+    let path_var = yunta_testkit::host::path_var();
+    let git = HermeticGit::new(f.dir.path().join("git-remote"), &path_var).unwrap();
+    let original_url = "https://git.example/org/app.git";
+    git.run(&repo, &["init", "--bare", sink.to_str().unwrap()])
         .unwrap();
+    // Git can choose an additional destination inside linked worktrees.
+    let alternate = f.dir.path().join("other.git");
+    let linked = f.dir.path().join("linked.config");
+    git.run(&repo, &["init", "--bare", alternate.to_str().unwrap()])
+        .unwrap();
+    git.run(
+        &repo,
+        &[
+            "config",
+            "--file",
+            linked.to_str().unwrap(),
+            "remote.origin.pushurl",
+            alternate.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    git.run(
+        &repo,
+        &[
+            "config",
+            "includeIf.gitdir:**/.git/worktrees/**.path",
+            linked.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    git.run(
+        &repo,
+        &["config", "remote.origin.pushurl", sink.to_str().unwrap()],
+    )
+    .unwrap();
+    let open = |provider: &str, url: &str, owner: Option<&str>| {
+        git.run(&repo, &["config", "remote.origin.url", url])
+            .unwrap();
+        let (id, repository) = yunta_domain::config::ForgeConfig::repository_origin(url).unwrap();
         let double = f.forge.clone();
-        let original = provider == "office" && repo == "org/app";
-        f.engine_with(Arc::new(ProgramForge::new(
-            BridgeName::parse(provider).unwrap(),
-            repo.into(),
-            || Ok(()),
-            move |op| {
-                assert!(original, "a different binding must receive no operation");
-                Ok(op.execute(double.as_ref()))
-            },
-        )))
+        let original = provider == "office" && url == original_url && owner == Some("team");
+        f.engine_with(Arc::new(
+            ProgramForge::new(
+                BridgeName::parse(provider).unwrap(),
+                repository,
+                || Ok(()),
+                move |op| {
+                    assert!(original, "a different binding must receive no operation");
+                    Ok(op.execute(double.as_ref()))
+                },
+            )
+            .with_repository_id(id)
+            .with_organization(owner.map(str::to_owned)),
+        ))
     };
-    let engine = open("office", "org/app");
+    let engine = open("office", original_url, Some("team"));
     let run = f
         .start(
             &engine,
@@ -580,15 +694,105 @@ async fn the_connector_and_repository_stay_with_the_run_after_a_restart() {
     options: [{id: done, on: ci_passed}, {id: merged}, {id: closed}]"#,
         )
         .await;
-    let end = engine.fold_run_state(&run).unwrap().last_seq;
+    let state = engine.fold_run_state(&run).unwrap();
+    let pushed = git
+        .run(
+            &sink,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+        )
+        .unwrap();
+    assert_eq!(pushed.stdout.trim(), state.head_commit);
+    let other = git
+        .run(&alternate, &["for-each-ref", "refs/heads"])
+        .unwrap();
+    assert!(
+        other.stdout.is_empty(),
+        "the run's worktree cannot add a push destination"
+    );
+    assert_eq!(state.config.forge.organization.as_deref(), Some("team"));
+    assert_eq!(
+        state.config.forge.connector,
+        Some(BridgeName::parse("office").unwrap())
+    );
+    assert_eq!(
+        state.target.as_ref().unwrap().repository_id,
+        yunta_domain::config::ForgeConfig::repository_origin(original_url)
+            .unwrap()
+            .0
+    );
+    let end = state.last_seq;
+    // A retained engine still has the old port when Git changes under it.
+    git.run(
+        &repo,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://other.example/org/app.git",
+        ],
+    )
+    .unwrap();
+    let error = engine.hear_from_the_forge(&run).await.unwrap_err();
+    assert_eq!(error.rule.as_deref(), Some("forge_binding_changed"));
+    assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, end);
     drop(engine);
     f.forge.set_facts(1, f.facts());
-    for (provider, repo) in [("other", "org/app"), ("office", "org/elsewhere")] {
-        let engine = open(provider, repo);
+    for (provider, url, owner) in [
+        ("other", original_url, Some("team")),
+        (
+            "office",
+            "https://git.example/org/elsewhere.git",
+            Some("team"),
+        ),
+        ("office", "https://other.example/org/app.git", Some("team")),
+        ("office", original_url, Some("another")),
+        ("office", original_url, None),
+    ] {
+        let engine = open(provider, url, owner);
         let err = engine.hear_from_the_forge(&run).await.unwrap_err();
         assert_eq!(err.rule.as_deref(), Some("forge_binding_changed"));
         assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, end);
     }
-    let restored = open("office", "org/app");
+    let restored = open("office", original_url, Some("team"));
     assert!(restored.hear_from_the_forge(&run).await.unwrap());
+    restored.drive_run(&run, person()).await.unwrap();
+    let finished = restored.get_run(&run).unwrap();
+    let receipt = finished.receipt.unwrap();
+    let before = f.forge.get_pull_request_calls(1);
+    assert!(restored.put_verified_check(&run, &receipt));
+    assert_eq!(f.forge.get_pull_request_calls(1), before + 1);
+    assert!(f.forge.checks_for(1).iter().any(|check| {
+        check.context == "yunta/verified" && check.receipt_digest == receipt.as_str()
+    }));
+    let pr = f.forge.get_pull_request(1).unwrap();
+    let enqueue = yunta_protocol::methods::MergeQueueEnqueueParams {
+        project_id: None,
+        pr_number: pr.number,
+        run_id: run,
+        branch_name: pr.head_branch,
+        target_branch: pr.base_branch,
+        pr_head_sha: pr.head_sha,
+    };
+    drop(restored);
+    let moved = open("office", "https://other.example/org/app.git", Some("team"));
+    let error = moved
+        .followed_run(
+            &enqueue.run_id,
+            &RunRequest {
+                workflow: finished.workflow,
+                ..Default::default()
+            },
+            finished.project.as_deref().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.rule.as_deref(), Some("followed_run"));
+    drop(moved);
+    for switched in [
+        open("office", original_url, Some("other")),
+        f.engine_with(Arc::new(yunta_forge::port::UnconfiguredForge::default())),
+    ] {
+        assert!(!switched.put_verified_check(&enqueue.run_id, &receipt));
+        let error = switched.merge_queue_enqueue(&enqueue).unwrap_err();
+        assert_eq!(error.rule.as_deref(), Some("forge_binding_changed"));
+    }
 }

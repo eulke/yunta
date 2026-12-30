@@ -152,6 +152,7 @@ impl FieldRules {
             _ if key.starts_with("prices.") => Some("Zero is a model that costs nothing."),
             "limits.call_depth" => Some("Zero prevents nested workflow calls."),
             "limits.knowledge_calls_per_session" => Some("Zero prevents knowledge lookups."),
+            "forge.poll" => Some("Zero turns off periodic checks."),
             "merge_queue.max_repairs" => Some("Zero disables repair attempts."),
             _ => None,
         };

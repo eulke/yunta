@@ -16,8 +16,8 @@ use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
-    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, HostConfig, KnownCli,
-    LoadsPolicy, RunConfig, RunnerConfig,
+    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, ForgeConfig, HostConfig,
+    KnownCli, LoadsPolicy, RunConfig, RunnerConfig,
 };
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
@@ -28,7 +28,8 @@ use yunta_domain::fold::{fold, ActiveCallFrame, OpenDecision, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName,
-    ProviderId, RunId, RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    ProjectId, ProviderId, RunId, RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp,
+    WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, Cooldown, Destination, IncidentKey,
@@ -204,7 +205,7 @@ pub type ExtraSecretsHook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`]
 /// searching `path_var` for `git`, cleaning up its temporary scratch directory before returning.
-pub fn resolve_git_remote_url(project_root: &Path, remote: &str, path_var: &str) -> Option<String> {
+fn resolve_git_remote_url(project_root: &Path, remote: &str, path_var: &str) -> Option<String> {
     let scratch = std::env::temp_dir().join(format!(
         "yunta-git-remote-{}-{}",
         std::process::id(),
@@ -374,6 +375,26 @@ fn read_trusted_layers_at(
     Ok(layers)
 }
 
+/// Layered repository settings and the source of an explicit connector choice.
+/// An absent choice permits automatic selection. An explicit null does not.
+#[derive(Debug, Clone)]
+pub struct ProjectForge {
+    pub config: ForgeConfig,
+    pub project_disabled: bool,
+    pub trusted_explicit: bool,
+}
+
+impl ProjectForge {
+    /// Resolves the repository and host before selecting a connector.
+    pub fn repository_origin(&self, root: &Path, path_var: &str) -> Option<(ProjectId, String)> {
+        if !ForgeConfig::valid_remote_alias(&self.config.remote) {
+            return None;
+        }
+        let remote = resolve_git_remote_url(root, &self.config.remote, path_var)?;
+        ForgeConfig::repository_origin(&remote)
+    }
+}
+
 /// Resolves the binding from the same layers as the run. A broken layer must
 /// never silently re-enable a connector selected by a lower-priority file.
 pub fn read_project_forge(
@@ -383,8 +404,12 @@ pub fn read_project_forge(
     project_root: &Path,
     home: &Path,
     remote: bool,
-) -> Result<yunta_domain::config::ForgeConfig, Box<InvalidConfigLayer>> {
+) -> Result<ProjectForge, Box<InvalidConfigLayer>> {
     let mut layers = read_trusted_layers_at(machine, data_dir, (!remote).then_some(person_root))?;
+    let trusted_explicit = layers
+        .iter()
+        .any(|layer| layer.explicit_forge_fields.contains("connector"));
+    let mut project_disabled = false;
     if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
         let raw = read_project_config_layer_raw(project_root);
         let (state, layer) = parse_config_layer_raw(
@@ -395,9 +420,17 @@ pub fn read_project_forge(
         if let Some(invalid) = invalid_layer(ConfigScope::Project, &state) {
             return Err(invalid);
         }
+        // Project parsing permits only null for the connector.
+        project_disabled = layer
+            .as_ref()
+            .is_some_and(|layer| layer.explicit_forge_fields.contains("connector"));
         layers.extend(layer);
     }
-    Ok(resolve_layers(&layers).run.forge)
+    Ok(ProjectForge {
+        config: resolve_layers(&layers).run.forge,
+        project_disabled,
+        trusted_explicit,
+    })
 }
 
 /// Where the project layer of a host config comes from.
@@ -5522,10 +5555,7 @@ impl Engine {
         let req_text_in = raw_inputs.get("request").cloned();
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &raw_inputs, req_text_in.as_deref())?;
-        let mut cfg = (*raw_cfg_arc).clone();
-        if let Some(org) = effective_policy.as_ref() {
-            apply_policy_to_config(&mut cfg, org);
-        }
+        let mut cfg = self.run_config_with_policy(&raw_cfg_arc, effective_policy.as_ref());
         freeze_limit(&mut cfg, &wf, &ChosenLimit::default());
         let no_overrides = BTreeMap::new();
         let reach = Reach {
@@ -5951,6 +5981,21 @@ impl Engine {
             );
         };
         yunta_domain::settings::layered_form(source, scope, edits, parents, project, policy)
+    }
+
+    /// Reads the same trusted layers for a repository as the host's connector factory.
+    pub fn read_project_forge_at(
+        &self,
+        root: &Path,
+    ) -> Result<ProjectForge, Box<InvalidConfigLayer>> {
+        read_project_forge(
+            Path::new("/etc/yunta/config.yaml"),
+            &self.data_dir,
+            &self.person_root,
+            root,
+            &self.host_paths.home,
+            self.is_remote_mode(),
+        )
     }
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
@@ -6707,13 +6752,7 @@ impl Engine {
         }
 
         let active_policy = self.active_policy();
-        let cfg = if let Some(pol) = active_policy.as_ref() {
-            let mut clamped = (*cfg_report.effective).clone();
-            apply_policy_to_config(&mut clamped, pol);
-            clamped
-        } else {
-            (*cfg_report.effective).clone()
-        };
+        let cfg = self.run_config_with_policy(&cfg_report.effective, active_policy.as_ref());
 
         let mut target = None;
         if let Err(reserved) = refuse_reserved_names(req) {
@@ -11178,6 +11217,22 @@ impl Engine {
         })
     }
 
+    /// Ingestion, preflight and interactive starts resolve the same repository identity.
+    /// The host's actual selection, including an unavailable connector, supersedes YAML
+    /// before the target and the run record are built.
+    fn run_config_with_policy(&self, raw: &Config, policy: Option<&OrgPolicy>) -> Config {
+        let mut config = raw.clone();
+        if let Some(policy) = policy {
+            apply_policy_to_config(&mut config, policy);
+        }
+        if self.forge.requires_connector() {
+            config.run.forge.connector =
+                self.forge.connector().map(|(provider, _)| provider.clone());
+            config.run.forge.organization = self.forge.organization().map(str::to_owned);
+        }
+        config
+    }
+
     /// The configuration a start of this project freezes now under `allow_person`: the layers
     /// validated as a start validates them, clamped by the organization policy in force. A
     /// start and a `rebind` both read it, so a rebind applies what a new run would get. A
@@ -11189,10 +11244,7 @@ impl Engine {
     ) -> Result<StartConfig, ProtocolError> {
         let report = self.validate_config_for_start(allow_person, remote_reader)?;
         let (policy, policy_generation) = self.active_policy_snapshot();
-        let mut config = (*report.effective).clone();
-        if let Some(policy) = policy.as_ref() {
-            apply_policy_to_config(&mut config, policy);
-        }
+        let config = self.run_config_with_policy(&report.effective, policy.as_ref());
         Ok(StartConfig {
             report,
             config,
@@ -11883,7 +11935,7 @@ impl Engine {
 
     /// Whether the merge queue judged `sha`, a commit of the pull request `number` of `run_id`. It
     /// records that before it puts its own check on the commit.
-    pub fn merge_queue_judged(
+    fn merge_queue_judged(
         &self,
         run_id: &RunId,
         number: u64,
@@ -13947,6 +13999,7 @@ impl Engine {
         .unwrap_or(false);
 
         if has_remote {
+            self.check_forge_publication_to(&remote)?;
             let git_ls = self.workspace.git().clone();
             let repo_ls = self.project_root.clone();
             let remote_ls = remote.clone();
@@ -21108,7 +21161,9 @@ pub fn forge_error_to_protocol(err: yunta_forge::port::ForgeError) -> ProtocolEr
                 Some("forge_auth_refused"),
                 "forge authentication was refused",
             )
-            .with_fix("Check the connector account and repository link in Settings and retry.")
+            .with_fix(
+                "Check the connector account and repository link in Settings → Delivery and retry.",
+            )
         }
         ForgeError::Conflict(detail) => {
             tracing::warn!(error = %detail, "forge conflict");
@@ -21533,6 +21588,55 @@ mod tests {
     use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
     use yunta_testkit::plans;
 
+    /// An absent selection permits automatic choice. Explicit opt-outs at the project
+    /// and trusted layers remain distinct, including when person settings are excluded.
+    /// Reached by: `crates/domain/src/config.rs`, `crates/cli/src/main.rs`
+    #[test]
+    fn project_forge_keeps_explicit_opt_outs_separate() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let person = root.join("person");
+        let project = root.join("project");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(project.join(".yunta")).unwrap();
+        let project_file = project.join(".yunta/config.yaml");
+        let person_file = person.join("config.yaml");
+        let read = |remote| {
+            read_project_forge(
+                &root.join("machine.yaml"),
+                root,
+                &person,
+                &project,
+                &root.join("home"),
+                remote,
+            )
+        };
+        std::fs::write(&project_file, "version: 1\n").unwrap();
+        let absent = read(false).unwrap();
+        assert!(!absent.project_disabled && !absent.trusted_explicit);
+
+        std::fs::write(&person_file, "version: 1\nforge: {connector: null}\n").unwrap();
+        let disabled = read(false).unwrap();
+        assert!(!disabled.project_disabled && disabled.trusted_explicit);
+        assert!(disabled.config.connector.is_none());
+        assert!(!read(true).unwrap().trusted_explicit);
+
+        std::fs::write(&person_file, "version: 1\nforge: {connector: chosen}\n").unwrap();
+        assert_eq!(
+            read(false).unwrap().config.connector.unwrap().as_str(),
+            "chosen"
+        );
+        std::fs::write(&project_file, "version: 1\nforge: {connector: null}\n").unwrap();
+        let opted_out = read(false).unwrap();
+        assert!(opted_out.project_disabled && opted_out.trusted_explicit);
+        assert!(opted_out.config.connector.is_none());
+        let remote = read(true).unwrap();
+        assert!(remote.project_disabled && !remote.trusted_explicit);
+
+        std::fs::write(&project_file, "version: 1\nforge: {organization: other}\n").unwrap();
+        assert!(read(false).is_err());
+    }
+
     fn fixed_clock() -> Clock {
         Arc::new(Timestamp::example)
     }
@@ -21956,7 +22060,17 @@ nodes:
     #[tokio::test]
     async fn run_target_matches_preflight_ingestion_and_replay_after_a_remote_change() {
         use yunta_domain::ingestion::{WorkItemPayload, WorkItemPriority, WorkItemTarget};
-        let (_temp, engine, _) = open_test_engine();
+        let (_temp, mut engine, double) = open_test_engine();
+        let provider = BridgeName::parse("delivery").unwrap();
+        engine.forge = Arc::new(
+            yunta_forge::program::ProgramForge::new(
+                provider.clone(),
+                "acme/api".into(),
+                || Ok(()),
+                move |op| Ok(op.execute(double.as_ref())),
+            )
+            .with_organization(Some("team".into())),
+        );
         let engine = Arc::new(engine);
         let git = engine.workspace().git();
         let root = engine.project_root();
@@ -22044,6 +22158,11 @@ nodes:
         let result = engine.ingest_work_item(&work, None, actor).await.unwrap();
         let ingested = engine.get_run(&result.run_id).unwrap();
         assert_eq!(ingested.target.as_ref(), Some(&target));
+        for id in [&run.id, &result.run_id] {
+            let forge = engine.fold_run_state(id).unwrap().config.forge;
+            assert_eq!(forge.connector.as_ref(), Some(&provider));
+            assert_eq!(forge.organization.as_deref(), Some("team"));
+        }
         git.run(root, &["remote", "set-url", "origin", "/Users/private"])
             .unwrap();
         let local = engine.preflight(&request).unwrap().target.unwrap();
@@ -24047,6 +24166,12 @@ nodes:
             let remote = tmp.path().join("private-diagnostic.git");
             let git = engine.workspace().git().clone();
             if action == ForgeAction::OpenPullRequest {
+                std::fs::create_dir_all(engine.person_root()).unwrap();
+                std::fs::write(
+                    engine.person_root().join("config.yaml"),
+                    "version: 1\nforge: {connector: personal}\n",
+                )
+                .unwrap();
                 engine.forge = Arc::new(yunta_forge::port::UnconfiguredForge::new(
                     "private-diagnostic",
                 ));
@@ -24114,6 +24239,12 @@ nodes:
             if action == ForgeAction::PushBranch {
                 assert_eq!(target, engine.run_branch_name(&run.id).as_deref());
             } else {
+                let state = engine.fold_run_state(&run.id).unwrap();
+                assert!(state.config.forge.connector.is_none());
+                assert_eq!(
+                    engine.check_run_forge(&state).unwrap_err().rule.as_deref(),
+                    Some("forge_unconfigured")
+                );
                 let refs = git.run(&remote, &["for-each-ref", "refs/heads"]).unwrap();
                 assert!(
                     refs.stdout.is_empty(),

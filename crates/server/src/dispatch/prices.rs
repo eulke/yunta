@@ -151,6 +151,8 @@ holds_no_price!(
     yunta_protocol::connectors::ConnectorChoicesResult,
     yunta_protocol::connectors::ConnectorAuthorization,
     yunta_protocol::connectors::ConnectorListResult,
+    yunta_protocol::connectors::ProjectSources,
+    yunta_protocol::connectors::PullRequestDelivery,
     yunta_protocol::connectors::ConnectorPreviewResult,
     DaemonStatusView,
     DeploymentStatusResult,

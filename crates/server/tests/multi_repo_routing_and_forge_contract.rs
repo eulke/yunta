@@ -71,6 +71,15 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     }
 }
 
+fn git_origin(root: &Path, url: &str) {
+    let git = yunta_workspace::git::HermeticGit::new(
+        root.join(".git/scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(root, &["remote", "add", "origin", url]).unwrap();
+}
+
 /// Test `ForgeFactory` returning an isolated [`InMemoryForge`] per canonicalized project root.
 struct PerProjectMemoryForgeFactory {
     forges: Mutex<BTreeMap<PathBuf, Arc<InMemoryForge>>>,
@@ -402,14 +411,16 @@ async fn per_project_forge_factory_and_per_project_resume() {
     std::fs::create_dir_all(&data).unwrap();
     init_git_repo(
         &repo_a,
-        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: https://git.example/acme/repo-a\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\n",
         &[("wf-a.yaml", FAST_WF_A)],
     );
     init_git_repo(
         &repo_b,
-        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: https://git.example/acme/repo-b\n",
+        "version: 1\ncommands:\n  ok-b: \"true\"\n",
         &[("gate-b.yaml", GATE_WF_B)],
     );
+    git_origin(&repo_a, "https://git.example/acme/repo-a.git");
+    git_origin(&repo_b, "git@git.example:acme/repo-b.git");
 
     let factory = Arc::new(PerProjectMemoryForgeFactory::new());
     let engine_a = Arc::new(
@@ -430,7 +441,7 @@ async fn per_project_forge_factory_and_per_project_resume() {
     let engine_b = engine_a.for_project_root("repo-b", repo_b.clone()).unwrap();
     for (engine, name) in [(engine_a.as_ref(), "repo-a"), (&engine_b, "repo-b")] {
         assert_eq!(
-            engine.load_config().run.forge.repository_origin(None),
+            engine.cached_repository_origin(&engine.load_config().run.forge),
             Some((
                 ProjectId::from_origin(&format!("git.example/acme/{name}")),
                 format!("acme/{name}"),
@@ -3467,9 +3478,11 @@ server:
     assert_eq!(fast_path_err.code, ErrorCode::NotFound);
 }
 
+/// A Git URL stays outside configuration and history. Only its repository
+/// identity reaches a run and the delivery view.
+/// Reached by: `crates/engine/src/target.rs`, `crates/server/src/dispatch/delivery.rs`
 #[tokio::test]
-async fn forge_repo_url_query_markers_are_redacted_across_config_get_run_start_ingestion_and_historical_events(
-) {
+async fn git_origin_is_redacted_across_settings_run_start_ingestion_and_historical_events() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo-private-url");
     let person = tmp.path().join("person");
@@ -3489,11 +3502,12 @@ async fn forge_repo_url_query_markers_are_redacted_across_config_get_run_start_i
 version: 1
 commands:
   ok-a: \"true\"
-forge:
-  repo: \"https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE\"
-  remote: origin
 ",
         &[("wf-a.yaml", FAST_WF_A)],
+    );
+    git_origin(
+        &repo,
+        "https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE",
     );
 
     let engine = Arc::new(
@@ -3536,7 +3550,7 @@ forge:
             !encoded.contains("PROXY_PASS_FIXTURE"),
             "config.get (remote={is_remote}) leaked proxy password: {encoded}"
         );
-        assert_eq!(cfg_val["forge"]["repo"].as_str(), Some("team/review"));
+        assert!(cfg_val["forge"].get("repo").is_none());
         assert_eq!(cfg_val["forge"]["remote"].as_str(), Some("origin"));
         if is_remote {
             assert!(
@@ -3546,6 +3560,21 @@ forge:
         }
     }
 
+    let delivery = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "connector.delivery",
+                json!({"project":"default"}),
+            ),
+            Surface::Web,
+            &local_admin,
+        )
+        .await
+        .result
+        .unwrap();
+    assert_eq!(delivery["repository"], "team/review");
+    assert!(!delivery.to_string().contains("PRIVATE_FIXTURE"));
     let start_val = disp
         .handle_with_auth(
             RpcRequest::new(RpcId::Number(2), "run.start", json!({ "workflow": "wf-a" })),
@@ -3619,7 +3648,6 @@ forge:
             target.as_deref().and_then(|t| t.repository.as_deref()),
             Some("team/review")
         );
-        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
         assert_eq!(config.forge.remote, "origin");
     }
 
@@ -3689,13 +3717,10 @@ forge:
         target.as_deref().and_then(|t| t.repository.as_deref()),
         Some("team/review")
     );
-    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
     assert_eq!(config.forge.remote, "origin");
 
     let historical_run_id = RunId::from_parts(1_760_000_000_200, 0xA201);
     let mut historical_cfg = yunta_domain::config::RunConfig::default();
-    historical_cfg.forge.repo =
-        Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
     historical_cfg.forge.remote = "/private/host/remote".to_string();
     engine
         .store_arc()
@@ -3758,12 +3783,11 @@ forge:
     let EventBody::RunCreated { config, .. } = &hist_page.items[0].body else {
         panic!("historical event must be RunCreated");
     };
-    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
     assert_eq!(config.forge.remote, "<redacted>");
 }
 
 /// Two repositories can both have a PR #1. A workflow edit belongs to the
-/// project, program and repository that opened its draft.
+/// project, owner, program and repository that opened its draft.
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/forge/src/program.rs`
 #[tokio::test]
 async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
@@ -3771,31 +3795,43 @@ async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("checkout");
     init_git_repo(&repo, "version: 1\ncommands:\n  ok-a: \"true\"\n", &[]);
-    let backend = InMemoryForge::new();
-    let open = |name: &str, repository: &str, service: InMemoryForge| {
-        let program = ProgramForge::new(
-            BridgeName::parse(name).unwrap(),
-            repository.into(),
-            || Ok(()),
-            move |call| Ok(call.execute(&service)),
-        );
-        let engine = Engine::open(
-            repo.clone(),
-            tmp.path().join("person"),
-            tmp.path().join("data"),
-            Arc::new(program),
-            fixed_clock(),
-            true,
-            yunta_testkit::host::host_paths(tmp.path().join("home")),
-        )
+    let mirror = tmp.path().join("mirror.git");
+    let git = yunta_workspace::git::HermeticGit::new(
+        repo.join(".git/scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(&repo, &["init", "--bare", mirror.to_str().unwrap()])
         .unwrap();
-        Dispatcher::new(
-            Arc::new(engine),
-            tmp.path().join("daemon.sock"),
-            "alice".into(),
-        )
-        .unwrap()
-    };
+    git_origin(&repo, mirror.to_str().unwrap());
+    let backend = InMemoryForge::new();
+    let open =
+        |name: &str, host: &str, repository: &str, owner: Option<&str>, service: InMemoryForge| {
+            let program = ProgramForge::new(
+                BridgeName::parse(name).unwrap(),
+                repository.into(),
+                || Ok(()),
+                move |call| Ok(call.execute(&service)),
+            )
+            .with_organization(owner.map(str::to_owned))
+            .with_repository_id(ProjectId::from_origin(&format!("{host}/{repository}")));
+            let engine = Engine::open(
+                repo.clone(),
+                tmp.path().join("person"),
+                tmp.path().join("data"),
+                Arc::new(program),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
+            )
+            .unwrap();
+            Dispatcher::new(
+                Arc::new(engine),
+                tmp.path().join("daemon.sock"),
+                "alice".into(),
+            )
+            .unwrap()
+        };
     let auth = AuthContext::remote_principal("alice".into(), Role::Admin, None);
     let get = || RpcRequest::new(RpcId::Number(1), "workflow.get", json!({"name": "ship"}));
     let save = |expected: Value| {
@@ -3808,15 +3844,31 @@ async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
             }),
         )
     };
-    let first = open("forest", "acme/shop", backend.clone());
+    let first = open(
+        "forest",
+        "a.test",
+        "acme/shop",
+        Some("north"),
+        backend.clone(),
+    );
     let saved = first
         .handle_with_auth(save(json!({"kind": "absent"})), Surface::Web, &auth)
         .await;
-    let revision = saved.result.as_ref().expect("opens draft")["revision"].clone();
+    let revision = saved
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("opens draft: {:?}", saved.error))["revision"]
+        .clone();
     drop(first);
-    for (name, repo) in [("meadow", "acme/shop"), ("forest", "acme/other")] {
+    for (name, host, repo, owner) in [
+        ("meadow", "a.test", "acme/shop", Some("north")),
+        ("forest", "b.test", "acme/shop", Some("north")),
+        ("forest", "a.test", "acme/other", Some("north")),
+        ("forest", "a.test", "acme/shop", Some("south")),
+        ("forest", "a.test", "acme/shop", None),
+    ] {
         let alternate = InMemoryForge::new();
-        let other = open(name, repo, alternate.clone());
+        let other = open(name, host, repo, owner, alternate.clone());
         let read = other.handle_with_auth(get(), Surface::Web, &auth).await;
         assert_eq!(
             read.error.expect("no draft here").data.code,
@@ -3838,7 +3890,13 @@ async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
             Some("stale_revision")
         );
     }
-    let original = open("forest", "acme/shop", backend.clone());
+    let original = open(
+        "forest",
+        "a.test",
+        "acme/shop",
+        Some("north"),
+        backend.clone(),
+    );
     let read = original.handle_with_auth(get(), Surface::Web, &auth).await;
     assert_eq!(read.result.unwrap()["revision"], revision);
 }

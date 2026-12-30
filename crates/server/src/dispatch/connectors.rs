@@ -158,6 +158,9 @@ impl Dispatcher {
             let request = private_params(params)?;
             return self.connector_list(auth, request).await;
         }
+        if method == "connector.project_sources" {
+            return self.project_sources(auth, private_params(params)?).await;
+        }
         if auth.transport != Transport::Protected || auth.project.is_some() {
             return Err(denied());
         }
@@ -187,6 +190,20 @@ impl Dispatcher {
                     }
                     Completion::Reply(reply) => to_val(reply),
                 }
+            }
+            "connector.set_project_sources" => {
+                let p: SetProjectSourcesParams = private_params(params)?;
+                self.edit_connection(
+                    auth,
+                    &p.connection,
+                    p.revision,
+                    |entry, rights, directory| {
+                        self.set_project_sources(
+                            auth, entry, rights, directory, p.target, p.sources,
+                        )
+                    },
+                )?;
+                Some(p.connection)
             }
             "connector.configure" => {
                 let p: ConnectorConfigureParams = private_params(params)?;

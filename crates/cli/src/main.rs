@@ -3116,7 +3116,7 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
         project: &str,
         root: &std::path::Path,
     ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
-        use yunta_engine::engine::{read_project_forge, resolve_git_remote_url};
+        use yunta_engine::engine::read_project_forge;
         use yunta_forge::port::UnconfiguredForge;
 
         let unavailable = |reason| std::sync::Arc::new(UnconfiguredForge::new(reason));
@@ -3132,23 +3132,13 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
                 "Fix the invalid configuration before selecting a repository connector.",
             );
         };
-        let Some(provider) = config.connector.clone() else {
+        let Some(repository) = config.repository_origin(root, &self.host_paths.path_var) else {
             return unavailable(
-                "Set `forge.connector` in trusted configuration and link a repository in Settings.",
-            );
-        };
-        let remote = if config.repo.is_none() {
-            resolve_git_remote_url(root, &config.remote, &self.host_paths.path_var)
-        } else {
-            None
-        };
-        let Some((_, repository)) = config.repository_origin(remote.as_deref()) else {
-            return unavailable(
-                "Set `forge.repo` or configure a Git remote for the linked repository.",
+                "Configure a Git remote for this project and check Settings → Delivery.",
             );
         };
         self.connectors
-            .for_project(provider, project.into(), root, repository)
+            .select_for_project(project, root, &config, repository)
     }
 }
 
@@ -3296,8 +3286,8 @@ async fn run_sandbox_helper_cmd(
 mod tests {
     use super::*;
 
-    /// A project may name its repository or opt out. It cannot select a connector,
-    /// and an invalid layer cannot fall back to another account.
+    /// Each checkout supplies its own Git remote. A project can opt out, but a
+    /// malformed layer cannot fall back to another account.
     /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/engine.rs`, `crates/server/src/connectors/forge.rs`
     #[test]
     #[allow(clippy::unwrap_used)]
@@ -3320,8 +3310,22 @@ mod tests {
             remote: false,
         };
         let config = project.join(".yunta/config.yaml");
-        let repo = "version: 1\nforge:\n  repo: org/group/shop.git\n";
-        std::fs::write(&config, repo).unwrap();
+        let source = "version: 1\nforge:\n  remote: upstream\n";
+        std::fs::write(&config, source).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("git"),
+            &factory.host_paths.path_var,
+        )
+        .unwrap();
+        let second = tmp.path().join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        for (root, alias, remote) in [
+            (&project, "upstream", "git@git.example:org/group/shop.git"),
+            (&second, "origin", "https://git.example/org/billing.git"),
+        ] {
+            git.run(root, &["init", "-b", "main"]).unwrap();
+            git.run(root, &["remote", "add", alias, remote]).unwrap();
+        }
         let selected = |factory: &ProductionForgeFactory| {
             let port = factory.build_for_project("default", &project);
             port.connector()
@@ -3338,11 +3342,22 @@ mod tests {
         }
         factory.remote = true;
         assert_eq!(selected(&factory).as_deref(), Some("team/org/group/shop"));
+        let shop = factory.build_for_project("shop", &project);
+        let billing = factory.build_for_project("billing", &second);
+        let team = yunta_domain::id::BridgeName::parse("team").unwrap();
+        assert_eq!(shop.connector(), Some((&team, "org/group/shop")));
+        assert_eq!(billing.connector(), Some((&team, "org/billing")));
+        assert_ne!(shop.repository_id(), billing.repository_id());
+        git.run(&second, &["remote", "remove", "origin"]).unwrap();
+        assert!(factory
+            .build_for_project("billing", &second)
+            .connector()
+            .is_none());
         for setting in ["null", "other", "team", "../bin"] {
-            std::fs::write(&config, format!("{repo}  connector: {setting}\n")).unwrap();
+            std::fs::write(&config, format!("{source}  connector: {setting}\n")).unwrap();
             assert_eq!(selected(&factory), None);
         }
-        std::fs::write(&config, repo).unwrap();
+        std::fs::write(&config, source).unwrap();
         std::fs::write(&org, "version: 1\nforge:\n  connector: [\n").unwrap();
         assert_eq!(selected(&factory), None);
     }

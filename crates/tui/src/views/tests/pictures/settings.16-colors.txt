@@ -1,7 +1,7 @@
 == 100 columns, limits of a project
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
@@ -27,7 +27,7 @@
 == 100 columns, nobody set a limit
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
@@ -53,12 +53,12 @@
 == 100 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · person · 63/68 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · person · 61/66 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;1;44m person ^[[0m ^[[0;90m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Upstream proxy               ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  CA bundle                    ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mDelivery^[[0m                                                                                          ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Git remote                   ^[[0;90morigin · inherited^[[0m                                                 ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Repository                   ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Pull request title           ^[[0;90mInherited^[[0m                                                          ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Polling interval             ^[[0;90m1m (60s) · inherited^[[0m                                               ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Merge method                 ^[[0;90mYunta merges through the PR API · inherited^[[0m                        ^[[0;96m│^[[0m

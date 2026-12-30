@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yunta_domain::id::{BridgeName, Timestamp};
+use yunta_domain::id::{BridgeName, ProjectId, Timestamp};
 use yunta_domain::pull_request::{PullRequestFacts, PullRequestSettings, ReviewState};
 
 /// Error returned by a [`ForgePort`] implementation.
@@ -183,6 +183,22 @@ pub trait ForgePort: Send + Sync {
         None
     }
 
+    /// The organization that selects this connector, or none for standalone projects.
+    fn organization(&self) -> Option<&str> {
+        None
+    }
+
+    /// The Git origin pins the host as well as the path, even across a connector change.
+    fn repository_id(&self) -> Option<&ProjectId> {
+        None
+    }
+
+    /// A host-managed port needs a matching connector even when none is selected.
+    /// Direct ports supplied by embedders can operate without one.
+    fn requires_connector(&self) -> bool {
+        self.connector().is_some()
+    }
+
     /// Checks the project binding before publishing a Git branch. The operation
     /// itself must still recheck the link because it can change during the push.
     fn check_publication(&self) -> Result<(), ForgeError> {
@@ -302,6 +318,10 @@ impl UnconfiguredForge {
 }
 
 impl ForgePort for UnconfiguredForge {
+    fn requires_connector(&self) -> bool {
+        true
+    }
+
     fn check_publication(&self) -> Result<(), ForgeError> {
         Err(self.err())
     }

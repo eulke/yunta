@@ -126,6 +126,10 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::DeliveryClaim
         | Method::BridgeRegister
         | Method::ConnectorList
+        | Method::ConnectorProjectSources
+        | Method::ConnectorSetProjectSources
+        | Method::ConnectorDelivery
+        | Method::ConnectorSetDelivery
         | Method::ConnectorInstall
         | Method::ConnectorAuthorize
         | Method::ConnectorComplete

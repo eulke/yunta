@@ -8579,7 +8579,6 @@ env:
   pass: [CARGO_HOME]
 forge:
   remote: upstream
-  repo: acme/demo
   connector: team
 permissions:
   outside_plan: { ask_in: [src/**], ask_after_files: 2 }
@@ -8678,7 +8677,6 @@ nodes:
         })
         .expect("RunCreated present");
     assert_eq!(created_cfg.forge.remote, "upstream");
-    assert_eq!(created_cfg.forge.repo.as_deref(), Some("acme/demo"));
     assert_eq!(
         created_cfg.forge.connector,
         Some(yunta_domain::id::BridgeName::parse("team").unwrap())

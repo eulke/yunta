@@ -26,11 +26,13 @@ mod bridges;
 mod connector_access;
 pub(crate) mod connector_routes;
 mod connectors;
+mod delivery;
 mod forge_notices;
 mod ingestion;
 mod initiative_ops;
 mod organizations;
 mod prices;
+mod project_sources;
 mod routing;
 mod work;
 mod workspaces;
@@ -63,7 +65,7 @@ use yunta_engine::engine::{
     workspace_error_to_protocol, yaml_error_to_protocol, Admission,
 };
 use yunta_engine::follow::FollowedRun;
-use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
+use yunta_forge::port::PullRequestSpec;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, AuditRecord,
@@ -1733,6 +1735,8 @@ impl Dispatcher {
                         | Method::ConnectorControl
                         | Method::ConnectorAccess
                         | Method::ConnectorConfigure
+                        | Method::ConnectorSetProjectSources
+                        | Method::ConnectorSetDelivery
                         | Method::OrganizationRemove
                         | Method::TeamSave
                         | Method::TeamRemove
@@ -2011,6 +2015,12 @@ impl Dispatcher {
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
             "connector.choices" => return self.connector_choices(params, auth),
+            "connector.delivery" => {
+                return yunta_blocking::run(|| self.delivery_settings(auth, parse_params(params)?))
+            }
+            "connector.set_delivery" => {
+                return yunta_blocking::run(|| self.set_delivery(auth, parse_params(params)?))
+            }
             "connector.pull_request_changed" => {
                 return self.queue_forge_reads(auth, parse_params(params)?)
             }
@@ -6296,7 +6306,7 @@ impl Dispatcher {
         if run.status != RunStatus::Finished || run.head_commit.is_empty() {
             return;
         }
-        let (Some(pull_request), Some(receipt)) = (&run.pull_request, &run.receipt) else {
+        let (Some(_), Some(receipt)) = (&run.pull_request, &run.receipt) else {
             return;
         };
         let Ok(engine) = self.engine_for_run(&run.id) else {
@@ -6306,18 +6316,10 @@ impl Dispatcher {
         if !checks.is_ok_and(|mut checks| checks.is_new(&run.id, receipt)) {
             return;
         }
-        let (run_id, number) = (run.id.clone(), pull_request.number);
-        let check = CommitCheckSpec {
-            sha: run.head_commit.clone(),
-            context: "yunta/verified".to_string(),
-            state: "success".to_string(),
-            description: format!("Verified receipt {receipt} for {}", run.workflow),
-            workflow_digest: String::new(),
-            receipt_digest: receipt.as_str().to_string(),
-        };
+        let (run_id, receipt) = (run.id.clone(), receipt.clone());
         let checks_put = Arc::clone(&self.checks_put);
         tokio::task::spawn_blocking(move || {
-            if put_verified_check(&engine, &run_id, number, check) {
+            if engine.put_verified_check(&run_id, &receipt) {
                 return;
             }
             if let Ok(mut checks) = checks_put.lock() {
@@ -6488,7 +6490,8 @@ impl Dispatcher {
             Ok(())
         };
 
-        target_engine.check_forge_publication()?;
+        let remote = target_engine.load_config().run.forge.remote.clone();
+        target_engine.check_forge_publication_to(&remote)?;
         let mut existing_draft = store
             .get_workflow_draft_pr(project_id, workflow_name)
             .map_err(store_err)?;
@@ -6613,7 +6616,7 @@ impl Dispatcher {
         let commit_spec = WorkflowDraftCommitSpec {
             git: target_engine.workspace().git().clone(),
             repo_root: target_engine.project_root().to_path_buf(),
-            remote: target_engine.load_config().run.forge.remote.clone(),
+            remote,
             remote_auth: target_engine.remote_git_auth(),
             workflow_name: workflow_name.to_string(),
             branch: branch.clone(),
@@ -8069,8 +8072,21 @@ impl Dispatcher {
         }
     }
 
-    fn active_default_engine(&self) -> Arc<yunta_engine::engine::Engine> {
+    /// The startup engine can predate registry attachment. Once replaced, validate
+    /// the cached peer on subsequent reads, just as for a registered project.
+    fn default_engine_needs_refresh(&self) -> bool {
         if self.default_engine_stale.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.forge_selection_current(crate::project_names::DEFAULT, &self.engine) {
+            return false;
+        }
+        self.default_engine_stale.store(true, Ordering::Release);
+        true
+    }
+
+    fn active_default_engine(&self) -> Arc<yunta_engine::engine::Engine> {
+        if self.default_engine_needs_refresh() {
             if let Ok(refreshed) = self.engine_for_local_root(self.engine.project_root()) {
                 return refreshed;
             }
@@ -8087,7 +8103,7 @@ impl Dispatcher {
         let canon =
             std::fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
         if self.is_default_root(&canon) {
-            if self.default_engine_stale.load(Ordering::Acquire) {
+            if self.default_engine_needs_refresh() {
                 return self.engine_at_project(crate::project_names::DEFAULT, &canon);
             }
             return Ok(Arc::clone(&self.engine));
@@ -8358,19 +8374,22 @@ self.engine.person_root(),
     }
 
     /// Two project names can share one checkout while carrying different connector
-    /// permissions. Only reuse an engine when both the name and the folder match.
+    /// permissions. Recheck ownership and selection outside the engine cache lock.
     fn engine_at_project(
         &self,
         project: &str,
         canon_root: &Path,
     ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
-        if let Ok(guard) = self.project_engines.lock() {
-            if let Some(cached) = guard.get(project) {
-                let cached_canon = std::fs::canonicalize(cached.project_root())
-                    .unwrap_or_else(|_| cached.project_root().to_path_buf());
-                if cached_canon == canon_root {
-                    return Ok(Arc::clone(cached));
-                }
+        let cached = self
+            .project_engines
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(project).cloned());
+        if let Some(cached) = cached {
+            let cached_canon = std::fs::canonicalize(cached.project_root())
+                .unwrap_or_else(|_| cached.project_root().to_path_buf());
+            if cached_canon == canon_root && self.forge_selection_current(project, &cached) {
+                return Ok(cached);
             }
         }
         // Folder-scoped state such as provider quota notices uses the daemon's
@@ -8959,48 +8978,6 @@ self.engine.person_root(),
     }
 }
 
-/// Puts `check` on the pull request `number` of `run_id` while the commit it speaks of is the one
-/// there, and says whether that is settled: the forge took it, or it has nothing left to say. The
-/// merge queue judged the commit since, whose check of it says more than the run's, or the run was
-/// deleted, and what the queue found went with it.
-fn put_verified_check(
-    engine: &yunta_engine::engine::Engine,
-    run_id: &RunId,
-    number: u64,
-    mut check: CommitCheckSpec,
-) -> bool {
-    let forge = engine.forge();
-    let there = forge.get_pull_request(number);
-    if !there.is_ok_and(|there| there.head_sha == check.sha) {
-        return false;
-    }
-    match engine.merge_queue_judged(run_id, number, &check.sha) {
-        Ok(false) => {}
-        Ok(true) => return true,
-        Err(_) => return false,
-    }
-    let Ok(events) = engine.events_for_run(run_id) else {
-        return false;
-    };
-    let digest_of = |event: yunta_domain::event::Event| match event.body {
-        EventBody::RunCreated {
-            workflow_digest, ..
-        } => Some(workflow_digest),
-        _ => None,
-    };
-    let Some(digest) = events.into_iter().find_map(digest_of) else {
-        return true;
-    };
-    check.workflow_digest = digest.as_str().to_string();
-    match forge.publish_commit_check(number, &check) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(run = %run_id, %error, "Cannot put a run's check on its pull request");
-            false
-        }
-    }
-}
-
 /// Drives `run_id` in a task of its own, for a call that already answered, and then does what the
 /// call does after an inline drive, through `dispatcher` when there is one. The call publishes
 /// nothing itself: the engine's sink tells subscribers each event as it is written, so the view
@@ -9520,11 +9497,17 @@ fn canonical_config_lock_key(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// The same project can change connectors or repositories. Namespace both the
+/// The same project can change owners, connectors or repositories. Namespace both the
 /// stored draft and its Git branch so a PR number never crosses that boundary.
 fn workflow_draft_scope(engine: &yunta_engine::engine::Engine, project: &str) -> Option<String> {
-    let (program, repository) = engine.forge_port().connector()?;
-    let binding = format!("{program}\0{repository}\0{project}");
+    let port = engine.forge_port();
+    let (program, repository) = port.connector()?;
+    let owner = port.organization().unwrap_or_default();
+    let origin = port
+        .repository_id()
+        .map(|id| id.as_str())
+        .unwrap_or_default();
+    let binding = format!("{program}\0{repository}\0{project}\0{owner}\0{origin}");
     Some(yunta_engine::engine::Engine::digest_hex(binding.as_bytes()))
 }
 

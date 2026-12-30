@@ -465,6 +465,11 @@ impl Dispatcher {
                 .validate(&catalog.organizations, &catalog.teams, &catalog.items)
                 .map_err(|msg| ProtocolError::invalid("organization", msg))?;
             self.verify_registered_projects(&organization.projects)?;
+            // A name can return after removal. Clear the old choice before the
+            // new owner becomes visible, even if a previous removal stopped early.
+            if existing.is_none() {
+                self.connectors.forget_delivery(&organization.id)?;
+            }
             catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
             catalog.actor = auth.actor_id.clone();
             organization.revision = catalog.revision.unsigned_abs();

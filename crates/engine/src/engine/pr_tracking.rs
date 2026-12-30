@@ -3,8 +3,10 @@
 //! question can commit its evidence and answer together.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
+use yunta_domain::config::ForgeConfig;
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RoutingDecision, RunStatus,
 };
@@ -13,7 +15,7 @@ use yunta_domain::id::{Digest, OptionId, RunId, Timestamp};
 use yunta_domain::pull_request::{PullRequestFacts, PullRequestSignal, ReviewState};
 use yunta_domain::workflow::{GateNode, NodeKind};
 use yunta_forge::port::{
-    PullRequestNeeds, PullRequestObservation, PullRequestState, PullRequestTarget,
+    CommitCheckSpec, PullRequestNeeds, PullRequestObservation, PullRequestState, PullRequestTarget,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_store::traits::StoreError;
@@ -89,33 +91,178 @@ impl Waiting<'_> {
 impl Engine {
     /// A branch must not leave the checkout when no connector can publish it.
     pub fn check_forge_publication(&self) -> Result<(), ProtocolError> {
+        self.check_forge_publication_to(&self.load_config_arc().run.forge.remote)
+    }
+
+    /// Checks the same alias the caller pushes to. Git can assign it several push
+    /// destinations or a different transport from the one used for fetching.
+    pub fn check_forge_publication_to(&self, remote: &str) -> Result<(), ProtocolError> {
         self.forge.check_publication().map_err(|_| {
             ProtocolError::refused(
                 "forge_unconfigured",
-                "Select a pull request connector in trusted configuration and link this repository in Settings before publishing.",
+                "Check the connector and repository link in Settings → Delivery before publishing.",
             )
-        })
+        })?;
+        let Some(id) = self.forge.repository_id() else {
+            return Ok(());
+        };
+        let mismatch = || {
+            ProtocolError::refused(
+                "forge_push_target",
+                "Configure one Git push URL for the repository shown in Settings → Delivery or use a local bare mirror.",
+            )
+        };
+        if !ForgeConfig::valid_remote_alias(remote) {
+            return Err(mismatch());
+        }
+        let output = self
+            .workspace()
+            .git()
+            .run(
+                self.project_root(),
+                &["remote", "get-url", "--push", "--all", "--", remote],
+            )
+            .map_err(|_| mismatch())?;
+        let mut destinations = output.stdout.lines();
+        let url = destinations.next().ok_or_else(mismatch)?;
+        if destinations.next().is_some() {
+            return Err(mismatch());
+        }
+        let matches = match ForgeConfig::repository_origin(url) {
+            Some((push, _)) => &push == id,
+            None => self.local_bare_mirror(url),
+        };
+        if !matches {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 
-    /// A PR number only identifies a change within the repository selected at run start.
+    fn local_bare_mirror(&self, destination: &str) -> bool {
+        let path = Path::new(destination);
+        let mirror = if destination.starts_with("file://") {
+            let Ok(url) = url::Url::parse(destination) else {
+                return false;
+            };
+            if url.has_host() || url.query().is_some() || url.fragment().is_some() {
+                return false;
+            }
+            let Ok(path) = url.to_file_path() else {
+                return false;
+            };
+            path
+        } else if path.is_absolute() || !destination.contains(':') {
+            self.project_root().join(path)
+        } else {
+            return false;
+        };
+        let path = mirror.to_string_lossy();
+        if path.starts_with("//") || path.starts_with(r"\\") {
+            return false;
+        }
+        self.workspace()
+            .git()
+            .run(&mirror, &["rev-parse", "--is-bare-repository"])
+            .is_ok_and(|result| result.stdout.trim() == "true")
+    }
+
+    /// A PR number belongs to the owner, connector and repository selected at run start.
     pub(crate) fn check_run_forge(&self, state: &RunState) -> Result<(), ProtocolError> {
-        if let Some((provider, repo)) = self.forge.connector() {
-            let recorded = state
-                .target
-                .as_ref()
-                .and_then(|target| target.repository.as_deref());
-            if state.config.forge.connector.as_ref() != Some(provider) || recorded != Some(repo) {
-                return Err(ProtocolError::refused(
-                    "forge_binding_changed",
-                    "Restore the connector and repository this run started with before accessing its pull request.",
-                ));
+        if !self.forge.requires_connector() {
+            return Ok(());
+        }
+        let Some(provider) = state.config.forge.connector.as_ref() else {
+            return Err(ProtocolError::refused(
+                "forge_unconfigured",
+                "This run started without a pull request connector. Check Settings → Delivery and start a new run.",
+            ));
+        };
+        let changed = || {
+            ProtocolError::refused(
+                "forge_binding_changed",
+                "Restore this run's original owner, connector and repository before accessing its pull request.",
+            )
+        };
+        let (active, repository) = self.forge.connector().ok_or_else(changed)?;
+        let target = state.target.as_deref().ok_or_else(changed)?;
+        if active != provider
+            || target.repository.as_deref() != Some(repository)
+            || state.config.forge.organization.as_deref() != self.forge.organization()
+        {
+            return Err(changed());
+        }
+        // The run keeps its original alias. A project can switch aliases while
+        // that one starts pointing at a different host, even with the same path.
+        if let Some(id) = self.forge.repository_id() {
+            let (current, _) = self
+                .cached_repository_origin(&state.config.forge)
+                .ok_or_else(changed)?;
+            if id != &target.repository_id || &current != id {
+                return Err(changed());
             }
         }
         Ok(())
     }
 
+    /// Publishes a finished run's receipt only to its original PR. A different binding
+    /// must not even receive a read of its PR number. A missing run, superseded receipt
+    /// or more recent queue judgment needs no retry.
+    pub fn put_verified_check(&self, run_id: &RunId, receipt: &Digest) -> bool {
+        let Ok(state) = self.fold_run_state(run_id) else {
+            return false;
+        };
+        let (Some(pr), Some(digest), Some(workflow)) = (
+            state.pull_request.as_deref(),
+            state.workflow_digest.as_ref(),
+            state.workflow.as_ref(),
+        ) else {
+            return true;
+        };
+        if state.status != RunStatus::Finished || state.receipt.as_ref() != Some(receipt) {
+            return true;
+        }
+        if self.check_run_forge(&state).is_err() || pr.head_sha != state.head_commit {
+            return false;
+        }
+        let target = PullRequestTarget::from(pr);
+        if !self
+            .forge
+            .get_pull_request(pr.number)
+            .is_ok_and(|live| target.check(&live).is_ok())
+        {
+            return false;
+        }
+        match self.merge_queue_judged(run_id, pr.number, &pr.head_sha) {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(_) => return false,
+        }
+        // Deleting a run while the forge is answering also removes its queue history.
+        // A finished run cannot change, but it must still exist before publishing.
+        match self.store.get_run_status(run_id.as_str()) {
+            Ok(Some(status)) if status == RunStatus::Finished.as_str() => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+        let check = CommitCheckSpec {
+            sha: state.head_commit,
+            context: "yunta/verified".to_string(),
+            state: "success".to_string(),
+            description: format!("Verified receipt {receipt} for {workflow}"),
+            workflow_digest: digest.as_str().to_string(),
+            receipt_digest: receipt.as_str().to_string(),
+        };
+        match self.forge.publish_commit_check(pr.number, &check) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(run = %run_id, %error, "Cannot put a run's check on its pull request");
+                false
+            }
+        }
+    }
+
     pub(super) fn check_queue_forge(&self, parent: &str) -> Result<(), ProtocolError> {
-        if self.forge.connector().is_none() {
+        if !self.forge.requires_connector() {
             return Ok(());
         }
         let run = RunId::parse(parent).map_err(|_| {

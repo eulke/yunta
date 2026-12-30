@@ -2753,78 +2753,47 @@ mod tests {
         assert!(config.personality.is_none());
     }
 
-    /// A remote reader sees redacted repository metadata for historical `run_created` events:
-    /// query markers and unsafe remote paths disappear while valid repository and remote names
-    /// stay intact.
+    /// Historical events can contain a URL or path in the remote field.
+    /// Reached by: `crates/domain/src/config.rs`
     #[test]
-    fn a_remote_reader_redacts_historical_run_created_repository_metadata() {
-        let mut unsafe_cfg = RunConfig::default();
-        unsafe_cfg.forge.repo =
-            Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
-        unsafe_cfg.forge.remote = "/private/local/remote".to_string();
-
-        let mut body = EventBody::RunCreated {
-            project: ProjectId::from_origin("example.invalid/team/review"),
-            target: None,
-            workflow: WorkflowName::parse("ci").unwrap(),
-            workflow_digest: Digest::example(),
-            config: Box::new(unsafe_cfg),
-            base_sha: "0000000000000000000000000000000000000000".to_string(),
-            inputs: BTreeMap::new(),
-            given_gates: BTreeMap::new(),
-            work_item_fingerprint: None,
-            effective_level: None,
-            spend_project: None,
-            ask_always: false,
-            runner_overrides: BTreeMap::new(),
-            models: Default::default(),
-            merge_repair_item_id: None,
-            workflow_pack: None,
-            workflow_pack_digest: None,
-            project_config_blob: None,
-            remote_caller: false,
-        };
-        body.redact_launch_for_remote();
-        let EventBody::RunCreated { config, .. } = body else {
-            panic!("the event keeps its kind");
-        };
-        let encoded = serde_json::to_string(&config).unwrap();
-        assert!(!encoded.contains("PRIVATE_FIXTURE"), "{encoded}");
-        assert!(!encoded.contains("/private/local/remote"), "{encoded}");
-        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
-        assert_eq!(config.forge.remote, "<redacted>");
-
-        let mut safe_cfg = RunConfig::default();
-        safe_cfg.forge.repo =
-            Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
-        safe_cfg.forge.remote = "origin".to_string();
-        let mut safe_body = EventBody::RunCreated {
-            project: ProjectId::from_origin("example.invalid/team/review"),
-            target: None,
-            workflow: WorkflowName::parse("ci").unwrap(),
-            workflow_digest: Digest::example(),
-            config: Box::new(safe_cfg),
-            base_sha: "0000000000000000000000000000000000000000".to_string(),
-            inputs: BTreeMap::new(),
-            given_gates: BTreeMap::new(),
-            work_item_fingerprint: None,
-            effective_level: None,
-            spend_project: None,
-            ask_always: false,
-            runner_overrides: BTreeMap::new(),
-            models: Default::default(),
-            merge_repair_item_id: None,
-            workflow_pack: None,
-            workflow_pack_digest: None,
-            project_config_blob: None,
-            remote_caller: false,
-        };
-        safe_body.redact_launch_for_remote();
-        let EventBody::RunCreated { config, .. } = safe_body else {
-            panic!("the event keeps its kind");
-        };
-        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
-        assert_eq!(config.forge.remote, "origin");
+    fn a_remote_reader_only_sees_a_safe_git_remote_alias() {
+        for (remote, expected) in [
+            (
+                "https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE",
+                "<redacted>",
+            ),
+            ("/private/local/remote", "<redacted>"),
+            ("origin", "origin"),
+        ] {
+            let mut cfg = RunConfig::default();
+            cfg.forge.remote = remote.to_owned();
+            let mut body = EventBody::RunCreated {
+                project: ProjectId::from_origin("example.invalid/team/review"),
+                target: None,
+                workflow: WorkflowName::parse("ci").unwrap(),
+                workflow_digest: Digest::example(),
+                config: Box::new(cfg),
+                base_sha: "0000000000000000000000000000000000000000".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                models: Default::default(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
+            };
+            body.redact_launch_for_remote();
+            let EventBody::RunCreated { config, .. } = body else {
+                panic!("the event keeps its kind");
+            };
+            assert_eq!(config.forge.remote, expected);
+        }
     }
 
     /// What a run spent, what it could spend, and what people granted it are dollars in its log.

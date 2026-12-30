@@ -18,12 +18,14 @@ use super::vault::Reference;
 use super::{blocked, conflict, random_id, storage_error, Connectors};
 use yunta_protocol::connectors::exchange::Grant;
 
-const STREAM: &str = "connector-grants";
+pub(super) const STREAM: &str = "connector-grants";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Registry {
     #[serde(skip)]
     revision: i64,
+    #[serde(default)]
+    pub(super) delivery: Option<super::selection::DeliveryChoices>,
     pub entries: BTreeMap<BridgeName, Connection>,
     pub staged: BTreeMap<BridgeName, Stage>,
     pub retired: Vec<Retirement>,
@@ -113,6 +115,10 @@ pub(crate) enum Intent {
 }
 
 impl Connection {
+    pub(crate) fn display_account(&self) -> &str {
+        self.account_label.as_deref().unwrap_or(&self.account)
+    }
+
     pub fn secret(&self) -> Secret {
         Secret {
             provider: self.provider.clone(),
@@ -196,6 +202,10 @@ impl Connection {
 }
 
 impl Registry {
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision
+    }
+
     pub fn get(&self, id: &BridgeName) -> Result<&Connection, ProtocolError> {
         self.entries.get(id).ok_or_else(blocked)
     }
@@ -286,7 +296,14 @@ impl Connectors {
     ) -> Result<T, ProtocolError> {
         let _writer = self.changes.lock().map_err(|_| storage_error())?;
         let mut registry = self.registry()?;
+        let daemon = self.require_leader()?;
+        if registry.delivery.is_none() {
+            // Consider pre-existing grants before an edit can remove one.
+            daemon.select_initial_delivery(&mut registry, &BTreeMap::new());
+        }
+        let previous = self.undecided_links(&registry);
         let result = edit(&mut registry)?;
+        daemon.select_initial_delivery(&mut registry, &previous);
         let body = serde_json::to_string(&registry).map_err(|_| storage_error())?;
         let revision = registry.revision.checked_add(1).ok_or_else(storage_error)?;
         let status = self.require_leader()?.cluster_status();

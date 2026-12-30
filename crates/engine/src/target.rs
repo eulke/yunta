@@ -3,7 +3,7 @@
 //! Projections and receipts use the recorded destination even if the registration moves.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Mutex;
 
 use yunta_domain::config::{AskPolicy, Config, ForgeConfig, RunConfig};
@@ -61,7 +61,7 @@ impl Engine {
         level: Option<AdoptionLevel>,
     ) -> RunTarget {
         let run = &config.run;
-        let (repository_id, repository) = self.repository_origin(run);
+        let (repository_id, repository) = self.remote_or_local_origin(&run.forge);
         let (read_paths, knowledge_sources) = authorized_read_context(run, workflows);
         let (writable_paths, dynamic_scope) = declared_scope(run, workflows, level);
         let protected_paths = protected_scope(run, workflows, &writable_paths, self.project_root());
@@ -84,22 +84,16 @@ impl Engine {
         }
     }
 
-    fn repository_origin(&self, config: &RunConfig) -> (ProjectId, Option<String>) {
-        let forge = &config.forge;
-        if forge.repo.is_some() {
-            if let Some((id, name)) = forge.repository_origin(None) {
-                return (id, Some(name));
-            }
-            return (self.local_repository_id(), None);
-        }
-        self.remote_or_local_origin(forge)
+    /// Shares the run target's Git cache when validating a project's connector binding.
+    pub fn cached_repository_origin(&self, forge: &ForgeConfig) -> Option<(ProjectId, String)> {
+        let (id, name) = self.remote_or_local_origin(forge);
+        Some((id, name?))
     }
 
-    fn local_repository_id(&self) -> ProjectId {
-        local_repository_id(self.project_root())
-    }
-
-    fn remote_or_local_origin(&self, forge: &ForgeConfig) -> (ProjectId, Option<String>) {
+    pub(crate) fn remote_or_local_origin(
+        &self,
+        forge: &ForgeConfig,
+    ) -> (ProjectId, Option<String>) {
         resolve_remote_or_local_origin(self.project_root(), forge, &self.repository_cache, || {
             match self.workspace().git().run(
                 self.project_root(),
@@ -123,14 +117,6 @@ fn local_repository_id(project_root: &Path) -> ProjectId {
     ProjectId::from_origin(&root.to_string_lossy())
 }
 
-fn safe_relative_remote(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(['\\', '\0'])
-        && Path::new(name)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-}
-
 fn path_absent(path: &Path) -> bool {
     matches!(
         std::fs::symlink_metadata(path),
@@ -146,9 +132,6 @@ fn cache_snapshot_if_self_contained(
     project_root: &Path,
     remote_name: &str,
 ) -> Option<CacheSnapshot> {
-    if !safe_relative_remote(remote_name) {
-        return None;
-    }
     let git = project_root.join(".git");
     if !git.join("HEAD").is_file() {
         return None;
@@ -179,6 +162,9 @@ fn resolve_remote_or_local_origin(
     repository_cache: &Mutex<Option<CachedRepository>>,
     lookup_git_remote: impl FnOnce() -> GitRemoteLookup,
 ) -> (ProjectId, Option<String>) {
+    if !ForgeConfig::valid_remote_alias(&forge.remote) {
+        return (local_repository_id(project_root), None);
+    }
     let snapshot = cache_snapshot_if_self_contained(project_root, &forge.remote);
 
     if let Some(ref snap) = snapshot {
@@ -205,7 +191,7 @@ fn resolve_remote_or_local_origin(
     let lookup = lookup_git_remote();
     let (resolved, authoritative) = match lookup {
         GitRemoteLookup::Found(stdout) => {
-            let resolved = match forge.repository_origin(Some(&stdout)) {
+            let resolved = match ForgeConfig::repository_origin(&stdout) {
                 Some((id, name)) => (id, Some(name)),
                 None => (local_repository_id(project_root), None),
             };
@@ -610,11 +596,9 @@ mod tests {
         assert_eq!(common_res.1.as_deref(), Some("acme/common"));
         assert!(cache.lock().unwrap().is_none());
 
-        // Non-relative remote name never joins outside `.git/remotes`.
-        let unsafe_remote = ForgeConfig {
-            remote: "../origin".into(),
-            ..ForgeConfig::default()
-        };
+        // An invalid alias from a historical event never reaches Git or the cache.
+        let mut unsafe_remote = forge;
+        unsafe_remote.remote = "../origin".into();
         let plain = init_fake_git_dir(PLAIN_CONFIG);
         let cache = Mutex::new(None);
         let calls = AtomicUsize::new(0);
@@ -622,7 +606,7 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             GitRemoteLookup::Missing
         });
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(cache.lock().unwrap().is_none());
     }
 

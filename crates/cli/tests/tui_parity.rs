@@ -7,6 +7,10 @@
 mod at_a_terminal;
 
 #[cfg(unix)]
+#[path = "parity/git.rs"]
+mod git;
+
+#[cfg(unix)]
 mod unix_tui_parity {
     use std::sync::Arc;
 
@@ -79,7 +83,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nforge:\n  repo: acme/parity\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "parity repo\n").unwrap();
@@ -102,6 +106,7 @@ nodes:
             assert!(st.success());
         }
 
+        super::git::attach_origin(root, &proj, label);
         let forge = Arc::new(InMemoryForge::new());
         let engine = Arc::new(
             Engine::open(

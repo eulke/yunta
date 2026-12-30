@@ -160,7 +160,7 @@
       "oneOf": [
         {
           "const": "links",
-          "description": "One set of pairs, editable from either side.",
+          "description": "Each project chooses sources from an authorized account.",
           "type": "string"
         },
         {

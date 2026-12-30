@@ -4,16 +4,35 @@
 use std::collections::BTreeSet;
 
 use yunta_domain::id::BridgeName;
-use yunta_domain::organizations::is_valid_workspace_subject;
+use yunta_domain::organizations::{is_valid_workspace_subject, Organization};
+use yunta_domain::workspaces::Access;
 use yunta_protocol::connectors::{ConnectorAccess, ConnectorPermissions};
 use yunta_protocol::error::ProtocolError;
 
 use super::workspaces::{conflict, denied, manager, role_access_cap, Catalog};
-use super::{AuthContext, Dispatcher};
+use super::{require_project_access, AuthContext, Dispatcher};
 use crate::auth::Transport;
 use crate::connectors::{Connection, Registry};
 
 impl Catalog {
+    pub(super) fn owning_organization(&self, project: &str) -> Option<&Organization> {
+        self.organizations
+            .iter()
+            .find(|org| org.projects.iter().any(|p| p == project))
+    }
+
+    pub(super) fn check_connector_project(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+    ) -> Result<(), ProtocolError> {
+        require_project_access(auth, project, "read connector settings for")?;
+        if role_access_cap(auth.role).is_none() || !self.accessible(auth, project, Access::Read) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(super) fn connector_owner(&self, auth: &AuthContext, organization: Option<&str>) -> bool {
         if auth.transport != Transport::Protected || auth.project.is_some() {
             return false;

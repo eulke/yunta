@@ -3,7 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::id::BridgeName;
+use yunta_domain::id::{BridgeName, ProjectId};
 use yunta_domain::pull_request::PullRequestSettings;
 use zeroize::Zeroize;
 
@@ -288,6 +288,8 @@ impl Operation {
 /// A host-side port. The callback binds the operation to the selected source and repository.
 pub struct ProgramForge {
     provider: BridgeName,
+    organization: Option<String>,
+    repository_id: Option<ProjectId>,
     repository: String,
     check_publication: Box<dyn Fn() -> Result<(), ForgeError> + Send + Sync>,
     call: Box<dyn Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync>,
@@ -303,10 +305,26 @@ impl ProgramForge {
     ) -> Self {
         Self {
             provider,
+            organization: None,
+            repository_id: None,
             repository,
             check_publication: Box::new(check_publication),
             call: Box::new(call),
         }
+    }
+
+    /// Keeps the owner with this port even when another owner selects the same program.
+    #[must_use]
+    pub fn with_organization(mut self, organization: Option<String>) -> Self {
+        self.organization = organization;
+        self
+    }
+
+    /// Binds the host's port to the exact origin resolved from the project's Git remote.
+    #[must_use]
+    pub fn with_repository_id(mut self, id: ProjectId) -> Self {
+        self.repository_id = Some(id);
+        self
     }
 
     fn exchange(&self, operation: Operation) -> Result<Reply, ForgeError> {
@@ -366,6 +384,14 @@ impl ForgePort for ProgramForge {
 
     fn connector(&self) -> Option<(&BridgeName, &str)> {
         Some((&self.provider, &self.repository))
+    }
+
+    fn organization(&self) -> Option<&str> {
+        self.organization.as_deref()
+    }
+
+    fn repository_id(&self) -> Option<&ProjectId> {
+        self.repository_id.as_ref()
     }
 
     fn open_pull_request(

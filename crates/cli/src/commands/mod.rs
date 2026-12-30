@@ -450,6 +450,10 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::DeliveryClaim
         | Method::BridgeRegister
         | Method::ConnectorList
+        | Method::ConnectorDelivery
+        | Method::ConnectorProjectSources
+        | Method::ConnectorSetProjectSources
+        | Method::ConnectorSetDelivery
         | Method::ConnectorInstall
         | Method::ConnectorAuthorize
         | Method::ConnectorComplete

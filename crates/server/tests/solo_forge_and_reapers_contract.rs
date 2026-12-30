@@ -198,11 +198,7 @@ fn remote_git_uses_ambient_ssh_with_a_selected_connector() {
     )
     .unwrap();
     let project_config = repo.join(".yunta/config.yaml");
-    std::fs::write(
-        &project_config,
-        "version: 1\nforge: {repo: https://git.example/org/app}\n",
-    )
-    .unwrap();
+    std::fs::write(&project_config, "version: 1\n").unwrap();
     init_git_repo(&repo, true);
     let connector = BridgeName::parse("team").unwrap();
     let forge = ProgramForge::new(
@@ -244,7 +240,7 @@ fn remote_git_uses_ambient_ssh_with_a_selected_connector() {
 
     std::fs::write(
         &project_config,
-        "version: 1\nforge: {connector: attacker, repo: attacker/repo}\n",
+        "version: 1\nforge: {connector: attacker}\n",
     )
     .unwrap();
     let report = engine.load_config_report();

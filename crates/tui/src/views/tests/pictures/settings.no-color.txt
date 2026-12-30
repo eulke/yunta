@@ -1,7 +1,7 @@
 == 80 columns, limits of a project
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settin^[[0m
 ^[[0;2mlocal · cockpit                                              ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                             ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Guard commands               ^[[0;2mNone · inherited^[[0m                               ^[[0;1m│^[[0m
@@ -27,7 +27,7 @@
 == 80 columns, nobody set a limit
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settin^[[0m
 ^[[0;2mlocal · cockpit                                              ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                             ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Guard commands               ^[[0;2mNone · inherited^[[0m                               ^[[0;1m│^[[0m
@@ -53,11 +53,11 @@
 == 80 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settin^[[0m
 ^[[0;2mlocal · cockpit                                              ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · person · 63/68 ───────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · person · 61/66 ───────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;1;7m person ^[[0m ^[[0;2m project ^[[0m ^[[0;2m organization ^[[0m                                             ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Git remote                   ^[[0;2morigin · inherited^[[0m                             ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Repository                   ^[[0;2mInherited^[[0m                                      ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  CA bundle                    ^[[0;2mInherited^[[0m                                      ^[[0;1m│^[[0m
+^[[0;1m│Delivery^[[0m                                                                      ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Pull request title           ^[[0;2mInherited^[[0m                                      ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Polling interval             ^[[0;2m1m (60s) · inherited^[[0m                           ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Merge method                 ^[[0;2mYunta merges through the PR API · inherited^[[0m    ^[[0;1m│^[[0m
@@ -79,7 +79,7 @@
 == 100 columns, limits of a project
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m
 ^[[0;2mlocal · cockpit                                                                  ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                                                 ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Guard commands               ^[[0;2mNone · inherited^[[0m                                                   ^[[0;1m│^[[0m
@@ -105,7 +105,7 @@
 == 100 columns, nobody set a limit
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m
 ^[[0;2mlocal · cockpit                                                                  ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                                                 ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Guard commands               ^[[0;2mNone · inherited^[[0m                                                   ^[[0;1m│^[[0m
@@ -131,12 +131,12 @@
 == 100 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m
 ^[[0;2mlocal · cockpit                                                                  ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · person · 63/68 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · person · 61/66 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;1;7m person ^[[0m ^[[0;2m project ^[[0m ^[[0;2m organization ^[[0m                                                                 ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  Upstream proxy               ^[[0;2mInherited^[[0m                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  CA bundle                    ^[[0;2mInherited^[[0m                                                          ^[[0;1m│^[[0m
 ^[[0;1m│Delivery^[[0m                                                                                          ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Git remote                   ^[[0;2morigin · inherited^[[0m                                                 ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Repository                   ^[[0;2mInherited^[[0m                                                          ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Pull request title           ^[[0;2mInherited^[[0m                                                          ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Polling interval             ^[[0;2m1m (60s) · inherited^[[0m                                               ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Merge method                 ^[[0;2mYunta merges through the PR API · inherited^[[0m                        ^[[0;1m│^[[0m
@@ -157,7 +157,7 @@
 == 140 columns, limits of a project
 [t] Inbox  [M] Mig  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m[6] Init  [7] Prov  [8] Daemon
 ^[[0;2mlocal · cockpit                                                                                                          ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                                                                                         ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Session settings             ^[[0;2mrun · inherited^[[0m                                                                                            ^[[0;1m│^[[0m
@@ -189,7 +189,7 @@
 == 140 columns, nobody set a limit
 [t] Inbox  [M] Mig  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m[6] Init  [7] Prov  [8] Daemon
 ^[[0;2mlocal · cockpit                                                                                                          ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · project · 9/56 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;2m person ^[[0m ^[[0;1;7m project ^[[0m ^[[0;2m organization ^[[0m                                                                                                         ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Session settings             ^[[0;2mrun · inherited^[[0m                                                                                            ^[[0;1m│^[[0m
@@ -221,9 +221,11 @@
 == 140 columns, prices of a person
 [t] Inbox  [M] Mig  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settings  ^[[0m[6] Init  [7] Prov  [8] Daemon
 ^[[0;2mlocal · cockpit                                                                                                          ^[[0m  Connected · rev 0
-^[[0;1m┌ Settings · person · 63/68 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m┌ Settings · person · 61/66 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;1m│^[[0;1;7m person ^[[0m ^[[0;2m project ^[[0m ^[[0;2m organization ^[[0m                                                                                                         ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  Edit branch template         ^[[0;2medit/${workflow.name}-${edit.short_id} · inherited^[[0m                                                         ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  Worktree template            ^[[0;2m${project.slug}/${run.short_id} · inherited^[[0m                                                                ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Test paths                   ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Warm directories             ^[[0;2mNone · inherited^[[0m                                                                                           ^[[0;1m│^[[0m
 ^[[0;1m│Environment^[[0m                                                                                                                               ^[[0;1m│^[[0m
@@ -233,8 +235,6 @@
 ^[[0;1m│^[[0m  Upstream proxy               ^[[0;2mInherited^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  CA bundle                    ^[[0;2mInherited^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│Delivery^[[0m                                                                                                                                  ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Git remote                   ^[[0;2morigin · inherited^[[0m                                                                                         ^[[0;1m│^[[0m
-^[[0;1m│^[[0m  Repository                   ^[[0;2mInherited^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Pull request title           ^[[0;2mInherited^[[0m                                                                                                  ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Polling interval             ^[[0;2m1m (60s) · inherited^[[0m                                                                                       ^[[0;1m│^[[0m
 ^[[0;1m│^[[0m  Merge method                 ^[[0;2mYunta merges through the PR API · inherited^[[0m                                                                ^[[0;1m│^[[0m

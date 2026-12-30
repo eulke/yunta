@@ -1087,6 +1087,17 @@ export type ConnectorPreviewResult = {
   targets: Array<ConnectorTarget>;
 };
 
+export type ConnectorProgram = {
+  icon_png?: string | null | undefined;
+  name: BridgeName;
+  publisher?: string | null | undefined;
+  title: string;
+};
+
+export type ConnectorProjectParams = {
+  project: string;
+};
+
 export type ConnectorPullRequestChangedParams = {
   pull_requests: Record<string, number>;
 };
@@ -1121,6 +1132,8 @@ export type ConnectorSettings = {
 export type ConnectorSource = {
   facts: Record<string, string>;
   id: string;
+  repository_case_insensitive?: boolean | undefined;
+  repository_host?: string | null | undefined;
   title: string;
 };
 
@@ -1406,6 +1419,54 @@ export type DecisionView = {
 };
 
 export type Degrees = number;
+
+export type DeliveryCandidate = {
+  connection: DeliveryConnection;
+  provider: ConnectorProgram;
+};
+
+export type DeliveryChoice = {
+  kind: "use";
+  provider: BridgeName;
+} | {
+  kind: "disable";
+};
+
+export type DeliveryConnection = {
+  kind: "no_repository";
+} | {
+  kind: "unlinked";
+} | {
+  kind: "ambiguous";
+} | {
+  account?: string | null | undefined;
+  kind: "connected";
+};
+
+export type DeliveryEditor = {
+  choices: Array<DeliveryCandidate>;
+  open_runs: Array<DeliveryRun>;
+  organization?: string | null | undefined;
+  projects: Array<string>;
+  revision: Digest;
+};
+
+export type DeliveryOwner = {
+  kind: "personal";
+} | {
+  kind: "server";
+} | {
+  kind: "organization";
+  name: string;
+};
+
+export type DeliveryRun = {
+  number: number;
+  project: string;
+  run_id: RunId;
+};
+
+export type DeliverySource = "unset" | "automatic" | "selected" | "disabled" | "trusted" | "trusted_disabled" | "project_disabled";
 
 export type DeliveryView = {
   clone_ms: number;
@@ -2356,9 +2417,9 @@ export type ForgeAction = "open_pull_request" | "update_pull_request" | "render_
 
 export type ForgeConfig = {
   connector?: BridgeName | null | undefined;
+  organization?: string | null | undefined;
   poll: DurationSpec;
   remote: string;
-  repo?: string | null | undefined;
   title?: string | null | undefined;
 };
 
@@ -4329,6 +4390,32 @@ export type ProjectParams = {
   path?: string | null | undefined;
 };
 
+export type ProjectSourceAccount = {
+  account: string;
+  choices: Array<ProjectSourceChoice>;
+  connection: BridgeName;
+  provider: ConnectorProgram;
+  revision: number;
+  source: string;
+  sources: string;
+  state: ConnectorState;
+};
+
+export type ProjectSourceChoice = {
+  id: string;
+  linked: Array<ConnectorTarget>;
+  matches_remote?: boolean | undefined;
+  title: string;
+};
+
+export type ProjectSources = {
+  accounts: Array<ProjectSourceAccount>;
+  can_connect: boolean;
+  organization?: string | null | undefined;
+  requires_approval: boolean;
+  targets: Array<ConnectorTarget>;
+};
+
 export type ProjectUsageView = {
   meter: Meter;
   project: string;
@@ -4618,6 +4705,16 @@ export type PullRequestComment = {
   created_at: Timestamp;
   id: string;
   url?: string | null | undefined;
+};
+
+export type PullRequestDelivery = {
+  connection: DeliveryConnection;
+  editor?: DeliveryEditor | null | undefined;
+  owner: DeliveryOwner;
+  project: string;
+  provider?: ConnectorProgram | null | undefined;
+  repository?: string | null | undefined;
+  source: DeliverySource;
 };
 
 export type PullRequestFacts = {
@@ -5507,6 +5604,19 @@ export type SessionView = {
   standing: SessionStanding;
   took_over?: TookOverView | null | undefined;
   visit: number;
+};
+
+export type SetDeliveryParams = {
+  choice: DeliveryChoice;
+  expected: Digest;
+  project: string;
+};
+
+export type SetProjectSourcesParams = {
+  connection: BridgeName;
+  revision: number;
+  sources: Array<string>;
+  target: ConnectorTarget;
 };
 
 export type Share = number;
@@ -6943,6 +7053,10 @@ export const PROTOCOL_METHODS = [
   "bridge.list",
   "bridge.forget",
   "connector.list",
+  "connector.project_sources",
+  "connector.set_project_sources",
+  "connector.delivery",
+  "connector.set_delivery",
   "connector.install",
   "connector.authorize",
   "connector.complete",
@@ -7690,6 +7804,30 @@ export interface MethodMap {
   "connector.list": {
     params: ConnectorListParams;
     result: ConnectorListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.project_sources": {
+    params: ConnectorProjectParams;
+    result: ProjectSources;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.set_project_sources": {
+    params: SetProjectSourcesParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.delivery": {
+    params: ConnectorProjectParams;
+    result: PullRequestDelivery;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.set_delivery": {
+    params: SetDeliveryParams;
+    result: AckResult;
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };

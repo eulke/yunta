@@ -145,6 +145,8 @@ impl Credentials {
                 };
                 sources.push(ConnectorSource {
                     title: repo.full_name,
+                    repository_host: self.installation.as_ref().map(|_| "github.com".into()),
+                    repository_case_insensitive: self.installation.is_some(),
                     facts: [("repository".into(), name)].into(),
                     id,
                 });

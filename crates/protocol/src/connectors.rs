@@ -106,7 +106,7 @@ pub struct ConsentEndpoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorMode {
-    /// One set of pairs, editable from either side.
+    /// Each project chooses sources from an authorized account.
     Links,
     /// Each source may follow a team's projects as membership changes.
     Groups,
@@ -144,6 +144,14 @@ pub struct ConnectorSource {
     pub id: String,
     pub title: String,
     pub facts: BTreeMap<String, String>,
+    /// Canonical Git host and optional non-default port for repository grants.
+    /// Unlike routing facts, this comes from discovery alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_host: Option<String>,
+    /// Allow ASCII case differences in the path only when the provider treats
+    /// those names as the same repository. Hosts always compare canonically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repository_case_insensitive: bool,
 }
 
 /// One project can belong to several workspaces with different grants.
@@ -453,4 +461,153 @@ pub struct ConnectorListResult {
     pub allows_all: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consent_redirect: Option<String>,
+}
+
+/// The project chooses the scope. A client cannot name another owner on save.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorProjectParams {
+    pub project: String,
+}
+
+/// The account grants a catalog. This view only associates sources with targets
+/// in the current project, even if the account serves many other projects.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSources {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub can_connect: bool,
+    pub requires_approval: bool,
+    pub targets: Vec<ConnectorTarget>,
+    pub accounts: Vec<ProjectSourceAccount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSourceAccount {
+    pub connection: BridgeName,
+    pub revision: u64,
+    pub provider: ConnectorProgram,
+    pub account: String,
+    pub source: String,
+    pub sources: String,
+    pub state: ConnectorState,
+    pub choices: Vec<ProjectSourceChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSourceChoice {
+    pub id: String,
+    pub title: String,
+    /// Git identifies a likely choice independently of any granted links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matches_remote: bool,
+    pub linked: Vec<ConnectorTarget>,
+}
+
+/// Replace just this destination's sources in one connection. An empty set
+/// unlinks this destination without removing other projects or their settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetProjectSourcesParams {
+    pub target: ConnectorTarget,
+    pub connection: BridgeName,
+    pub revision: u64,
+    pub sources: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryOwner {
+    Personal,
+    Server,
+    Organization { name: String },
+}
+
+/// A missing choice can activate on first link. An explicit refusal survives relinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliverySource {
+    Unset,
+    Automatic,
+    Selected,
+    Disabled,
+    Trusted,
+    TrustedDisabled,
+    ProjectDisabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryConnection {
+    NoRepository,
+    Unlinked,
+    Ambiguous,
+    Connected {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectorProgram {
+    pub name: BridgeName,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryCandidate {
+    pub provider: ConnectorProgram,
+    pub connection: DeliveryConnection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryRun {
+    pub run_id: yunta_domain::id::RunId,
+    pub project: String,
+    pub number: u64,
+}
+
+/// Only a manager receives the scope's other choices and the cost of switching.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryEditor {
+    pub revision: yunta_domain::id::Digest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub choices: Vec<DeliveryCandidate>,
+    pub projects: Vec<String>,
+    pub open_runs: Vec<DeliveryRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestDelivery {
+    pub project: String,
+    pub owner: DeliveryOwner,
+    pub source: DeliverySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ConnectorProgram>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    pub connection: DeliveryConnection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<DeliveryEditor>,
+}
+
+/// Disabling publishing leaves existing connections and their permissions intact.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeliveryChoice {
+    Use { provider: BridgeName },
+    Disable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetDeliveryParams {
+    pub project: String,
+    pub expected: yunta_domain::id::Digest,
+    pub choice: DeliveryChoice,
 }
