@@ -215,17 +215,18 @@ impl Delivery {
         if editor.project.granted {
             let confirm = if pending {
                 "Withdraw request"
-            } else {
+            } else if connected {
                 "Disable pull requests"
+            } else {
+                "Remove saved access"
             };
             result.options.push(OptionRow {
                 title: confirm.into(),
                 confirm,
-                consequence: if pending {
-                    format!("Cancel this project's request to publish to {repo}.")
-                } else {
-                    format!("Stop publishing to {repo} for this project. Incoming requests keep their settings.")
-                },
+                consequence:
+                    "This removes pull request access for this project across all providers. \
+                    Runs waiting on a pull request pause. Incoming requests keep their settings."
+                        .into(),
                 choice: None,
             });
         }
@@ -245,6 +246,11 @@ impl Delivery {
             } else {
                 "Enable pull requests"
             };
+            let replacement = if editor.project.granted {
+                format!(" This replaces any saved access for {provider}. Other providers keep their permissions.")
+            } else {
+                String::new()
+            };
             result.options.extend(
                 editor
                     .project
@@ -254,7 +260,7 @@ impl Delivery {
                         title: format!("{verb} · {} ({})", account.account, account.connection),
                         confirm: verb,
                         consequence: format!(
-                            "When the workflow and policy allow it, this project can open, update, track and merge pull requests for {repo} via {provider} using {}.",
+                            "When the workflow and policy allow it, this project can open, update, track and merge pull requests for {repo} via {provider} using {}.{replacement}",
                             account.account
                         ),
                         choice: Some(account.connection),
@@ -305,6 +311,27 @@ mod tests {
             assert_eq!(call.params()["choice"]["kind"], "disable_project");
             assert!(review.choose(1).is_none());
         }
+    }
+
+    /// Saved permission can belong to a different provider than the one on screen.
+    /// Reached by: `crates/server/src/connectors/lifecycle.rs`, `crates/server/src/dispatch/delivery.rs`
+    #[test]
+    fn saved_access_is_revocable_without_claiming_the_selected_provider_is_active() {
+        let review = Delivery::read(&target(), Ok(project(json!({"kind":"available"})))).unwrap();
+        assert_eq!(review.options[0].title, "Remove saved access");
+        assert!(review.options[0].consequence.contains("all providers"));
+        assert!(!review.options[0].consequence.contains("north/api"));
+        assert_eq!(
+            review.choose(0).unwrap().params()["choice"]["kind"],
+            "disable_project"
+        );
+        assert!(review.options[1]
+            .consequence
+            .contains("Other providers keep their permissions."));
+        assert_eq!(
+            review.choose(1).unwrap().params()["choice"]["connection"],
+            "writer"
+        );
     }
 
     #[test]

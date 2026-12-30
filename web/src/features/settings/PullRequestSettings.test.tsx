@@ -343,14 +343,24 @@ describe("Project pull requests", () => {
     expect(call.mock.calls.some(([m]) => m === "connector.set_delivery")).toBe(false);
   });
 
+  it("keeps saved access distinct from authorizing a different provider", async () => {
+    start({ ...suggestion, editor: enabled.editor }, undefined, true);
+    await screen.findByRole("button", { name: "Remove saved access" });
+    expect(screen.queryByRole("button", { name: "Disable pull requests" })).toBeNull();
+    const dialog = await picker("Enable pull requests");
+    expect(dialog.getByText(/Other providers keep their permissions/)).toBeTruthy();
+  });
+
   it("permits withdrawal even after losing the Git match and limits the edit to this project", async () => {
     const { call } = start(
       { ...enabled, repository: null, connection: { kind: "no_repository" } },
       () => suggestion,
       true,
     );
-    const dialog = await picker("Disable pull requests");
-    const button = dialog.getByRole("button", { name: "Disable pull requests" });
+    const dialog = await picker("Remove saved access");
+    expect(dialog.getByText(/all providers/)).toBeTruthy();
+    expect(dialog.queryByText(/Forge/)).toBeNull();
+    const button = dialog.getByRole("button", { name: "Remove saved access" });
     await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
     fireEvent.click(button);
     await screen.findByRole("button", { name: "Enable pull requests" });

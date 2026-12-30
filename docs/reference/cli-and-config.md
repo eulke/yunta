@@ -118,9 +118,9 @@ Yunta reads each repository from Git. Connecting an account, choosing a provider
 2. Open **Delivery** for that owner and choose the provider. Review the affected projects and open runs before confirming. **Off** pauses publication and follow-up for this owner, even if you add another account.
 3. Choose **Manage project access** and open a project. Under **Pull requests**, choose **Enable pull requests**, check the detected repository and select a matching account. Confirm access or request approval. Even a single match needs confirmation. A provider change never transfers permission to a different account.
 
-New runs use the choice immediately. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
+New runs use the choice immediately. Changing providers keeps the permissions you confirmed for each one. Changing accounts replaces access for that provider alone. An existing run keeps its original owner, provider and Git repository. Restore that combination and its access to resume follow-up.
 
-**Disable pull requests** withdraws access for this project. Links under **Incoming requests** independently control which sources can start work.
+**Disable pull requests** removes this project's access across all providers. If the saved permission does not apply to the current account or repository, choose **Remove saved access**. Both actions leave **Incoming requests** unchanged. Those links control which sources can start work.
 
 An organization owner or server administrator chooses the organization's provider. The server administrator chooses for projects outside organizations. On a personal computer they share your choice. Other project members can see the provider and status without account details.
 

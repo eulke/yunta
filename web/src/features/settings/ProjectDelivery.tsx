@@ -70,7 +70,11 @@ function Consent({ project, label }: { project: string; label: string }) {
   const destination =
     owner.kind === "organization" ? `organization:${editor?.organization}` : owner.kind;
   const canEnable = repository && !pending && provider && accounts.length > (connected ? 1 : 0);
-  const withdraw = pending ? "Withdraw request" : "Disable pull requests";
+  const withdraw = pending
+    ? "Withdraw request"
+    : connected
+      ? "Disable pull requests"
+      : "Remove saved access";
   const manage = () => {
     if (!editor) return;
     save.reset();
@@ -191,7 +195,7 @@ function Consent({ project, label }: { project: string; label: string }) {
         <ConfirmModal
           open={!!review}
           title={disabling ? `${withdraw}?` : `${action}?`}
-          description={`${label} · ${provider?.title ?? "Pull requests"}`}
+          description={disabling ? label : `${label} · ${provider?.title ?? "Pull requests"}`}
           confirmLabel={
             disabling ? withdraw : grant?.requires_approval ? "Request approval" : action
           }
@@ -216,8 +220,8 @@ function Consent({ project, label }: { project: string; label: string }) {
         >
           {disabling ? (
             <p>
-              This removes pull request access for this project across providers. Runs waiting on a
-              pull request pause. Incoming requests keep their settings.
+              This removes pull request access for this project across all providers. Runs waiting
+              on a pull request pause. Incoming requests keep their settings.
             </p>
           ) : (
             <>
@@ -262,6 +266,12 @@ function Consent({ project, label }: { project: string; label: string }) {
                     </label>
                   ))}
                 </fieldset>
+              )}
+              {grant?.granted && provider && (
+                <p>
+                  This replaces any saved access for {provider.title}. Other providers keep their
+                  permissions.
+                </p>
               )}
               {grant?.requires_approval && (
                 <p>The account pauses until another administrator approves this change.</p>
