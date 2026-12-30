@@ -5117,6 +5117,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::EnvironmentReleased { .. }
         | EventBody::FlakeDiagnosed { .. }
         | EventBody::PullRequestChanged { receipt: None, .. }
+        | EventBody::PullRequestObserved { .. }
         | EventBody::HookStarted { .. }
         | EventBody::HookRan { .. }
         | EventBody::HostSuspended { .. }

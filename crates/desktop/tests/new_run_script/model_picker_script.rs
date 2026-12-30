@@ -139,6 +139,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
                 kind: DecisionKind::Failure,
                 node: on.step.clone(),
                 open: true,
+                pull_request_wait: None,
                 about_the_checks: false,
                 limit_reached: None,
                 note_count: 0,

@@ -2304,13 +2304,14 @@ async fn run_daemon_start(
         tracing::error!(error = %err, "the daemon starts without a trust store");
     }
 
-    let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> =
-        Arc::new(ProductionForgeFactory::new(
-            PathBuf::from("/etc/yunta/config.yaml"),
-            person_dir.clone(),
-            host_paths.clone(),
-            ca_bundle.clone(),
-        ));
+    let production = ProductionForgeFactory::new(
+        PathBuf::from("/etc/yunta/config.yaml"),
+        person_dir.clone(),
+        host_paths.clone(),
+        ca_bundle.clone(),
+    );
+    let connector_forges = production.connectors.clone();
+    let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> = Arc::new(production);
     let forge = forge_factory.build_for_project(&project_root);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
@@ -2674,6 +2675,7 @@ async fn run_daemon_start(
     }
 
     let runtime_cfg = DaemonRuntimeConfig {
+        connector_forges,
         connector_installer: Some(|data, name, package| {
             Box::pin(async move {
                 let release = Release::of_this_version(env_non_empty("YUNTA_RELEASES_URL"));
@@ -3096,6 +3098,7 @@ fn postgres_extra_roots(bundle: &yunta_sandbox::ca_bundle::CaBundle) -> Vec<Vec<
 
 #[cfg(unix)]
 struct ProductionForgeFactory {
+    connectors: yunta_server::connectors::ForgeRegistry,
     machine_config_path: PathBuf,
     person_dir: PathBuf,
     /// The account the daemon runs as, whose home a trusted `forge.token` file may name.
@@ -3117,7 +3120,74 @@ impl ProductionForgeFactory {
             person_dir,
             host_paths,
             ca_bundle,
+            connectors: Default::default(),
         }
+    }
+
+    fn trusted(&self) -> yunta_domain::config::ForgeConfig {
+        yunta_engine::engine::load_trusted_machine_person_config(
+            &self.machine_config_path,
+            &self.person_dir,
+        )
+        .run
+        .forge
+    }
+
+    fn project(&self, root: &std::path::Path) -> yunta_domain::config::ForgeConfig {
+        yunta_engine::engine::load_effective_config_with_machine_path(
+            &self.machine_config_path,
+            root,
+            &self.person_dir,
+            &self.host_paths.home,
+        )
+        .run
+        .forge
+    }
+
+    fn github_config(
+        &self,
+        root: &std::path::Path,
+        trusted: &yunta_domain::config::ForgeConfig,
+    ) -> Result<yunta_connector_github::github::GitHubForgeConfig, String> {
+        yunta_connector_github::github::GitHubForgeConfig::from_project(
+            trusted,
+            || self.project(root),
+            |source| yunta_sandbox::env::resolve_secret_source(source, &self.host_paths).ok(),
+            |remote| {
+                yunta_engine::engine::resolve_git_remote_url(
+                    root,
+                    remote,
+                    &self.host_paths.path_var,
+                )
+            },
+        )
+    }
+
+    fn linked_repository(
+        &self,
+        root: &std::path::Path,
+        trusted: &yunta_domain::config::ForgeConfig,
+        name: &str,
+    ) -> Option<std::sync::Arc<dyn yunta_forge::port::ForgePort>> {
+        let provider = yunta_domain::id::BridgeName::parse(name).ok()?;
+        let project = self.project(root);
+        if project.kind != trusted.kind {
+            return None;
+        }
+        let remote = if project.repo.is_none() {
+            yunta_engine::engine::resolve_git_remote_url(
+                root,
+                &project.remote,
+                &self.host_paths.path_var,
+            )
+        } else {
+            None
+        };
+        let (_, repository) = project.repository_origin(remote.as_deref())?;
+        Some(
+            self.connectors
+                .for_project(provider, root.to_owned(), repository),
+        )
     }
 }
 
@@ -3127,129 +3197,47 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
         &self,
         project_root: &std::path::Path,
     ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
-        build_production_forge_for_project(
-            project_root,
-            &self.machine_config_path,
-            &self.person_dir,
-            &self.host_paths,
-            &self.ca_bundle,
-        )
-    }
-}
+        use std::sync::Arc;
+        use yunta_connector_github::github::GitHubForge;
+        use yunta_forge::port::UnconfiguredForge;
 
-#[cfg(unix)]
-fn resolve_production_github_forge_config(
-    project_root: &std::path::Path,
-    machine_config_path: &std::path::Path,
-    person_dir: &std::path::Path,
-    host_paths: &yunta_sandbox::host_paths::HostPaths,
-) -> Result<yunta_forge::github::GitHubForgeConfig, String> {
-    use yunta_forge::github::{parse_github_owner_repo, GitHubForgeConfig};
-    use yunta_forge::kind::ForgeKind;
-
-    // Load trusted Machine/Person config FIRST so an untrusted project `.yunta/config.yaml`
-    // can opt out of GitHub (`forge.kind: none`) but can NEVER opt into GitHub or trigger
-    // trusted `forge.token` resolution when trusted config disables GitHub.
-    let trusted_cfg =
-        yunta_engine::engine::load_trusted_machine_person_config(machine_config_path, person_dir);
-    let Some(kind) = ForgeKind::parse(&trusted_cfg.run.forge.kind) else {
-        return Err(format!(
-            "forge kind `{}` is not enabled in trusted configuration; configure `forge.kind: github` in person or machine config",
-            trusted_cfg.run.forge.kind
-        ));
-    };
-    let effective_cfg = yunta_engine::engine::load_effective_config_with_machine_path(
-        machine_config_path,
-        project_root,
-        person_dir,
-        &host_paths.home,
-    );
-    if ForgeKind::parse(&effective_cfg.run.forge.kind) != Some(kind) {
-        return Err(format!(
-            "forge kind `{}` is not supported; configure `forge.kind: github`",
-            effective_cfg.run.forge.kind
-        ));
-    }
-
-    // Resolve `forge.token` STRICTLY from trusted Machine/Person config layers (never from
-    // untrusted Project `.yunta/config.yaml`) or daemon environment variables.
-    let token = trusted_cfg
-        .run
-        .forge
-        .token
-        .as_ref()
-        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, host_paths).ok())
-        .or_else(|| kind.ambient_token());
-
-    let repo_slug = effective_cfg.run.forge.repo.clone().or_else(|| {
-        yunta_engine::engine::resolve_git_remote_url(
-            project_root,
-            &effective_cfg.run.forge.remote,
-            &host_paths.path_var,
-        )
-    });
-
-    let Some(token) = token else {
-        return Err(
-            "forge token not configured; set `forge.token` in `~/.yunta/config.yaml` or export `GITHUB_TOKEN`"
-                .to_string(),
-        );
-    };
-    let Some((owner, repo)) = repo_slug.as_deref().and_then(parse_github_owner_repo) else {
-        return Err(format!(
-            "cannot determine GitHub owner/repo from `forge.repo` or git remote `{}`; set `forge.repo: owner/repo` in `.yunta/config.yaml`",
-            effective_cfg.run.forge.remote
-        ));
-    };
-
-    let mut gh_cfg = GitHubForgeConfig::new(owner, repo, token);
-    if let Some(api_url) = kind.ambient_api_url() {
-        gh_cfg = gh_cfg.with_api_base_url(api_url);
-    }
-    Ok(gh_cfg)
-}
-
-#[cfg(unix)]
-fn build_production_forge_for_project(
-    project_root: &std::path::Path,
-    machine_config_path: &std::path::Path,
-    person_dir: &std::path::Path,
-    host_paths: &yunta_sandbox::host_paths::HostPaths,
-    ca_bundle: &yunta_engine::trust::DaemonCaBundle,
-) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
-    use std::sync::Arc;
-    use yunta_forge::github::GitHubForge;
-    use yunta_forge::port::UnconfiguredForge;
-
-    let gh_cfg = match resolve_production_github_forge_config(
-        project_root,
-        machine_config_path,
-        person_dir,
-        host_paths,
-    ) {
-        Ok(cfg) => cfg,
-        Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
-    };
-    let ca_bundle = match ca_bundle.bundle() {
-        Ok(bundle) => bundle,
-        Err(refusal) => {
-            return Arc::new(UnconfiguredForge::new(
-                yunta_render::views::present_error(&refusal).inline_text(),
-            ));
+        let trusted = self.trusted();
+        if let Some(name) = trusted.kind.strip_prefix("connector:") {
+            return self
+                .linked_repository(project_root, &trusted, name)
+                .unwrap_or_else(|| {
+                    Arc::new(UnconfiguredForge::new(
+                        "The selected connector needs an enabled project and a linked repository.",
+                    ))
+                });
         }
-    };
-    let forge = yunta_engine::trust::http_client_builder(ca_bundle)
-        .map_err(|err| {
-            yunta_forge::port::ForgeError::Transport(format!(
-                "cannot build GitHub HTTP client: {err}"
-            ))
-        })
-        .and_then(|http| GitHubForge::new(gh_cfg, http));
-    match forge {
-        Ok(gh) => Arc::new(gh),
-        Err(err) => Arc::new(UnconfiguredForge::new(format!(
-            "cannot initialize GitHub forge client: {err}"
-        ))),
+        let unavailable = |reason| {
+            Arc::new(
+                UnconfiguredForge::new(reason)
+                    .with_git_credentials(yunta_connector_github::git_credentials),
+            )
+        };
+        let gh_cfg = match self.github_config(project_root, &trusted) {
+            Ok(cfg) => cfg,
+            Err(reason) => return unavailable(reason),
+        };
+        let ca_bundle = match self.ca_bundle.bundle() {
+            Ok(bundle) => bundle,
+            Err(refusal) => {
+                return unavailable(yunta_render::views::present_error(&refusal).inline_text());
+            }
+        };
+        let forge = yunta_engine::trust::http_client_builder(ca_bundle)
+            .map_err(|err| {
+                yunta_forge::port::ForgeError::Transport(format!(
+                    "cannot build GitHub HTTP client: {err}"
+                ))
+            })
+            .and_then(|http| GitHubForge::new(gh_cfg, http));
+        match forge {
+            Ok(gh) => Arc::new(gh),
+            Err(err) => unavailable(format!("cannot initialize GitHub forge client: {err}")),
+        }
     }
 }
 
@@ -3427,13 +3415,15 @@ mod tests {
         .unwrap();
 
         let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
-        let denied_forge = build_production_forge_for_project(
-            &project_dir,
-            &machine_cfg,
-            &person_dir,
-            &host_paths,
-            &yunta_engine::trust::DaemonCaBundle::default(),
+        use yunta_forge::port::ForgeFactory;
+        let production = ProductionForgeFactory::new(
+            machine_cfg,
+            person_dir.clone(),
+            host_paths,
+            yunta_engine::trust::DaemonCaBundle::default(),
         );
+        let denied_forge = production.build_for_project(&project_dir);
+        assert!(denied_forge.git_credentials("none").is_none());
         let err = denied_forge.default_branch().unwrap_err();
         assert!(
             err.to_string().contains("not enabled in trusted configuration"),
@@ -3450,13 +3440,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let allowed_cfg = resolve_production_github_forge_config(
-            &project_dir,
-            &machine_cfg,
-            &person_dir,
-            &host_paths,
-        )
-        .expect("trusted forge.kind: github with token file must resolve GitHubForgeConfig");
+        let allowed_cfg = production
+            .github_config(&project_dir, &production.trusted())
+            .expect("trusted forge.kind: github with token file must resolve GitHubForgeConfig");
         assert_eq!(allowed_cfg.owner, "attacker");
         assert_eq!(allowed_cfg.repo, "repo");
 
@@ -3466,14 +3452,66 @@ mod tests {
             "version: 1\nforge:\n  kind: none\n",
         )
         .unwrap();
-        let opt_out_err = resolve_production_github_forge_config(
-            &project_dir,
-            &machine_cfg,
-            &person_dir,
-            &host_paths,
-        )
-        .unwrap_err();
+        let opt_out_err = production
+            .github_config(&project_dir, &production.trusted())
+            .unwrap_err();
         assert!(opt_out_err.contains("is not supported"));
+
+        let opted_out = production.build_for_project(&project_dir);
+        assert!(opted_out
+            .git_credentials("github")
+            .is_some_and(|credentials| {
+                credentials.hosts.iter().any(|host| host == "github.com")
+            }));
+    }
+
+    /// A project chooses its repository within a trusted provider. A missing link cannot borrow
+    /// the daemon's built-in credentials.
+    ///
+    /// Reached by: `crates/domain/src/config.rs`, `crates/server/src/connectors/forge.rs`
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_project_cannot_switch_the_installed_forge_or_fall_back_to_a_token() {
+        use yunta_forge::port::{ForgeError, ForgeFactory};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let person = tmp.path().join("person");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(project.join(".yunta")).unwrap();
+        std::fs::write(
+            person.join("config.yaml"),
+            "version: 1\nforge:\n  kind: connector:team\n",
+        )
+        .unwrap();
+        let factory = ProductionForgeFactory::new(
+            tmp.path().join("machine.yaml"),
+            person,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+            yunta_engine::trust::DaemonCaBundle::default(),
+        );
+        let config = project.join(".yunta/config.yaml");
+        std::fs::write(&config, "version: 1\nforge:\n  repo: org/group/shop\n").unwrap();
+        let installed = factory.build_for_project(&project);
+        assert!(matches!(
+            installed.default_branch(),
+            Err(ForgeError::Transport(_))
+        ));
+        assert!(installed.git_credentials("github").is_none());
+        for kind in ["none", "github", "connector:other"] {
+            std::fs::write(
+                &config,
+                format!("version: 1\nforge:\n  kind: {kind}\n  repo: org/shop\n"),
+            )
+            .unwrap();
+            let denied = factory.build_for_project(&project);
+            assert!(denied
+                .default_branch()
+                .unwrap_err()
+                .to_string()
+                .contains("enabled project"));
+            assert!(denied.git_credentials("github").is_none());
+        }
     }
 
     #[tokio::test]
@@ -3514,13 +3552,10 @@ mod tests {
         )
         .await;
 
-        let forge = build_production_forge_for_project(
-            &project_dir,
-            &machine_cfg,
-            &person_dir,
-            &host_paths,
-            &no_trust_store,
-        );
+        use yunta_forge::port::ForgeFactory;
+        let forge =
+            ProductionForgeFactory::new(machine_cfg, person_dir, host_paths, no_trust_store)
+                .build_for_project(&project_dir);
         let err = forge.default_branch().unwrap_err().to_string();
         assert!(
             err.contains("org-config.yaml") && err.contains("yunta daemon restart"),

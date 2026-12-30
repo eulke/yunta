@@ -21,8 +21,9 @@ use crate::expr::{
 use crate::id::{FactName, NodeId, NodePath, OptionId, OutputName, RunnerName};
 use crate::network::NetworkSpec;
 use crate::workflow::{
-    FailureRoute, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion, NodeKind,
-    OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
+    FailureRoute, GateNode, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion,
+    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource,
+    Workflow,
 };
 use crate::yaml::SourceSpan;
 
@@ -363,6 +364,9 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
 }
 
 struct WorkflowAnalysis {
+    pull_request: PullRequestUse,
+    calls_without_publication: BTreeSet<NodeId>,
+    calls_needing_publication: BTreeSet<NodeId>,
     writing_calls: BTreeSet<NodeId>,
     asking_calls: BTreeSet<NodeId>,
     building_calls: BTreeSet<NodeId>,
@@ -376,7 +380,24 @@ struct WorkflowAnalysis {
     call_non_scalar_outputs: BTreeMap<NodeId, BTreeSet<OutputName>>,
 }
 
+/// A call can need a PR from its caller, publish one for later steps, or do both.
+/// Its caller supplies the incoming dependency, so this summary also holds on a memo hit.
+#[derive(Clone, Copy, Default)]
+struct PullRequestUse {
+    needs_existing: bool,
+    publishes: bool,
+}
+
 impl WorkflowAnalysis {
+    fn record_publication(&mut self, id: &NodeId, usage: PullRequestUse) {
+        if !usage.publishes {
+            self.calls_without_publication.insert(id.clone());
+        }
+        if usage.needs_existing {
+            self.calls_needing_publication.insert(id.clone());
+        }
+    }
+
     fn bind(self, workflow: Workflow) -> CheckedWorkflow {
         CheckedWorkflow {
             workflow,
@@ -474,6 +495,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 
 #[derive(Clone)]
 struct CachedCallCheck {
+    pull_request: PullRequestUse,
     can_edit: bool,
     can_ask: bool,
     can_build: bool,
@@ -715,6 +737,9 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
     }
 
     let analysis = WorkflowAnalysis {
+        pull_request: PullRequestUse::default(),
+        calls_without_publication: BTreeSet::new(),
+        calls_needing_publication: BTreeSet::new(),
         writing_calls: BTreeSet::new(),
         asking_calls: BTreeSet::new(),
         building_calls: BTreeSet::new(),
@@ -787,7 +812,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
             &mut cycle_targets,
             &mut diags,
         );
-        check_gate_rules(id, node, workflow, &checked_stub, ctx, &mut diags);
+        check_gate_rules(id, node, workflow, &checked_stub, &mut diags);
         check_failure_routed::<WITH_CALLEES>(id, node, workflow, ctx, frame, &mut diags);
     }
     check_workflow_outputs(workflow, &mut checked_stub, &type_env, &mut diags);
@@ -868,7 +893,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
-    check_walks(
+    let (publishes, needs_existing) = check_walks(
         workflow,
         &checked_stub,
         config,
@@ -877,6 +902,24 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         &standby_routes,
         &mut diags,
     );
+    checked_stub.pull_request = PullRequestUse {
+        publishes,
+        needs_existing: !needs_existing.is_empty(),
+    };
+    if frame.call_depth == 0 && frame.call_path_prefix.is_none() {
+        for id in needs_existing {
+            let Some(node) = workflow.nodes.get(&id) else {
+                continue;
+            };
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ReadsResolve,
+                span: node.common.span,
+                message: format!("step `{id}` needs a pull request but no earlier step publishes one on this path"),
+                fix: "use `after` to depend on a publication step and guard both steps on the same path".to_string(),
+                node: Some(id),
+            });
+        }
+    }
 
     // 7. Call depth cap.
     if frame.call_depth > config.limits.call_depth {
@@ -1563,6 +1606,24 @@ fn check_node_expressions<const WITH_CALLEES: bool>(
         check_bool_expr(expr, base_env, *span, id, "when", diags);
     }
 
+    let outside_session = match &node.kind {
+        NodeKind::Command(command) => command.context.as_slice(),
+        NodeKind::Gate(gate) => gate.shows.as_slice(),
+        _ => &[],
+    };
+    for read in outside_session
+        .iter()
+        .filter(|read| read.kind == ReadKind::PullRequest)
+    {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::ReadsResolve,
+            span: read.span,
+            node: Some(id.clone()),
+            message: format!("step `{id}` cannot read pull request evidence here"),
+            fix: "use `context: [pull_request]` on an `agent` or `tasks` step".to_string(),
+        });
+    }
+
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
@@ -1671,6 +1732,15 @@ fn check_node_expressions<const WITH_CALLEES: bool>(
             }
         }
         NodeKind::PullRequest(pr) => {
+            if pr.enables_auto_merge() && node.auto_merge_approval(base_env.workflow).is_none() {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ExternalOptions,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("`auto_merge: true` on `{id}` needs one direct human approval"),
+                    fix: "name a gate with `ask: always` and option `enable_auto_merge` in `after` or `when`".to_string(),
+                });
+            }
             if let Some(title) = &pr.title {
                 check_prompt_templates(title, &env, node.common.span, id, diags);
             }
@@ -2425,7 +2495,15 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         });
                         continue;
                     };
-                    if !raw_opt.contains("${")
+                    if g.observes_pull_request() {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::ExternalOptions,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!("call `{id}` cannot supply an answer to pull request gate `{gate_id}`"),
+                            fix: format!("remove `{gate_id}` from `gates` so the forge supplies the evidence"),
+                        });
+                    } else if !raw_opt.contains("${")
                         && !g.options.iter().any(|o| o.id.as_str() == raw_opt)
                     {
                         diags.push(CheckDiagnostic {
@@ -2462,6 +2540,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         .cloned()
                 });
                 if let Some(cached) = cached_hit {
+                    checked.record_publication(id, cached.pull_request);
                     // Any diagnostics for `cache_key` under this equivalent ancestor context were
                     // already emitted on its first (uncached) visit and propagated up to the
                     // top-level check result; skip re-wrapping on duplicate diamond arms to avoid
@@ -2516,6 +2595,11 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     );
                 child_reachable.insert(target.to_string());
                 subtree_reachable.extend(child_reachable.iter().cloned());
+                let pull_request = child_res
+                    .as_ref()
+                    .map(|child| child.pull_request)
+                    .unwrap_or_default();
+                checked.record_publication(id, pull_request);
                 let can_edit = child_res.as_ref().is_ok_and(|child| {
                     callee.nodes.iter().any(|(name, step)| {
                         !step.common.standby
@@ -2592,6 +2676,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         e.required_ancestors == required_ancestors && e.reachable == child_reachable
                     }) {
                         entries.push(CachedCallCheck {
+                            pull_request,
                             can_edit,
                             can_ask,
                             can_build,
@@ -2620,12 +2705,108 @@ fn check_known_names<const WITH_CALLEES: bool>(
     }
 }
 
+fn check_external_options(
+    id: &NodeId,
+    span: SourceSpan,
+    gate: &GateNode,
+    option_ids: &BTreeSet<&OptionId>,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let mut refuse = |span, message: String, fix: &str| {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::ExternalOptions,
+            span,
+            node: Some(id.clone()),
+            message,
+            fix: fix.to_string(),
+        });
+    };
+    if gate.external.is_none() {
+        if let Some(option) = gate.options.iter().find(|option| !option.on.is_empty()) {
+            refuse(
+                option.span,
+                format!(
+                    "option `{}` on gate `{id}` reads pull request signals",
+                    option.id
+                ),
+                "declare `external: pull_request` on the gate or remove `on`",
+            );
+        }
+        return;
+    }
+
+    let observes = gate.observes_pull_request();
+    let timeout = gate
+        .on_expiry
+        .as_ref()
+        .is_some_and(|(_, option)| option.as_str() == "timeout");
+    if observes {
+        if let Some((span, _)) = gate.recommended_by.as_ref() {
+            refuse(
+                *span,
+                format!("pull request gate `{id}` cannot take a recommendation"),
+                "remove `recommended_by` so the forge supplies the evidence",
+            );
+        }
+        if gate.expires.is_some() != timeout || (gate.on_expiry.is_some() && !timeout) {
+            refuse(
+                gate.on_expiry.as_ref().map_or(span, |(at, _)| *at),
+                format!("only a timeout may answer pull request gate `{id}` on expiry"),
+                "declare `expires`, `on_expiry: timeout` and an option `{id: timeout}` together",
+            );
+        }
+    }
+    if observes && option_ids.len() != gate.options.len() {
+        refuse(
+            span,
+            format!("pull request gate `{id}` repeats an option id"),
+            "give each route a distinct option id",
+        );
+    }
+    for option in &gate.options {
+        let name = option.id.as_str();
+        let terminal = matches!(name, "merged" | "closed");
+        let reserved = terminal || name == "timeout" && observes && timeout;
+        if reserved && (!option.on.is_empty() || observes && option.to.is_some()) {
+            refuse(
+                option.span,
+                format!("option `{name}` on gate `{id}` must always be available"),
+                "remove `on` and `to` from the option",
+            );
+        } else if !reserved
+            && (name == "timeout"
+                || option.on.is_empty() && !matches!(name, "approved" | "changes_requested"))
+        {
+            refuse(option.span, format!("external gate `{id}` declares invalid option `{name}`"),
+                "use `on` to name the signals for a custom route and reserve `timeout` for `on_expiry: timeout`");
+        }
+        if observes && (option.requires.is_some() || option.fits.is_some()) {
+            refuse(option.span, format!("pull request gate `{id}` cannot filter option `{name}` with a workflow expression"),
+                "remove `requires` and `fits` and express the condition in `on`");
+        }
+    }
+    let offers = |name: &str| gate.options.iter().any(|option| option.id.as_str() == name);
+    if !offers("merged") || !offers("closed") {
+        refuse(
+            span,
+            format!("external gate `{id}` must declare both `merged` and `closed` options"),
+            "add both `{ id: merged }` and `{ id: closed }`",
+        );
+    }
+    if gate.ask == Some(AskPolicy::Always) || !gate.approvers.is_empty() {
+        refuse(
+            span,
+            format!("external gate `{id}` cannot declare `ask: always` or `approvers`"),
+            "remove `ask: always` and `approvers` so the forge enforces PR approval rules",
+        );
+    }
+}
+
 fn check_gate_rules(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
     checked: &WorkflowAnalysis,
-    _ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let NodeKind::Gate(g) = &node.kind else {
@@ -2647,46 +2828,7 @@ fn check_gate_rules(
         }
     }
 
-    // `external-options`
-    if g.external.is_some() {
-        const ALLOWED_EXT: &[&str] = &["approved", "changes_requested", "merged", "closed"];
-        for opt in &g.options {
-            if !ALLOWED_EXT.contains(&opt.id.as_str()) {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::ExternalOptions,
-                    span: opt.span,
-                    node: Some(id.clone()),
-                    message: format!("external gate `{id}` declares invalid option `{}`", opt.id),
-                    fix: "external gates accept only `approved`, `changes_requested`, `merged`, and `closed`".to_string(),
-                });
-            }
-        }
-        let has_merged = g.options.iter().any(|o| o.id.as_str() == "merged");
-        let has_closed = g.options.iter().any(|o| o.id.as_str() == "closed");
-        if !has_merged || !has_closed {
-            diags.push(CheckDiagnostic {
-                rule: CheckRule::ExternalOptions,
-                span: node.common.span,
-                node: Some(id.clone()),
-                message: format!(
-                    "external gate `{id}` must declare both `merged` and `closed` options"
-                ),
-                fix: "add both `{ id: merged }` and `{ id: closed }`".to_string(),
-            });
-        }
-        if g.ask == Some(AskPolicy::Always) || !g.approvers.is_empty() {
-            diags.push(CheckDiagnostic {
-                rule: CheckRule::ExternalOptions,
-                span: node.common.span,
-                node: Some(id.clone()),
-                message: format!(
-                    "external gate `{id}` cannot declare `ask: always` or `approvers`"
-                ),
-                fix: "remove `ask: always` and `approvers`; the forge enforces PR approval rules"
-                    .to_string(),
-            });
-        }
-    }
+    check_external_options(id, node.common.span, g, &opt_ids, diags);
 
     // `recommender-matches`
     if let Some((span, rec_id)) = &g.recommended_by {
@@ -3317,7 +3459,41 @@ fn check_walks(
     gate_combos: &[GateAssignment],
     standby_routes: &StandbyRoutes,
     diags: &mut Vec<CheckDiagnostic>,
-) {
+) -> (bool, BTreeSet<NodeId>) {
+    let mut publishers = BTreeSet::new();
+    let mut consumers = Vec::new();
+    for (id, node) in &workflow.nodes {
+        match &node.kind {
+            NodeKind::PullRequest(pr) if pr.publishes() => {
+                publishers.insert(id.clone());
+            }
+            NodeKind::PullRequest(_) => consumers.push(id),
+            NodeKind::Gate(gate) if gate.observes_pull_request() => consumers.push(id),
+            NodeKind::Call(_) => {
+                // A single-file check cannot rule out publication inside an unloaded call.
+                if !checked.calls_without_publication.contains(id) {
+                    publishers.insert(id.clone());
+                }
+                if checked.calls_needing_publication.contains(id) {
+                    consumers.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let dependencies: Vec<_> = consumers
+        .into_iter()
+        .map(|id| {
+            let earlier: Vec<_> = checked
+                .ancestors(id)
+                .into_iter()
+                .filter(|id| publishers.contains(id))
+                .collect();
+            (id, earlier)
+        })
+        .collect();
+    let mut publishes = false;
+    let mut needs_existing = BTreeSet::new();
     let mut reported_unsettled: BTreeSet<NodeId> = BTreeSet::new();
     let mut reported_fits: BTreeSet<(NodeId, OptionId)> = BTreeSet::new();
     // Keep the structural walks intact. For authorization, discard impossible
@@ -3361,6 +3537,12 @@ fn check_walks(
             &checked.required_reads,
             combo,
         );
+        publishes |= publishers.iter().any(|node| walk.contains(node));
+        for (id, earlier) in &dependencies {
+            if walk.contains(*id) && !earlier.iter().any(|node| walk.contains(node)) {
+                needs_existing.insert((*id).clone());
+            }
+        }
 
         // 1. `findings-are-settled`: every read-only agent node with no outputs (or reviewer)
         //    that can post findings must be followed by either an `open(...)` criterion with a
@@ -3630,6 +3812,7 @@ fn check_walks(
             }
         }
     }
+    (publishes, needs_existing)
 }
 
 fn requires_human_approval(node: &Node, workflow: &Workflow, config: &RunConfig) -> bool {
@@ -4161,12 +4344,13 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                     );
                 }
             }
-            NodeKind::PullRequest(_) => {
+            NodeKind::PullRequest(pr) if pr.publishes() => {
                 if changed_tree {
                     delivery_invs.clone_from(&checked.invariants);
                 }
                 note = "pull_request".to_string();
             }
+            NodeKind::PullRequest(_) => note = "pull_request (set)".to_string(),
             NodeKind::Command(_) | NodeKind::Call(_) => {}
         }
 
@@ -4212,6 +4396,234 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn pr_workflow(nodes: &str) -> Workflow {
+        crate::workflow::parse_workflow(&format!(
+            "version: 1\ndefaults: {{on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}\n"
+        ))
+        .unwrap()
+    }
+
+    fn pr_config() -> Config {
+        let mut config = Config::default();
+        config.run.runners.insert(
+            RunnerName::parse("builder").unwrap(),
+            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        );
+        config
+    }
+
+    /// A run may wait for one signal, several together or the whole readiness policy.
+    /// Reached by: `crates/domain/src/workflow.rs`, `crates/domain/src/pull_request.rs`, `crates/domain/src/scheduler.rs`
+    #[test]
+    fn pull_request_signals_and_settings_follow_publication() {
+        let workflow = pr_workflow(
+            r#"  write: {kind: agent, permissions: edit, scope: tree, runner: builder, prompt: Build}
+  verify: {kind: command, script: "true", invariant: true}
+  open: {kind: pull_request, after: [write], draft: true}
+  submit: {kind: pull_request, after: [open], set: {draft: false, wip: false}}
+  watch:
+    kind: gate
+    after: [submit]
+    external: pull_request
+    expires: 2h
+    on_expiry: timeout
+    options:
+      - {id: ship, on: ready}
+      - {id: review, on: [ci_passed, approved]}
+      - {id: tested, on: ci_passed}
+      - {id: changes_requested}
+      - {id: timeout}
+      - {id: merged}
+      - {id: closed}
+  stop: {kind: pull_request, after: [watch], set: {auto_merge: false, queued: false}}"#,
+        );
+        let plan = check_workflow(workflow, &pr_config(), &CheckContext::default()).unwrap();
+        let trace = simulate_walk(&plan, &WalkOptions::default());
+        let deliveries: Vec<_> = trace
+            .entries
+            .iter()
+            .filter(|step| !step.delivery_invariants.is_empty())
+            .map(|step| step.node.as_str())
+            .collect();
+        assert_eq!(deliveries, ["open"]);
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_evidence_cannot_come_from_a_person_timer_or_recommendation() {
+        let watch = r#"  open: {kind: pull_request}
+  watch:
+    kind: gate
+    after: [open]
+    external: pull_request
+    expires: 1h
+    on_expiry: timeout
+    options: [{id: success, on: ready}, {id: merged}, {id: closed}, {id: timeout}]"#;
+        for (from, to) in [
+            ("external: pull_request", ""),
+            (
+                "external: pull_request",
+                "external: pull_request\n    recommended_by: open",
+            ),
+            ("on_expiry: timeout", "on_expiry: success"),
+            ("on_expiry: timeout", "on_expiry: merged"),
+            ("on_expiry: timeout", ""),
+            ("expires: 1h", ""),
+            ("id: timeout", "id: timeout, on: ci_passed"),
+            ("id: merged", "id: merged, on: ready"),
+            ("id: closed", "id: closed, requires: 'false'"),
+            ("id: success", "id: success, fits: 'true'"),
+            ("id: success", "id: success, requires: 'true'"),
+            ("id: success", "id: success, on: ci_passed}, {id: success"),
+            ("id: success", "id: surprise}, {id: success"),
+        ] {
+            let source = watch.replace(from, to);
+            let errors = check_workflow(
+                pr_workflow(&source),
+                &Config::default(),
+                &CheckContext::default(),
+            )
+            .unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ExternalOptions),
+                "{source}\n{errors:?}"
+            );
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_consumers_need_a_predecessor_and_calls_can_supply_it() {
+        let watch = r#"  watch: {kind: gate, external: pull_request, options: [{id: good, on: ready}, {id: merged}, {id: closed}]}"#;
+        let set = "  mark: {kind: pull_request, set: {wip: true}}";
+        let config = Config::default();
+        for consumer in [watch, set] {
+            let source = format!("  unrelated: {{kind: pull_request}}\n{consumer}");
+            let errors = check_workflow(pr_workflow(&source), &config, &CheckContext::default())
+                .unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+                "{errors:?}"
+            );
+            let ctx = CheckContext {
+                called_workflows: [("child".into(), pr_workflow(consumer))].into(),
+                ..CheckContext::default()
+            };
+            let caller =
+                "  open: {kind: pull_request}\n  use: {kind: call, after: [open], workflow: child}";
+            check_workflow(pr_workflow(caller), &config, &ctx).unwrap();
+            let second = format!("{caller}\n  other: {{kind: call, workflow: child}}");
+            let errors = check_workflow(pr_workflow(&second), &config, &ctx).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve
+                    && d.node.as_ref().is_some_and(|id| id.as_str() == "other")),
+                "{errors:?}"
+            );
+            if consumer == watch {
+                let fake =
+                    caller.replace("workflow: child", "workflow: child, gates: {watch: good}");
+                let errors = check_workflow(pr_workflow(&fake), &config, &ctx).unwrap_err();
+                assert!(
+                    errors.iter().any(|d| d.rule == CheckRule::ExternalOptions),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_publication_in_a_call_must_be_on_the_consumers_path() {
+        let source = r#"  decide: {kind: gate, options: [{id: publish}, {id: keep}]}
+  open: {kind: call, workflow: child, when: 'gates.decide == "publish"'}
+  update: {kind: pull_request, after: [open], set: {wip: false}}"#;
+        let ctx = CheckContext {
+            called_workflows: [(
+                "child".into(),
+                pr_workflow("  publish: {kind: pull_request}"),
+            )]
+            .into(),
+            ..CheckContext::default()
+        };
+        let check = |source: &str| check_workflow(pr_workflow(source), &Config::default(), &ctx);
+        let errors = check(source).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+            "{errors:?}"
+        );
+        check(&source.replace(
+            "after: [open]",
+            "after: [open], when: 'gates.decide == \"publish\"'",
+        ))
+        .unwrap();
+    }
+
+    /// An explicit dependency identifies the approval that has to come from a person at run time.
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_auto_merge_requires_a_direct_human_approval() {
+        let source = r#"  open: {kind: pull_request}
+  consent:
+    kind: gate
+    after: [open]
+    ask: always
+    options: [{id: enable_auto_merge}, {id: decline}]
+  enable: {kind: pull_request, when: 'gates.consent == "enable_auto_merge"', set: {auto_merge: true}}"#;
+        let check = |yaml: &str| {
+            check_workflow(
+                pr_workflow(yaml),
+                &Config::default(),
+                &CheckContext::default(),
+            )
+        };
+        check(source).unwrap();
+        let after = source.replace(
+            "when: 'gates.consent == \"enable_auto_merge\"'",
+            "after: [consent]",
+        );
+        check(&after).unwrap();
+        for invalid in [
+            after.replace("after: [consent]", "after: [open]"),
+            after.replace("ask: always", ""),
+            after.replace("enable_auto_merge", "accept"),
+            after.replace(
+                "ask: always",
+                "ask: always\n    expires: 1h\n    on_expiry: enable_auto_merge",
+            ),
+            after.replace("ask: always", "ask: always\n    recommended_by: open"),
+        ] {
+            let errors = check(&invalid).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.message.contains("auto_merge")),
+                "{invalid}\n{errors:?}"
+            );
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_context_belongs_to_sessions() {
+        let config = pr_config();
+        let check = |step: &str| {
+            let source =
+                format!("  open: {{kind: pull_request}}\n  follow: {{after: [open], {step}}}");
+            check_workflow(pr_workflow(&source), &config, &CheckContext::default())
+        };
+        check("kind: agent, runner: builder, prompt: Inspect, outputs: {note: text}, context: [pull_request]").unwrap();
+        check("kind: tasks, runner: builder, plan: self, prompt: Inspect, context: [pull_request]")
+            .unwrap();
+        for step in [
+            "kind: command, script: test, context: [pull_request]",
+            "kind: gate, shows: [pull_request], options: [{id: continue}]",
+        ] {
+            let errors = check(step).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+                "{errors:?}"
+            );
+        }
+    }
 
     /// Reached by: `crates/domain/src/scheduler.rs`
     #[test]

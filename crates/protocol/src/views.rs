@@ -164,9 +164,37 @@ impl RunView {
         let open = self.decisions.iter().filter(|held| held.open);
         open.min_by_key(|held| {
             let somebody_else = held.can_resolve == Some(false);
-            (somebody_else, held.expires_at.is_none(), held.expires_at)
+            (
+                held.kind == DecisionKind::PullRequest,
+                somebody_else,
+                held.expires_at.is_none(),
+                held.expires_at,
+            )
         })
     }
+    /// Whether the run waits solely for the forge. A person's open decision takes precedence.
+    #[must_use]
+    pub fn watching_pull_request(&self) -> bool {
+        self.status == RunStatus::Waiting
+            && self
+                .named_decision()
+                .is_some_and(|held| held.kind == DecisionKind::PullRequest)
+    }
+
+    /// Each open step waiting on the forge and the conditions it still needs.
+    pub fn pull_request_waits(&self) -> impl Iterator<Item = (&NodePath, &str)> {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.open)
+            .filter_map(|decision| Some((&decision.node, decision.pull_request_wait.as_deref()?)))
+    }
+
+    /// Whether a follower waits for the run to continue without a human decision.
+    #[must_use]
+    pub fn goes_on_by_itself(&self) -> bool {
+        self.status.goes_on_by_itself() || self.watching_pull_request()
+    }
+
     /// Counts reports on the current candidate separately from task completion.
     pub fn review_progress(&self) -> (usize, usize) {
         self.route
@@ -316,6 +344,9 @@ pub struct DecisionSummaryView {
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,
+    /// What remains for the forge to confirm on this visit, in the words of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_wait: Option<String>,
     /// Whether the checks of a delivery failed and not the step at `node`, as
     /// [`DecisionView::about_the_checks`] says it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -331,6 +362,12 @@ pub struct DecisionSummaryView {
 }
 
 impl DecisionSummaryView {
+    /// A human decision belongs in the inbox even if only someone else may answer it.
+    #[must_use]
+    pub fn asks_person(&self) -> bool {
+        self.open && self.kind != DecisionKind::PullRequest
+    }
+
     /// The same for who may not see prices.
     #[must_use]
     pub fn without_prices(self) -> Self {
@@ -804,6 +841,12 @@ pub struct DecisionMenuEntry {
 }
 
 impl DecisionView {
+    /// Whether a bridge can ask a person to answer this decision.
+    #[must_use]
+    pub fn asks_person(&self) -> bool {
+        self.open && self.kind != DecisionKind::PullRequest
+    }
+
     /// The same for who may not see prices. The engine words `question`, and the reasons an option
     /// is not offered and an amount is refused, for their reader: this takes the dollars out of
     /// what the options grant and of what was granted.

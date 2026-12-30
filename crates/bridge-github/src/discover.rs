@@ -10,7 +10,7 @@ use yunta_bridge::managed::{self, Installation};
 use yunta_bridge::program::NotStarted;
 use yunta_bridge::protocol::connectors::{ConnectorDiscovery, ConnectorSource};
 use yunta_bridge_github::Repository;
-use yunta_forge::github::DEFAULT_GITHUB_API_URL;
+use yunta_connector_github::github::DEFAULT_GITHUB_API_URL;
 
 use super::Options;
 
@@ -49,7 +49,7 @@ fn invalid() -> NotStarted {
     NotStarted::option("invalid GitHub installation or repository")
 }
 
-fn repository(full_name: &str, owner: Option<&str>) -> Result<String, NotStarted> {
+pub(super) fn repository(full_name: &str, owner: Option<&str>) -> Result<String, NotStarted> {
     let valid = |part: &str| {
         !matches!(part, "." | "..")
             && part

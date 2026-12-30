@@ -14,6 +14,7 @@ const labels: Record<string, string> = {
   when: "Run when",
   knowledge_rag: "Knowledge sources",
   outside_plan: "Outside the plan",
+  set: "Pull request settings",
 };
 
 const choices: Record<string, string[]> = {
@@ -37,14 +38,14 @@ const lists = new Set([
   "approvers",
 ]);
 const RUNNER_KEYS = new Set(["runner", "runners"]);
-const mappings = new Set(["attributes", "outputs", "inputs", "gates", "defaults"]);
+const mappings = new Set(["attributes", "outputs", "inputs", "gates", "defaults", "set"]);
 const flags = new Set(["standby", "invariant", "draft", "repeatable"]);
 const mainFields: Record<string, string[]> = {
   agent: ["prompt"],
   tasks: ["plan", "concurrency", "prompt"],
   gate: ["message"],
   command: ["run", "script"],
-  pull_request: ["title", "base", "draft"],
+  pull_request: ["set", "title", "base", "draft"],
   call: ["workflow", "inputs"],
 };
 
@@ -190,7 +191,13 @@ export function StudioProperties({
             {...attrs}
             rows={Math.min(7, Math.max(2, value.split("\n").length, Math.ceil(value.length / 42)))}
             placeholder={
-              lists.has(key) ? "[item, item]" : mappings.has(key) ? "{key: value}" : name
+              key === "set"
+                ? "{draft: false, wip: false}"
+                : lists.has(key)
+                  ? "[item, item]"
+                  : mappings.has(key)
+                    ? "{key: value}"
+                    : name
             }
           />
         ) : (

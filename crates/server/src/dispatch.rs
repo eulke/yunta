@@ -8502,6 +8502,7 @@ self.engine.person_root(),
             decision.can_resolve = Some(
                 eligible
                     && match decision.kind {
+                        yunta_domain::event::DecisionKind::PullRequest => false,
                         yunta_domain::event::DecisionKind::Gate
                         | yunta_domain::event::DecisionKind::Reopen => self
                             .engine
@@ -10173,6 +10174,7 @@ mod run_change_tests {
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             can_resolve: None,

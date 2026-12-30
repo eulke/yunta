@@ -2,6 +2,7 @@
 
 mod authorization;
 mod discover;
+mod forge;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ use clap::Parser;
 use yunta_bridge::program::{self, said, BridgeOptions, NotStarted};
 use yunta_bridge::RunningBridge;
 use yunta_bridge_github::{description, AppRepository, GitHubBridgeConfig, Repository};
-use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
+use yunta_connector_github::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
 use yunta_forge::port::{ForgePort, UnconfiguredForge};
 
 /// Connects GitHub with Yunta. Issues and `/yunta` commands in comments start runs, and comments tell
@@ -57,6 +58,9 @@ struct Options {
 #[tokio::main]
 async fn main() -> ExitCode {
     use discover::Credentials;
+    if std::env::var("YUNTA_CONNECTOR_MODE").as_deref() == Ok("forge") {
+        return forge::serve().await;
+    }
     yunta_bridge::managed::launch(
         start,
         Credentials::discover,

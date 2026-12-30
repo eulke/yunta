@@ -135,6 +135,18 @@ pub struct HeldTask {
     pub until: Timestamp,
 }
 
+/// The revision a run publishes, with the latest observation bound to that publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub observed_for: Option<DecisionId>,
+    pub facts: Option<Box<crate::pull_request::PullRequestFacts>>,
+}
+
 /// Open decision tracked in folded state until `decision_resolved`.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +260,8 @@ pub struct RunState {
     pub receipt: Option<Digest>,
     pub base_sha: String,
     pub head_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<Box<PublishedPullRequest>>,
     pub last_seq: u64,
     /// When the event of `last_seq` happened.
     pub last_at: Timestamp,
@@ -361,6 +375,7 @@ impl Default for RunState {
             receipt: None,
             base_sha: String::new(),
             head_commit: String::new(),
+            pull_request: None,
             last_seq: 0,
             last_at: Timestamp::from_millis(0),
             has_unknown_event: false,
@@ -1353,7 +1368,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     // answer cuts nothing.
                     (Some(step), _) => state.wake(&step.node),
                     (None, DecisionKind::StartStep | DecisionKind::StepDone) => {}
-                    (None, DecisionKind::Gate) => {
+                    (None, DecisionKind::Gate | DecisionKind::PullRequest) => {
                         let chosen_is_route = closed
                             .menu
                             .iter()
@@ -1491,6 +1506,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
         EventBody::BranchRebound { new_branch, .. } => {
             state.bound_branch = Some(new_branch.clone());
+            state.pull_request = None;
         }
         EventBody::CommitRecorded { sha, .. } => {
             state.head_commit = sha.clone();
@@ -1536,7 +1552,37 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 .knowledge_pins
                 .insert(source_id.to_string(), result_digest.to_string());
         }
-        EventBody::PullRequestOpened { .. } => {}
+        EventBody::PullRequestOpened {
+            number,
+            url,
+            head_branch,
+            base_branch,
+            ..
+        } => {
+            state.pull_request = Some(Box::new(PublishedPullRequest {
+                number: *number,
+                url: url.clone(),
+                head_sha: state.head_commit.clone(),
+                head_branch: head_branch.clone(),
+                base_branch: base_branch.clone(),
+                observed_for: None,
+                facts: None,
+            }));
+        }
+        EventBody::PullRequestObserved {
+            number,
+            decision,
+            facts,
+        } => {
+            if let Some(pr) = state
+                .pull_request
+                .as_mut()
+                .filter(|p| p.number == *number && p.head_sha == facts.head_sha)
+            {
+                pr.facts = Some(facts.clone());
+                pr.observed_for.clone_from(decision);
+            }
+        }
         EventBody::PullRequestChanged { .. } => {}
         EventBody::HookStarted { .. } => {}
         EventBody::HookRan { .. } => {}

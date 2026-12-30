@@ -60,8 +60,8 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
 use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
-    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
-    PullRequestState,
+    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestNeeds,
+    PullRequestObservation, PullRequestRecord, PullRequestSpec, PullRequestState,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -177,6 +177,31 @@ nodes:
   announce:
     kind: agent
     after: [wait-pr]
+    prompt: Say what changed
+    outputs:
+      summary: text
+"#;
+
+/// The observation and the answer must reach the same visit, even across concurrent writes.
+const WATCH_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "printf 'ready\n' > README.md"
+  publish: {kind: pull_request, after: [change]}
+  watch:
+    kind: gate
+    after: [publish]
+    external: pull_request
+    options: [{id: approved, on: approved}, {id: merged}, {id: closed}]
+  announce:
+    kind: agent
+    after: [watch]
     prompt: Say what changed
     outputs:
       summary: text
@@ -328,6 +353,16 @@ impl ForgePort for SlowForge {
         answer
     }
 
+    fn observe_pull_request(
+        &self,
+        number: u64,
+        needs: PullRequestNeeds,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        let answer = self.forge.observe_pull_request(number, needs);
+        waits_if(&self.answer)?;
+        answer
+    }
+
     fn sync_pr_branch(&self, number: u64, base: &str) -> Result<String, ForgeError> {
         if self.conflicts.load(Ordering::SeqCst) {
             return Err(ForgeError::Conflict(format!("PR #{number} and `{base}`")));
@@ -398,6 +433,7 @@ fn fixture_of(places: u32, mode: ProtocolTestMode) -> Fixture {
         ("calls", CALLS_WORKFLOW),
         ("leaf", LEAF_WORKFLOW),
         ("ships", SHIPS_WORKFLOW),
+        ("watch", WATCH_WORKFLOW),
         ("reviews", REVIEWS_WORKFLOW),
         ("expires", EXPIRES_WORKFLOW),
     ] {
@@ -1442,11 +1478,17 @@ async fn a_deadline_that_passed_while_the_run_was_stopped_counts_when_it_goes_on
 /// The forge's answer counts also when something else is written on the run at that instant, here
 /// a grant.
 ///
-/// Reached by: `crates/engine/src/engine.rs`
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`
 #[tokio::test]
 async fn an_approval_counts_while_something_else_is_written() {
+    for workflow in ["ships", "watch"] {
+        approval_during_a_grant(workflow).await;
+    }
+}
+
+async fn approval_during_a_grant(workflow: &str) {
     let fx = fixture();
-    let limited = json!({"workflow": "ships", "limit": {"tokens": "10k"}});
+    let limited = json!({"workflow": workflow, "limit": {"tokens": "10k"}});
     let waiting = start(&fx.disp, limited).await.unwrap();
     let opened_pr = waiting.pull_request.expect("the run opened a pull request");
     fx.forge
@@ -1490,6 +1532,51 @@ async fn an_approval_counts_while_something_else_is_written() {
         [(approved, DecisionResolutionHow::Forge)]
     );
     goes_on_to_its_end(&fx, &waiting.id).await;
+}
+
+/// A slower read cannot reinstate an approval after a second read records a request for changes.
+///
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_late_approval_cannot_overwrite_a_newer_observation_on_the_same_gate() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "watch"})).await.unwrap();
+    let run = waiting.id;
+    let number = waiting.pull_request.unwrap().number;
+    fx.forge
+        .set_state(number, PullRequestState::Approved)
+        .unwrap();
+    let release = holds_the_next(&fx.slow_forge.answer);
+    let engine = Arc::clone(&fx.engine);
+    let id = run.clone();
+    let asking = tokio::spawn(async move { engine.hear_from_the_forge(&id).await });
+    until("the first read", || {
+        fx.slow_forge.answer.lock().unwrap().is_none()
+    })
+    .await;
+    fx.forge
+        .set_state(number, PullRequestState::ChangesRequested)
+        .unwrap();
+    assert!(!fx.engine.hear_from_the_forge(&run).await.unwrap());
+    let before = fx.engine.fold_run_state(&run).unwrap();
+    assert_eq!(
+        before
+            .pull_request
+            .as_ref()
+            .unwrap()
+            .facts
+            .as_ref()
+            .unwrap()
+            .review,
+        Some(yunta_domain::pull_request::ReviewState::ChangesRequested)
+    );
+    release.send(()).unwrap();
+    assert!(!within("the stale approval", asking).await.unwrap().unwrap());
+    assert_eq!(
+        fx.engine.fold_run_state(&run).unwrap().last_seq,
+        before.last_seq
+    );
+    assert!(answers(&fx, &run).is_empty());
 }
 
 /// An answer of the forge counts for the gate that waited for it when it was asked. One that is

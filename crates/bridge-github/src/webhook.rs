@@ -7,7 +7,11 @@
 //! The same event can come twice. Sent again it has the same delivery, and counts once. A repository
 //! and its organization can also have a webhook each, and then a comment comes in two deliveries: it
 //! is told by its own number.
+//!
+//! A change to a pull request asks the engine to read it again. A check can name several pull
+//! requests. A commit status names none, so the engine finds it on its next poll.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -30,7 +34,7 @@ use yunta_bridge::written_command::{asks_for_a_run, written_command};
 
 use crate::command::CommentCommand;
 use crate::comment::MARK;
-use crate::ticket::Repository;
+use crate::ticket::{Repository, Ticket};
 use crate::{GitHub, REPOSITORY, TYPE};
 
 /// Who an event is by when GitHub names nobody. No login has parentheses, so nobody is linked to it,
@@ -71,6 +75,8 @@ struct Event {
     comment: Option<Comment>,
     label: Option<Label>,
     pull_request: Option<PullRequest>,
+    check_run: Option<Check>,
+    check_suite: Option<Check>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +89,8 @@ struct SentRepository {
     id: Option<u64>,
     #[serde(default)]
     full_name: String,
+    #[serde(default)]
+    html_url: String,
 }
 
 /// Somebody on GitHub, or a bot.
@@ -131,7 +139,14 @@ struct Comment {
 }
 
 #[derive(Deserialize)]
+struct Check {
+    #[serde(default)]
+    pull_requests: Vec<PullRequest>,
+}
+
+#[derive(Deserialize)]
 struct PullRequest {
+    number: Option<u64>,
     /// Its web address, which is what the run that opened it is known by.
     #[serde(default)]
     html_url: String,
@@ -149,10 +164,14 @@ struct Branch {
 impl Event {
     /// What tells it from any other event: the number of the comment it brings, which is the same in
     /// the delivery of another webhook, or else its own `delivery`.
-    fn name(&self, delivery: Option<&str>) -> Option<String> {
+    fn name(&self, kind: &str, delivery: Option<&str>) -> Option<String> {
         let new = self.comment.as_ref().filter(|_| self.action == "created");
         let of_comment = new.and_then(|comment| comment.id);
-        let of_comment = of_comment.map(|id| format!("comment-{id}"));
+        let of_comment = of_comment.and_then(|id| match kind {
+            "issue_comment" => Some(format!("comment-{id}")),
+            "pull_request_review_comment" => Some(format!("review-comment-{id}")),
+            _ => None,
+        });
         of_comment.or_else(|| delivery.map(Into::into))
     }
 }
@@ -160,6 +179,19 @@ impl Event {
 impl SentRepository {
     fn named(&self) -> Option<Repository> {
         Repository::parse(&self.full_name)
+    }
+
+    /// The web address a run uses. A check gives only API addresses, so build the web address
+    /// from the signed repository. A conversation gives one that must agree with it.
+    fn target(&self, number: Option<u64>, address: Option<String>) -> Option<(String, u64)> {
+        let number = number.filter(|number| *number != 0)?;
+        let suffix = format!("/pull/{number}");
+        let address = address.unwrap_or_else(|| format!("{}{suffix}", self.html_url));
+        let root = address.strip_suffix(&suffix)?;
+        if !self.html_url.is_empty() && !self.html_url.eq_ignore_ascii_case(root) {
+            return None;
+        }
+        (Ticket::from_url(&address)? == self.named()?.ticket(number)).then_some((address, number))
     }
 }
 
@@ -175,6 +207,18 @@ impl Account {
     fn is(&self, account: &str) -> bool {
         self.login.eq_ignore_ascii_case(account)
             || self.id.is_some_and(|id| id.to_string() == account)
+    }
+}
+
+impl Comment {
+    fn excluded(&self, bot: &str) -> Option<Value> {
+        if self.body.contains(MARK) {
+            return Some(ignored("bridge_marker"));
+        }
+        self.user
+            .as_ref()
+            .is_some_and(|user| user.is(bot))
+            .then(|| ignored("bot_commenter"))
     }
 }
 
@@ -216,10 +260,31 @@ impl Issue {
 impl PullRequest {
     /// Whether it comes from another repository than `base`, where anybody can push. Also when
     /// GitHub does not say where it comes from.
-    fn is_from_a_fork(&self, base: &Repository) -> bool {
-        let named = |side: &Option<Branch>| side.as_ref()?.repo.as_ref()?.named();
-        let base = named(&self.base).unwrap_or_else(|| base.clone());
-        named(&self.head) != Some(base)
+    fn is_from_a_fork(&self, base: &Repository, id: Option<u64>) -> bool {
+        let here = |side: &Branch| {
+            side.repo.as_ref().is_some_and(|repo| {
+                repo.named().as_ref() == Some(base)
+                    && id
+                        .zip(repo.id)
+                        .is_none_or(|(expected, sent)| expected == sent)
+            })
+        };
+        !self.head.as_ref().is_some_and(here)
+            || self.base.as_ref().is_some_and(|branch| !here(branch))
+    }
+
+    /// A check names the repositories of both branches by ID, without their owners' names.
+    fn checked_in(&self, repository: &SentRepository) -> Option<(String, u64)> {
+        let id = repository.id.filter(|id| *id != 0)?;
+        for branch in [&self.head, &self.base] {
+            let repo = branch.as_ref()?.repo.as_ref()?;
+            if repo.id != Some(id)
+                || (!repo.full_name.is_empty() && repo.named() != repository.named())
+            {
+                return None;
+            }
+        }
+        repository.target(self.number, None)
     }
 }
 
@@ -262,7 +327,15 @@ impl GitHub {
                 "The GitHub webhook payload is not valid JSON.",
             )
         })?;
-        let is_of_pull_request = matches!(kind, "pull_request" | "pull_request_review");
+        let is_of_pull_request = matches!(
+            kind,
+            "pull_request"
+                | "pull_request_review"
+                | "pull_request_review_comment"
+                | "pull_request_review_thread"
+                | "check_run"
+                | "check_suite"
+        );
         if is_of_pull_request && delivery.is_none() {
             return Err(without_a_name());
         }
@@ -278,12 +351,14 @@ impl GitHub {
         if !is_of_pull_request && !matches!(kind, "issues" | "issue_comment") {
             return Ok(ignored("unsupported_event"));
         }
-        let name = event.name(delivery);
+        let name = event.name(kind, delivery);
         let handled = async {
             let name = name.as_deref();
             match kind {
                 "issues" => self.issue_changed(&repository, event, name).await,
                 "issue_comment" => self.commented(&repository, event, name).await,
+                "check_run" => self.checked(event.repository, event.check_run).await,
+                "check_suite" => self.checked(event.repository, event.check_suite).await,
                 _ => self.pull_request_changed(&repository, event).await,
             }
         };
@@ -391,7 +466,7 @@ impl GitHub {
         Ok(json!({ "ok": true, "ingested": ingested }))
     }
 
-    /// A comment can give a command.
+    /// Only a comment in the main conversation can give a command.
     async fn commented(
         self: &Arc<Self>,
         repository: &Repository,
@@ -404,15 +479,26 @@ impl GitHub {
         let (Some(issue), Some(comment)) = (event.issue, event.comment) else {
             return Ok(ignored("missing_comment"));
         };
-        if comment.body.contains(MARK) {
-            return Ok(ignored("bridge_marker"));
-        }
-        let is_mine = |by: &Account| by.is(&self.config.bot_account);
-        if comment.user.as_ref().is_some_and(is_mine) {
-            return Ok(ignored("bot_commenter"));
+        if let Some(why) = comment.excluded(&self.config.bot_account) {
+            return Ok(why);
         }
         let Some(written) = written_command(&comment.body) else {
-            return Ok(ignored("no_command"));
+            let Some(pr) = issue.pull_request else {
+                return Ok(ignored("no_command"));
+            };
+            name.ok_or_else(without_a_name)?;
+            let address = pr
+                .get("html_url")
+                .and_then(Value::as_str)
+                .map_or(issue.html_url, str::to_owned);
+            return self
+                .conversation(
+                    event.repository,
+                    address,
+                    Some(issue.number),
+                    Origin::Unknown,
+                )
+                .await;
         };
         let name = name.ok_or_else(without_a_name)?;
         let account = Account::name(comment.user.as_ref().or(event.sender.as_ref()));
@@ -435,15 +521,17 @@ impl GitHub {
     /// pull request from a fork, where anybody can put words in front of them.
     async fn is_member(&self, issue: &Issue, comment: &Comment) -> bool {
         is_own(&comment.author_association)
-            && !(issue.is_pull_request() && self.is_from_a_fork(issue.number).await)
+            && (!issue.is_pull_request() || self.local_address(issue.number).await.is_some())
     }
 
-    /// Whether the pull request `number` comes from a fork. One that GitHub does not show counts as
-    /// if it did.
-    async fn is_from_a_fork(&self, number: u64) -> bool {
+    /// GitHub must show the pull request and confirm it belongs to this repository.
+    async fn local_address(&self, number: u64) -> Option<String> {
         let forge = Arc::clone(&self.forge);
-        let read = tokio::task::spawn_blocking(move || forge.get_pull_request(number)).await;
-        !matches!(read, Ok(Ok(shown)) if !shown.is_fork)
+        let shown = tokio::task::spawn_blocking(move || forge.get_pull_request(number))
+            .await
+            .ok()?
+            .ok()?;
+        (!shown.is_fork && shown.number == number).then_some(shown.url)
     }
 
     /// A change of a pull request, or a review of it, has the run that opened it look at it now
@@ -456,21 +544,101 @@ impl GitHub {
         let Some(pull_request) = event.pull_request else {
             return Ok(ignored("missing_pull_request"));
         };
-        if pull_request.is_from_a_fork(repository) {
+        if let Some(why) = event
+            .comment
+            .and_then(|comment| comment.excluded(&self.config.bot_account))
+        {
+            return Ok(why);
+        }
+        let id = event.repository.as_ref().and_then(|repo| repo.id);
+        if pull_request.is_from_a_fork(repository, id) {
             return Ok(ignored("fork_pull_request"));
         }
-        let mut opened_it = self.bridge.runs_of([pull_request.html_url]).await?;
-        opened_it.retain(|run| self.handles(run));
-        let Some(run) = about(opened_it) else {
-            return Ok(ignored("untracked_pr"));
-        };
-        let sync = RunSyncParams {
-            run_id: run.id,
-            return_after_commit: true,
-        };
-        let _: RunView = self.bridge.call("run.sync", &sync).await?;
-        Ok(json!({ "ok": true, "synced": true, "run_id": sync.run_id }))
+        self.conversation(
+            event.repository,
+            pull_request.html_url,
+            pull_request.number,
+            Origin::Here,
+        )
+        .await
     }
+
+    async fn conversation(
+        &self,
+        repository: Option<SentRepository>,
+        address: String,
+        number: Option<u64>,
+        origin: Origin,
+    ) -> Result<Value, ProtocolError> {
+        let target = repository.and_then(|repo| repo.target(number, Some(address)));
+        let Some(target) = target else {
+            return Ok(ignored("invalid_pull_request"));
+        };
+        self.wake([target].into(), origin).await
+    }
+
+    async fn checked(
+        &self,
+        repository: Option<SentRepository>,
+        check: Option<Check>,
+    ) -> Result<Value, ProtocolError> {
+        let (Some(repository), Some(check)) = (repository, check) else {
+            return Ok(ignored("missing_check"));
+        };
+        let requests = check
+            .pull_requests
+            .iter()
+            .filter_map(|pr| pr.checked_in(&repository));
+        self.wake(requests.collect(), Origin::Here).await
+    }
+
+    /// Look up the whole delivery once. A run that mentions an address without opening that
+    /// pull request cannot be woken by it, even when it belongs to this connection.
+    async fn wake(
+        &self,
+        requests: BTreeMap<String, u64>,
+        origin: Origin,
+    ) -> Result<Value, ProtocolError> {
+        let runs = self.bridge.runs_of(requests.keys().cloned()).await?;
+        let mut opened = BTreeMap::<_, Vec<_>>::new();
+        for run in runs {
+            let Some(pr) = &run.pull_request else {
+                continue;
+            };
+            if requests.get(&pr.url) == Some(&pr.number) && self.handles(&run) {
+                opened.entry(pr.number).or_default().push(run);
+            }
+        }
+        let mut synced = Vec::new();
+        for (number, runs) in opened {
+            let Some(run) = about(runs) else { continue };
+            if matches!(origin, Origin::Unknown)
+                && self
+                    .local_address(number)
+                    .await
+                    .is_none_or(|url| requests.get(&url) != Some(&number))
+            {
+                return Ok(ignored("fork_pull_request"));
+            }
+            let sync = RunSyncParams {
+                run_id: run.id,
+                return_after_commit: true,
+            };
+            let _: RunView = self.bridge.call("run.sync", &sync).await?;
+            synced.push(sync.run_id);
+        }
+        Ok(match synced.as_slice() {
+            [] => ignored("untracked_pr"),
+            [run] => json!({ "ok": true, "synced": true, "run_id": run }),
+            _ => json!({ "ok": true, "synced": true, "run_ids": synced }),
+        })
+    }
+}
+
+/// An issue comment omits the head repository. Check it at the forge only for a tracked PR.
+enum Origin {
+    Here,
+    Unknown,
 }
 
 /// The refusal of an event that nothing tells from the same one sent again.
@@ -514,7 +682,7 @@ mod tests {
         let app = Repository::parse("acme/app").unwrap();
         let is_from_a_fork = |sides: Value| {
             let sent: PullRequest = serde_json::from_value(sides).unwrap();
-            sent.is_from_a_fork(&app)
+            sent.is_from_a_fork(&app, Some(7))
         };
         let of = |name: &str| json!({ "repo": { "full_name": name } });
         for (sides, from_a_fork) in [
@@ -523,6 +691,10 @@ mod tests {
                 false,
             ),
             (json!({ "head": of("acme/app") }), false),
+            (
+                json!({ "head": {"repo": {"id": 8, "full_name": "acme/app"}} }),
+                true,
+            ),
             (
                 json!({ "head": of("mallory/app"), "base": of("acme/app") }),
                 true,

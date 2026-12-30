@@ -154,7 +154,7 @@ async fn discovery_and_listener_tokens_have_separate_permissions_and_revocation(
                 let renewed = issue(&http, grant.fields.clone(), NOW_MS).await.unwrap();
                 assert_eq!(renewed.runtime["GITHUB_TOKEN"], "discover");
                 for id in ["123", "124"] {
-                    let token = repository_token(&http, &renewed.fields, id, NOW_MS)
+                    let token = repository_token(&http, &renewed.fields, id, None, NOW_MS)
                         .await
                         .unwrap();
                     assert_eq!(*token, format!("reply-{id}"));
@@ -261,12 +261,12 @@ async fn grants_must_confirm_the_exact_permissions_and_repository() {
                 "123,124",
                 "18446744073709551616",
             ] {
-                let error = repository_token(&http, &grant.fields, id, NOW_MS)
+                let error = repository_token(&http, &grant.fields, id, None, NOW_MS)
                     .await
                     .unwrap_err();
                 assert_eq!(error.code, ErrorCode::Invalid, "{id}");
             }
-            assert!(repository_token(&http, &Fields::new(), "123", NOW_MS)
+            assert!(repository_token(&http, &Fields::new(), "123", None, NOW_MS)
                 .await
                 .is_err());
             assert!(attempts.try_recv().is_err());
@@ -331,7 +331,7 @@ async fn grants_must_confirm_the_exact_permissions_and_repository() {
         let error = FIXTURE
             .scope(
                 serve(routes).await,
-                repository_token(&http, &grant.fields, "123", NOW_MS),
+                repository_token(&http, &grant.fields, "123", None, NOW_MS),
             )
             .await
             .unwrap_err();
@@ -373,7 +373,7 @@ async fn a_token_without_embedded_repositories_must_prove_its_scope_with_its_own
         let result = FIXTURE
             .scope(
                 serve(routes).await,
-                repository_token(&http, &fields, "123", NOW_MS),
+                repository_token(&http, &fields, "123", None, NOW_MS),
             )
             .await;
         assert_eq!(result.is_ok(), allowed);
@@ -382,5 +382,165 @@ async fn a_token_without_embedded_repositories_must_prove_its_scope_with_its_own
         } else {
             assert_eq!(tokens.try_recv().unwrap(), "Bearer reply-123");
         }
+    }
+}
+
+/// A single forge operation gets only its own permissions, on the selected repository.
+/// A broader grant or a grant that omits required evidence is revoked.
+///
+/// Reached by: `crates/bridge/src/managed/exchange.rs`, `crates/protocol/src/connectors/exchange.rs`
+#[tokio::test]
+async fn the_forge_token_matches_the_operation_and_one_repository() {
+    use ForgeAccess::{Edit, Merge, Observe, PublishCheck, Read};
+
+    let key = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let pkcs8: Pkcs8V1Der = key.as_der().unwrap();
+    let fields = github_fields(pem("PRIVATE KEY", pkcs8.as_ref()));
+    let http = client();
+    let (posted, mut requests) = mpsc::unbounded_channel();
+    let (revoked, mut tokens) = mpsc::unbounded_channel();
+    let routes = Router::new()
+        .route(
+            "/app/installations/73/access_tokens",
+            post(move |Json(request): Json<Value>| async move {
+                let id = request["repository_ids"][0].as_u64().unwrap();
+                let mut grant = repository(id);
+                grant["permissions"] = request["permissions"].clone();
+                grant["permissions"]["metadata"] = json!("read");
+                match id {
+                    124 => grant["permissions"]["issues"] = json!("write"),
+                    125 => grant["permissions"]["pull_requests"] = json!("write"),
+                    126 => grant["permissions"] = json!({"metadata":"read"}),
+                    127 => grant["repositories"] = json!([{"id":123}]),
+                    _ => {}
+                }
+                posted.send(request).unwrap();
+                Json(grant)
+            }),
+        )
+        .route(
+            "/installation/token",
+            delete(move |headers: HeaderMap| async move {
+                revoked.send(headers["authorization"].clone()).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        );
+    FIXTURE
+        .scope(serve(routes).await, async {
+            let scoped = |id: &str, forge| Request::Scope {
+                fields: fields.clone(),
+                source: id.into(),
+                forge: Some(forge),
+                now_ms: NOW_MS,
+            };
+            let ci =
+                json!({"pull_requests":"read","contents":"read","checks":"read","statuses":"read"});
+            for (access, expected) in [
+                (Read, json!({"pull_requests":"read"})),
+                (
+                    Observe {
+                        ci: false,
+                        mergeability: false,
+                    },
+                    json!({"pull_requests":"read"}),
+                ),
+                (
+                    Observe {
+                        ci: false,
+                        mergeability: true,
+                    },
+                    json!({"pull_requests":"read","contents":"read"}),
+                ),
+                (
+                    Observe {
+                        ci: true,
+                        mergeability: false,
+                    },
+                    ci.clone(),
+                ),
+                (
+                    Observe {
+                        ci: true,
+                        mergeability: true,
+                    },
+                    ci,
+                ),
+                (Edit, json!({"pull_requests":"write"})),
+                (PublishCheck, json!({"checks":"write"})),
+                (Merge, json!({"pull_requests":"write","contents":"write"})),
+            ] {
+                let granted = exchange(&http, scoped("123", access)).await.unwrap();
+                assert!(matches!(granted, Reply::Scoped { token } if token == "reply-123"));
+                assert_eq!(
+                    requests.try_recv().unwrap(),
+                    json!({"repository_ids":[123], "permissions":expected})
+                );
+            }
+            assert!(tokens.try_recv().is_err());
+            for id in ["124", "125", "126", "127"] {
+                let error = exchange(&http, scoped(id, Read)).await.err().unwrap();
+                assert_eq!(
+                    error.rule.as_deref() == Some("connector_permissions"),
+                    id == "126"
+                );
+                assert_eq!(tokens.try_recv().unwrap(), format!("Bearer reply-{id}"));
+            }
+        })
+        .await;
+}
+
+/// The host can omit a CI read only when the installation confirms it lacks permission.
+/// A rejected credential, a different installation or an outage cannot authorize a retry.
+///
+/// Reached by: `crates/bridge/src/managed/exchange.rs`, `crates/server/src/connectors/forge.rs`
+#[tokio::test]
+async fn only_a_confirmed_permission_gap_can_reduce_a_forge_read() {
+    let key = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let pkcs8: Pkcs8V1Der = key.as_der().unwrap();
+    let fields = github_fields(pem("PRIVATE KEY", pkcs8.as_ref()));
+    let http = client();
+    let mut sufficient = installation();
+    sufficient["permissions"]["checks"] = json!("write");
+    sufficient["permissions"]["statuses"] = json!("read");
+    let mut other = installation();
+    other["id"] = json!(74);
+    let denied = StatusCode::UNPROCESSABLE_ENTITY;
+    for (details, status, rule) in [
+        (Some(installation()), denied, "connector_permissions"),
+        (Some(sufficient), denied, "connector_authorization"),
+        (Some(other), denied, "connector_identity"),
+        (None, StatusCode::UNAUTHORIZED, "connector_authorization"),
+        (
+            Some(installation()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connector_provider",
+        ),
+    ] {
+        let routes = match details {
+            Some(data) => provider(data),
+            None => Router::new().route(
+                "/app/installations/73",
+                get(|| async { StatusCode::UNAUTHORIZED }),
+            ),
+        }
+        .route(
+            "/app/installations/73/access_tokens",
+            post(move || async move { status }),
+        );
+        let request = Request::Scope {
+            fields: fields.clone(),
+            source: "123".into(),
+            now_ms: NOW_MS,
+            forge: Some(ForgeAccess::Observe {
+                ci: true,
+                mergeability: false,
+            }),
+        };
+        let error = FIXTURE
+            .scope(serve(routes).await, exchange(&http, request))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.rule.as_deref(), Some(rule));
     }
 }

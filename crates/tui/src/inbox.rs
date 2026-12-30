@@ -165,7 +165,7 @@ impl TuiApp {
         let mut rows: Vec<Row<'_>> = Vec::new();
         for run in &self.runs {
             let start = rows.len();
-            for decision in run.decisions.iter().filter(|d| d.open) {
+            for decision in run.decisions.iter().filter(|d| d.asks_person()) {
                 rows.push(self.case_row(run, Some(decision)));
             }
             if rows.len() == start {
@@ -294,6 +294,7 @@ mod tests {
             limit_reached: Some(LimitReachedView::of_run(&node, &stop, meter)),
             node,
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             note_count: 0,
             resolved_option: None,

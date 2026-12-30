@@ -756,6 +756,9 @@ impl RunWindow {
     /// Why what the reader writes has nobody to go to.
     fn nobody_listens(&self, run: &RunView) -> &'static str {
         let is_ahead = self.is_ahead_of_its_thread(run);
+        if run.watching_pull_request() {
+            return "Yunta checks the pull request automatically. No answer is needed here.";
+        }
         if !is_ahead && run.decisions.iter().any(|decision| decision.open) {
             return AN_APPROVER_ANSWERS;
         }

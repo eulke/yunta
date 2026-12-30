@@ -437,6 +437,7 @@ pub enum Standing {
     Running,
     NeedsYou,
     WaitingForApprover,
+    WatchingPullRequest,
     /// Nobody is asked and nothing works until a day comes.
     ResumesLater,
     Stopped,
@@ -851,7 +852,9 @@ impl RunWindow {
             (RunStatus::Running | RunStatus::Waiting | RunStatus::Held, _) => {
                 let mut open = run.decisions.iter().filter(|decision| decision.open);
                 let waits = run.status == RunStatus::Waiting && !self.is_ahead_of_its_thread(run);
-                if open.any(|decision| self.may_answer(&decision.id)) {
+                if run.watching_pull_request() {
+                    Standing::WatchingPullRequest
+                } else if open.any(|decision| self.may_answer(&decision.id)) {
                     Standing::NeedsYou
                 } else if waits {
                     Standing::WaitingForApprover

@@ -1,0 +1,428 @@
+{
+  "$defs": {
+    "CommitCheckSpec": {
+      "description": "Signed commit verification status published by a Yunta team server (for example `yunta/verified`).",
+      "properties": {
+        "context": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "receipt_digest": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "workflow_digest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha",
+        "context",
+        "state",
+        "description",
+        "workflow_digest",
+        "receipt_digest"
+      ],
+      "type": "object"
+    },
+    "Operation": {
+      "description": "Repository operations a connector can serve. Host credentials and shutdown stay local.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "open_pull_request",
+              "type": "string"
+            },
+            "head_sha": {
+              "type": "string"
+            },
+            "spec": {
+              "$ref": "#/$defs/PullRequestSpec"
+            }
+          },
+          "required": [
+            "action",
+            "spec",
+            "head_sha"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "update_pull_request",
+              "type": "string"
+            },
+            "body": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "number"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "get_pull_request",
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "number"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "post_comment",
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "number",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "publish_commit_check",
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "spec": {
+              "$ref": "#/$defs/CommitCheckSpec"
+            }
+          },
+          "required": [
+            "action",
+            "number",
+            "spec"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "default_branch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "sync_pr_branch",
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "target_branch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "number",
+            "target_branch"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "merge_pull_request_strict",
+              "type": "string"
+            },
+            "expected_head_sha": {
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "number",
+            "expected_head_sha"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "observe_pull_request",
+              "type": "string"
+            },
+            "needs": {
+              "$ref": "#/$defs/PullRequestNeeds"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "number",
+            "needs"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "reconcile_pull_request",
+              "type": "string"
+            },
+            "settings": {
+              "$ref": "#/$defs/PullRequestSettings"
+            },
+            "target": {
+              "$ref": "#/$defs/PullRequestTarget"
+            }
+          },
+          "required": [
+            "action",
+            "target",
+            "settings"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PullRequestNeeds": {
+      "description": "Details that a gate needs in addition to the pull request's identity and lifecycle.",
+      "properties": {
+        "auto_merge": {
+          "type": "boolean"
+        },
+        "ci": {
+          "type": "boolean"
+        },
+        "comments_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mergeability": {
+          "type": "boolean"
+        },
+        "queue": {
+          "type": "boolean"
+        },
+        "reviews": {
+          "type": "boolean"
+        },
+        "threads": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ci",
+        "reviews",
+        "threads",
+        "mergeability",
+        "auto_merge",
+        "queue"
+      ],
+      "type": "object"
+    },
+    "PullRequestSettings": {
+      "additionalProperties": false,
+      "description": "Desired changes to an existing pull request. Absent fields leave settings alone.",
+      "properties": {
+        "auto_merge": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "draft": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "queued": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "wip": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PullRequestSpec": {
+      "description": "Request to create or update a pull request.",
+      "properties": {
+        "base_branch": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "head_branch": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "head_branch",
+        "base_branch",
+        "title",
+        "body",
+        "draft"
+      ],
+      "type": "object"
+    },
+    "PullRequestTarget": {
+      "description": "The identity recorded at publication. A matching number alone cannot guard a write.",
+      "properties": {
+        "base_branch": {
+          "type": "string"
+        },
+        "head_branch": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url",
+        "head_branch",
+        "base_branch",
+        "head_sha"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One private exchange. Keep the credential out of diagnostics and out of the reply.",
+  "properties": {
+    "operation": {
+      "$ref": "#/$defs/Operation"
+    },
+    "repository": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "token": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "token",
+    "source",
+    "repository",
+    "operation"
+  ],
+  "title": "Request",
+  "type": "object"
+}

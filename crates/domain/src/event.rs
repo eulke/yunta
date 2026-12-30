@@ -1109,6 +1109,8 @@ pub struct CriterionJudgment {
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {
     Gate,
+    /// The forge supplies evidence for this gate. No reader can answer it.
+    PullRequest,
     Questions,
     /// Whether a step takes a file its plan does not name.
     OutsidePlan,
@@ -2105,6 +2107,12 @@ pub enum EventBody {
         head_branch: String,
         base_branch: String,
     },
+    /// Facts behind a waiting or answered gate, or read back after a settings change.
+    PullRequestObserved {
+        number: u64,
+        decision: Option<DecisionId>,
+        facts: Box<crate::pull_request::PullRequestFacts>,
+    },
     PullRequestChanged {
         number: u64,
         state: String,
@@ -2215,6 +2223,7 @@ impl EventBody {
             Self::KnowledgeConsulted { .. } => "knowledge_consulted",
             Self::PullRequestOpened { .. } => "pull_request_opened",
             Self::PullRequestChanged { .. } => "pull_request_changed",
+            Self::PullRequestObserved { .. } => "pull_request_observed",
             Self::HookStarted { .. } => "hook_started",
             Self::HookRan { .. } => "hook_ran",
             Self::HostSuspended { .. } => "host_suspended",

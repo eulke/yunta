@@ -1645,7 +1645,7 @@ impl<'a> Teller<'a> {
         let mut caution = None;
         let mut once_answered = Vec::new();
         let about = match decision_kind {
-            DecisionKind::Gate => {
+            DecisionKind::Gate | DecisionKind::PullRequest => {
                 let (about, by) = self.gate(node, event.seq);
                 recommender = by;
                 if let About::Gate {
@@ -2701,6 +2701,10 @@ impl<'a> Teller<'a> {
             let notes = self.notes_on(asked);
             let open = self.state.open_decisions.get(&asked.decision);
             let takes = open.and_then(|open| progress.answers_itself(open));
+            let waiting = open.and_then(|open| {
+                let gate = self.gate_node(&open.node)?;
+                yunta_domain::outline::pull_request_wait(&self.state, open, gate)
+            });
             let people = asked
                 .answer
                 .iter()
@@ -2713,7 +2717,7 @@ impl<'a> Teller<'a> {
                     &self.state,
                     plan,
                     &notes,
-                    (takes.as_deref(), differs.as_ref()),
+                    (takes.as_deref(), differs.as_ref(), waiting.as_deref()),
                     self.from,
                     reads,
                 )

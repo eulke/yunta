@@ -847,10 +847,21 @@ impl Default for ForgeConfig {
 }
 
 impl ForgeConfig {
-    /// Resolves the configured forge name or the selected Git remote. Only explicit
-    /// `forge.repo` accepts a bare owner/repository pair. In Git it can be a local path.
+    /// Only an explicit repository setting accepts a bare name. A Git remote
+    /// without an authority can be a local path.
     pub fn repository_origin(&self, remote_url: Option<&str>) -> Option<(ProjectId, String)> {
         let raw = self.repo.as_deref().or(remote_url)?.trim();
+        if self.repo.is_some() && raw.contains('/') && safe_repository_path(raw) {
+            if let Some(provider) = self.kind.strip_prefix("connector:") {
+                let provider = BridgeName::parse(provider).ok()?;
+                let name = raw.strip_suffix(".git").unwrap_or(raw);
+                if safe_repository_path(name) {
+                    let origin = format!("connector:{provider}/{name}");
+                    return Some((ProjectId::from_origin(&origin), name.to_owned()));
+                }
+                return None;
+            }
+        }
         let parsed = if raw.contains("://") {
             url::Url::parse(raw).ok()?
         } else if let Some((authority, path)) = raw.split_once(':') {
@@ -5395,6 +5406,30 @@ mod tests {
     use super::*;
     use crate::model::RunModels;
     use crate::spend::{parse_tokens, Measure, Usd};
+
+    #[test]
+    fn installed_connectors_scope_repository_names_and_allow_nested_groups() {
+        let mut forge = ForgeConfig {
+            kind: "connector:team".into(),
+            repo: Some("org/platform/app.git".into()),
+            ..Default::default()
+        };
+        let (project, name) = forge.repository_origin(None).unwrap();
+        assert_eq!(name, "org/platform/app");
+        forge.kind = "connector:other".into();
+        assert_ne!(forge.repository_origin(None).unwrap().0, project);
+        forge.repo = Some("org/../app".into());
+        assert!(forge.repository_origin(None).is_none());
+        forge.repo = None;
+        assert!(forge.repository_origin(Some("org/platform/app")).is_none());
+        assert_eq!(
+            forge
+                .repository_origin(Some("git@git.example:org/platform/app.git"))
+                .unwrap()
+                .1,
+            name
+        );
+    }
 
     #[test]
     fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {

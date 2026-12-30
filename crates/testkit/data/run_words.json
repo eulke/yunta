@@ -17711,6 +17711,10 @@
         "mark": "needs_you",
         "word": "waiting for an approver"
       },
+      "watching_pull_request": {
+        "mark": "running",
+        "word": "watching the pull request"
+      },
       "resumes_later": {
         "mark": "running",
         "word": "resumes later"

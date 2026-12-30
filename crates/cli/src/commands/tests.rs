@@ -1744,7 +1744,46 @@ async fn preflight_alone_checks_the_same_request_as_launch() {
     assert_eq!(tx.recorded()[0], calls[0]);
 }
 
-/// A step whose gate is open needs a person, wherever the run is printed.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/views.rs`, `crates/render/src/method_views/core.rs`
+#[tokio::test]
+async fn status_names_the_outstanding_pr_conditions_without_asking_for_an_answer() {
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.route.nodes[1].standing = StepStanding::Waiting {
+        on: DecisionKind::PullRequest,
+    };
+    let mut value = json!(run);
+    value["decisions"] = json!([{
+        "id":yunta_domain::id::DecisionId::example(), "node":"verify", "kind":"pull_request",
+        "open":true, "note_count":0, "pull_request_wait":"Waits until CI passes"
+    }]);
+    for (tty, more) in [
+        (true, vec![]),
+        (false, vec![]),
+        (false, vec!["--full"]),
+        (false, vec!["--node", "verify"]),
+    ] {
+        let mut args = argv(&["status", run.id.as_str(), "--no-tui", "--color", "never"]);
+        args.extend(argv(&more));
+        let tx = RecordingTransport::new(value.clone());
+        let mut stream = StreamContext::non_tty();
+        stream.stdout_tty = tty;
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("Waits until CI passes"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("yunta decide") && !out.stdout.contains("approver"),
+            "{}",
+            out.stdout
+        );
+        assert_eq!(tx.recorded().len(), 1);
+    }
+}
+
+/// A step whose gate asks a person says which person, wherever the run is printed.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/mod.rs`
 #[tokio::test]
 async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view() {
@@ -3940,6 +3979,7 @@ async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
         kind: decision.kind,
         node: decision.node.clone(),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: None,
         can_resolve: Some(true),
@@ -4044,6 +4084,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         kind: DecisionKind::Gate,
         node: NodePath::parse("untrusted-entry").unwrap(),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: None,
         can_resolve: Some(true),

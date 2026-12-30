@@ -252,13 +252,16 @@ pub(super) fn terminal_summary(
             format!("PR #{}  {}  {}", pr.number, pr.state, pr.url),
         );
     }
+    for (node, wait) in run.pull_request_waits() {
+        line(Tone::Info, format!("{node}  {wait}"));
+    }
     if method == Method::RunGet {
         out.push_str(&ctx.draw(&render_run_usage(&run), false));
     } else if let Some(cost) = what_it_cost(&run) {
         out.push_str(&painted(Tone::Default, format!("Cost  {cost}")));
     }
     let mut line = |tone, text| out.push_str(&painted(tone, text));
-    let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
+    let open: Vec<_> = run.decisions.iter().filter(|d| d.asks_person()).collect();
     if !open.is_empty() {
         if open.iter().all(|d| d.can_resolve == Some(false)) || !ctx.can(Method::DecisionResolve) {
             line(
@@ -300,7 +303,7 @@ pub(super) fn terminal_summary(
         }
     } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
         line(Tone::Accent, format!("  yunta verify {id}"));
-    } else if run.status.goes_on_by_itself() {
+    } else if run.goes_on_by_itself() {
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
@@ -321,8 +324,12 @@ pub(super) fn append_next_command(
             let Some(run) = run_from_result(method, val) else {
                 return;
             };
-            let id = run.id;
-            let open = run.decisions.iter().filter(|d| d.open).collect::<Vec<_>>();
+            let id = &run.id;
+            let open = run
+                .decisions
+                .iter()
+                .filter(|d| d.asks_person())
+                .collect::<Vec<_>>();
             if !open.is_empty() {
                 out.push_str("Inspect the waiting decision.\n");
                 for decision in &open {
@@ -334,7 +341,7 @@ pub(super) fn append_next_command(
                 }
             } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
                 out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
-            } else if run.status.goes_on_by_itself() {
+            } else if run.goes_on_by_itself() {
                 out.push_str(&format!(
                     "Follow progress with yunta status {id} --follow\n"
                 ));
@@ -762,7 +769,7 @@ async fn follow_until_settled(
     let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
         return Ok(FollowResult::Settled(current));
     };
-    if !initial_view.status.goes_on_by_itself() {
+    if !initial_view.goes_on_by_itself() {
         return Ok(FollowResult::Settled(current));
     }
 
@@ -807,7 +814,7 @@ async fn follow_until_settled(
                                     break Some(Ok(current));
                                 };
                                 progress.say(ctx, &view);
-                                if !view.status.goes_on_by_itself() {
+                                if !view.goes_on_by_itself() {
                                     break Some(Ok(current));
                                 }
                             }
@@ -824,7 +831,7 @@ async fn follow_until_settled(
                                         break Some(Ok(current));
                                     };
                                     progress.say(ctx, &view);
-                                    if !view.status.goes_on_by_itself() {
+                                    if !view.goes_on_by_itself() {
                                         break Some(Ok(current));
                                     }
                                 }
@@ -854,7 +861,7 @@ async fn follow_until_settled(
             return Ok(FollowResult::Settled(current));
         };
         progress.say(ctx, &view);
-        if !view.status.goes_on_by_itself() {
+        if !view.goes_on_by_itself() {
             progress.end();
             return Ok(FollowResult::Settled(current));
         }
@@ -1695,7 +1702,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             .any(|item| item.offered && item.option.as_str() == option)
     };
     let may_answer = decision.open
-        && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
+        && summary.is_some_and(|d| d.asks_person() && d.can_resolve != Some(false))
         && ctx.can(Method::DecisionResolve);
     if decision.kind == DecisionKind::Failure {
         if decision.about_the_checks {
@@ -1761,7 +1768,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             ));
         }
     } else {
-        if decision.open && summary.is_some_and(|d| d.open) {
+        if decision.open && summary.is_some_and(DecisionSummaryView::asks_person) {
             out.stdout
                 .push_str("Waiting for an approver. Ask one to review it.\n");
         }

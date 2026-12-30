@@ -300,7 +300,10 @@ pub fn what_it_does(run: &RunView) -> String {
                 }
             }
         }
-        RunStatus::Waiting => match run.decisions.iter().find(|held| held.open) {
+        RunStatus::Waiting if run.watching_pull_request() => {
+            capital(DecisionKind::PullRequest.word())
+        }
+        RunStatus::Waiting => match run.named_decision() {
             Some(held) => checks_failed(&held.node, held.about_the_checks)
                 .unwrap_or_else(|| format!("Waiting for an answer about {}", held.node)),
             None => "Waiting".to_owned(),
@@ -459,6 +462,10 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
             format!("#{} ({}) {}", pr.number, pr.state, pr.url),
         ));
     }
+    facts.extend(
+        run.pull_request_waits()
+            .map(|(node, wait)| kv(node.as_str(), wait)),
+    );
     if let Some(receipt) = &run.receipt {
         facts.push(kv_code("receipt", receipt.as_str()));
     }
@@ -536,7 +543,7 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         let open = run
             .decisions
             .iter()
-            .filter(|held| held.open && Answerer::of(held.can_resolve) == answerer);
+            .filter(|held| held.asks_person() && Answerer::of(held.can_resolve) == answerer);
         let items: Vec<Block> = open
             .map(|held| {
                 let kind = decision_kind_label(held.kind);
@@ -664,8 +671,12 @@ impl RunGroup {
     /// One that works while the reader has something to answer needs them all the same.
     #[must_use]
     pub fn of(run: &RunView) -> Self {
+        if run.watching_pull_request() {
+            return Self::Running;
+        }
         let answerer = run
             .named_decision()
+            .filter(|held| held.kind != DecisionKind::PullRequest)
             .map(|held| Answerer::of(held.can_resolve));
         match (run.status, answerer) {
             (RunStatus::Stopped, _) => Self::Stopped,
@@ -691,6 +702,9 @@ impl RunGroup {
 /// The sign of a run in a list: the one of the decision it is named by, while it waits for one.
 #[must_use]
 pub fn run_mark(run: &RunView) -> Mark {
+    if run.watching_pull_request() {
+        return DecisionKind::PullRequest.mark();
+    }
     match (RunGroup::of(run), run.outcome) {
         (RunGroup::NeedsYou | RunGroup::WaitingForApprover, _) => run
             .named_decision()
@@ -703,6 +717,9 @@ pub fn run_mark(run: &RunView) -> Mark {
 /// How a run stands, in the word its reader needs. One that is over says how it ended.
 #[must_use]
 pub fn run_word(run: &RunView) -> &'static str {
+    if run.watching_pull_request() {
+        return DecisionKind::PullRequest.word();
+    }
     let mark = run_mark(run);
     match (RunGroup::of(run), run.outcome) {
         (RunGroup::WaitingForApprover, _) => Answerer::Approver.word(mark),
@@ -2658,8 +2675,13 @@ pub fn render_error(err: &ProtocolError) -> Document {
 #[must_use]
 pub fn decision_stands(decision: &DecisionSummaryView) -> String {
     if decision.open {
-        let answerer = Answerer::of(decision.can_resolve);
-        return answerer.word(Mark::NeedsYou).to_owned();
+        return if decision.asks_person() {
+            Answerer::of(decision.can_resolve)
+                .word(Mark::NeedsYou)
+                .to_owned()
+        } else {
+            decision.kind.word().to_owned()
+        };
     }
     match &decision.resolved_option {
         Some(option) => format!("resolved ({option})"),
@@ -2673,6 +2695,7 @@ pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
     // by hand: what is asked, and not how it stands
     match kind {
         DecisionKind::Gate => "gate",
+        DecisionKind::PullRequest => "pull request",
         DecisionKind::Questions => "questions",
         DecisionKind::OutsidePlan => "outside plan",
         DecisionKind::Contest => "contest",

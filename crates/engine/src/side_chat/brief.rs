@@ -1382,6 +1382,7 @@ fn decision_words(decision: &DecisionView) -> &'static str {
     // by hand: what each kind of decision asks
     match decision.kind {
         DecisionKind::Gate => "a decision the workflow asks",
+        DecisionKind::PullRequest => "the run waits for evidence from the pull request",
         DecisionKind::Questions => "questions of an agent",
         DecisionKind::OutsidePlan => "an agent asks to change more files",
         DecisionKind::Contest => "an agent says a check is wrong",

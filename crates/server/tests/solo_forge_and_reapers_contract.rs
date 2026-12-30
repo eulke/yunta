@@ -507,7 +507,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     std::fs::write(
         locked_person.join("config.yaml"),
         format!(
-            "version: 1\nforge:\n  kind: none\n  token:\n    file: \"{}\"\n",
+            "version: 1\nforge:\n  kind: none\n  repo: https://git.example/org/app\n  token:\n    file: \"{}\"\n",
             token_file.display()
         ),
     )
@@ -518,11 +518,18 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     )
     .unwrap();
     init_git_repo(&locked_repo, true);
+    let locked_forge = yunta_forge::port::UnconfiguredForge::new("no repository")
+        .with_git_credentials(|kind| {
+            (kind == "github").then(|| yunta_forge::port::GitCredentials {
+                token: None,
+                hosts: vec!["git.example".into()],
+            })
+        });
     let locked_engine = Engine::open(
         locked_repo.clone(),
         locked_person.clone(),
         tmp.path().join("locked-data"),
-        Arc::new(InMemoryForge::new()),
+        Arc::new(locked_forge),
         fixed_clock(),
         true,
         yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -534,7 +541,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "untrusted project forge.kind: github must not unlock HTTPS tokens when trusted config sets forge.kind: none: {denied_auth:?}"
     );
     // Positive control: trusted Person config enabling `forge.kind: github` unlocks the token
-    // strictly for `github.com`.
+    // strictly for the host the connector supplies.
     std::fs::write(
         locked_person.join("config.yaml"),
         format!(
@@ -549,8 +556,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Some("ghp_trusted_test_token_12345")
     );
     assert!(
-        allowed_auth.token_hosts.iter().any(|h| h == "github.com"),
-        "trusted forge.kind: github must allow github.com host: {:?}",
+        allowed_auth.token_hosts == ["git.example"],
+        "only the trusted connector selects the host: {:?}",
         allowed_auth.token_hosts
     );
 

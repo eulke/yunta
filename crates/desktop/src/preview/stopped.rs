@@ -48,6 +48,7 @@ pub(crate) fn runs() -> Vec<RunView> {
             kind: DecisionKind::Failure,
             node: SORT.node(),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             note_count: 0,

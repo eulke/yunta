@@ -251,6 +251,14 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
 
     out.push_str(&marks(&named_defs)?);
 
+    out.push_str("export const PULL_REQUEST_SIGNALS = [\n");
+    for signal in yunta_domain::pull_request::PullRequestSignal::ALL {
+        let pair = serde_json::to_string(&(signal.as_str(), signal.label()))
+            .map_err(|err| format!("cannot encode a pull request signal: {err}"))?;
+        out.push_str(&format!("  {pair},\n"));
+    }
+    out.push_str("] as const;\n\n");
+
     // Emit the rule a refused start carries from the report's own constant, so the web
     // recognizes the refusal the daemon builds.
     out.push_str(

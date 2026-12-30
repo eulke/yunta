@@ -122,7 +122,7 @@ import {
 import { capital } from "../models/words";
 import { presentStartError } from "../new-run/newRun";
 import { startsAgain } from "./limitWords";
-import { closestLimit, limitToRaise } from "./runView";
+import { closestLimit, limitToRaise, watchingPullRequest } from "./runView";
 import { about, due, span } from "./timeWords";
 import {
   byModel,
@@ -2996,6 +2996,7 @@ export class RunWindow {
       case "running":
       case "waiting":
       case "held":
+        if (watchingPullRequest(run)) return "watching_pull_request";
         if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "needs_you";
         // by hand: a standing of the window, whose word is in its table
         if (status === "held") return "resumes_later";
@@ -3345,6 +3346,9 @@ export class RunWindow {
   /** Why what the reader writes has nobody to go to. */
   private nobodyListens(run: RunView): string {
     const isAhead = this.isAheadOfItsThread(run);
+    if (watchingPullRequest(run)) {
+      return "Yunta checks the pull request automatically. No answer is needed here.";
+    }
     if (!isAhead && run.decisions.some((decision) => decision.open)) {
       return "You can read this run. An approver answers it.";
     }

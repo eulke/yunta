@@ -10,7 +10,7 @@ use crate::config::{
     parse_ask_policy, parse_duration_node, parse_loads_policy, AskPolicy, LoadsPolicy,
 };
 use crate::document::DocumentKind;
-use crate::expr::{parse_expr, Expr};
+use crate::expr::{collect_refs, parse_expr, Expr};
 use crate::id::{
     CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId, OutputName,
     RunnerName, SecretName, SkillName, SourceId, WorkflowName,
@@ -18,6 +18,7 @@ use crate::id::{
 use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
 use crate::network::NetworkSpec;
 use crate::outside_plan::OutsidePlan;
+use crate::pull_request::{PullRequestSettings, PullRequestSignal};
 use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -150,7 +151,7 @@ pub struct SkillRef {
     pub when: Option<Expr>,
 }
 
-/// Context read declared on an `agent` or `command` node.
+/// One item a step reads from `context` or a gate presents under `shows`.
 #[derive(Debug, Clone)]
 pub struct ReadSpec {
     pub span: SourceSpan,
@@ -182,6 +183,8 @@ pub enum ReadKind {
     Findings,
     Changes,
     Failure,
+    /// The run's recorded pull request evidence for an agent or a task.
+    PullRequest,
 }
 
 /// Criterion declared on an `agent` node.
@@ -247,6 +250,42 @@ pub struct Node {
 }
 
 impl Node {
+    /// The direct gate whose recorded human answer can authorize this step to enable auto-merge.
+    /// A dependency names where to look for consent. The run still checks who answered and how.
+    #[must_use]
+    pub fn auto_merge_approval(&self, workflow: &Workflow) -> Option<NodeId> {
+        if !matches!(&self.kind, NodeKind::PullRequest(pr) if pr.enables_auto_merge()) {
+            return None;
+        }
+        let mut references = Vec::new();
+        if let Some((_, expr, _)) = &self.common.when {
+            collect_refs(expr, &mut references);
+        }
+        let in_condition = references
+            .iter()
+            .filter(|reference| reference.root == "gates")
+            .filter_map(|reference| NodeId::parse(reference.segments.first()?).ok());
+        let preceding = self.common.after.iter().map(|(_, id)| id.clone());
+        let mut approval = None;
+        for id in preceding.chain(in_condition) {
+            let Some(Node {
+                kind: NodeKind::Gate(gate),
+                ..
+            }) = workflow.nodes.get(&id)
+            else {
+                continue;
+            };
+            if !gate.can_approve_auto_merge() {
+                continue;
+            }
+            if approval.as_ref().is_some_and(|previous| previous != &id) {
+                return None;
+            }
+            approval = Some(id);
+        }
+        approval
+    }
+
     /// What each session of this step may use by the workflow alone: its `max_cost` and
     /// `max_tokens`. Not all that holds for one, which the run's configuration limits too.
     #[must_use]
@@ -466,6 +505,20 @@ pub struct GateOption {
     pub max: Option<u32>,
     pub requires: Option<(SourceSpan, Expr, String)>,
     pub fits: Option<(SourceSpan, Expr, String)>,
+    /// Pull request signals that must hold together. Empty when the option omits `on`.
+    pub on: Vec<PullRequestSignal>,
+}
+
+impl GateOption {
+    /// Review routes can omit `on` alongside explicit conditions on the same gate.
+    #[must_use]
+    pub fn pull_request_signals(&self) -> &[PullRequestSignal] {
+        match (self.on.is_empty(), self.id.as_str()) {
+            (true, "approved") => &[PullRequestSignal::Approved],
+            (true, "changes_requested") => &[PullRequestSignal::ChangesRequested],
+            _ => &self.on,
+        }
+    }
 }
 
 /// `gate` node fields.
@@ -483,6 +536,34 @@ pub struct GateNode {
 }
 
 impl GateNode {
+    /// A person chooses this option to let the forge merge when its conditions hold.
+    pub const ENABLE_AUTO_MERGE: &str = "enable_auto_merge";
+
+    fn can_approve_auto_merge(&self) -> bool {
+        let mut choices = self
+            .options
+            .iter()
+            .filter(|option| option.id.as_str() == Self::ENABLE_AUTO_MERGE);
+        self.external.is_none()
+            && self.ask == Some(AskPolicy::Always)
+            && self.recommended_by.is_none()
+            && self
+                .on_expiry
+                .as_ref()
+                .is_none_or(|(_, id)| id.as_str() != Self::ENABLE_AUTO_MERGE)
+            && choices
+                .next()
+                .is_some_and(|option| option.to.is_none() && option.fits.is_none())
+            && choices.next().is_none()
+    }
+
+    /// Whether the gate waits for explicit evidence beyond the original state-based options.
+    #[must_use]
+    pub fn observes_pull_request(&self) -> bool {
+        self.external == Some(ExternalGateKind::PullRequest)
+            && self.options.iter().any(|option| !option.on.is_empty())
+    }
+
     /// What its author wrote for it to ask, when they wrote anything.
     #[must_use]
     pub fn says(&self) -> Option<&str> {
@@ -505,6 +586,23 @@ pub struct PullRequestNode {
     pub title: Option<String>,
     pub draft: bool,
     pub base: Option<String>,
+    /// An update to the pull request the run tracks. Absent when this step publishes it.
+    pub set: Option<PullRequestSettings>,
+}
+
+impl PullRequestNode {
+    /// Whether this step requires a person's permission to merge the pull request later.
+    #[must_use]
+    pub fn enables_auto_merge(&self) -> bool {
+        self.set
+            .is_some_and(|settings| settings.auto_merge == Some(true))
+    }
+
+    /// Whether this step publishes the work on the run's branch.
+    #[must_use]
+    pub const fn publishes(&self) -> bool {
+        self.set.is_none()
+    }
 }
 
 /// Parses a workflow YAML file into a typed [`Workflow`] AST.
@@ -897,6 +995,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "title",
             "draft",
             "base",
+            "set",
         ],
         _ => &[],
     }
@@ -1497,7 +1596,7 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
     let map = node.as_mapping("gate option")?;
     reject_unknown_keys(
         map,
-        &["id", "label", "to", "max", "requires", "fits"],
+        &["id", "label", "to", "max", "requires", "fits", "on"],
         "gate option",
     )?;
     let id_node = map.get("id").ok_or_else(|| {
@@ -1542,6 +1641,26 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
         }
         None => None,
     };
+    let on = match map.get("on") {
+        Some((_, value)) => {
+            let items = match &value.value {
+                YamlValue::Sequence(items) => items.as_slice(),
+                _ => std::slice::from_ref(value),
+            };
+            let mut signals = Vec::with_capacity(items.len());
+            for item in items {
+                let signal = item
+                    .as_str("option.on")?
+                    .parse::<PullRequestSignal>()
+                    .map_err(|why| YamlError::at("invalid-value", item.span, why, None))?;
+                signals.push(signal);
+            }
+            PullRequestSignal::validate_all(&signals)
+                .map_err(|why| YamlError::at("invalid-value", value.span, why, None))?;
+            signals
+        }
+        None => Vec::new(),
+    };
     Ok(GateOption {
         id,
         span: node.span,
@@ -1550,6 +1669,7 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
         max,
         requires,
         fits,
+        on,
     })
 }
 
@@ -1613,7 +1733,48 @@ fn parse_pr_node(
         Some((_, b)) => Some(b.as_str("pull_request.base")?.to_string()),
         None => None,
     };
-    Ok(PullRequestNode { title, draft, base })
+    let set = match map.get("set") {
+        Some((span, _)) if title.is_some() || base.is_some() || map.contains_key("draft") => {
+            return Err(YamlError::at(
+                "invalid-value",
+                *span,
+                format!("pull request step `{id}` combines `set` with publication fields"),
+                Some("use `set` alone to update a PR, or omit it to publish one".to_string()),
+            ));
+        }
+        Some((_, value)) => Some(parse_pr_settings(value)?),
+        None => None,
+    };
+    Ok(PullRequestNode {
+        title,
+        draft,
+        base,
+        set,
+    })
+}
+
+fn parse_pr_settings(node: &YamlNode) -> Result<PullRequestSettings, YamlError> {
+    let map = node.as_mapping("pull_request.set")?;
+    reject_unknown_keys(
+        map,
+        &["draft", "wip", "auto_merge", "queued"],
+        "pull_request.set",
+    )?;
+    let read = |key: &str| {
+        map.get(key)
+            .map(|(_, value)| value.as_bool(&format!("pull_request.set.{key}")))
+            .transpose()
+    };
+    let settings = PullRequestSettings {
+        draft: read("draft")?,
+        wip: read("wip")?,
+        auto_merge: read("auto_merge")?,
+        queued: read("queued")?,
+    };
+    settings
+        .validate()
+        .map_err(|why| YamlError::at("invalid-value", node.span, why, None))?;
+    Ok(settings)
 }
 
 fn parse_permissions_mode(node: &YamlNode) -> Result<PermissionsMode, YamlError> {
@@ -1816,6 +1977,7 @@ pub(crate) fn parse_read_string(raw: &str, span: SourceSpan) -> Result<ReadKind,
         "findings" => return Ok(ReadKind::Findings),
         "changes" => return Ok(ReadKind::Changes),
         "failure" => return Ok(ReadKind::Failure),
+        "pull_request" => return Ok(ReadKind::PullRequest),
         _ => {}
     }
     let (trimmed, optional) = match raw.strip_suffix('?') {
@@ -2062,6 +2224,58 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                  \x20   scope: tree\n\
                  \x20   prompt: Complete the requested change.\n"
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod pull_request_tests {
+    use super::*;
+
+    /// Reached by: `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_settings_have_one_unambiguous_effect() {
+        let parse = |fields: &str| {
+            parse_workflow(&format!(
+                "version: 1\nnodes:\n  pr: {{kind: pull_request, {fields}}}\n"
+            ))
+        };
+        for fields in [
+            "set: {}",
+            "set: false",
+            "set: {draft: 'true'}",
+            "set: {priority: true}",
+            "set: {queued: true}",
+            "set: {auto_merge: true, draft: true}",
+            "set: {auto_merge: true, wip: true}",
+            "set: {draft: false}, draft: false",
+            "set: {draft: true}, title: New",
+            "set: {draft: false}, base: main",
+        ] {
+            let error = parse(fields).unwrap_err();
+            assert_eq!(error.line, 3, "{fields}: {error}");
+        }
+        parse("set: {draft: false, wip: false, auto_merge: true}").unwrap();
+        parse("set: {draft: true, wip: true, auto_merge: false, queued: false}").unwrap();
+        parse("draft: false, base: main, title: New").unwrap();
+    }
+
+    /// Reached by: `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_signal_errors_point_to_the_option() {
+        for on in [
+            "[]",
+            "unknown",
+            "null",
+            "true",
+            "[ci_passed, ci_passed]",
+            "[ci_passed, ci_failed]",
+        ] {
+            let source = format!(
+                "version: 1\nnodes:\n  watch:\n    kind: gate\n    external: pull_request\n    options:\n      - {{id: go, on: {on}}}\n"
+            );
+            let error = parse_workflow(&source).unwrap_err();
+            assert_eq!(error.line, 7, "{on}: {error}");
         }
     }
 }

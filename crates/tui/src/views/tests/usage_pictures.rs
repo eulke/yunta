@@ -122,6 +122,7 @@ fn asks(short: &str, request: &str, cap: CapKind, [cost, of]: [&str; 2]) -> RunV
         kind: DecisionKind::Cap,
         node: node("sort"),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: Some(reached),
         note_count: 0,

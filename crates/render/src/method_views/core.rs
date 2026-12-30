@@ -363,6 +363,12 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
     if let Some(decision) = &node.parked_by {
         rows.push(kv_code("waits on", decision.as_str()));
     }
+    if let Some((_, wait)) = run
+        .pull_request_waits()
+        .find(|(path, _)| *path == &node.path)
+    {
+        rows.push(kv("progress", wait));
+    }
     rows.extend(node.seats.iter().map(|seat| {
         let picked = if seat.picked {
             ", picked for this run"

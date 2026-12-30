@@ -49,6 +49,7 @@ plist.workspace = true
 service-manager.workspace = true
 surco-markdown.workspace = true
 yunta-client = { workspace = true, features = ["socket"] }
+yunta-connector-github.workspace = true
 yunta-engine.workspace = true
 yunta-forge.workspace = true
 yunta-sandbox.workspace = true

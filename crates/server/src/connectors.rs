@@ -8,6 +8,7 @@ mod catalog;
 mod consent;
 mod delivery;
 mod exchange;
+mod forge;
 mod lifecycle;
 mod program;
 mod records;
@@ -45,6 +46,7 @@ pub(crate) use records::{Connection, Registry, Review, Status};
 pub(crate) use supervision::supervise;
 
 pub use catalog::{catalog_from_directories, ApprovedPackage};
+pub use forge::ForgeRegistry;
 
 /// Only a package approved at host startup can replace the normal release lookup.
 pub type Installer = fn(

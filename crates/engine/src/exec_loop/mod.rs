@@ -10,6 +10,7 @@ pub mod gateway;
 mod integration;
 pub mod judge;
 mod own_plan;
+mod pr_settings;
 pub mod prompt;
 pub mod session;
 pub(crate) mod session_policy;

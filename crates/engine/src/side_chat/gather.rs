@@ -276,14 +276,17 @@ fn what_it_does(node: &Node) -> StepWords {
             "Agents build the steps of the plan, and the engine runs the checks of each one before it accepts it"
                 .to_string()
         }
+        NodeKind::Gate(gate) if gate.external.is_some() => "The run waits for the pull request".to_string(),
         NodeKind::Gate(_) => "The run waits for a person's answer".to_string(),
         NodeKind::Call(call) => format!("It runs the workflow `{}`", call.workflow),
-        NodeKind::PullRequest(pull_request) => if pull_request.draft {
-            "It opens a draft pull request, after the run's own checks of the change"
+        NodeKind::PullRequest(pr) => if let Some(settings) = pr.set {
+            let changes = yunta_domain::outline::pull_request_changes(settings).collect::<Vec<_>>();
+            format!("It {}", yunta_domain::outline::enumeration(&changes, "and"))
+        } else if pr.draft {
+            "It opens a draft pull request, after the run's own checks of the change".to_string()
         } else {
-            "It opens a pull request, after the run's own checks of the change"
-        }
-        .to_string(),
+            "It opens a pull request, after the run's own checks of the change".to_string()
+        },
     };
     StepWords {
         does,

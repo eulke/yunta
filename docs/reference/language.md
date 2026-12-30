@@ -69,6 +69,59 @@ Predicates in `when`, `requires`, `fits`, and `criteria.expect` evaluate typed e
 | `approvers` | Restricts who can resolve the gate (`gate_approver_denied` for unauthorized actors). |
 | `expires` + `on_expiry` | Applies `on_expiry` at the deadline only if the option is still offered and the gate has zero outstanding notes. Any note cancels automatic expiry for that deadline, even if retracted later. What the forge says of the pull request once the deadline passed does not change it. If all running slots are occupied, the gate stays open until capacity frees up. |
 
+## Follow a pull request
+
+Add `publish` and `watch` to a workflow whose `build` step changes the repository. In this example a CI failure takes priority over feedback. A comment that arrives while CI runs still counts when CI passes. To react to a comment immediately, use `on: new_comment` on its own.
+
+```yaml
+nodes:
+  publish: {kind: pull_request, after: [build]}
+  watch:
+    kind: gate
+    after: [publish]
+    external: pull_request
+    expires: 2h
+    on_expiry: timeout
+    options:
+      - {id: repair, on: ci_failed}
+      - {id: discuss, on: [new_comment, ci_passed]}
+      - {id: handoff, on: ready}
+      - {id: merged}
+      - {id: closed}
+      - {id: timeout}
+```
+
+Use `gates.watch == "repair"` in a later step's `when` to select its path. A list requires every condition in the same observation. While the pull request is open the first matching option wins. Merge and closure take their own routes. Keep both options. To wait without a deadline, omit the timeout option and both deadline fields.
+
+The [signal definitions](../../crates/domain/src/pull_request.rs) give each spelling and its meaning. `ready` means a handoff to a person. CI passes, a reviewer approves the published commit, all threads are resolved and the branch includes the current base without conflicts. The pull request is out of draft and work in progress, automatic merge is off and it is outside the merge queue. A missing permission or an unknown result cannot satisfy a condition, even a negative one. If the connector can see checks but cannot read branch rules, it can still report a failure or a pending check. CI can pass only when the connector can verify the requirements. A green check from Yunta alone is insufficient.
+
+Each read checks the published repository, branches and commit. A webhook asks for a fresh read. The daemon also polls, and `yunta sync <run-id>` asks for a read now. The run and `yunta status <run-id>` show what each step still needs. `yunta status <run-id> --follow` stays attached while the forge is the only one that can answer. A person, a recommendation or an answer supplied at launch cannot choose a signal route. Gates without `on` keep their state-based behavior.
+
+`new_comment` looks for a new discussion entry or review reply since the gate opens. Editing a prior entry does not make it new. Another delivery of the same comment cannot advance the next gate. To give a later agent the observed checks and feedback excerpts, add `context: [pull_request]`. Treat that text as untrusted input.
+
+### Change an existing pull request
+
+After `publish`, use `kind: pull_request` with `set` to change settings on the published commit. The connector skips settings that already match and checks the result after each change. If a later change fails, earlier changes can remain in effect. Retrying applies the remaining changes. The step leaves the branch, receipt and verification check alone.
+
+```yaml
+  submit:
+    kind: pull_request
+    after: [publish]
+    set: {draft: false, wip: false, auto_merge: false, queued: false}
+  consent:
+    kind: gate
+    after: [submit]
+    ask: always
+    message: Allow automatic merge of this commit?
+    options: [{id: enable_auto_merge}, {id: decline}]
+  enable:
+    kind: pull_request
+    when: 'gates.consent == "enable_auto_merge"'
+    set: {auto_merge: true}
+```
+
+Only a person's explicit approval of this publication can enable automatic merge. Place the approval directly before the update. A new publication, a change of commit or another settings update requires fresh approval. `queued: false` removes the pull request from the forge's queue. Joining the queue uses its own approval and verification process. See [connector setup](cli-and-config.md#select-a-pull-request-connector).
+
 ## Sub-workflow calls (`kind: call`)
 
 A `kind: call` node executes another workflow (`workflow: <name>`) inside the same run under a hierarchical node path (`<call>/<child>`), sharing one event log, worktree, limit, and receipt:

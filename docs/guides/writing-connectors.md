@@ -65,6 +65,7 @@ Read `YUNTA_CONNECTOR_MODE` on startup. Except for the support check, read one n
 | --- | --- |
 | `support` | Write `managed yunta-bridge-<name> <program_version>` with a final newline and exit successfully. The package has its own release number. |
 | `exchange` | Read a private [request](../../crates/protocol/schemas/connector-exchange-request.json), return one [reply](../../crates/protocol/schemas/connector-exchange-reply.json) and exit. Verify provider identity and permissions before issuing a short-lived grant. |
+| `forge` | Read one [repository operation](../../crates/forge/schemas/request.json), write one [typed reply](../../crates/forge/schemas/reply.json) and exit. Only programs that declare forge support receive it. |
 | `discover` | Read the runtime fields and return an [account and sources](../../crates/protocol/schemas/connector-discovery.json). Use stable IDs and unique sets of facts. Return display labels separately. |
 | `run` | Bind only the address supplied with `--listen`. Use the supplied `--reader` and connection-specific `YUNTA_TOKEN` from stdin with the RPC address in `YUNTA_SERVER`. Write `ready` and a newline after binding. Exit when stdin closes. |
 
@@ -73,6 +74,12 @@ An issued grant keeps registration fields separate from the credentials its list
 For a shared app callback, identify the account using JSON pointers in the callback selector. When each source needs a separate listener, include the source pointer and implement a scoped exchange for that source. The host passes its ID in `YUNTA_CONNECTOR_SOURCE`. A binding can pass the selected fact through `YUNTA_CONNECTOR_BINDING`, as one value per listener or a JSON array for a shared listener.
 
 Record a verified delivery by creating an empty `signed-delivery-<receipt>` in `YUNTA_DATA_DIR`, using the value of `YUNTA_CONNECTOR_RECEIPT`. To act on a request, send the source facts and the linked person's account as described in [Act for a person](writing-bridges.md#act-for-a-person). Use `connector.choices` when the person must choose a target.
+
+### Support pull requests
+
+Declare `forge: true`, `per_source: true` and a binding whose fact names the repository. The host resolves the selected program and the current project link before each operation. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
+
+In forge mode, verify that the stable source ID still names the requested repository. Use the supplied token only for this operation. Report observations at one head and base. Leave unavailable facts unknown. Check the target before every change, leave matching values alone, and read back the result. The workflow decides which facts count as ready. Keep credentials, private errors and provider payloads out of the reply. The host asks the program to release the grant when the operation ends.
 
 ## Distribute a package
 

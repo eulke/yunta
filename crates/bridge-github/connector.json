@@ -16,11 +16,12 @@
   },
   "description": "Start runs from issues and post progress in comments.",
   "help": "https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app",
-  "permission": "Read issues and pull requests, and post comments in repositories you grant to this GitHub App.",
+  "permission": "Read issues and pull requests and post comments. When selected as the forge, the app also checks CI and manages pull requests in linked repositories.",
   "source": "repository",
   "sources": "repositories",
   "mode": "links",
   "per_source": true,
+  "forge": true,
   "api_env": "GITHUB_API_URL",
   "headers": [
     "x-hub-signature-256",

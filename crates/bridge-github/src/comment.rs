@@ -17,8 +17,7 @@ use yunta_bridge::written_command::{code_items, run_name};
 /// Bytes of a comment. GitHub takes 65,536 characters, which are never fewer than its bytes.
 const LIMIT: usize = 65_536;
 
-/// What tells a comment of the bridge from one of a person, and nobody sees on the page.
-pub(crate) const MARK: &str = "<!-- yunta:bridge-github -->";
+pub(crate) use yunta_connector_github::BRIDGE_COMMENT_MARK as MARK;
 
 /// `body` as a comment, with a link after it if there is one, given as its words and its address.
 pub(crate) fn comment(body: &str, link: Option<(&str, &str)>) -> String {

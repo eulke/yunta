@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
+use yunta_connector_github::github::{GitHubForge, GitHubForgeConfig};
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, PullRequestSpec, PullRequestState,
 };
@@ -467,6 +467,12 @@ async fn others_go_on_while_github_answers() {
         GitHubForgeConfig::new("eulke", "yunta", "ghp_test_secret").with_api_base_url(base_url);
     config.timeout = Duration::from_secs(5);
     let forge = GitHubForge::new(config.with_retries(0, 1), reqwest::Client::builder()).unwrap();
+
+    assert!(forge.git_credentials("none").is_none());
+    assert!(forge.git_credentials("unknown").is_none());
+    assert!(forge
+        .git_credentials("GitHub")
+        .is_some_and(|credentials| { credentials.hosts.iter().any(|host| host == "github.com") }));
 
     let asked = tokio::spawn(async move { forge.get_pull_request(42) });
     assert_eq!(asked.await.unwrap().unwrap().state, PullRequestState::Open);

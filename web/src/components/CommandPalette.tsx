@@ -46,7 +46,9 @@ export function CommandPalette({
   const { cycleTheme, theme } = useTheme();
   const runs = enabled ? (runsData?.items ?? []) : [];
   const waiting = runs.flatMap((run) =>
-    run.decisions.filter((dec) => dec.open).map((dec) => ({ run, dec })),
+    run.decisions
+      .filter((dec) => dec.open && dec.kind !== "pull_request")
+      .map((dec) => ({ run, dec })),
   );
   const asked = ANSWERERS.map((answerer) => ({
     answerer,

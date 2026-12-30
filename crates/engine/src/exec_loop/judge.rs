@@ -36,7 +36,7 @@ use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
 use yunta_domain::spend::Prices;
 use yunta_domain::visits::asks_about_the_checks_at;
-use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
+use yunta_domain::workflow::{GateNode, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
@@ -729,7 +729,7 @@ pub struct OpenGateRequest<'a> {
     pub expires_at: Option<Timestamp>,
     pub auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     pub discarded_auto: Option<String>,
-    pub allowed_approvers: Option<Vec<String>>,
+    pub gate: Option<&'a GateNode>,
 }
 
 /// Builds the deterministic event sequence for opening a gate node (and resolving/finishing it
@@ -747,7 +747,7 @@ pub(crate) fn build_open_gate_events(
     expires_at: Option<Timestamp>,
     auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     discarded_auto: Option<String>,
-    allowed_approvers: Option<Vec<String>>,
+    gate: Option<&GateNode>,
 ) -> (Vec<(Actor, EventBody)>, bool) {
     let mut batch = Vec::with_capacity(if auto_answer.is_some() { 4 } else { 2 });
     batch.push((
@@ -764,14 +764,18 @@ pub(crate) fn build_open_gate_events(
         Actor::engine(),
         EventBody::DecisionOpened {
             decision: dec_id.clone(),
-            decision_kind: DecisionKind::Gate,
+            decision_kind: if gate.is_some_and(GateNode::observes_pull_request) {
+                DecisionKind::PullRequest
+            } else {
+                DecisionKind::Gate
+            },
             node: node.clone(),
             menu,
             commit: Some(base_commit),
             expires_at,
             parked_session: None,
             discarded_auto,
-            allowed_approvers,
+            allowed_approvers: gate.map(|gate| gate.approvers.clone()),
             about: None,
         },
     ));
@@ -815,7 +819,7 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         expires_at,
         auto_answer,
         discarded_auto,
-        allowed_approvers,
+        gate,
     } = req;
     let base_commit = state.head_commit.clone();
     let diff_digest = if state.last_seq > 1 || state.has_changes() {
@@ -857,7 +861,7 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         expires_at,
         auto_answer,
         discarded_auto,
-        allowed_approvers,
+        gate,
     );
     engine.append_next_events(run_id, batch)?;
     Ok(waited)
@@ -1570,6 +1574,22 @@ pub async fn execute_open_pull_request(
         },
     )?;
 
+    let pr_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
+        .and_then(|n| match &n.kind {
+            NodeKind::PullRequest(pr) => Some(pr),
+            _ => None,
+        });
+
+    if let Some(settings) = pr_node.and_then(|pr| pr.set) {
+        return super::pr_settings::apply(
+            engine, run_id, root_state, checked, node, visit, settings,
+        )
+        .await;
+    }
+
     if !state.has_changes() {
         engine.append_next_event(
             run_id,
@@ -1593,15 +1613,6 @@ pub async fn execute_open_pull_request(
         .clone()
         .or_else(|| engine.run_branch_name(run_id))
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
-
-    let pr_node = checked
-        .workflow
-        .nodes
-        .get(&node.leaf())
-        .and_then(|n| match &n.kind {
-            NodeKind::PullRequest(pr) => Some(pr),
-            _ => None,
-        });
 
     let base_branch = engine
         .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
@@ -1919,21 +1930,10 @@ pub async fn execute_open_pull_request(
         },
     )?;
 
-    let mut outputs = BTreeMap::new();
-    if let Ok(k) = yunta_domain::id::OutputName::parse("url") {
-        outputs.insert(k, serde_json::json!(pr.url));
-    }
-    if let Ok(k) = yunta_domain::id::OutputName::parse("number") {
-        outputs.insert(k, serde_json::json!(pr.number));
-    }
     engine.append_next_event(
         run_id,
         Actor::engine(),
-        EventBody::NodeFinished {
-            node,
-            visit,
-            outputs,
-        },
+        super::pr_settings::finished(node, visit, pr.number, pr.url),
     )
 }
 

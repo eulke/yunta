@@ -302,6 +302,10 @@
       },
       "type": "array"
     },
+    "forge": {
+      "description": "The program accepts pull request operations with repository-scoped access.",
+      "type": "boolean"
+    },
     "format": {
       "$ref": "#/$defs/ManifestFormat"
     },

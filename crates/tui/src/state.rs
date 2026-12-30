@@ -4725,6 +4725,7 @@ pub fn seeded_app() -> TuiApp {
             kind: DecisionKind::Gate,
             node: dec_seeded.node.clone(),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             note_count: dec_seeded.notes.len(),

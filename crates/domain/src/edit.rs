@@ -75,6 +75,12 @@ pub enum WorkflowEdit {
         requires: Option<String>,
         fits: Option<String>,
     },
+    /// Changes only the conditions on an option. An empty list removes `on`.
+    SetOptionSignals {
+        gate: String,
+        id: String,
+        on: Vec<crate::pull_request::PullRequestSignal>,
+    },
     /// Adds a failure rule, or changes the named rule when `from` is present.
     /// A missing route removes the named rule.
     EditFailureRoute {
@@ -455,6 +461,35 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             crate::workflow::parse_workflow(&updated)
                 .map_err(|err| EditError::InvalidYaml(err.to_string()))?;
             Ok(updated)
+        }
+        WorkflowEdit::SetOptionSignals { gate, id, on } => {
+            let node = find_node_mapping(&root_map, gate)?;
+            let option = node
+                .get_sequence("options")
+                .and_then(|opts| opts.get(find_option_index(&opts, id)?))
+                .ok_or_else(|| EditError::OptionNotFound {
+                    gate: gate.clone(),
+                    option: id.clone(),
+                })?;
+            let map = option
+                .as_mapping()
+                .ok_or_else(|| EditError::InvalidYaml("expected a gate option".into()))?;
+            if on.is_empty() {
+                map.remove("on");
+            } else {
+                crate::pull_request::PullRequestSignal::validate_all(on)
+                    .map_err(EditError::InvalidYaml)?;
+                if let [only] = on.as_slice() {
+                    map_set(map, &"on", &only.as_str());
+                } else {
+                    let signals = Sequence::new_flow();
+                    for signal in on {
+                        seq_push(&signals, &signal.as_str());
+                    }
+                    map_set(map, &"on", &signals);
+                }
+            }
+            Ok(yaml_file.to_string())
         }
         WorkflowEdit::EditFailureRoute {
             node,

@@ -54,6 +54,103 @@ async fn probe(routes: Router) -> Output {
     probe_with(routes, json!({})).await
 }
 
+/// The private grant names one repository. A matching name alone cannot authorize a write.
+/// A provider refusal and malformed input both leave the private request out of diagnostics.
+///
+/// Reached by: `crates/bridge-github/src/forge.rs`, `crates/bridge-github/src/main.rs`, `crates/forge/src/program.rs`, `crates/connector-github/src/github.rs`
+#[tokio::test]
+async fn the_forge_checks_the_repository_before_using_the_token_from_the_pipe() {
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let lookup = sent.clone();
+    let routes = Router::new()
+        .route(
+            "/repos/acme/shop",
+            get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer pipe-value");
+                lookup.send("lookup").unwrap();
+                Json(json!({"id":123, "full_name":"acme/shop", "default_branch":"trunk"}))
+            }),
+        )
+        .route(
+            "/repos/acme/shop/issues/9/comments",
+            post(
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer pipe-value");
+                    sent.send("comment").unwrap();
+                    if body["body"] == "message" {
+                        (StatusCode::CREATED, "")
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "rejected pipe-value")
+                    }
+                },
+            ),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let send = async |input: Value| {
+        let mut child = program("forge")
+            .env("GITHUB_API_URL", &api)
+            .env("GITHUB_TOKEN", "process-value")
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(format!("{input}\n").as_bytes())
+            .await
+            .unwrap();
+        let output = timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains("pipe-value") && !text.contains("process-value"));
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let request = json!({
+        "source":"123", "repository":"Acme/Shop", "token":"pipe-value",
+        "operation":{"action":"post_comment", "number":9, "body":"message"}
+    });
+    for (field, value) in [
+        ("token", ""),
+        ("token", "invalid token"),
+        ("source", "0123"),
+        ("repository", "../shop"),
+        ("repository", "https://github.com/acme/shop"),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = json!(value);
+        assert_eq!(send(invalid).await, json!({"kind":"auth_refused"}));
+    }
+    let mut malformed = request.clone();
+    malformed["api_url"] = json!(&api);
+    assert_eq!(send(malformed).await, json!({"kind":"transport"}));
+    assert!(received.try_recv().is_err());
+    let mut moved = request.clone();
+    moved["source"] = json!("124");
+    assert_eq!(send(moved).await, json!({"kind":"auth_refused"}));
+    assert_eq!(received.try_recv().unwrap(), "lookup");
+    assert!(received.try_recv().is_err());
+    let mut read = request.clone();
+    read["operation"] = json!({"action":"default_branch"});
+    assert_eq!(
+        send(read).await,
+        json!({"kind":"default_branch","branch":"trunk"})
+    );
+    let mut refused = request.clone();
+    refused["operation"]["body"] = json!("different");
+    assert_eq!(send(refused).await, json!({"kind":"auth_refused"}));
+    assert_eq!(
+        send(request).await,
+        json!({"kind":"comment_posted","number":9})
+    );
+    for expected in ["lookup", "lookup", "lookup", "comment", "lookup", "comment"] {
+        assert_eq!(received.try_recv().unwrap(), expected);
+    }
+    assert!(received.try_recv().is_err());
+}
+
 fn installation() -> Value {
     json!({
         "GITHUB_INSTALLATION_ID":"73",
@@ -220,6 +317,8 @@ async fn relay(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
                 "tasks":[],"decisions":[],"findings":[],"sessions":[],"trees":[],
                 "usage":yunta_protocol::usage::UsageView::default(),
                 "repeat_visits":yunta_domain::visits::RepeatVisits::default(),
+                "pull_request":{"number":9,"url":"https://github.com/acme/shop/pull/9",
+                    "head_branch":"feature","base_branch":"main","state":"open"},
                 "delivery":[],"external_refs":["yc-other:acme/shop#12","https://github.com/acme/shop/pull/9"]
             });
             if request["method"] == "run.list" {
@@ -358,10 +457,22 @@ async fn only_the_bound_installation_and_repository_can_get_a_reply() {
     assert!(verified.exists());
     let event = json!({
         "installation":{"id":73}, "repository":{"id":123,"full_name":"Acme/Shop"},
-        "pull_request":{"html_url":"https://github.com/acme/shop/pull/9",
+        "pull_request":{"number":9,"html_url":"https://github.com/acme/shop/pull/9",
             "head":{"repo":{"full_name":"Acme/Shop"}}}
     });
     let answer = signed("pull_request", event)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(answer["ignored"], "untracked_pr", "{answer}");
+    let branch = json!({"repo":{"id":123}});
+    let check = json!({
+        "installation":{"id":73},
+        "repository":{"id":123,"full_name":"Acme/Shop","html_url":"https://github.com/acme/shop"},
+        "check_run":{"pull_requests":[{"number":9,"head":branch,"base":branch}]}
+    });
+    let answer = signed("check_run", check)
         .await
         .json::<Value>()
         .await

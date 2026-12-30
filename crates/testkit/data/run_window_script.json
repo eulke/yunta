@@ -2634,6 +2634,26 @@
       "addressees": ["plan_gate"],
       "decisions": ["plan_with_a_floor"]
     },
+    "watching_a_pull_request": {
+      "run": {
+        "revision": 52,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000SH1P",
+            "kind": "pull_request",
+            "node": "ship-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": false
+          }
+        ]
+      },
+      "outlook": { "text": "Waits until CI passes" },
+      "says": "Watching the pull request",
+      "entries": ["request", "planned", "plan_approved"],
+      "addressees": []
+    },
     "plan_gate_for_another": {
       "run": {
         "revision": 10,
@@ -7189,6 +7209,23 @@
           "heading": "Tell the customers?",
           "which": "2 of 2 decisions",
           "text": ""
+        }
+      ]
+    },
+    {
+      "name": "a_pull_request_wait_asks_nobody_to_approve",
+      "rule": "The run names the missing evidence and keeps the reader out of the decision.",
+      "at": "watching_a_pull_request",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "no_box",
+          "words": "Yunta checks the pull request automatically. No answer is needed here."
+        },
+        {
+          "step": "header_shows",
+          "standing": "Watching the pull request",
+          "calm": "Waits until CI passes"
         }
       ]
     },

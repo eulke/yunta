@@ -1,4 +1,84 @@
 {
+  "$defs": {
+    "ForgeAccess": {
+      "description": "The task that needs a short-lived grant on one linked repository. The connector\nselects the minimum permissions its provider needs for this task.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "purpose": {
+              "const": "read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "purpose"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ci": {
+              "type": "boolean"
+            },
+            "mergeability": {
+              "type": "boolean"
+            },
+            "purpose": {
+              "const": "observe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "purpose",
+            "ci",
+            "mergeability"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "purpose": {
+              "const": "edit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "purpose"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "purpose": {
+              "const": "publish_check",
+              "type": "string"
+            }
+          },
+          "required": [
+            "purpose"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "purpose": {
+              "const": "merge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "purpose"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Only the authority process gets the registration. A listener receives just\nthe runtime fields, with a source-specific access token when required.",
   "oneOf": [
@@ -46,6 +126,16 @@
             "type": "string"
           },
           "type": "object"
+        },
+        "forge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForgeAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "now_ms": {
           "format": "uint64",

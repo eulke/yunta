@@ -28,8 +28,8 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |
 | `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
 | `yunta workflow usage <workflow> [--project NAME]` | Show what the last six runs of a workflow used, and the last six sessions of each of its steps |
-| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`, `--follows RUN` to [start after a stopped or finished run](../guides/cli.md#follow-a-finished-run), and `--max-cost AMOUNT` and `--max-tokens AMOUNT` to [limit this run](../guides/costs-and-limits.md#set-a-limit)); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A start can warn of what that check did not know, as when it is the first to ask a provider for its models, and those warnings print on stderr before the command follows the run. `--json` keeps them in `warnings`. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
-| `yunta status <run-id> [--follow] [--full] [--node <path>]` | Show run status with what it used, live map, or a specific node; `--full` adds the cost of each step and session; `--follow` waits until the run settles and exits as `yunta run` and `yunta resume` do: `3` when it waits for a decision, `1` when the engine failed to drive it |
+| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a person (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`, `--follows RUN` to [start after a stopped or finished run](../guides/cli.md#follow-a-finished-run), and `--max-cost AMOUNT` and `--max-tokens AMOUNT` to [limit this run](../guides/costs-and-limits.md#set-a-limit)); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A start can warn of what that check did not know, as when it is the first to ask a provider for its models, and those warnings print on stderr before the command follows the run. `--json` keeps them in `warnings`. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
+| `yunta status <run-id> [--follow] [--full] [--node <path>]` | Show run status with what it used, live map, or a specific node; `--full` adds the cost of each step and session; `--follow` stays attached through [pull request signal waits](language.md#follow-a-pull-request). Like `yunta run` and `yunta resume`, it exits with `3` when the run needs a person's decision and `1` when the engine fails to drive it |
 | `yunta read <run-id> [--step <node>\|--plan] [--visit <n>]` | Read a run from top to bottom: what was asked, what each agent did, the plans, checks, decisions and the change. `--step` reads what the agents of one step said and did in its last visit, or what a command printed and how it ended, and `--plan` the plan the run follows with its proofs. `--visit` reads an earlier visit of the step, or the plan written in it, counted from 1 |
 | `yunta changes <run-id> [path]` | List the files a run changed with how many lines each, or show the changed lines of one file |
 | `yunta ask <run-id> [question]` | Ask what a run is doing, why, or what comes next, without touching it. The answer grows on a terminal and names what it read. Ctrl-C stops it and exits `130`, and an answer that failed exits `1`. Without a question, show what you asked before and what you could ask |
@@ -105,6 +105,24 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 
 > [!WARNING]
 > Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `prices:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `permissions.system`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+
+### Select a pull request connector
+
+Install the [connector in Settings](../guides/bridges.md#install-a-connector-in-settings), connect the account and link the repository to the project. Select the installed program in trusted machine or person configuration. For example, use this setting with the GitHub connector.
+
+```yaml
+version: 1
+forge:
+  kind: connector:github
+  repo: acme/app
+  poll: 60s
+```
+
+Omit `repo` to read the repository name from the selected Git remote. The project can opt out with `kind: none`. It cannot select a different program or grant itself access. Change the trusted selector and the corresponding link to use another provider with the same [workflow](language.md#follow-a-pull-request). Restart the daemon after changing the selector.
+
+Each operation needs one active connection for the project and repository. A suspended, expired or ambiguous link stops access. A connection restricted to individual users cannot authorize unattended polling. The daemon requests a short-lived grant for that repository. Git fetch and push still need their own transport credentials.
+
+The default `kind: github` uses the built-in GitHub connector with a trusted `forge.token` or the daemon's GitHub credentials. Selecting an installed program disables that fallback.
 
 ### Common `.yunta/config.yaml` keys
 

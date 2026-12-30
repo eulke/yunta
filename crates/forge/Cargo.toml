@@ -8,18 +8,14 @@ publish = false
 description = "Forge port abstraction for pull requests, external gate polling, comments, and in-memory test doubles."
 
 [dependencies]
-backon = { workspace = true, features = ["tokio-sleep"] }
-gix-url.workspace = true
-httpdate.workspace = true
-jiff.workspace = true
-parse_link_header.workspace = true
-reqwest.workspace = true
+schemars.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-url.workspace = true
-yunta-blocking.workspace = true
+yunta-domain.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

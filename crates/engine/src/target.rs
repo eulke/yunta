@@ -291,6 +291,7 @@ fn authorized_read_context(
                 | ReadKind::Command(_)
                 | ReadKind::Findings
                 | ReadKind::Changes
+                | ReadKind::PullRequest
                 | ReadKind::Failure => {}
             }
         }
@@ -419,6 +420,12 @@ fn declared_delivery_conditions(
     for wf in workflows {
         for node in wf.nodes.values() {
             if let NodeKind::PullRequest(pr) = &node.kind {
+                if let Some(settings) = pr.set {
+                    for change in yunta_domain::outline::pull_request_changes(settings) {
+                        push(change);
+                    }
+                    continue;
+                }
                 let base = pr.base.as_deref().unwrap_or(&config.project_base).trim();
                 let label = match (pr.draft, base.is_empty()) {
                     (true, true) => "pull_request (draft)".to_owned(),

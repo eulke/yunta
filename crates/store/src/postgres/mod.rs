@@ -3546,6 +3546,7 @@ pub(crate) fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
 pub(crate) fn decision_kind_str(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
+        DecisionKind::PullRequest => "pull_request",
         DecisionKind::Questions => "questions",
         DecisionKind::OutsidePlan => "outside_plan",
         DecisionKind::Contest => "contest",

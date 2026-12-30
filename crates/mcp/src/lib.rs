@@ -322,7 +322,10 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
             let source = if wrapped { result.get("run")? } else { result };
             let run: RunView = serde_json::from_value(source.clone()).ok()?;
             let id = &run.id;
-            let decisions: Vec<_> = run.decisions.iter().filter(|d|d.open).map(|d|{
+            if run.watching_pull_request() {
+                return Some(format!("Yunta watches the pull request. Read `run_thread` for the remaining conditions on `{id}`. No answer is needed here."));
+            }
+            let decisions: Vec<_> = run.decisions.iter().filter(|d|d.asks_person()).map(|d|{
                 let access = if d.can_resolve == Some(false) { " (waiting for an approver)" } else { "" };
                 format!("`{}`{access}",d.id)
             }).collect();

@@ -136,6 +136,7 @@ export const MARKS = {
   DecisionKind: {
     failure: "failed_needs_you",
     gate: "needs_you",
+    pull_request: "running",
     questions: "needs_you",
     outside_plan: "needs_you",
     start_step: "needs_you",
@@ -291,7 +292,7 @@ export const MARKS = {
 export const OWN_WORDS = {
   ChecksState: { passed: "passed" },
   CriterionVerdict: { green: "passed", no_result: "no result", skipped: "skipped" },
-  DecisionKind: {},
+  DecisionKind: { pull_request: "watching the pull request" },
   DecisionState: { answered: "answered", closed: "closed" },
   DeploymentOutcome: { deployed: "deployed", rolled_back: "rolled back" },
   ExchangeState: { answering: "answering", answered: "answered" },
@@ -315,6 +316,30 @@ export const OWN_WORDS = {
 } as const satisfies {
   [Set in keyof typeof MARKS]: Partial<Record<keyof (typeof MARKS)[Set], string>>;
 };
+
+export const PULL_REQUEST_SIGNALS = [
+  ["ready","the pull request is ready to hand off"],
+  ["ci_passed","CI passes"],
+  ["ci_failed","CI fails"],
+  ["ci_pending","CI is pending"],
+  ["approved","a reviewer approves this commit"],
+  ["changes_requested","a reviewer requests changes"],
+  ["threads_resolved","all review threads are resolved"],
+  ["threads_open","a review thread is open"],
+  ["mergeable","the branches can merge without conflicts"],
+  ["conflicts","the branches conflict"],
+  ["up_to_date","the branch includes the current base"],
+  ["behind","the branch is behind the base"],
+  ["draft","the pull request is a draft"],
+  ["not_draft","the pull request is out of draft"],
+  ["wip","the work is marked in progress"],
+  ["not_wip","the work is no longer marked in progress"],
+  ["auto_merge","automatic merge is on"],
+  ["auto_merge_off","automatic merge is off"],
+  ["queued","the pull request is in the merge queue"],
+  ["not_queued","the pull request is outside the merge queue"],
+  ["new_comment","a new comment arrives"],
+] as const;
 
 /** The rule of the error a start is refused with, whose data is the launch preflight report. */
 export const PREFLIGHT_REFUSAL_RULE = "preflight_blocked";
@@ -672,6 +697,8 @@ export type ChoiceView = {
   question: string;
   steps: Array<StepRef>;
 };
+
+export type CiState = "pending" | "failed" | "passed";
 
 export type CliGatewayResolution = {
   kind: "unique";
@@ -1238,7 +1265,7 @@ export type DecisionGetParams = {
 
 export type DecisionId = string;
 
-export type DecisionKind = "gate" | "questions" | "contest" | "judge_change" | "failure" | "cap" | "reopen" | "outside_plan" | "start_step" | "step_done";
+export type DecisionKind = "gate" | "questions" | "contest" | "judge_change" | "failure" | "cap" | "reopen" | "pull_request" | "outside_plan" | "start_step" | "step_done";
 
 export type DecisionListParams = {
   open_only?: boolean | undefined;
@@ -1337,6 +1364,7 @@ export type DecisionSummaryView = {
   node: NodePath;
   note_count: number;
   open: boolean;
+  pull_request_wait?: string | null | undefined;
   resolved_option?: OptionId | null | undefined;
 };
 
@@ -1989,6 +2017,11 @@ export type EventBody = {
   number: number;
   receipt: Digest;
   url: string;
+} | {
+  decision?: DecisionId | null | undefined;
+  facts: PullRequestFacts;
+  kind: "pull_request_observed";
+  number: number;
 } | {
   kind: "pull_request_changed";
   number: number;
@@ -4563,6 +4596,42 @@ export type PublicEventRecord = {
   run_id: RunId;
 };
 
+export type PullRequestCheck = {
+  name: string;
+  state: CiState;
+  url?: string | null | undefined;
+};
+
+export type PullRequestCi = {
+  checks: Array<PullRequestCheck>;
+  evaluated_sha: string;
+  head_sha: string;
+  state: CiState;
+};
+
+export type PullRequestComment = {
+  author: string;
+  body: string;
+  created_at: Timestamp;
+  id: string;
+  url?: string | null | undefined;
+};
+
+export type PullRequestFacts = {
+  auto_merge?: boolean | null | undefined;
+  base_sha?: string | null | undefined;
+  ci?: PullRequestCi | null | undefined;
+  comments?: Array<PullRequestComment> | undefined;
+  draft?: boolean | null | undefined;
+  head_sha?: string | undefined;
+  mergeable?: boolean | null | undefined;
+  queued?: boolean | null | undefined;
+  review?: ReviewState | null | undefined;
+  unresolved_threads?: number | null | undefined;
+  up_to_date?: boolean | null | undefined;
+  wip?: boolean | null | undefined;
+};
+
 export type PullRequestView = {
   base_branch: string;
   head_branch: string;
@@ -4736,6 +4805,16 @@ export type ResolvedWorkspaceNames = {
   used_fallback: boolean;
   used_tiebreaker: boolean;
   worktree_rel_path: string;
+};
+
+export type ReviewState = {
+  state: "pending";
+} | {
+  state: "changes_requested";
+} | {
+  by: string;
+  head_sha: string;
+  state: "approved";
 };
 
 export type Risk = {

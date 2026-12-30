@@ -490,6 +490,7 @@ pub(crate) fn project_run_view_spending(
                         kind: *decision_kind,
                         node: node.clone(),
                         open: true,
+                        pull_request_wait: None,
                         about_the_checks: *decision_kind == DecisionKind::Failure
                             && red_checks(events, node, ev.seq.get()).is_some(),
                         limit_reached: None,
@@ -653,7 +654,29 @@ pub(crate) fn project_run_view_spending(
     }
 
     for summary in decision_summaries.values_mut() {
-        summary.open = state.open_decisions.contains_key(&summary.id);
+        let open = state.open_decisions.get(&summary.id);
+        summary.open = open.is_some();
+        if let Some(open) = open.filter(|decision| decision.kind == DecisionKind::PullRequest) {
+            let child;
+            let plan = if let Some(parent) = open.node.parent() {
+                child = state
+                    .active_calls
+                    .get(&parent)
+                    .and_then(|call| read(&call.workflow_digest))
+                    .and_then(|src| String::from_utf8(src).ok())
+                    .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
+                child.as_ref()
+            } else {
+                workflow
+            };
+            if let Some(NodeKind::Gate(gate)) = plan
+                .and_then(|wf| wf.nodes.get(&open.node.leaf()))
+                .map(|node| &node.kind)
+            {
+                summary.pull_request_wait =
+                    yunta_domain::outline::pull_request_wait(&state, open, gate);
+            }
+        }
     }
 
     for session in sessions_map.values_mut() {
@@ -1555,7 +1578,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         (DecisionKind::Failure, _) if gate_node_def.is_some() => {
             Some(yunta_domain::scheduler::GateOutputs::default())
         }
-        (DecisionKind::Gate | DecisionKind::Reopen, Some(wf)) => {
+        (DecisionKind::Gate | DecisionKind::PullRequest | DecisionKind::Reopen, Some(wf)) => {
             crate::exec_loop::gate_outputs(blobs, wf, &node, history, None)
                 .map_err(|detail| ProtocolError::refused("gate_inputs", &detail))?
         }
@@ -2749,9 +2772,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         // A recovery option acts on the failed visit before any downstream dependency can run.
         let recovery = kind == DecisionKind::Failure;
         let next_nodes = match (kind, opt.id.as_str()) {
-            (DecisionKind::Gate | DecisionKind::Reopen, _) => next_steps
-                .as_ref()
-                .map_or_else(Vec::new, |steps| steps.after(&opt.id)),
+            (DecisionKind::Gate | DecisionKind::PullRequest | DecisionKind::Reopen, _) => {
+                next_steps
+                    .as_ref()
+                    .map_or_else(Vec::new, |steps| steps.after(&opt.id))
+            }
             (DecisionKind::Failure | DecisionKind::Cap, "stop" | "treat_done") => Vec::new(),
             // It is about a step of the plan, and the step that builds the plan goes on anyhow.
             (DecisionKind::StartStep | DecisionKind::StepDone, _) => Vec::new(),

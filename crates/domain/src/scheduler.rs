@@ -129,7 +129,9 @@ pub fn expiry_option<'a>(
     open: &crate::fold::OpenDecision,
     plan: &'a CheckedWorkflow,
 ) -> Option<&'a OptionId> {
-    if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
+    if !open.notes.is_empty()
+        || !matches!(open.kind, DecisionKind::Gate | DecisionKind::PullRequest)
+    {
         return None;
     }
     let id = open.node.leaf();
@@ -216,7 +218,7 @@ fn judgment_before(
     plan: &CheckedWorkflow,
     is_subworkflow: bool,
 ) -> Option<Step> {
-    let publishing = matches!(kind, NodeKind::PullRequest(_));
+    let publishing = matches!(kind, NodeKind::PullRequest(pr) if pr.publishes());
     let delivery = publishing
         || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
     if !delivery || !needs_delivery_judgment(state, plan, publishing) {
@@ -384,6 +386,7 @@ pub fn project_call_state(
         receipt: root_state.receipt.clone(),
         base_sha: root_state.base_sha.clone(),
         head_commit: root_state.head_commit.clone(),
+        pull_request: root_state.pull_request.clone(),
         last_seq: root_state.last_seq,
         last_at: root_state.last_at,
         has_unknown_event: root_state.has_unknown_event,
@@ -1944,7 +1947,11 @@ fn given_answer<'a>(
     state: &'a RunState,
     plan: &CheckedWorkflow,
 ) -> Option<&'a OptionId> {
-    if plan.ignore_given_gates {
+    if plan.ignore_given_gates
+        || plan.workflow.nodes.get(gate).is_some_and(
+            |node| matches!(&node.kind, NodeKind::Gate(g) if g.observes_pull_request()),
+        )
+    {
         return None;
     }
     state.given_gates.get(&GateId::parse(gate.as_str()).ok()?)

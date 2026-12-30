@@ -327,7 +327,7 @@ impl Program {
                         if !current() {
                             return Err(unavailable());
                         }
-                        let scoped = self.scoped_access(&file, grant, &source).await?;
+                        let scoped = self.scoped_access(&file, grant, &source, None).await?;
                         if !current() {
                             return Err(unavailable());
                         }

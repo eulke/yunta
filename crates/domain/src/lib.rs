@@ -45,6 +45,7 @@
 //! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
 //! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
 //! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
+//! - `pull_request`: What a connector observes at a revision and which gate conditions it satisfies.
 //! - `quota`: What is left of the plan a person has with a provider, by the windows its CLI names (`QuotaWindow`).
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
@@ -106,6 +107,7 @@ pub mod policy;
 pub mod prices;
 pub mod project_limit;
 pub mod protected;
+pub mod pull_request;
 pub mod quota;
 pub mod rag;
 pub mod relay;

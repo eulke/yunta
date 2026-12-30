@@ -178,6 +178,7 @@ fn build_drifted_maintenance_context(
         .any(|i| i.id == MIGRATION_ID_SQLITE_SCHEMA));
 
     let runtime_cfg = DaemonRuntimeConfig {
+        connector_forges: Default::default(),
         connector_installer: None,
         build_id: Some("build-maint-test".into()),
         exe_path: Some("/usr/local/bin/yunta".into()),

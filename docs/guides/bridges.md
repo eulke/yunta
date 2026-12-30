@@ -32,6 +32,10 @@ Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/abou
 
 Choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
 
+For [pull request gates](../reference/language.md#follow-a-pull-request), [select the linked connector](../reference/cli-and-config.md#select-a-pull-request-connector). Grant read access to contents, checks and commit statuses for CI and base comparisons. Publishing a verification check needs write access to checks. Updating a branch or controlling automatic merge and queue membership needs write access to contents and pull requests. Yunta requests only the permissions for the operation on the linked repository.
+
+Subscribe to pull requests, issue comments, pull request reviews, review comments, review threads, check runs and check suites for prompt updates. Events that identify a linked pull request ask the daemon to check it again. Polling also covers updates without a matching delivery. On GitHub, `wip` recognizes a leading `WIP:` or `[WIP]` in the title. Draft status remains independent.
+
 ### Slack
 
 Enable [token rotation](https://docs.slack.dev/authentication/using-token-rotation/) for your Slack app. Give the bot permission to read public and private channel information, receive commands and mentions, and post replies. Copy the redirect URL from Yunta into the app's OAuth settings. Enter the client ID, client secret and signing secret. Choose **Add to Slack**, approve in Slack and return to the original Yunta tab. A pending request expires in ten minutes.
@@ -116,7 +120,7 @@ What comes from a linked account is that person's. They can do what they can do 
 
 ## Connect GitHub
 
-Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. A command counts once when the webhook of the repository and the one of its organization both bring its comment. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
+Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. A command counts once when the webhook of the repository and the one of its organization both bring its comment. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. [Pull request events](#github) can request a forge sync.
 
 ```sh
 export YUNTA_GITHUB_WEBHOOK_SECRET=…

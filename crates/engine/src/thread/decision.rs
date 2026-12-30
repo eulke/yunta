@@ -136,7 +136,7 @@ impl Asked {
         run: &RunState,
         plan: Option<&Written>,
         notes: &[ThreadNote],
-        (takes, differs): (Option<&str>, Option<&NotInThePlan>),
+        (takes, differs, waiting): (Option<&str>, Option<&NotInThePlan>, Option<&str>),
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
@@ -159,7 +159,10 @@ impl Asked {
             decision_kind: self.kind,
             node: self.node.clone(),
             question: from.clean(&self.question()),
-            detail: from.clean(&self.detail(run, plan, waits, from, reads)),
+            detail: from.clean(&match waiting.filter(|_| waits) {
+                Some(reason) => words::sentence(reason),
+                None => self.detail(run, plan, waits, from, reads),
+            }),
             caution,
             not_in_the_plan: differs.cloned(),
             state,

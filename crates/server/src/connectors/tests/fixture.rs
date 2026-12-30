@@ -10,7 +10,7 @@ use super::*;
 pub(super) const PROGRAM: &str = r#"#!/bin/sh
 set -eu
 case "$YUNTA_CONNECTOR_MODE" in
-    exchange|discover) test "$#" = 0 ;;
+    exchange|discover|forge) test "$#" = 0 ;;
     run)
         test "$#" = 4 && test "$1" = --listen && test "$3" = --reader || exit 1
         export TEST_ADDRESS="$2" TEST_READER="$4" ;;
@@ -184,7 +184,26 @@ fn exchange(manifest: &Manifest, request: Request) -> Reply {
             writeln!(calls, "revoke").unwrap();
             Reply::Revoked
         }
-        Request::Scope { fields, source, .. } => {
+        Request::Scope {
+            fields,
+            source,
+            forge,
+            ..
+        } => {
+            if let Some(forge) = forge {
+                use yunta_protocol::connectors::exchange::{ForgeAccess, Refusal};
+                writeln!(calls, "grant {source} {forge:?}").unwrap();
+                if Path::new("refuse-checks").is_file()
+                    && matches!(
+                        forge,
+                        ForgeAccess::Observe { ci: true, .. } | ForgeAccess::PublishCheck
+                    )
+                {
+                    return Reply::Refused {
+                        reason: Refusal::Permissions,
+                    };
+                }
+            }
             assert_eq!(fields, synthetic(manifest).fields);
             Reply::Scoped {
                 token: format!("scoped-{source}"),
@@ -214,6 +233,30 @@ fn connector() {
     if mode == "exchange" {
         let reply = exchange(&manifest, serde_json::from_str(&line).unwrap());
         eprintln!("{}", serde_json::to_string(&reply).unwrap());
+        return;
+    }
+    if mode == "forge" {
+        use yunta_forge::program::{Operation, Request};
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.token, format!("scoped-{}", request.source));
+        assert_eq!(request.repository, request.source);
+        assert_eq!(request.repository, "alpha");
+        let response = match request.into_operation() {
+            Operation::DefaultBranch => json!({"kind":"default_branch","branch":"trunk"}),
+            Operation::ObservePullRequest { number, .. } => json!({
+                "kind":"observed",
+                "observation":{
+                    "record":{"number":number,"url":"https://other.example/alpha/changes/5",
+                        "head_branch":"work","base_branch":"trunk","head_sha":"abc",
+                        "title":"Change","body":"","state":"open","draft":false},
+                    "facts":{"head_sha":"abc","auto_merge":false,"unresolved_threads":2,
+                        "ci":{"head_sha":"abc","evaluated_sha":"abc","state":"passed",
+                              "checks":[{"name":"test","state":"passed","url":null}]}}
+                }
+            }),
+            _ => json!({"kind":"auth_refused"}),
+        };
+        eprintln!("{response}");
         return;
     }
     let mut fields: Fields = serde_json::from_str(&line).unwrap();

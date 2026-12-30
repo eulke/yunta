@@ -166,7 +166,7 @@ impl Person {
         }
         let of_run = self.run(run).await?.decisions.into_iter();
         let open: Vec<_> = of_run
-            .filter(|held| held.open)
+            .filter(|held| held.asks_person())
             .map(|held| held.id)
             .collect();
         match open.as_slice() {

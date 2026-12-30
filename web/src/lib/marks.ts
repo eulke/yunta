@@ -46,6 +46,7 @@ export function wordOf<Set extends StateSet>(
   state: StateOf<Set>,
   answerer: Answerer = "reader",
 ): string {
+  if (typeof state === "object" && "on" in state) return wordOf("DecisionKind", state.on, answerer);
   const words: Readonly<Record<string, string>> = ALL_WORDS[set];
   return words[kindOf(state)] ?? markWord(markOf(set, state), answerer);
 }
@@ -80,6 +81,7 @@ export const SCREEN_MARKS = {
     running: "running",
     needs_you: "needs_you",
     waiting_for_approver: "needs_you",
+    watching_pull_request: "running",
     resumes_later: "running",
     stopped: "stopped",
     delivered: "done",
@@ -126,6 +128,7 @@ export const SCREEN_MARKS = {
 const SCREEN_WORDS = {
   Standing: {
     waiting_for_approver: WAITING_WORDS.approver,
+    watching_pull_request: OWN_WORDS.DecisionKind.pull_request,
     resumes_later: OWN_WORDS.RunStatus.held,
     delivered: OWN_WORDS.RunOutcome.delivered,
     finished_without_changes: OWN_WORDS.RunOutcome.no_changes,

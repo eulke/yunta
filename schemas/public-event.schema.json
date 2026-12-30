@@ -70,6 +70,11 @@
           "type": "string"
         },
         {
+          "const": "pull_request",
+          "description": "The forge supplies evidence for this gate. No reader can answer it.",
+          "type": "string"
+        },
+        {
           "const": "outside_plan",
           "description": "Whether a step takes a file its plan does not name.",
           "type": "string"

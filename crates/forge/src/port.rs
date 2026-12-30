@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use yunta_domain::id::Timestamp;
+use yunta_domain::pull_request::{PullRequestFacts, PullRequestSettings, ReviewState};
 
 /// Error returned by a [`ForgePort`] implementation.
 #[derive(Debug, Error)]
@@ -21,7 +24,7 @@ pub enum ForgeError {
 }
 
 /// Review and lifecycle state of a pull request queried by `external` gates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PullRequestState {
     Open,
@@ -51,7 +54,7 @@ impl PullRequestState {
 }
 
 /// Request to create or update a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequestSpec {
     pub head_branch: String,
     pub base_branch: String,
@@ -61,7 +64,7 @@ pub struct PullRequestSpec {
 }
 
 /// Stored metadata for an open or completed pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequestRecord {
     pub number: u64,
     pub url: String,
@@ -88,7 +91,7 @@ pub struct PullRequestRecord {
 }
 
 /// Signed commit verification status published by a Yunta team server (for example `yunta/verified`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CommitCheckSpec {
     pub sha: String,
     pub context: String,
@@ -98,8 +101,116 @@ pub struct CommitCheckSpec {
     pub receipt_digest: String,
 }
 
+/// The ambient Git credentials and allowed hosts of a trusted connector.
+/// Credentials never cross the connector program protocol.
+pub struct GitCredentials {
+    pub token: Option<String>,
+    pub hosts: Vec<String>,
+}
+
+/// The identity recorded at publication. A matching number alone cannot guard a write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestTarget {
+    pub number: u64,
+    pub url: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_sha: String,
+}
+
+impl From<&yunta_domain::fold::PublishedPullRequest> for PullRequestTarget {
+    fn from(pr: &yunta_domain::fold::PublishedPullRequest) -> Self {
+        Self {
+            number: pr.number,
+            url: pr.url.clone(),
+            head_branch: pr.head_branch.clone(),
+            base_branch: pr.base_branch.clone(),
+            head_sha: pr.head_sha.clone(),
+        }
+    }
+}
+
+impl PullRequestTarget {
+    /// Reject a fork, another repository, a retargeted branch or a newer commit.
+    pub fn check(&self, record: &PullRequestRecord) -> Result<(), ForgeError> {
+        if record.is_fork
+            || self.number != record.number
+            || self.url != record.url
+            || self.head_branch != record.head_branch
+            || self.base_branch != record.base_branch
+            || self.head_sha.is_empty()
+            || self.head_sha != record.head_sha
+        {
+            return Err(ForgeError::Conflict(
+                "the pull request no longer matches the published revision".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A connector rechecks the target before applying a change.
+    pub fn check_open(&self, record: &PullRequestRecord) -> Result<(), ForgeError> {
+        self.check(record)?;
+        if matches!(
+            record.state,
+            PullRequestState::Merged | PullRequestState::Closed
+        ) {
+            return Err(ForgeError::Conflict(
+                "the pull request is no longer open".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Details that a gate needs in addition to the pull request's identity and lifecycle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestNeeds {
+    pub ci: bool,
+    pub reviews: bool,
+    pub threads: bool,
+    pub mergeability: bool,
+    pub auto_merge: bool,
+    pub queue: bool,
+    pub comments_since: Option<Timestamp>,
+}
+
+/// A single read at a known revision. Only the facts enter the run's event log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestObservation {
+    pub record: PullRequestRecord,
+    pub facts: PullRequestFacts,
+}
+
 /// Synchronous object-safe forge port implemented by real forge adapters and test doubles.
 pub trait ForgePort: Send + Sync {
+    /// Trusted configuration selects which connector may provide ambient Git credentials.
+    fn git_credentials(&self, _trusted_kind: &str) -> Option<GitCredentials> {
+        None
+    }
+
+    /// Reads the requested evidence without interpreting workflow conditions.
+    fn observe_pull_request(
+        &self,
+        _number: u64,
+        _needs: PullRequestNeeds,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        Err(ForgeError::Conflict(
+            "this connector cannot observe pull request signals".into(),
+        ))
+    }
+
+    /// Converges on the desired settings and confirms them against the same revision.
+    fn reconcile_pull_request(
+        &self,
+        _target: &PullRequestTarget,
+        _settings: PullRequestSettings,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        Err(ForgeError::Conflict(
+            "this connector cannot change pull request settings".into(),
+        ))
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -193,6 +304,7 @@ impl ForgeFactory for StaticForgeFactory {
 #[derive(Debug, Default, Clone)]
 pub struct UnconfiguredForge {
     reason: String,
+    credentials: Option<fn(&str) -> Option<GitCredentials>>,
 }
 
 impl UnconfiguredForge {
@@ -200,7 +312,15 @@ impl UnconfiguredForge {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            credentials: None,
         }
+    }
+
+    /// Git authentication can work before a project has a pull request repository.
+    #[must_use]
+    pub fn with_git_credentials(mut self, credentials: fn(&str) -> Option<GitCredentials>) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 
     fn err(&self) -> ForgeError {
@@ -209,6 +329,10 @@ impl UnconfiguredForge {
 }
 
 impl ForgePort for UnconfiguredForge {
+    fn git_credentials(&self, kind: &str) -> Option<GitCredentials> {
+        self.credentials?(kind)
+    }
+
     fn open_pull_request(
         &self,
         _spec: &PullRequestSpec,
@@ -276,6 +400,7 @@ struct InMemoryForgeState {
     branch_heads: BTreeMap<String, String>,
     pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
+    observations: BTreeMap<u64, PullRequestFacts>,
     get_calls: BTreeMap<u64, u64>,
     comments: BTreeMap<u64, Vec<String>>,
     checks: BTreeMap<u64, Vec<CommitCheckSpec>>,
@@ -297,10 +422,17 @@ impl InMemoryForge {
     }
 
     /// Sets the web address of the repository this double opens its pull requests on, such as
-    /// `https://github.com/acme/app`.
+    /// `https://forge.example/acme/app`.
     pub fn set_repository_url(&self, url: impl Into<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.repository_url = Some(url.into());
+        }
+    }
+
+    /// Supplies observations for one revision. Later pushes never inherit its evidence.
+    pub fn set_facts(&self, number: u64, facts: PullRequestFacts) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.observations.insert(number, facts);
         }
     }
 
@@ -487,7 +619,93 @@ impl InMemoryForge {
     }
 }
 
+impl InMemoryForgeState {
+    fn observation(&self, record: PullRequestRecord) -> PullRequestObservation {
+        let mut facts = self
+            .observations
+            .get(&record.number)
+            .filter(|f| f.head_sha == record.head_sha)
+            .cloned()
+            .unwrap_or_else(|| PullRequestFacts {
+                head_sha: record.head_sha.clone(),
+                ..Default::default()
+            });
+        facts.draft = Some(record.draft);
+        match record.state {
+            PullRequestState::Approved => {
+                facts.review = record
+                    .approved_head_sha
+                    .as_ref()
+                    .zip(record.approved_by.as_ref())
+                    .map(|(sha, by)| ReviewState::Approved {
+                        head_sha: sha.clone(),
+                        by: by.clone(),
+                    });
+            }
+            PullRequestState::ChangesRequested => {
+                facts.review = Some(ReviewState::ChangesRequested)
+            }
+            _ => {}
+        }
+        PullRequestObservation { record, facts }
+    }
+}
+
 impl ForgePort for InMemoryForge {
+    fn observe_pull_request(
+        &self,
+        number: u64,
+        needs: PullRequestNeeds,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        let record = self.get_pull_request(number)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".into()))?;
+        let mut seen = guard.observation(record);
+        seen.facts.comments.retain(|comment| {
+            needs
+                .comments_since
+                .is_some_and(|at| comment.created_at >= at)
+        });
+        Ok(seen)
+    }
+
+    fn reconcile_pull_request(
+        &self,
+        target: &PullRequestTarget,
+        settings: PullRequestSettings,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        settings.validate().map_err(ForgeError::Conflict)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".into()))?;
+        let number = target.number;
+        let record = guard
+            .prs
+            .get(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        target.check_open(record)?;
+        let mut observed = guard.observation(record.clone());
+        let facts = &mut observed.facts;
+        if let Some(draft) = settings.draft {
+            observed.record.draft = draft;
+            facts.draft = Some(draft);
+        }
+        facts.wip = settings.wip.or(facts.wip);
+        facts.auto_merge = settings.auto_merge.or(facts.auto_merge);
+        facts.queued = settings.queued.or(facts.queued);
+        if settings.auto_merge == Some(true) && (observed.record.draft || facts.wip == Some(true)) {
+            return Err(ForgeError::Conflict(
+                "the pull request is not ready for automatic merge".into(),
+            ));
+        }
+        guard.prs.insert(number, observed.record.clone());
+        guard.observations.insert(number, facts.clone());
+        Ok(observed)
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,

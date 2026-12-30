@@ -195,7 +195,7 @@ impl SlackServerState {
     ) -> Result<Option<Message>, ProtocolError> {
         let wanted = decision_params(&run.id, decision);
         let decision: DecisionView = self.bridge.call("decision.get", &wanted).await?;
-        if !decision.open {
+        if !decision.asks_person() {
             return Ok(None);
         }
         let anchor = links::Anchor::of(&decision);

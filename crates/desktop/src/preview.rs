@@ -298,6 +298,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             kind: DecisionKind::Gate,
             node: node_gate.clone(),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             note_count: 1,

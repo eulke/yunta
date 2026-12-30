@@ -129,7 +129,10 @@ impl<'a> NextSteps<'a> {
             outside_plan: None,
         };
         let mut written = vec![(by.clone(), answer)];
-        if self.gate.kind == DecisionKind::Gate {
+        if matches!(
+            self.gate.kind,
+            DecisionKind::Gate | DecisionKind::PullRequest
+        ) {
             let workflow = self.plans.first().map(|plan| &plan.workflow);
             written.extend(Engine::answered_gate(
                 &self.run, &self.gate, option, workflow, by,

@@ -10,7 +10,11 @@ import type {
   WasmGraphEdge,
   WasmGraphNode,
 } from "../../lib/domainWasm";
-import type { LeewaySetting, WorkflowUsageView } from "../../protocol/generated";
+import {
+  type LeewaySetting,
+  PULL_REQUEST_SIGNALS,
+  type WorkflowUsageView,
+} from "../../protocol/generated";
 import type { WrittenWay } from "../outside-plan/written";
 import { DefaultRunner, hasRunner, type RunnersHere, StepRunners } from "./RunnerFields";
 import { OUTSIDE_PLAN, StepOutsidePlan, showsOutsidePlan } from "./StepOutsidePlan";
@@ -233,6 +237,17 @@ function Connections({
   );
 }
 
+function conditionLabel(key: string) {
+  return PULL_REQUEST_SIGNALS.find(([id]) => id === key)?.[1] ?? key;
+}
+
+function optionDetail(option: WasmGateOption) {
+  const when = option.on?.map(conditionLabel).join(" and ");
+  const route = option.to ? ` → ${option.to}` : " · Continue";
+  const maximum = option.max === undefined ? "" : ` · max ${option.max}`;
+  return `${option.label}${when ? ` · ${when}` : ""}${route}${maximum}`;
+}
+
 function OptionForm({
   node,
   original,
@@ -247,6 +262,10 @@ function OptionForm({
   cancel: () => void;
 }) {
   const [to, setTo] = useState(original?.to ?? "");
+  const [conditions, setConditions] = useState(original?.on ?? []);
+  const watches = node.properties?.some(
+    ([key, value]) => key === "external" && value === "pull_request",
+  );
   return (
     <form
       data-pending="true"
@@ -270,11 +289,15 @@ function OptionForm({
           requires: text("requires") || null,
           fits: text("fits") || null,
         };
+        const changed = conditions.join() !== (original?.on ?? []).join();
+        const signals = changed
+          ? { op: "set_option_signals" as const, gate: node.id, id, on: conditions }
+          : undefined;
         const ok = original
-          ? apply(update)
+          ? apply(update, signals)
           : apply(
               { op: "add_option", ...fields },
-              update.requires || update.fits ? update : undefined,
+              signals ?? (update.requires || update.fits ? update : undefined),
             );
         if (ok) cancel();
       }}
@@ -306,18 +329,60 @@ function OptionForm({
           />
         </label>
       </div>
-      <label>
-        Requires
-        <input
-          name="requires"
-          defaultValue={original?.requires}
-          placeholder="Optional expression"
-        />
-      </label>
-      <label>
-        Fits
-        <input name="fits" defaultValue={original?.fits} placeholder="Optional expression" />
-      </label>
+      {watches && (
+        <fieldset className="space-y-1">
+          <legend className="font-medium">Pull request conditions</legend>
+          {conditions.map((key) => (
+            <div key={key} className="flex items-center justify-between gap-2">
+              <span>{conditionLabel(key)}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                aria-label={`Remove condition ${conditionLabel(key)}`}
+                onClick={() => setConditions(conditions.filter((s) => s !== key))}
+              >
+                <X size={15} />
+              </Button>
+            </div>
+          ))}
+          <select
+            aria-label="Add condition"
+            value=""
+            onChange={(event) => setConditions([...conditions, event.target.value])}
+          >
+            <option value="" disabled>
+              Add condition…
+            </option>
+            {PULL_REQUEST_SIGNALS.filter(([key]) => !conditions.includes(key)).map(
+              ([key, title]) => (
+                <option key={key} value={key}>
+                  {title}
+                </option>
+              ),
+            )}
+          </select>
+          <p className="text-caption text-ink-muted">
+            All conditions must hold on the same commit.
+          </p>
+        </fieldset>
+      )}
+      {!conditions.length && (
+        <>
+          <label>
+            Requires
+            <input
+              name="requires"
+              defaultValue={original?.requires}
+              placeholder="Optional expression"
+            />
+          </label>
+          <label>
+            Fits
+            <input name="fits" defaultValue={original?.fits} placeholder="Optional expression" />
+          </label>
+        </>
+      )}
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={cancel}>
           Cancel
@@ -623,7 +688,7 @@ export function NodeInspector({
                     <EditChoice
                       title={`Edit option ${opt.id}`}
                       label={opt.id}
-                      detail={`${opt.label}${opt.to ? ` → ${opt.to}` : " · Continue"}${opt.max !== undefined ? ` · max ${opt.max}` : ""}`}
+                      detail={optionDetail(opt)}
                       disabled={readOnly || blocked}
                       edit={() => setEdit({ kind: "option", original: opt })}
                     />

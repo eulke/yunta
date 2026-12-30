@@ -491,6 +491,7 @@ const DAEMON_SIDE_CRATES: &[&str] = &[
     "workspace",
     "server",
     "forge",
+    "connector-github",
     "store",
     "worker",
 ];
@@ -1348,7 +1349,7 @@ mod tests {
                     "use reqwest::Client;\n#[cfg(test)]\nmod tests { fn f() { let _ = super::Client::new(); } }\n",
                 ),
                 (
-                    "crates/forge/tests/github.rs",
+                    "crates/connector-github/tests/github_forge.rs",
                     "fn f() { let _ = reqwest::Client::builder(); }\n",
                 ),
             ],
@@ -1374,6 +1375,10 @@ mod tests {
                     "fn f() { let _ = env::var_os(\"PATH\"); let _ = std::env::home_dir(); }\n",
                 ),
                 (
+                    "crates/connector-github/src/kind.rs",
+                    "fn f() { let _ = std::env::var(\"HOME\"); }\n",
+                ),
+                (
                     "crates/server/src/policy.rs",
                     "fn f() { let _ = std::env::var(\"YUNTA_SIGNING_KEY\"); let _ = std::env::var(name); }\n",
                 ),
@@ -1391,7 +1396,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(home_lookup_outside_owner(root.path()).unwrap(), 5);
+        assert_eq!(home_lookup_outside_owner(root.path()).unwrap(), 6);
     }
 
     #[test]

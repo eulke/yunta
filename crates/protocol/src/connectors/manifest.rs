@@ -33,6 +33,9 @@ pub struct ConnectorManifest {
     pub binding: Option<SourceBinding>,
     pub callback: Option<CallbackSelector>,
     pub per_source: bool,
+    /// The program accepts pull request operations with repository-scoped access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forge: bool,
     pub headers: Vec<String>,
 }
 

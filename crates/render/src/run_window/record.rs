@@ -413,7 +413,7 @@ pub fn diagnostic_of(run: &RunView, reasons: &str) -> String {
 pub fn details_facts(run: &RunView, only_reads: bool) -> Vec<Fact> {
     let target = run.target.as_ref();
     let mut decisions = run.decisions.iter();
-    let decides = decisions.any(|held| held.open && held.can_resolve != Some(false));
+    let decides = decisions.any(|held| held.asks_person() && held.can_resolve != Some(false));
     let control = if only_reads {
         "You can read this run"
     } else {

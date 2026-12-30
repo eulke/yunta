@@ -1,4 +1,4 @@
-//! Real GitHub REST API [`ForgePort`] implementation over `reqwest` + `rustls`,
+//! GitHub REST and GraphQL [`ForgePort`] implementation over `reqwest` + `rustls`,
 //! `backon`, `parse_link_header`, `httpdate`, and `gix-url`.
 //!
 //! Uses a dedicated internal single-threaded Tokio worker so synchronous [`ForgePort`]
@@ -11,6 +11,10 @@
 //! and 403 secondary rate limits, strict non-retry semantics on non-idempotent
 //! `PUT /merge` and `PUT /update-branch`, commit verification check publishing,
 //! branch sync, and strict SHA-verified merges.
+//!
+//! `tracking` reads a revision's checks and discussion and reconciles pull request settings.
+
+mod tracking;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -25,8 +29,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::port::{
-    CommitCheckSpec, ForgeError, ForgePort, PullRequestRecord, PullRequestSpec, PullRequestState,
+use yunta_domain::pull_request::PullRequestSettings;
+use yunta_forge::port::{
+    CommitCheckSpec, ForgeError, ForgePort, GitCredentials, PullRequestNeeds,
+    PullRequestObservation, PullRequestRecord, PullRequestSpec, PullRequestState,
+    PullRequestTarget,
 };
 
 /// Default GitHub REST API root URL.
@@ -207,6 +214,16 @@ enum ForgeCommand {
         number: u64,
         reply: std_mpsc::SyncSender<Result<PullRequestRecord, ForgeError>>,
     },
+    Observe {
+        number: u64,
+        needs: PullRequestNeeds,
+        reply: std_mpsc::SyncSender<Result<PullRequestObservation, ForgeError>>,
+    },
+    Reconcile {
+        target: PullRequestTarget,
+        settings: PullRequestSettings,
+        reply: std_mpsc::SyncSender<Result<PullRequestObservation, ForgeError>>,
+    },
     PostComment {
         number: u64,
         body: String,
@@ -369,6 +386,24 @@ impl GitHubForge {
                                 // best-effort: caller may have dropped its receiver after timeout.
                                 let _ = reply.send(res);
                             }
+                            ForgeCommand::Observe {
+                                number,
+                                needs,
+                                reply,
+                            } => {
+                                let result = runner.observe(number, needs).await;
+                                // best-effort: the caller may have stopped waiting.
+                                let _ = reply.send(result);
+                            }
+                            ForgeCommand::Reconcile {
+                                target,
+                                settings,
+                                reply,
+                            } => {
+                                let result = runner.reconcile(&target, settings).await;
+                                // best-effort: the caller may have stopped waiting.
+                                let _ = reply.send(result);
+                            }
                             ForgeCommand::PostComment {
                                 number,
                                 body,
@@ -457,6 +492,34 @@ impl GitHubForge {
 }
 
 impl ForgePort for GitHubForge {
+    fn git_credentials(&self, trusted_kind: &str) -> Option<GitCredentials> {
+        crate::kind::git_credentials(trusted_kind)
+    }
+
+    fn observe_pull_request(
+        &self,
+        number: u64,
+        needs: PullRequestNeeds,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        self.dispatch(|reply| ForgeCommand::Observe {
+            number,
+            needs,
+            reply,
+        })
+    }
+
+    fn reconcile_pull_request(
+        &self,
+        target: &PullRequestTarget,
+        settings: PullRequestSettings,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        self.dispatch(|reply| ForgeCommand::Reconcile {
+            target: target.clone(),
+            settings,
+            reply,
+        })
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -694,7 +757,7 @@ impl AsyncGitHubClient {
             return Err(map_github_error(status, &headers, &text, pr_number));
         }
 
-        let next_url = parse_next_link(&headers, &self.api_base);
+        let next_url = parse_next_link(&headers, &self.api_base)?;
         if let Some(etag) = header_str(&headers, ETAG) {
             self.cache.insert(
                 url.to_string(),
@@ -1403,26 +1466,24 @@ fn is_github_rate_limited(status: StatusCode, headers: &HeaderMap, body: &str) -
         || lower.contains("abuse detection")
 }
 
-/// Parses RFC 8288 `Link` headers via `parse_link_header::parse` and returns the
-/// case-insensitive `rel="next"` URL only when its origin matches `api_base`
-/// (preventing cross-origin Bearer token leakage).
-fn parse_next_link(headers: &HeaderMap, api_base: &Url) -> Option<String> {
+/// A missing next link ends pagination. A malformed, ambiguous or cross-origin link
+/// must fail the read because treating it as the last page hides later verdicts.
+fn parse_next_link(headers: &HeaderMap, api_base: &Url) -> Result<Option<String>, ForgeError> {
+    let invalid = || ForgeError::Transport("GitHub returned an invalid pagination link".into());
+    let mut next = None;
     for value in headers.get_all("link") {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        let Ok(links) = parse_link_header::parse(raw) else {
-            continue;
-        };
+        let raw = value.to_str().map_err(|_| invalid())?;
+        let links = parse_link_header::parse(raw).map_err(|_| invalid())?;
         for link in links {
-            if link.rels().any(|rel| rel.eq_ignore_ascii_case("next"))
-                && is_same_origin(&link.uri, api_base)
-            {
-                return Some(link.uri.to_string());
+            if link.rels().any(|rel| rel.eq_ignore_ascii_case("next")) {
+                if next.is_some() || !is_same_origin(&link.uri, api_base) {
+                    return Err(invalid());
+                }
+                next = Some(link.uri.to_string());
             }
         }
     }
-    None
+    Ok(next)
 }
 
 fn is_same_origin(candidate: &Url, base: &Url) -> bool {
@@ -1789,7 +1850,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            parse_next_link(&headers, &base).as_deref(),
+            parse_next_link(&headers, &base).unwrap().as_deref(),
             Some("https://api.github.com/repos/a/b/pulls/1/reviews?page=2")
         );
 
@@ -1798,9 +1859,8 @@ mod tests {
             "link",
             HeaderValue::from_static(r#"<https://evil.example/steal?page=2>; rel="next""#),
         );
-        assert_eq!(
-            parse_next_link(&evil, &base),
-            None,
+        assert!(
+            parse_next_link(&evil, &base).is_err(),
             "cross-origin Link rel=next must be rejected to prevent Bearer token leakage"
         );
     }

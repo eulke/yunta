@@ -25,6 +25,8 @@ use yunta_domain::id::{
 use yunta_domain::naming::{
     resolve_workspace_names, NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig,
 };
+#[cfg(test)]
+use yunta_domain::pull_request::PullRequestSignal;
 use yunta_domain::workflow::{
     node_properties, parse_workflow_node, FailureRoute, NodeKind, PromptSource, ReadKind,
     TaskPlanSource, Workflow,
@@ -258,6 +260,8 @@ pub struct WasmDiagnostic {
 /// Gate option entry exported for interactive workflow node inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmGateOption {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<String>,
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,136 +496,169 @@ pub fn parse_and_check_workflow_with_config_impl(
     }
 }
 
-#[derive(Deserialize)]
-struct EditFields {
-    op: String,
-    id: Option<String>,
-    kind: Option<String>,
-    detail: Option<String>,
-    node: Option<String>,
-    gate: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-    key: Option<String>,
-    value: Option<String>,
-    label: Option<String>,
-    max: Option<u32>,
-    fits: Option<String>,
-    requires: Option<String>,
-    index: Option<usize>,
-    pattern: Option<String>,
-    option_or_failure: Option<String>,
-    route: Option<RouteFields>,
-    runner: Option<String>,
-}
+/// Maps keep the browser decoder small as the edit language grows. Reading the
+/// entries individually catches duplicate keys before JSON can replace a value.
+struct EditFields(serde_json::Map<String, Value>);
 
-#[derive(Deserialize)]
-struct RouteFields {
-    action: String,
-    target: Option<yunta_domain::id::NodeId>,
-    max: Option<u32>,
+impl<'de> Deserialize<'de> for EditFields {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = EditFields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an edit object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<EditFields, M::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate edit field"));
+                    }
+                    let value = if key == "route" {
+                        map.next_value::<Option<EditFields>>()?
+                            .map_or(Value::Null, |r| Value::Object(r.0))
+                    } else {
+                        map.next_value()?
+                    };
+                    fields.insert(key, value);
+                }
+                Ok(EditFields(fields))
+            }
+        }
+
+        de.deserialize_map(Fields)
+    }
 }
 
 impl EditFields {
     fn decode(self) -> Option<WorkflowEdit> {
-        let Self {
-            op,
-            id,
-            kind,
-            detail,
-            node,
-            gate,
-            from,
-            to,
-            key,
-            value,
-            label,
-            max,
-            fits,
-            requires,
-            index,
-            pattern,
-            option_or_failure,
-            route,
-            runner,
-        } = self;
-        Some(match op.as_str() {
+        let obj = &self.0;
+        for (key, value) in obj {
+            if value.is_null() {
+                continue;
+            }
+            let valid = match key.as_str() {
+                "on" => value.as_array()?.iter().all(Value::is_string),
+                "max" => json_u32(obj, key).is_some(),
+                "index" => usize::try_from(value.as_u64()?).is_ok(),
+                "route" => value.is_object(),
+                "op" | "id" | "kind" | "detail" | "node" | "gate" | "from" | "to" | "key"
+                | "value" | "label" | "fits" | "requires" | "pattern" | "option_or_failure"
+                | "runner" => value.is_string(),
+                _ => true,
+            };
+            if !valid {
+                return None;
+            }
+        }
+        let text = |key| json_str(obj, key).map(str::to_owned);
+        let route = match json_obj(obj, "route") {
+            None => None,
+            Some(route) => {
+                let max = json_u32(route, "max");
+                if max.is_none() && route.get("max").is_some_and(|v| !v.is_null()) {
+                    return None;
+                }
+                let target = match route.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(yunta_domain::id::NodeId::parse(value.as_str()?).ok()?),
+                };
+                Some(match json_str(route, "action")? {
+                    "to" => FailureRoute::To {
+                        target: target?,
+                        max: max?,
+                    },
+                    "ask" => FailureRoute::Ask,
+                    "retry" => FailureRoute::Retry { max: max? },
+                    _ => return None,
+                })
+            }
+        };
+        Some(match json_str(obj, "op")? {
             "add_node" => WorkflowEdit::AddNode {
-                id: id?,
-                kind: kind?,
-                detail: detail?,
+                id: text("id")?,
+                kind: text("kind")?,
+                detail: text("detail")?,
             },
-            "remove_node" => WorkflowEdit::RemoveNode { id: id? },
+            "remove_node" => WorkflowEdit::RemoveNode { id: text("id")? },
             "rename_node" => WorkflowEdit::RenameNode {
-                from: from?,
-                to: to?,
+                from: text("from")?,
+                to: text("to")?,
             },
             "set_key" => WorkflowEdit::SetKey {
-                node,
-                key: key?,
-                value: value?,
+                node: text("node"),
+                key: text("key")?,
+                value: text("value")?,
             },
-            "remove_key" => WorkflowEdit::RemoveKey { node, key: key? },
-            "set_default_runner" => WorkflowEdit::SetDefaultRunner { runner },
+            "remove_key" => WorkflowEdit::RemoveKey {
+                node: text("node"),
+                key: text("key")?,
+            },
+            "set_default_runner" => WorkflowEdit::SetDefaultRunner {
+                runner: text("runner"),
+            },
             "connect" => WorkflowEdit::Connect {
-                from: from?,
-                to: to?,
+                from: text("from")?,
+                to: text("to")?,
             },
             "disconnect" => WorkflowEdit::Disconnect {
-                from: from?,
-                to: to?,
+                from: text("from")?,
+                to: text("to")?,
             },
             "add_option" => WorkflowEdit::AddOption {
-                gate: gate?,
-                id: id?,
-                label: label?,
-                to,
-                max,
+                gate: text("gate")?,
+                id: text("id")?,
+                label: text("label")?,
+                to: text("to"),
+                max: json_u32(obj, "max"),
             },
             "update_option" => WorkflowEdit::UpdateOption {
-                gate: gate?,
-                from: from?,
-                id: id?,
-                label: label?,
-                to,
-                max,
-                requires,
-                fits,
+                gate: text("gate")?,
+                from: text("from")?,
+                id: text("id")?,
+                label: text("label")?,
+                to: text("to"),
+                max: json_u32(obj, "max"),
+                requires: text("requires"),
+                fits: text("fits"),
+            },
+            "set_option_signals" => WorkflowEdit::SetOptionSignals {
+                gate: text("gate")?,
+                id: text("id")?,
+                on: json_arr(obj, "on")?
+                    .iter()
+                    .map(|name| name.as_str()?.parse().ok())
+                    .collect::<Option<_>>()?,
             },
             "remove_option" => WorkflowEdit::RemoveOption {
-                gate: gate?,
-                id: id?,
+                gate: text("gate")?,
+                id: text("id")?,
             },
             "move_option" => WorkflowEdit::MoveOption {
-                gate: gate?,
-                id: id?,
-                index: index?,
+                gate: text("gate")?,
+                id: text("id")?,
+                index: usize::try_from(obj.get("index")?.as_u64()?).ok()?,
             },
             "set_route" => WorkflowEdit::SetRoute {
-                node: node?,
-                option_or_failure: option_or_failure?,
-                to: to?,
+                node: text("node")?,
+                option_or_failure: text("option_or_failure")?,
+                to: text("to")?,
             },
             "remove_route" => WorkflowEdit::RemoveRoute {
-                node: node?,
-                option_or_failure: option_or_failure?,
+                node: text("node")?,
+                option_or_failure: text("option_or_failure")?,
             },
             "edit_failure_route" => WorkflowEdit::EditFailureRoute {
-                node: node?,
-                pattern: pattern?,
-                from,
-                route: match route {
-                    None => None,
-                    Some(r) => Some(match r.action.as_str() {
-                        "to" => FailureRoute::To {
-                            target: r.target?,
-                            max: r.max?,
-                        },
-                        "ask" => FailureRoute::Ask,
-                        "retry" => FailureRoute::Retry { max: r.max? },
-                        _ => return None,
-                    }),
-                },
+                node: text("node")?,
+                pattern: text("pattern")?,
+                from: text("from"),
+                route,
             },
             _ => return None,
         })
@@ -769,6 +806,7 @@ fn format_read_kind(kind: &ReadKind) -> String {
         ReadKind::Findings => "findings".to_string(),
         ReadKind::Changes => "changes".to_string(),
         ReadKind::Failure => "failure".to_string(),
+        ReadKind::PullRequest => "pull_request".to_string(),
     }
 }
 
@@ -808,6 +846,7 @@ fn extract_workflow_graph(wf: &Workflow, source: &YamlNode) -> WasmWorkflowGraph
                     .options
                     .iter()
                     .map(|o| WasmGateOption {
+                        on: o.on.iter().map(|s| s.as_str().to_owned()).collect(),
                         id: o.id.as_str().to_string(),
                         label: o.label.clone(),
                         requires: o.requires.as_ref().map(|(_, _, raw)| raw.clone()),
@@ -824,7 +863,20 @@ fn extract_workflow_graph(wf: &Workflow, source: &YamlNode) -> WasmWorkflowGraph
                     Some(g.shows.as_slice()),
                 )
             }
-            NodeKind::PullRequest(pr) => ("pull_request", None, pr.title.clone(), Vec::new(), None),
+            NodeKind::PullRequest(pr) => {
+                let change = pr.set.map(|settings| {
+                    yunta_domain::outline::pull_request_changes(settings)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+                (
+                    "pull_request",
+                    None,
+                    change.or_else(|| pr.title.clone()),
+                    Vec::new(),
+                    None,
+                )
+            }
             NodeKind::Call(call) => (
                 "call",
                 None,
@@ -1101,7 +1153,12 @@ nodes:
                     requires: Some(of("a note")),
                     fits: Some(of("a small fix")),
                 },
-                WorkflowEdit::UpdateOption { .. } => WorkflowEdit::EditFailureRoute {
+                WorkflowEdit::UpdateOption { .. } => WorkflowEdit::SetOptionSignals {
+                    gate: of("watch"),
+                    id: of("ok"),
+                    on: vec![PullRequestSignal::Ready],
+                },
+                WorkflowEdit::SetOptionSignals { .. } => WorkflowEdit::EditFailureRoute {
                     node: of("plan"),
                     from: Some(of("timeout")),
                     pattern: of("*"),
@@ -1366,7 +1423,7 @@ nodes:
             ("tasks", "plan: nodes.plan.tasks"),
             ("gate", "options: [{id: ok, label: OK}]"),
             ("call", "workflow: child"),
-            ("pull_request", "title: Delivery"),
+            ("pull_request", ""),
         ] {
             let source = format!("{VALID_WF}  inspect:\n    kind: {kind}\n    {body}\n");
             let graph = parse_and_check_workflow_impl(&source).graph.unwrap();
@@ -1400,6 +1457,7 @@ nodes:
                     "max_tokens" => "600,000",
                     "workflow" => "subprocess",
                     "base" => "main",
+                    "set" => r#"{"draft": false}"#,
                     "plan" => "nodes.finish.tasks",
                     "spec" => "nodes.plan.spec",
                     "environment" => "local",
@@ -1525,6 +1583,44 @@ nodes:
         }
     }
 
+    /// Reached by: `crates/domain/src/edit.rs`, `web/src/features/editor/NodeInspector.tsx`
+    #[test]
+    fn signal_edits_preserve_the_route_and_reject_contradictions() {
+        let source = r#"version: 1
+nodes:
+  publish: {kind: pull_request}
+  watch:
+    kind: gate
+    after: [publish]
+    external: pull_request
+    options:
+      - {id: discuss, label: Discuss, on: new_comment} # feedback
+      - {id: closed}
+      - {id: merged}
+"#;
+        let edit = |source: &str, on: &[&str]| {
+            let op = serde_json::json!({"op":"set_option_signals","gate":"watch","id":"discuss","on":on});
+            apply_workflow_edit_impl(source, &op.to_string())
+        };
+        let updated = edit(source, &["new_comment", "ci_passed"]).source.unwrap();
+        assert!(updated.contains("# feedback"));
+        let graph = parse_and_check_workflow_impl(&updated).graph.unwrap();
+        let watch = graph.nodes.iter().find(|node| node.id == "watch").unwrap();
+        assert!(watch
+            .properties
+            .contains(&("external".into(), Some("pull_request".into()))));
+        assert_eq!(watch.options[0].on, ["new_comment", "ci_passed"]);
+        assert_eq!(watch.options[0].label, "Discuss");
+        assert_eq!(watch.options[1].id, "closed");
+        assert!(edit(&updated, &["ready"])
+            .source
+            .unwrap()
+            .contains("on: ready"));
+        assert!(!edit(&updated, &["ci_passed", "ci_failed"]).ok);
+        assert!(!edit(&updated, &["oops"]).ok);
+        assert!(!edit(&updated, &[]).source.unwrap().contains("on: ["));
+    }
+
     #[test]
     fn gate_option_ids_and_failure_keys_cannot_collide_on_add() {
         for op in [
@@ -1536,6 +1632,31 @@ nodes:
             assert!(
                 !result.ok && result.error.unwrap().contains("already exists"),
                 "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_optional_field_never_clears_a_value_or_applies_part_of_a_batch() {
+        for edit in [
+            r#"{"op":"set_default_runner","runner":false}"#,
+            r#"{"op":"set_key","node":42,"key":"description","value":"change"}"#,
+            r#"{"op":"set_option_signals","gate":"finish","id":"ship","on":[false]}"#,
+            r#"{"op":"set_option_signals","gate":"finish","id":"ship","on":"approved"}"#,
+            r#"{"op":"add_option","gate":"finish","id":"extra","label":"Extra","max":4294967296}"#,
+            r#"{"op":"edit_failure_route","node":"plan","pattern":"*","route":{"action":"retry","max":1,"max":2}}"#,
+            r#"{"op":"edit_failure_route","node":"plan","pattern":"*","route":{"action":"to","target":5,"max":1}}"#,
+            r#"{"op":"edit_failure_route","node":"plan","pattern":"*","route":false}"#,
+        ] {
+            let batch = format!(r#"[{{"op":"rename_node","from":"plan","to":"start"}},{edit}]"#);
+            let rejected = apply_workflow_edit_impl(VALID_WF, &batch);
+            assert!(!rejected.ok && rejected.source.is_none(), "{edit}");
+            assert!(
+                rejected
+                    .error
+                    .unwrap()
+                    .contains("invalid WorkflowEdit batch"),
+                "{edit}"
             );
         }
     }

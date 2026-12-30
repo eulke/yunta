@@ -16,6 +16,7 @@ export interface WasmDiagnostic {
 
 export interface WasmGateOption {
   id: string;
+  on?: string[];
   label: string;
   requires?: string;
   fits?: string;
@@ -121,6 +122,12 @@ export type WorkflowEditOp =
       max: number | null;
       requires: string | null;
       fits: string | null;
+    }
+  | {
+      op: "set_option_signals";
+      gate: string;
+      id: string;
+      on: string[];
     }
   | {
       op: "edit_failure_route";

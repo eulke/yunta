@@ -2365,8 +2365,12 @@ impl DesktopStore {
         let torn_off = self.runs_torn_off();
         let mut stale_ids: Vec<DecisionId> = Vec::new();
         for run in &self.runs {
-            let open: Vec<DecisionSummaryView> =
-                run.decisions.iter().filter(|d| d.open).cloned().collect();
+            let open: Vec<DecisionSummaryView> = run
+                .decisions
+                .iter()
+                .filter(|d| d.asks_person())
+                .cloned()
+                .collect();
             let prev_open = prev_open_map.get(&run.id).cloned().unwrap_or_default();
             if open.is_empty() {
                 self.open_decisions.remove(&run.id);
@@ -2467,8 +2471,12 @@ impl DesktopStore {
             .get(&run.id)
             .cloned()
             .unwrap_or_default();
-        let open: Vec<DecisionSummaryView> =
-            run.decisions.iter().filter(|d| d.open).cloned().collect();
+        let open: Vec<DecisionSummaryView> = run
+            .decisions
+            .iter()
+            .filter(|d| d.asks_person())
+            .cloned()
+            .collect();
         if open.is_empty() {
             self.open_decisions.remove(&run.id);
         } else {
@@ -2730,7 +2738,7 @@ impl DesktopStore {
                     self.mark_decision_stale(id);
                 }
                 let open: Vec<DecisionSummaryView> =
-                    decisions.into_iter().filter(|d| d.open).collect();
+                    decisions.into_iter().filter(|d| d.asks_person()).collect();
                 if open.is_empty() {
                     self.open_decisions.remove(&run_id);
                 } else {

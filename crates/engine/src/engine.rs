@@ -1,6 +1,8 @@
 //! Core event-sourced workflow engine managing runs, decisions, notes, tasks,
 //! confined execution, forge sync, workflows, and packs.
 
+mod pr_tracking;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -54,12 +56,11 @@ use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
 use yunta_domain::spend::{ChosenLimit, Prices, Spend, SpendLimit, Usd, Used, WrittenLimit};
 use yunta_domain::visits::ordinal;
-use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
+use yunta_domain::workflow::{parse_workflow, GateNode, NodeKind, PromptSource, Workflow};
 use yunta_environments::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
 use yunta_exec::command::run_confined_command;
-use yunta_forge::kind::ForgeKind;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -1224,7 +1225,7 @@ fn apply_ask_always_and_approver_gates(
     }
     for (nid, node) in &wf.nodes {
         if let NodeKind::Gate(g) = &node.kind {
-            if !g.approvers.is_empty() {
+            if !g.approvers.is_empty() || g.observes_pull_request() {
                 if let Ok(gid) = GateId::parse(nid.as_str()) {
                     effective_gates.remove(&gid);
                 }
@@ -1637,14 +1638,11 @@ fn actor_matches_gate_approvers(
     false
 }
 
-fn gate_approvers_for_node(wf: &Workflow, node: &NodePath) -> Vec<String> {
-    wf.nodes
-        .get(&node.leaf())
-        .and_then(|wf_node| match &wf_node.kind {
-            NodeKind::Gate(g) => Some(g.approvers.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
+fn gate_for_node<'a>(wf: &'a Workflow, node: &NodePath) -> Option<&'a GateNode> {
+    match &wf.nodes.get(&node.leaf())?.kind {
+        NodeKind::Gate(gate) => Some(gate),
+        _ => None,
+    }
 }
 
 fn expr_value_to_json(val: &yunta_domain::expr::ExprValue) -> Option<serde_json::Value> {
@@ -3447,7 +3445,9 @@ impl Engine {
             Path::new("/etc/yunta/config.yaml"),
             &self.person_root,
         );
-        let kind = ForgeKind::parse(&trusted_cfg.run.forge.kind);
+        let Some(credentials) = self.forge.git_credentials(&trusted_cfg.run.forge.kind) else {
+            return yunta_workspace::git::RemoteGitAuth::from_ambient(None, Vec::new());
+        };
 
         let token = trusted_cfg
             .run
@@ -3456,9 +3456,9 @@ impl Engine {
             .as_ref()
             .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, &self.host_paths).ok())
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| kind?.ambient_token());
+            .or(credentials.token);
 
-        let mut hosts = kind.map(ForgeKind::token_hosts).unwrap_or_default();
+        let mut hosts = credentials.hosts;
         if let Some(ref trusted_repo) = trusted_cfg.run.forge.repo {
             if let Ok(parsed) = url::Url::parse(trusted_repo.trim()) {
                 if let Some(host) = parsed.host_str() {
@@ -5867,7 +5867,7 @@ impl Engine {
                         ..
                     }) if !initial_state.has_changes() => {
                         let expires_at = compute_gate_expires_at(&checked, &node, now);
-                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &node);
+                        let gate = gate_for_node(&checked.workflow, &node);
                         let (batch, waited) = crate::exec_loop::judge::build_open_gate_events(
                             self.next_decision_id(),
                             actor,
@@ -5879,7 +5879,7 @@ impl Engine {
                             expires_at,
                             auto_answer,
                             discarded_auto,
-                            Some(gate_approvers),
+                            gate,
                         );
                         (batch, !waited)
                     }
@@ -8588,8 +8588,7 @@ impl Engine {
                     } => {
                         let expires_at =
                             compute_gate_expires_at(&active_checked, &node, (self.clock)());
-                        let gate_approvers =
-                            gate_approvers_for_node(&active_checked.workflow, &node);
+                        let gate = gate_for_node(&active_checked.workflow, &node);
                         if crate::exec_loop::judge::execute_open_gate(
                             self,
                             crate::exec_loop::judge::OpenGateRequest {
@@ -8602,7 +8601,7 @@ impl Engine {
                                 expires_at,
                                 auto_answer,
                                 discarded_auto,
-                                allowed_approvers: Some(gate_approvers),
+                                gate,
                             },
                         )? {
                             waited = true;
@@ -8635,7 +8634,9 @@ impl Engine {
                             None => NodePath::parse(gate.as_str())
                                 .unwrap_or_else(|_| NodePath::example()),
                         };
-                        let gate_approvers = gate_approvers_for_node(&active_checked.workflow, &np);
+                        let gate_approvers = gate_for_node(&active_checked.workflow, &np)
+                            .filter(|gate| !gate.observes_pull_request())
+                            .map(|gate| gate.approvers.clone());
                         let mut batch = vec![(
                             Actor::engine(),
                             EventBody::DecisionOpened {
@@ -8647,7 +8648,7 @@ impl Engine {
                                 expires_at: None,
                                 parked_session: None,
                                 discarded_auto: None,
-                                allowed_approvers: Some(gate_approvers),
+                                allowed_approvers: gate_approvers,
                                 about: None,
                             },
                         )];
@@ -9460,6 +9461,12 @@ impl Engine {
         actor_id: &str,
         actor_groups: &[String],
     ) -> Result<(), ProtocolError> {
+        if open_dec.kind == DecisionKind::PullRequest {
+            return Err(ProtocolError::invalid(
+                "forge_evidence_required",
+                "Only a pull request observation can answer this gate. Sync the run to check again.",
+            ));
+        }
         if !matches!(open_dec.kind, DecisionKind::Gate | DecisionKind::Reopen) {
             return Ok(());
         }
@@ -9478,6 +9485,12 @@ impl Engine {
                 ));
             };
             match wf.nodes.get(&open_dec.node.leaf()).map(|n| &n.kind) {
+                Some(NodeKind::Gate(gate)) if gate.observes_pull_request() => {
+                    return Err(ProtocolError::invalid(
+                        "forge_evidence_required",
+                        "Only a pull request observation can answer this gate. Sync the run to check again.",
+                    ));
+                }
                 Some(NodeKind::Gate(gate)) => gate.approvers.clone(),
                 _ if open_dec.node.as_str()
                     == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH =>
@@ -10366,136 +10379,6 @@ impl Engine {
             self.drive_run(run_id, actor).await?;
         }
         self.get_run(run_id)
-    }
-
-    /// Asks the forge about the run's pull request. The answer resolves the `external` gate it
-    /// matches among the ones that were open when it was asked, for the run goes on meanwhile,
-    /// and once the run ended it shows in the run's view. A gate whose deadline passed takes what
-    /// `on_expiry` says instead, so it does not matter whether the forge or the deadline is looked
-    /// at first. Returns whether the run moved, which the caller then drives.
-    pub async fn hear_from_the_forge(&self, run_id: &RunId) -> Result<bool, ProtocolError> {
-        let Some(num) = self.existing_pr_for_run(run_id) else {
-            return Ok(false);
-        };
-        let (events, state) = self.existing_run(run_id)?;
-        let asked_about = self.gates_for_the_forge(run_id, &events, &state);
-        if asked_about.is_empty() && !state.status.is_final() {
-            return Ok(false);
-        }
-        let forge = Arc::clone(&self.forge);
-        let pr = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
-            .await
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("forge_sync_failed"),
-                    format!("forge sync task failed for PR #{num}: {e}"),
-                )
-            })?
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("forge_sync_failed"),
-                    format!("failed to query forge PR #{num}: {e}"),
-                )
-            })?;
-        self.until_written(run_id, || {
-            let written = self.write_forge_answer(run_id, &pr, &asked_about)?;
-            Ok(written.done())
-        })
-    }
-
-    /// Writes what the forge answered about the pull request `pr` on the run as it stands now, for
-    /// the first gate it matches of the ones it was `asked_about`.
-    fn write_forge_answer(
-        &self,
-        run_id: &RunId,
-        pr: &yunta_forge::port::PullRequestRecord,
-        asked_about: &[DecisionId],
-    ) -> Result<Written, ProtocolError> {
-        let (_, state) = self.existing_run(run_id)?;
-        if state.status.is_final() {
-            self.keep_forge_answer(run_id, pr)?;
-            return Ok(Written::Nothing);
-        }
-        let Some(opt_name) = pr.state.gate_option_name() else {
-            return Ok(Written::Nothing);
-        };
-        let matching_gate = asked_about.iter().find_map(|gate| {
-            let d = state.open_decisions.get(gate)?;
-            let chosen = d
-                .menu
-                .iter()
-                .find(|o| o.offered && o.id.as_str() == opt_name)?;
-            Some((d, &chosen.id))
-        });
-        let Some((dec, option)) = matching_gate else {
-            return Ok(Written::Nothing);
-        };
-        if deadline_passed(&state, dec, self.now().as_millis()) {
-            let plan = self.checked_workflow_of(run_id, &state, &dec.node);
-            let expires_to = plan
-                .as_ref()
-                .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
-            if expires_to.is_some() {
-                // A stopped run takes what its deadline says once it goes on.
-                if state.status == RunStatus::Stopped {
-                    return Ok(Written::Nothing);
-                }
-                return self.commit_expiry(run_id, &state, dec, expires_to);
-            }
-        }
-        self.validate_run_continuation_policy(run_id, &state)?;
-        self.validate_launches_to_come(run_id, &state)?;
-        let mut batch = vec![
-            (
-                Actor::engine(),
-                EventBody::PullRequestChanged {
-                    number: pr.number,
-                    state: opt_name.to_string(),
-                    receipt: None,
-                    reviewer: None,
-                },
-            ),
-            (
-                Actor::engine(),
-                EventBody::DecisionResolved {
-                    decision: dec.decision.clone(),
-                    option: option.clone(),
-                    text: None,
-                    checked_revision: None,
-                    how: DecisionResolutionHow::Forge,
-                    outside_plan: None,
-                },
-            ),
-        ];
-        batch.extend(Self::gate_completion(
-            &state,
-            dec,
-            option,
-            RoutingDecision::Gate,
-        ));
-        self.commit_automatic_decision(run_id, &state, batch)
-    }
-
-    /// The open gates of a run that wait for its forge.
-    fn gates_for_the_forge(
-        &self,
-        run_id: &RunId,
-        events: &[Event],
-        state: &RunState,
-    ) -> Vec<DecisionId> {
-        let waits_for_it = |open: &&yunta_domain::fold::OpenDecision| {
-            open.kind == DecisionKind::Gate
-                && self
-                    .workflow_for_node_path(run_id, events, &open.node)
-                    .and_then(|workflow| workflow.nodes.get(&open.node.leaf()).cloned())
-                    .is_some_and(|node| {
-                        matches!(&node.kind, NodeKind::Gate(gate) if gate.external.is_some())
-                    })
-        };
-        let gates = state.open_decisions.values().filter(waits_for_it);
-        gates.map(|open| open.decision.clone()).collect()
     }
 
     /// Resolves a user-facing [`RunRef`] (full 26-character ULID or 4–25 character trailing
@@ -12965,6 +12848,18 @@ impl Engine {
             draft,
             reader,
         )?;
+        if let Some(wait) = state.open_decisions.get(decision_id).and_then(|open| {
+            let gate = self.observed_gate(run_id, &events, open)?;
+            yunta_domain::outline::pull_request_wait(&state, open, &gate)
+        }) {
+            for choice in &mut view.menu {
+                if choice.offered {
+                    choice.offered = false;
+                    choice.not_offered_reason = Some(wait.clone());
+                }
+            }
+            view.detail = Some(wait);
+        }
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let failure = view.kind == DecisionKind::Failure;
         let rebind = failure && lists("rebind");
@@ -13018,7 +12913,7 @@ impl Engine {
     ) -> Option<PlanFitView> {
         let plan = view.plan.as_ref().filter(|_| view.open)?;
         let builds: Vec<&NodePath> = match view.kind {
-            DecisionKind::Gate | DecisionKind::Reopen => {
+            DecisionKind::Gate | DecisionKind::PullRequest | DecisionKind::Reopen => {
                 let entries = view.menu.iter();
                 let starts_it = entries.filter(|entry| entry.next_task_count.is_some());
                 starts_it.flat_map(|entry| &entry.next_nodes).collect()
@@ -19918,17 +19813,6 @@ enum Written {
     Overtaken,
     /// There was nothing to write, the run ended, or it finds no place to go on yet.
     Nothing,
-}
-
-impl Written {
-    /// Whether it is on the run, once whoever decided it has no need to look again.
-    fn done(self) -> Option<bool> {
-        match self {
-            Self::Yes => Some(true),
-            Self::Nothing => Some(false),
-            Self::Overtaken => None,
-        }
-    }
 }
 
 /// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.

@@ -193,6 +193,15 @@
         }
       ]
     },
+    "CiState": {
+      "description": "A required check without a result is pending. Only complete evidence establishes success.",
+      "enum": [
+        "pending",
+        "failed",
+        "passed"
+      ],
+      "type": "string"
+    },
     "CliHome": {
       "description": "Where the CLI finds its configuration, and how the person's own content stays out.",
       "oneOf": [
@@ -537,6 +546,11 @@
             "cap",
             "reopen"
           ],
+          "type": "string"
+        },
+        {
+          "const": "pull_request",
+          "description": "The forge supplies evidence for this gate. No reader can answer it.",
           "type": "string"
         },
         {
@@ -3278,6 +3292,39 @@
             "receipt",
             "head_branch",
             "base_branch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Facts behind a waiting or answered gate, or read back after a settings change.",
+          "properties": {
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "facts": {
+              "$ref": "#/$defs/PullRequestFacts"
+            },
+            "kind": {
+              "const": "pull_request_observed",
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "number",
+            "facts"
           ],
           "type": "object"
         },
@@ -6531,6 +6578,182 @@
         }
       ]
     },
+    "PullRequestCheck": {
+      "description": "A reported check or commit status. Its name and link are untrusted input.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CiState"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PullRequestCi": {
+      "description": "The forge can test a temporary merge commit instead of the source commit.",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          },
+          "type": "array"
+        },
+        "evaluated_sha": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CiState"
+        }
+      },
+      "required": [
+        "head_sha",
+        "evaluated_sha",
+        "state",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "PullRequestComment": {
+      "description": "A comment or reply, identified across deliveries and edits by its immutable id.",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "id": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "created_at",
+        "author",
+        "body"
+      ],
+      "type": "object"
+    },
+    "PullRequestFacts": {
+      "description": "Evidence at one head and base. An absent field means unknown, even for a negative condition.",
+      "properties": {
+        "auto_merge": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "base_sha": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestCi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "comments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PullRequestComment"
+          },
+          "type": "array"
+        },
+        "draft": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "default": "",
+          "type": "string"
+        },
+        "mergeable": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "queued": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unresolved_threads": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "up_to_date": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "wip": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Rate": {
       "description": "Dollars for a million tokens of each kind, as providers publish them.",
       "properties": {
@@ -6643,6 +6866,55 @@
           "const": "could_not_start",
           "description": "The session ended on anything else.",
           "type": "string"
+        }
+      ]
+    },
+    "ReviewState": {
+      "description": "A review decision and, for approval, the commit the reviewer saw.",
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "changes_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "head_sha": {
+              "type": "string"
+            },
+            "state": {
+              "const": "approved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "head_sha",
+            "by"
+          ],
+          "type": "object"
         }
       ]
     },

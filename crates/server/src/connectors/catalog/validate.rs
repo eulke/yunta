@@ -234,6 +234,9 @@ pub(super) fn manifest(m: &Manifest, bundled: bool) -> Result<(), &'static str> 
     {
         return Err("Use unique webhook paths and delivery headers for this provider.");
     }
+    if m.forge && (!m.per_source || m.binding.is_none()) {
+        return Err("A forge needs a repository binding and access scoped to each source.");
+    }
     if m.per_source != m.callback.as_ref().is_some_and(|c| c.source.is_some())
         || m.callback.as_ref().is_some_and(|c| {
             !path(&c.identity)

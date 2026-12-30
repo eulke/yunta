@@ -1,0 +1,98 @@
+//! The installed program and the host exchange real, single-use repository credentials.
+
+use super::*;
+use yunta_forge::port::{ForgeError, PullRequestNeeds};
+
+/// Reached by: `crates/server/src/connectors/forge.rs`, `crates/forge/src/program.rs`, `crates/server/src/connectors/exchange.rs`
+#[tokio::test]
+async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_source() {
+    let (_tmp, d) = installed(Installation).await;
+    let entry = create_entry(&d, FIRST, None).await;
+    let root = d.engine().project_root();
+    fs::create_dir_all(root).unwrap();
+    let registry = super::super::ForgeRegistry::default();
+    registry.attach(&d);
+    let forge = registry.for_project(entry.provider.clone(), root.to_owned(), "alpha".into());
+    let check = forge.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        assert_eq!(check.default_branch().unwrap(), "trunk");
+        check.observe_pull_request(
+            5,
+            PullRequestNeeds {
+                threads: true,
+                ..Default::default()
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.facts.unresolved_threads, Some(2));
+    let calls = fs::read_to_string(program(&d).root.join("calls")).unwrap();
+    assert!(calls.contains("grant alpha Read"));
+    assert!(calls.contains("grant alpha Observe"));
+    assert!(!calls.contains("grant beta"));
+    fixture::redacted(calls.as_bytes());
+    let other = create_entry(&d, SECOND, None).await;
+    let ambiguous = forge.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || ambiguous.default_branch())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    d.connectors
+        .update(|book| {
+            book.entries.remove(&other.id);
+            let mut disabled = entry.clone();
+            disabled.policy.routes.remove("alpha");
+            disabled.bump()?;
+            book.entries.insert(disabled.id.clone(), disabled);
+            Ok(())
+        })
+        .unwrap();
+    let denied = tokio::task::spawn_blocking(move || forge.default_branch())
+        .await
+        .unwrap();
+    assert!(matches!(denied, Err(ForgeError::AuthRefused(_))));
+    assert_eq!(
+        fs::read_to_string(program(&d).root.join("calls")).unwrap(),
+        calls
+    );
+}
+
+/// Reached by: `crates/server/src/connectors/forge.rs`, `crates/protocol/src/connectors/exchange.rs`
+#[tokio::test]
+async fn missing_check_permissions_keep_the_discussion_readable_but_never_supply_ci() {
+    let (_tmp, d) = installed(Installation).await;
+    let entry = create_entry(&d, FIRST, None).await;
+    let root = d.engine().project_root();
+    fs::create_dir_all(root).unwrap();
+    let registry = super::super::ForgeRegistry::default();
+    registry.attach(&d);
+    let forge = registry.for_project(entry.provider, root.to_owned(), "alpha".into());
+    let provider = program(&d);
+    fs::write(provider.root.join("refuse-checks"), []).unwrap();
+    let needs = PullRequestNeeds {
+        ci: true,
+        threads: true,
+        ..Default::default()
+    };
+    let observed = forge.observe_pull_request(5, needs).unwrap();
+    assert_eq!(observed.facts.unresolved_threads, Some(2));
+    assert!(observed.facts.ci.is_none());
+    assert!(provider.root.join("released-alpha").is_file());
+    let calls = fs::read_to_string(provider.root.join("calls")).unwrap();
+    assert_eq!(calls.matches("grant alpha Observe").count(), 2);
+    fixture::redacted(calls.as_bytes());
+    fs::remove_file(provider.root.join("refuse-checks")).unwrap();
+    let observed = forge.observe_pull_request(5, needs).unwrap();
+    assert!(observed
+        .facts
+        .matches(yunta_domain::pull_request::PullRequestSignal::CiPassed));
+    write(provider.executable(), "#!/bin/sh\nexit 1\n", 0o700);
+    assert!(matches!(
+        forge.default_branch(),
+        Err(ForgeError::AuthRefused(_))
+    ));
+}

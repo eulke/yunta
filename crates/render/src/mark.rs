@@ -147,6 +147,7 @@ yunta_domain::marks! {
         Running => Running,
         NeedsYou => NeedsYou,
         WaitingForApprover => NeedsYou as "waiting for an approver",
+        WatchingPullRequest => Running as "watching the pull request",
         ResumesLater => Running as "resumes later",
         Stopped => Stopped,
         Delivered => Done as "delivered",
