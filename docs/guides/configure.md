@@ -61,6 +61,8 @@ A **role** describes a job in a workflow. An **agent profile** says which provid
 
 To share an agent profile with your team, save it in **This project** and commit the project configuration. Editing an inherited profile copies its entire definition into this layer. Review its [icon and personality](../reference/language.md#agent-profile-identity) before sharing it. **Reset** on a role removes this layer’s assignment and restores inheritance.
 
+In **Settings → Project → General**, choose **Inherit** to follow the current default for approval requests. For **Session settings**, a project can isolate the CLI or inherit the host’s choice. Only trusted settings can enable personal CLI configuration.
+
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 
 Enter the whole command, including any line breaks. To remove a command, delete its entry. An empty program fails validation. A valid file can still refer to a provider or environment that this machine lacks. Check readiness for the workflow before you run it.

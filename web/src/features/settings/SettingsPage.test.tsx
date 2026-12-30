@@ -1952,6 +1952,34 @@ describe("SettingsPage", () => {
 });
 
 describe("Resolved settings controls", () => {
+  it("shows the active approval rule once and saves a different choice", async () => {
+    const approvals: ConfigField = {
+      ...BASE,
+      path: ["defaults", "ask"],
+      label: "Approval requests",
+      kind: "select",
+      options: ["when_needed", "always"],
+      rules: { inherited: "when_needed", origin: "Personal" },
+      description: "When to ask for approval. Inherited from Personal.",
+      effective: "when_needed",
+    };
+    const { call } = mountFields(({ source }) => ({ source, fields: [approvals], values: {} }));
+    const mode = await screen.findByRole("combobox", { name: "Approval requests" });
+    expect(
+      screen.getByRole("option", { selected: true, name: "Inherit · When needed" }),
+    ).toBeTruthy();
+    expect(screen.getAllByText(/Inherited from Personal/)).toHaveLength(1);
+    expect(screen.getByText("Ask when a decision requires review.")).toBeTruthy();
+    expect(screen.queryByText("Configuration keys")).toBeNull();
+    fireEvent.change(mode, { target: { value: "always" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: [{ op: "set", path: approvals.path, value: "always" }] }),
+      ),
+    );
+  });
+
   it("explains blocked and inherited choices and sends the numeric adoption level", async () => {
     const fields: ConfigField[] = [
       {
@@ -1991,11 +2019,13 @@ describe("Resolved settings controls", () => {
       fields,
       values: { defaults: { loads: "person" }, metrics: { enabled: false } },
     }));
-    const restricted = await screen.findByRole<HTMLInputElement>("radio", { name: "Person" });
+    const restricted = await screen.findByRole<HTMLInputElement>("radio", {
+      name: "Personal settings",
+    });
     expect(restricted.checked).toBe(true);
     expect(restricted.disabled).toBe(true);
     expect(screen.getByText("Change this in Person.")).toBeTruthy();
-    expect(screen.getByText(/Requested Person · Effective Run/)).toBeTruthy();
+    expect(screen.getByText(/Requested Personal settings · Effective Isolated/)).toBeTruthy();
     expect(screen.getByRole<HTMLInputElement>("radio", { name: "Off" }).checked).toBe(true);
     expect(screen.getByRole("radio", { name: "Inherit · On" })).toBeTruthy();
     expect(screen.getByRole<HTMLInputElement>("radio", { name: /^Level 3/ }).disabled).toBe(true);

@@ -193,17 +193,25 @@ pub(super) fn restrict_choices(
             .insert(choice.into(), reason.into());
     };
     match field.path.join(".").as_str() {
-        "defaults.loads" if project => block("person", "Only a trusted layer can load personal settings. Inherit its choice or isolate this run."),
-        "defaults.ask" if base.run.default_ask == AskPolicy::Always =>
-            block("when_needed", "The inherited policy requires a decision every time."),
-        "limits.strict_budget" if base.run.limits.strict_budget =>
-            block("false", "A parent layer allows only limits a provider holds exactly."),
-        "side_chat.enabled" if !base.host.side_chat.enabled =>
-            block("true", "A parent layer turned the side chat off."),
+        "defaults.loads" if project => block("person", "A project can only inherit this choice."),
+        "defaults.ask" if base.run.default_ask == AskPolicy::Always => block(
+            "when_needed",
+            "The inherited policy requires a decision every time.",
+        ),
+        "limits.strict_budget" if base.run.limits.strict_budget => block(
+            "false",
+            "A parent layer allows only limits a provider holds exactly.",
+        ),
+        "side_chat.enabled" if !base.host.side_chat.enabled => {
+            block("true", "A parent layer turned the side chat off.")
+        }
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
             let mode = base.host.read.mode;
             if mode > ReadMode::Open {
-                block("open", "This layer cannot expand the inherited home access.");
+                block(
+                    "open",
+                    "This layer cannot expand the inherited home access.",
+                );
             }
             if mode > ReadMode::PrivateHome {
                 block("private-home", "A parent layer permits only listed paths.");

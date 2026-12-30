@@ -856,7 +856,7 @@ fn fields(
         "defaults.loads",
         "Session settings",
         Select(&["run", "person"]),
-        "Run isolates CLI settings. Person loads personal settings.",
+        "Choose how agents load CLI settings.",
         json!(run.default_loads),
     );
     form.add(

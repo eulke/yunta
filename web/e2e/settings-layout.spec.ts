@@ -40,9 +40,11 @@ test("a single set of sections follows the form width, history, search and the e
   await expect(page.getByRole("heading", { name: "Pull requests", exact: true })).toBeVisible();
   await expect(scope).toHaveValue("project");
   await fits(page, "project");
+  const navigation = page.getByRole("navigation", { name: "Settings", exact: true });
+  const menu = page.getByRole("button", { name: "Settings", exact: true });
+  await expect(navigation.or(menu)).toHaveCount(1);
   if (await tabs.isVisible()) {
     await expect(picker).toHaveCount(0);
-    await expect(page.getByRole("navigation", { name: "Settings", exact: true })).toHaveCount(1);
     await expect(tabs.getByRole("tab")).toHaveText([
       "General",
       "Commands",

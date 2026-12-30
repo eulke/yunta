@@ -41,8 +41,8 @@ const choices: Record<string, Record<string, Choice>> = {
     always: { label: "Always ask", effect: "Request a decision at every approval gate." },
   },
   "defaults.loads": {
-    run: { label: "Run", effect: "Keep personal CLI settings out of the session." },
-    person: { label: "Person", effect: "Load the user's CLI settings." },
+    run: { label: "Isolated", effect: "Start with a clean CLI configuration." },
+    person: { label: "Personal settings", effect: "Use your CLI configuration." },
   },
   // by hand: the ways to read of a setting, one of which is named as a state is
   "permissions.read.mode": {

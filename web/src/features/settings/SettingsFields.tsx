@@ -379,7 +379,6 @@ export function SettingsFields({
         field={{ ...field, hints }}
         values={values}
         change={change}
-        concise={surface === "delivery"}
         inherit
       />
     );

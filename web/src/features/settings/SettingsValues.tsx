@@ -372,13 +372,11 @@ export function SettingValue({
   values,
   change,
   inherit = false,
-  concise = false,
 }: {
   field: Field;
   values: unknown;
   change: Change;
   inherit?: boolean;
-  concise?: boolean;
 }) {
   const { path, kind, label, effective, description, hints, options = [], rules } = field;
   const id = useId();
@@ -410,7 +408,9 @@ export function SettingValue({
     kind === "select" || kind === "toggle" || (kind === "number" && choices.length > 0);
   const radios =
     kind === "toggle" ||
-    (selectable && choices.length <= 4 && (rules?.blocked || (inherit && !concise)));
+    (selectable &&
+      choices.length <= 4 &&
+      (rules?.blocked || kind === "number" || path.join(".") === "permissions.read.mode"));
   const optionsWithDefault = [
     ...(field.required ? [] : [{ value: "", label: defaultLabel }]),
     ...(chosen && !choices.includes(chosen) ? [{ value: chosen, label: chosen }] : []),
@@ -430,14 +430,10 @@ export function SettingValue({
     } else set(kind === "toggle" ? choice === "true" : choice);
   };
   const showRequested = explicit && effective != null && formatted(chosen) !== formatted(effective);
-  const showsDefault = selectable && !explicit && !field.required && inherited === effective;
   const effect =
-    concise && selectable && !radios
-      ? choiceFor(path, chosen || inherited || "")?.effect
-      : undefined;
-  const describeOrigin = concise
-    ? explicit || (effect && rules?.origin)
-    : !showsDefault || rules?.origin;
+    selectable && !radios ? choiceFor(path, chosen || inherited || "")?.effect : undefined;
+  const describeOrigin =
+    explicit || kind === "list" || (effect && rules?.origin) || inherited !== effective;
   const labelStyle = "block text-label font-medium text-ink-primary";
   return (
     <div
@@ -457,7 +453,7 @@ export function SettingValue({
           {inherit && (describeOrigin || rules?.impact) ? (
             <p className={explicit ? "text-tone-accent-fg" : ""}>
               {explicit ? "Set here" : "Inherited"}
-              {!explicit && rules?.origin ? ` from ${rules.origin}` : ""}
+              {!explicit && effect && rules?.origin ? ` from ${rules.origin}` : ""}
               {explicit && !showRequested && rules?.quantity ? ` · ${formatted(chosen)}` : ""}
               {showRequested && kind !== "list" ? ` · Requested ${formatted(chosen)}` : ""}
               {effective != null && (!explicit || kind === "list" || showRequested || rules?.impact)
@@ -471,18 +467,6 @@ export function SettingValue({
             <p>No environment variables pass through.</p>
           ) : null}
         </div>
-        {!concise && choices.some((value) => choiceFor(path, value)) ? (
-          <details className="text-caption text-ink-muted">
-            <summary className="cursor-pointer max-sm:py-3 pointer-coarse:py-3">
-              Configuration keys
-            </summary>
-            {choices.map((value) => (
-              <p key={value}>
-                {formatted(value)} · <code>{value}</code>
-              </p>
-            ))}
-          </details>
-        ) : null}
       </div>
       <div className="min-w-0 space-y-1">
         {kind === "list" ? (
@@ -583,7 +567,7 @@ export function SettingValue({
             <FieldIssueText issue={issue} label={label} />
           </div>
         ) : null}
-        {(explicit || input) && !field.required && !radios && !(concise && selectable) ? (
+        {(explicit || input) && !field.required && !selectable ? (
           <Button
             variant="ghost"
             size="sm"
