@@ -16,7 +16,7 @@
 | `yunta-workspace` | Hermetic git, worktree leases, run/task/judgment trees, `--with-changes`, `gc` | `blocking`, `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase judging, prompt compilation | `domain`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | `ForgePort`, connector messages and test doubles | `domain` |
-| `yunta-connector-github` | GitHub settings, credentials and `ForgePort` over HTTP | `blocking`, `domain`, `forge` |
+| `yunta-connector-github` | GitHub HTTP client for its bridge | `blocking`, `domain`, `forge` |
 | `yunta-protocol` | JSON-RPC 2.0, `ErrorCode`/`ProtocolError`, methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
 | `yunta-engine` | Run engine, run thread, kept words, side chat, `PriceFeed`, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `blocking`, `domain`, `contract`, `store`, `sandbox`, `environments`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP/WebSocket API, gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `blocking`, `domain`, `store`, `sandbox`, `environments`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
@@ -27,7 +27,7 @@
 | `yunta-desktop` | GPUI desktop app: multi-window, PTY, Unix/WSS push (sub-workspace) | `domain`, `protocol`, `client`, `render` |
 | `yunta-mcp` | MCP stdio server: non-internal methods as `<group>_<action>` | `domain`, `protocol`, `render` |
 | `yunta-bridge` | What any bridge is built from: connection, people, `/yunta` commands, work, events | `domain`, `protocol`, `client`, `render` |
-| `yunta-bridge-github` | GitHub issue and PR comments | `bridge`, `connector-github`, `forge` |
+| `yunta-bridge-github` | GitHub App setup, repository operations and event delivery | `bridge`, `connector-github`, `forge` |
 | `yunta-bridge-jira` | Jira comments (ADF) and transitions | `bridge` |
 | `yunta-bridge-slack` | Slack commands, threads and Block Kit | `bridge` |
 | `yunta-testkit` | Compiled doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `DriverContract` | `domain`, `protocol`, `sandbox`, `providers` |

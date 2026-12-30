@@ -15,7 +15,7 @@ A workflow file declares `version: 1`, optional `inputs`, optional `defaults`, a
 | Choose what a step does [outside its plan](#files-outside-the-plan-outside_plan) | `outside_plan: ask` on `tasks`, `agent` or `defaults` | The organization, the project and the person can only make it stricter. |
 | Require proof at delivery | `invariant: true` on `kind: command` | Invariants stand alone (no `after:` edge) and run automatically before delivery gates. |
 | Compose another workflow | `kind: call`, `workflow: <name>` | Validates typed inputs and gates, rejects cycles, and enforces `limits.call_depth`. |
-| Publish a pull request | `kind: pull_request` | Checks target base, forge credentials, and prior approval gates. |
+| Publish a pull request | `kind: pull_request` | Checks the project link, target base and prior approval gates. |
 
 ### Minimal multi-phase workflow with typed inputs and sub-workflow call
 

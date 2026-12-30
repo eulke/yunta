@@ -3642,7 +3642,7 @@ async fn an_environment_seed_that_cannot_launch_fails_its_node_into_its_failure_
     let fx = JudgedRepo::new(
         "  seed:\n    cmd: 'test \"$APP_TOKEN\" = original'\n    secrets: [APP_TOKEN]\n",
         &format!(
-            "workspace:\n  environments:\n    db:\n      seed_command: seed\n      services:\n        pg:\n          image: \"ghcr.io/org/postgres@sha256:{}\"\n          port: 5432\n",
+            "workspace:\n  environments:\n    db:\n      seed_command: seed\n      services:\n        pg:\n          image: \"registry.example/org/postgres@sha256:{}\"\n          port: 5432\n",
             "c".repeat(64)
         ),
         concat!(

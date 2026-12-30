@@ -1608,6 +1608,33 @@ pub async fn execute_open_pull_request(
         return Ok(());
     }
 
+    let existing_pr = engine.existing_pr_for_run(run_id);
+    let (action_kind, action_target) = match existing_pr {
+        Some(num) => (ForgeAction::UpdatePullRequest, Some(format!("#{num}"))),
+        None => (ForgeAction::OpenPullRequest, None),
+    };
+    if let Err(err) = engine
+        .check_run_forge(root_state)
+        .and_then(|()| engine.check_forge_publication())
+    {
+        return engine
+            .append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Forge {
+                        action: action_kind,
+                        target: action_target,
+                        response: err.into_inner().problem,
+                        no_changes: false,
+                    },
+                },
+            )
+            .map(drop);
+    }
+
     let mut head_branch = state
         .bound_branch
         .clone()
@@ -1656,8 +1683,6 @@ pub async fn execute_open_pull_request(
             return Ok(());
         }
     };
-
-    let existing_pr = engine.existing_pr_for_run(run_id);
 
     if let Some(tree) = engine.run_worktree_path(run_id) {
         if let Ok(Some(rebound)) = engine.workspace().detect_branch_rebind(&tree, &head_branch) {
@@ -1845,10 +1870,6 @@ pub async fn execute_open_pull_request(
     let head_commit_for_pr = head_commit.clone();
     let title_for_pr = title.clone();
     let body_for_pr = body.clone();
-    let (action_kind, action_target) = match existing_pr {
-        Some(num) => (ForgeAction::UpdatePullRequest, Some(format!("#{num}"))),
-        None => (ForgeAction::OpenPullRequest, None),
-    };
     let pr_res = tokio::task::spawn_blocking(move || {
         if let Some(num) = existing_pr {
             forge.update_pull_request(

@@ -87,6 +87,46 @@ impl Waiting<'_> {
 }
 
 impl Engine {
+    /// A branch must not leave the checkout when no connector can publish it.
+    pub fn check_forge_publication(&self) -> Result<(), ProtocolError> {
+        self.forge.check_publication().map_err(|_| {
+            ProtocolError::refused(
+                "forge_unconfigured",
+                "Select a pull request connector in trusted configuration and link this repository in Settings before publishing.",
+            )
+        })
+    }
+
+    /// A PR number only identifies a change within the repository selected at run start.
+    pub(crate) fn check_run_forge(&self, state: &RunState) -> Result<(), ProtocolError> {
+        if let Some((provider, repo)) = self.forge.connector() {
+            let recorded = state
+                .target
+                .as_ref()
+                .and_then(|target| target.repository.as_deref());
+            if state.config.forge.connector.as_ref() != Some(provider) || recorded != Some(repo) {
+                return Err(ProtocolError::refused(
+                    "forge_binding_changed",
+                    "Restore the connector and repository this run started with before accessing its pull request.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_queue_forge(&self, parent: &str) -> Result<(), ProtocolError> {
+        if self.forge.connector().is_none() {
+            return Ok(());
+        }
+        let run = RunId::parse(parent).map_err(|_| {
+            ProtocolError::refused(
+                "forge_binding_changed",
+                "The queue entry does not identify a run with a repository.",
+            )
+        })?;
+        self.check_run_forge(&self.fold_run_state(&run)?)
+    }
+
     pub(super) fn observed_gate(
         &self,
         run: &RunId,
@@ -134,6 +174,7 @@ impl Engine {
         let answer = if due {
             None
         } else {
+            self.check_run_forge(&state)?;
             let mut needs = PullRequestNeeds::default();
             for gate in &waiting {
                 gate.ask(&mut needs);

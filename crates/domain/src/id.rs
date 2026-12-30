@@ -998,7 +998,7 @@ impl ProjectId {
 
     /// Returns a deterministic example project identifier.
     pub fn example() -> Self {
-        Self::from_origin("https://github.com/eulke/yunta.git")
+        Self::from_origin("https://git.example/eulke/yunta.git")
     }
 }
 

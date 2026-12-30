@@ -917,7 +917,7 @@ impl WorktreeManager {
 
     /// Audits changes in `tree` against `base_sha`, flagging any touched path matching
     /// `protected_patterns` (each entry may be a literal file/directory prefix or a glob
-    /// such as `.github/**` or `*.lock`).
+    /// such as `.ci/**` or `*.lock`).
     pub fn audit_tree(
         &self,
         tree: &Path,

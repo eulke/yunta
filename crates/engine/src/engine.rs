@@ -338,16 +338,30 @@ pub(crate) fn read_trusted_host_layers(
     data_dir: &Path,
     person_root: Option<&Path>,
 ) -> Result<Vec<yunta_domain::config::ConfigLayer>, Box<InvalidConfigLayer>> {
-    let mut spec = vec![
-        (
-            PathBuf::from("/etc/yunta/config.yaml"),
-            ConfigScope::Machine,
-        ),
+    read_trusted_layers_at(Path::new("/etc/yunta/config.yaml"), data_dir, person_root)
+}
+
+fn trusted_layer_paths(
+    machine: &Path,
+    data_dir: &Path,
+    person_root: Option<&Path>,
+) -> Vec<(PathBuf, ConfigScope)> {
+    let mut paths = vec![
+        (machine.to_path_buf(), ConfigScope::Machine),
         (resolve_org_config_path(data_dir), ConfigScope::Organization),
     ];
     if let Some(person_root) = person_root {
-        spec.push((person_root.join("config.yaml"), ConfigScope::Person));
+        paths.push((person_root.join("config.yaml"), ConfigScope::Person));
     }
+    paths
+}
+
+fn read_trusted_layers_at(
+    machine: &Path,
+    data_dir: &Path,
+    person_root: Option<&Path>,
+) -> Result<Vec<ConfigLayer>, Box<InvalidConfigLayer>> {
+    let spec = trusted_layer_paths(machine, data_dir, person_root);
     let mut layers = Vec::new();
     for (path, scope) in spec {
         let raw = read_config_layer_raw(&path);
@@ -358,6 +372,32 @@ pub(crate) fn read_trusted_host_layers(
         layers.extend(layer);
     }
     Ok(layers)
+}
+
+/// Resolves the binding from the same layers as the run. A broken layer must
+/// never silently re-enable a connector selected by a lower-priority file.
+pub fn read_project_forge(
+    machine: &Path,
+    data_dir: &Path,
+    person_root: &Path,
+    project_root: &Path,
+    home: &Path,
+    remote: bool,
+) -> Result<yunta_domain::config::ForgeConfig, Box<InvalidConfigLayer>> {
+    let mut layers = read_trusted_layers_at(machine, data_dir, (!remote).then_some(person_root))?;
+    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
+        let raw = read_project_config_layer_raw(project_root);
+        let (state, layer) = parse_config_layer_raw(
+            &raw,
+            project_root.join(".yunta/config.yaml"),
+            ConfigScope::Project,
+        );
+        if let Some(invalid) = invalid_layer(ConfigScope::Project, &state) {
+            return Err(invalid);
+        }
+        layers.extend(layer);
+    }
+    Ok(resolve_layers(&layers).run.forge)
 }
 
 /// Where the project layer of a host config comes from.
@@ -816,37 +856,14 @@ fn load_config_layers(
     }
 }
 
-/// Loads and merges ONLY the trusted machine (`/etc/yunta/config.yaml`) and person
-/// (`<person_root>/config.yaml`) configuration layers, excluding project `.yunta/config.yaml`.
-///
-/// Used when resolving host-trusted credentials such as `forge.token` so an untrusted
-/// repository cannot trigger host secret resolution or steal forge authentication.
-pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Path) -> Config {
-    load_config_layers(
-        &[
-            (machine_path.to_path_buf(), ConfigScope::Machine),
-            (person_root.join("config.yaml"), ConfigScope::Person),
-        ],
-        None,
-        "in trusted scope",
-    )
-}
-
-/// Loads and merges the trusted layers that are not the project's: machine, organization, and
-/// person when `person_root` is given. Not [`load_trusted_machine_person_config`]: that one
-/// skips the organization layer.
+/// Loads the machine, organization and optional person layers for status screens.
+/// Invalid layers produce warnings and do not contribute settings.
 pub fn load_trusted_layers(
     machine_path: &Path,
     data_dir: &Path,
     person_root: Option<&Path>,
 ) -> Config {
-    let mut spec = vec![
-        (machine_path.to_path_buf(), ConfigScope::Machine),
-        (resolve_org_config_path(data_dir), ConfigScope::Organization),
-    ];
-    if let Some(person_root) = person_root {
-        spec.push((person_root.join("config.yaml"), ConfigScope::Person));
-    }
+    let spec = trusted_layer_paths(machine_path, data_dir, person_root);
     load_config_layers(&spec, None, "in trusted scope")
 }
 
@@ -2555,7 +2572,7 @@ impl Engine {
         }
     }
 
-    /// Collects literal secrets from this project's active config (`secrets:`, `forge.token`,
+    /// Collects literal secrets from this project's active config (`secrets:`,
     /// `upstream_proxy` password) and cached resolved `exec:` values, without invoking the
     /// daemon's [`ExtraSecretsHook`] (safe for server-side callers that already query
     /// daemon secrets separately).
@@ -2569,7 +2586,7 @@ impl Engine {
         )
     }
 
-    /// Collects all known literal secrets for this project's active configuration, forge token,
+    /// Collects all known literal secrets for this project's active configuration,
     /// cached `exec:` secrets, and registered daemon/gateway secrets.
     #[must_use]
     pub(crate) fn collect_redaction_secrets(&self) -> Vec<String> {
@@ -2583,7 +2600,7 @@ impl Engine {
     }
 
     /// Builds a [`yunta_sandbox::env::SecretRedactor`] incorporating configured project/person
-    /// secrets, forge token, daemon/gateway secrets, and active organization redaction patterns.
+    /// secrets, daemon/gateway secrets, and active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
         let patterns = self
@@ -3444,43 +3461,9 @@ impl Engine {
         .unwrap_or_else(|_| "main".to_string())
     }
 
-    /// Builds host-filtered remote Git credentials from trusted Machine/Person config
-    /// (`forge.token`) or the token the forge finds in the daemon's environment, plus ambient
-    /// `SSH_AUTH_SOCK`/`GIT_SSH_COMMAND`.
-    ///
-    /// Never reads `forge.kind`, `forge.token`, or trusted token hosts from untrusted
-    /// Project `.yunta/config.yaml` or `.git/config`.
+    /// Git uses the daemon's SSH settings. Repository connectors keep their own credentials.
     pub fn remote_git_auth(&self) -> yunta_workspace::git::RemoteGitAuth {
-        let trusted_cfg = load_trusted_machine_person_config(
-            Path::new("/etc/yunta/config.yaml"),
-            &self.person_root,
-        );
-        let Some(credentials) = self.forge.git_credentials(&trusted_cfg.run.forge.kind) else {
-            return yunta_workspace::git::RemoteGitAuth::from_ambient(None, Vec::new());
-        };
-
-        let token = trusted_cfg
-            .run
-            .forge
-            .token
-            .as_ref()
-            .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, &self.host_paths).ok())
-            .filter(|v| !v.trim().is_empty())
-            .or(credentials.token);
-
-        let mut hosts = credentials.hosts;
-        if let Some(ref trusted_repo) = trusted_cfg.run.forge.repo {
-            if let Ok(parsed) = url::Url::parse(trusted_repo.trim()) {
-                if let Some(host) = parsed.host_str() {
-                    hosts.push(host.to_ascii_lowercase());
-                }
-            }
-        }
-        let (https_token, token_hosts) = match token {
-            Some(tok) if !hosts.is_empty() => (Some(tok), hosts),
-            _ => (None, Vec::new()),
-        };
-        yunta_workspace::git::RemoteGitAuth::from_ambient(https_token, token_hosts)
+        yunta_workspace::git::RemoteGitAuth::from_ambient()
     }
 
     /// Marks the engine as shutting down, which freezes the runs under way so that nothing is
@@ -13549,6 +13532,7 @@ impl Engine {
                 ),
             ));
         }
+        self.check_queue_forge(params.run_id.as_str())?;
         let parent_events = self.events_for_run(&params.run_id)?;
         if let Some(recorded_pr_number) = parent_events.iter().rev().find_map(|ev| match ev.body {
             EventBody::PullRequestOpened { number, .. } => Some(number),
@@ -13638,6 +13622,14 @@ impl Engine {
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
         let now = (self.clock)();
         let store = &*self.store;
+        if let Some(item) = store
+            .get_merge_queue_item(&params.item_id)
+            .map_err(store_err)?
+        {
+            if self.check_queue_forge(&item.run_id).is_err() {
+                return self.merge_queue_evict_store_only(params);
+            }
+        }
         crate::merge_queue::evict_item(store, self.forge.as_ref(), params, now)
     }
 
@@ -14043,6 +14035,13 @@ impl Engine {
         for item in items {
             if !check_lock()? {
                 return Ok(());
+            }
+            use yunta_domain::merge_queue::MergeQueueItemState as State;
+            if matches!(
+                item.state,
+                State::Syncing | State::Rejudging | State::AwaitingReapproval | State::Repairing
+            ) {
+                self.check_queue_forge(&item.run_id)?;
             }
             match item.state {
                 yunta_domain::merge_queue::MergeQueueItemState::Syncing => {
@@ -14791,6 +14790,7 @@ impl Engine {
         else {
             return Ok(None);
         };
+        self.check_queue_forge(&item.run_id)?;
         let initial_head = item.pr_head_sha.clone();
         let cur_item_rev = item.updated_at_ms;
 
@@ -16000,6 +16000,7 @@ impl Engine {
                 .get_merge_queue_item(&item_id)
                 .map_err(store_err)?
                 .ok_or_else(|| ProtocolError::not_found("merge_queue_item", &item_id))?;
+            engine.check_queue_forge(&item.run_id)?;
             let cfg = engine.effective_merge_queue_config()?;
             let holder = random_lease_holder_id("mq")?;
             let now = (engine.clock)();
@@ -21107,7 +21108,7 @@ pub fn forge_error_to_protocol(err: yunta_forge::port::ForgeError) -> ProtocolEr
                 Some("forge_auth_refused"),
                 "forge authentication was refused",
             )
-            .with_fix("Verify your forge credentials or token permissions and retry.")
+            .with_fix("Check the connector account and repository link in Settings and retry.")
         }
         ForgeError::Conflict(detail) => {
             tracing::warn!(error = %detail, "forge conflict");
@@ -21454,7 +21455,7 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
     )
 }
 
-/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries, `forge.token`,
+/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries,
 /// and any `upstream_proxy` password) and cached `exec:` secrets without calling `extra_hook`.
 pub(crate) fn collect_config_and_cached_secrets_only(
     cfg: &Config,
@@ -21477,9 +21478,6 @@ pub(crate) fn collect_config_and_cached_secrets_only(
     for src in cfg.host.secrets.values() {
         push_source(src);
     }
-    if let Some(ref forge_tok) = cfg.run.forge.token {
-        push_source(forge_tok);
-    }
     if let Some(ref proxy_raw) = cfg.host.upstream_proxy {
         if let Ok(parsed) = url::Url::parse(proxy_raw) {
             if let Some(pass) = parsed.password() {
@@ -21499,7 +21497,7 @@ pub(crate) fn collect_config_and_cached_secrets_only(
     vals.into_iter().collect()
 }
 
-/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries, `forge.token`,
+/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries,
 /// and any `upstream_proxy` password), cached `exec:` secrets, and daemon-level
 /// secrets (such as gateway API keys, webhook signing secrets, and active service tokens).
 ///
@@ -23837,7 +23835,7 @@ nodes:
     }
 
     #[test]
-    fn active_redactor_includes_config_secrets_forge_token_cached_exec_and_extra_hook() {
+    fn active_redactor_includes_config_secrets_cached_exec_and_extra_hook() {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("repo");
         let person = tmp.path().join("person");
@@ -23846,16 +23844,13 @@ nodes:
         std::fs::create_dir_all(&person).unwrap();
 
         let sec_file = tmp.path().join("api-secret.txt");
-        let forge_file = tmp.path().join("forge-token.txt");
         std::fs::write(&sec_file, "cfg-secret-999\n").unwrap();
-        std::fs::write(&forge_file, "ghp_forgeSecret777\n").unwrap();
 
         std::fs::write(
             person.join("config.yaml"),
             format!(
-                "version: 1\nsecrets:\n  API_KEY:\n    file: \"{}\"\nforge:\n  token:\n    file: \"{}\"\n",
-                sec_file.display(),
-                forge_file.display()
+                "version: 1\nsecrets:\n  API_KEY:\n    file: \"{}\"\n",
+                sec_file.display()
             ),
         )
         .unwrap();
@@ -23875,12 +23870,9 @@ nodes:
             vec!["gateway-provider-key-333".to_string()]
         }));
 
-        let sample = "a=cfg-secret-999 b=ghp_forgeSecret777 c=exec-helper-secret-555 d=gateway-provider-key-333 ok=1";
+        let sample = "a=cfg-secret-999 b=exec-helper-secret-555 c=gateway-provider-key-333 ok=1";
         let clean = engine.active_redactor().redact(sample);
-        assert_eq!(
-            clean,
-            "a=[REDACTED] b=[REDACTED] c=[REDACTED] d=[REDACTED] ok=1"
-        );
+        assert_eq!(clean, "a=[REDACTED] b=[REDACTED] c=[REDACTED] ok=1");
 
         let handle_clean = engine.runtime_handle().active_redactor().redact(sample);
         assert_eq!(handle_clean, clean);
@@ -24052,20 +24044,23 @@ nodes:
 
         for action in [ForgeAction::OpenPullRequest, ForgeAction::PushBranch] {
             let (tmp, mut engine, _) = open_test_engine();
-            engine.forge = Arc::new(yunta_forge::port::UnconfiguredForge::new(
-                "private-diagnostic",
-            ));
-            if action == ForgeAction::PushBranch {
-                let missing = tmp.path().join("private-diagnostic.git");
-                engine
-                    .workspace()
-                    .git()
-                    .run(
-                        engine.project_root(),
-                        &["remote", "add", "origin", missing.to_str().unwrap()],
-                    )
-                    .unwrap();
+            let remote = tmp.path().join("private-diagnostic.git");
+            let git = engine.workspace().git().clone();
+            if action == ForgeAction::OpenPullRequest {
+                engine.forge = Arc::new(yunta_forge::port::UnconfiguredForge::new(
+                    "private-diagnostic",
+                ));
+                git.run(
+                    engine.project_root(),
+                    &["init", "--bare", remote.to_str().unwrap()],
+                )
+                .unwrap();
             }
+            git.run(
+                engine.project_root(),
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            )
+            .unwrap();
             std::fs::write(
                 engine.project_root().join(".yunta/config.yaml"),
                 "version: 1\n",
@@ -24118,6 +24113,12 @@ nodes:
             assert_eq!(failed, action);
             if action == ForgeAction::PushBranch {
                 assert_eq!(target, engine.run_branch_name(&run.id).as_deref());
+            } else {
+                let refs = git.run(&remote, &["for-each-ref", "refs/heads"]).unwrap();
+                assert!(
+                    refs.stdout.is_empty(),
+                    "no branch leaves without a connector"
+                );
             }
             assert!(!response.is_empty());
             assert!(!response.contains("private-diagnostic"), "{response}");

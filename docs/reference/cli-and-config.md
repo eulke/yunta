@@ -100,31 +100,33 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 
 1. **Machine layer** — host-wide defaults set by the operator (such as `sandbox: external` inside a dedicated VM or corporate `network.upstream_proxy`).
 2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — what the projects of an organization share, such as `limits`, `prices` and gateways. The [signed policy](../guides/organizations.md#policy-ceilings-and-monotonic-clamping) is another document and holds over every layer. An entry of its `models_allow` is `[<provider>/]<family, ID or *>`, where what stands before the first slash is always the provider ([allow models](../guides/organizations.md#allow-models)).
-3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences, personal credentials, and forge tokens.
+3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences, personal credentials, and the local repository connector.
 4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
 
 > [!WARNING]
-> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `prices:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `permissions.system`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `prices:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), a named `forge.connector`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `permissions.system`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
 
 ### Select a pull request connector
 
-Install the [connector in Settings](../guides/bridges.md#install-a-connector-in-settings), connect the account and link the repository to the project. Select the installed program in trusted machine or person configuration. For example, use this setting with the GitHub connector.
+Yunta works locally without a pull request provider. To publish or follow a pull request, [install the connector in Settings](../guides/bridges.md#install-a-connector-in-settings), connect an account and link its repository to the project. Select the program by its installed name in machine, organization or personal configuration. A daemon that listens for remote clients reads only the machine and organization settings.
+
+For example, a developer who links `acme/app` through the GitHub App can put this in `~/.yunta/config.yaml`.
 
 ```yaml
 version: 1
 forge:
-  kind: connector:github
+  connector: github
   repo: acme/app
   poll: 60s
 ```
 
-Omit `repo` to read the repository name from the selected Git remote. The project can opt out with `kind: none`. It cannot select a different program or grant itself access. Change the trusted selector and the corresponding link to use another provider with the same [workflow](language.md#follow-a-pull-request). Restart the daemon after changing the selector.
+Omit `repo` to use the path of the Git remote named by `forge.remote` (default `origin`). A repository name can include nested groups. A project can set the repository or disable pull requests with `forge: { connector: null }`. Only trusted settings can select a program. Keep account credentials in Settings.
 
 Link the project name the run uses. A web run in the daemon's default project uses `default`. The CLI can register the same folder under another name. Link both names if both need access. If the daemon cannot look up the run's project, background checks and deadlines wait for a later round. `yunta sync` reports the lookup error.
 
-Each operation needs one active connection for the project and repository. A suspended, expired or ambiguous link stops access. A connection restricted to individual users cannot authorize unattended polling. The daemon requests a short-lived grant for that repository. Git fetch and push still need their own transport credentials.
+Exactly one active connection must cover the project and repository. An expired, suspended or ambiguous link stops access. A connection restricted to individual users cannot authorize unattended polling. Yunta checks the link before publishing a branch and requests a short-lived grant for each connector operation. [Git push and fetch](../guides/configure.md#take-a-fix-to-a-pull-request) use separate credentials.
 
-The default `kind: github` uses the built-in GitHub connector with a trusted `forge.token` or the daemon's GitHub credentials. Selecting an installed program disables that fallback.
+To switch providers, select the other program, link its repository and restart the daemon. Use the same [workflow](language.md#follow-a-pull-request) for new runs. An existing run keeps its original connector and repository. Restore that binding to continue following its pull request.
 
 ### Common `.yunta/config.yaml` keys
 

@@ -20,6 +20,7 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
     );
     let check = forge.clone();
     let result = tokio::task::spawn_blocking(move || {
+        check.check_publication().unwrap();
         assert_eq!(check.default_branch().unwrap(), "trunk");
         check.observe_pull_request(
             5,
@@ -39,6 +40,10 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
     assert!(!calls.contains("grant beta"));
     fixture::redacted(calls.as_bytes());
     let other = create_entry(&d, SECOND, None).await;
+    assert!(matches!(
+        forge.check_publication(),
+        Err(ForgeError::AuthRefused(_))
+    ));
     let ambiguous = forge.clone();
     assert!(
         tokio::task::spawn_blocking(move || ambiguous.default_branch())
@@ -56,6 +61,10 @@ async fn the_installed_forge_rechecks_active_links_and_limits_each_call_to_one_s
             Ok(())
         })
         .unwrap();
+    assert!(matches!(
+        forge.check_publication(),
+        Err(ForgeError::AuthRefused(_))
+    ));
     let denied = tokio::task::spawn_blocking(move || forge.default_branch())
         .await
         .unwrap();

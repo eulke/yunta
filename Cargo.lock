@@ -7037,7 +7037,6 @@ dependencies = [
  "vt100",
  "walkdir",
  "yunta-client",
- "yunta-connector-github",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",

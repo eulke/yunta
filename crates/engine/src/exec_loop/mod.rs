@@ -1343,7 +1343,7 @@ impl EngineRuntimeHandle {
         (endpoints, env_vars)
     }
     /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying configured secrets,
-    /// forge token, daemon/gateway secrets, and active organization redaction patterns.
+    /// daemon/gateway secrets, and active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
         let patterns = self

@@ -2355,12 +2355,11 @@ export type FollowView = {
 export type ForgeAction = "open_pull_request" | "update_pull_request" | "render_pull_request_title" | "push_branch";
 
 export type ForgeConfig = {
-  kind: string;
+  connector?: BridgeName | null | undefined;
   poll: DurationSpec;
   remote: string;
   repo?: string | null | undefined;
   title?: string | null | undefined;
-  token?: SecretSource | null | undefined;
 };
 
 export type GatewayAccess = "public" | "private";

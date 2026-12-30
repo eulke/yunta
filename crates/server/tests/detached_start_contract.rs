@@ -79,7 +79,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::{OpenHold, ProtocolTestMode};
 use yunta_testkit::parity::until;
-use yunta_workspace::git::{HermeticGit, RemoteGitAuth};
+use yunta_workspace::git::{HermeticGit, HttpsGitToken, RemoteGitAuth};
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
@@ -328,6 +328,19 @@ struct SlowForge {
 }
 
 impl ForgePort for SlowForge {
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        self.forge.default_branch()
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        self.forge
+            .merge_pull_request_strict(number, expected_head_sha)
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -2548,12 +2561,15 @@ fn files_that_say(dir: &Path, text: &str) -> (BTreeSet<PathBuf>, BTreeSet<PathBu
 /// Reached by: `crates/workspace/src/git.rs`
 #[tokio::test]
 async fn a_daemon_that_starts_removes_the_tokens_the_one_before_left() {
-    const TOKEN: &str = "a-token-of-the-forge";
+    const TOKEN: &str = "a-token-for-git";
     let fx = fixture();
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = format!("http://{}/team/app.git", silent.local_addr().unwrap());
     let auth = RemoteGitAuth {
-        https_token: Some(TOKEN.into()),
+        https_token: Some(HttpsGitToken {
+            username: "builder".into(),
+            token: TOKEN.into(),
+        }),
         token_hosts: vec!["127.0.0.1".into()],
         ..RemoteGitAuth::default()
     };

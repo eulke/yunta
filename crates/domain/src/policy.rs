@@ -202,7 +202,7 @@ pub struct OrgPolicy {
     /// Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.
     #[serde(default)]
     pub rag_allow_untrusted_with_edit: bool,
-    /// Approved container image registries for ephemeral environments (e.g. `["ghcr.io"]`).
+    /// Approved container image registries for ephemeral environments (e.g. `["registry.example"]`).
     #[serde(default)]
     pub environments_registries_allow: Vec<String>,
     /// Whether direct `git push` to protected target branches is permitted (default `false`).

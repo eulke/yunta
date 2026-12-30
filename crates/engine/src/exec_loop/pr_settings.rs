@@ -52,7 +52,9 @@ pub(super) async fn apply(
             "Publish the current branch and commit before changing pull request settings.".into(),
         ),
         Some(target) => {
-            if settings.auto_merge == Some(true)
+            if let Err(error) = engine.check_run_forge(state) {
+                Err(error.into_inner().problem)
+            } else if settings.auto_merge == Some(true)
                 && !consent(&engine.events_for_run(run)?, &node, plan, &target)
             {
                 Err("A person must approve automatic merge for this published commit.".into())

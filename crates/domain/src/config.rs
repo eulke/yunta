@@ -819,29 +819,27 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// Forge connection settings (token never enters session `secrets`).
+/// The repository and its installed connector. Account grants stay with the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ForgeConfig {
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<BridgeName>,
     #[serde(default)]
     pub title: Option<String>,
     pub remote: String,
     #[serde(default)]
     pub repo: Option<String>,
     pub poll: DurationSpec,
-    #[serde(default)]
-    pub token: Option<SecretSource>,
 }
 
 impl Default for ForgeConfig {
     fn default() -> Self {
         Self {
-            kind: "github".to_string(),
+            connector: None,
             title: None,
             remote: "origin".to_string(),
             repo: None,
             poll: DurationSpec(DEFAULT_FORGE_POLL_SECS),
-            token: None,
         }
     }
 }
@@ -852,15 +850,15 @@ impl ForgeConfig {
     pub fn repository_origin(&self, remote_url: Option<&str>) -> Option<(ProjectId, String)> {
         let raw = self.repo.as_deref().or(remote_url)?.trim();
         if self.repo.is_some() && raw.contains('/') && safe_repository_path(raw) {
-            if let Some(provider) = self.kind.strip_prefix("connector:") {
-                let provider = BridgeName::parse(provider).ok()?;
-                let name = raw.strip_suffix(".git").unwrap_or(raw);
-                if safe_repository_path(name) {
-                    let origin = format!("connector:{provider}/{name}");
-                    return Some((ProjectId::from_origin(&origin), name.to_owned()));
-                }
+            let name = raw.strip_suffix(".git").unwrap_or(raw);
+            if !safe_repository_path(name) {
                 return None;
             }
+            let origin = match &self.connector {
+                Some(provider) => format!("connector:{provider}/{name}"),
+                None => format!("repository:{name}"),
+            };
+            return Some((ProjectId::from_origin(&origin), name.to_owned()));
         }
         let parsed = if raw.contains("://") {
             url::Url::parse(raw).ok()?
@@ -869,8 +867,6 @@ impl ForgeConfig {
                 return None;
             }
             url::Url::parse(&format!("ssh://{authority}/{path}")).ok()?
-        } else if self.repo.is_some() && raw.split('/').count() == 2 && safe_repository_path(raw) {
-            url::Url::parse(&format!("https://github.com/{raw}")).ok()?
         } else {
             return None;
         };
@@ -3586,12 +3582,27 @@ fn parse_forge(
     let map = node.as_mapping("forge")?;
     reject_unknown_keys(
         map,
-        &["kind", "title", "remote", "repo", "poll", "token"],
+        &["connector", "title", "remote", "repo", "poll"],
         "forge",
     )?;
-    if let Some((_, k)) = map.get("kind") {
-        layer.config.run.forge.kind = k.as_str("forge.kind")?.to_string();
-        layer.explicit_forge_fields.insert("kind".to_string());
+    if let Some((span, connector)) = map.get("connector") {
+        layer.config.run.forge.connector = match &connector.value {
+            YamlValue::Null => None,
+            _ if scope_rank(Some(scope)) == 0 => {
+                return Err(YamlError::at(
+                    "config_untrusted_forge_connector",
+                    *span,
+                    "only trusted configuration can select a pull request connector",
+                    Some("Set `forge.connector` in machine, organization, or person configuration. A project can set it to null to disable it.".into()),
+                ));
+            }
+            _ => Some(
+                BridgeName::parse(connector.as_str("forge.connector")?).map_err(|e| {
+                    YamlError::at("invalid-value", connector.span, e.to_string(), None)
+                })?,
+            ),
+        };
+        layer.explicit_forge_fields.insert("connector".into());
     }
     if let Some((_, t)) = map.get("title") {
         layer.config.run.forge.title = Some(t.as_str("forge.title")?.to_string());
@@ -3608,21 +3619,6 @@ fn parse_forge(
     if let Some((_, p)) = map.get("poll") {
         layer.config.run.forge.poll = parse_duration_node(p, "forge.poll")?;
         layer.explicit_forge_fields.insert("poll".to_string());
-    }
-    if let Some((key_span, tok)) = map.get("token") {
-        if scope == ConfigScope::Project {
-            return Err(YamlError::at(
-                "config_project_forge_token",
-                *key_span,
-                "project configuration cannot set `forge.token`",
-                Some(
-                    "configure `forge.token` in machine, organization, or person config instead"
-                        .to_string(),
-                ),
-            ));
-        }
-        layer.config.run.forge.token = Some(parse_secret_source(tok)?);
-        layer.explicit_forge_fields.insert("token".to_string());
     }
     Ok(())
 }
@@ -4924,8 +4920,10 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 had_env_pass_ceiling = true;
             }
         }
-        if layer.explicit_forge_fields.contains("kind") {
-            out.run.forge.kind = c.run.forge.kind.clone();
+        if layer.explicit_forge_fields.contains("connector")
+            && (layer_rank > 0 || c.run.forge.connector.is_none())
+        {
+            out.run.forge.connector = c.run.forge.connector.clone();
         }
         if layer.explicit_forge_fields.contains("title") {
             out.run.forge.title = c.run.forge.title.clone();
@@ -4938,11 +4936,6 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
         if layer.explicit_forge_fields.contains("poll") {
             out.run.forge.poll = c.run.forge.poll;
-        }
-        if layer.scope != Some(ConfigScope::Project)
-            && layer.explicit_forge_fields.contains("token")
-        {
-            out.run.forge.token = c.run.forge.token.clone();
         }
 
         // Nearest layer skills_paths searched first; project layers may only name repo-relative paths.
@@ -5407,16 +5400,62 @@ mod tests {
     use crate::model::RunModels;
     use crate::spend::{parse_tokens, Measure, Usd};
 
+    /// Configuration cannot select a built-in provider or send credentials through the run.
+    #[test]
+    fn forge_requires_an_explicit_trusted_connector() {
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Person,
+            ConfigScope::Project,
+            ConfigScope::RunFlags,
+        ] {
+            for field in ["kind: service", "token: { env: SERVICE_TOKEN }"] {
+                let yaml = format!("version: 1\nforge:\n  {field}\n");
+                assert_eq!(parse_config(&yaml, scope).unwrap_err().rule, "unknown-key");
+            }
+        }
+        let yaml = "version: 1\nforge:\n  connector: team\n";
+        let trusted = parse_config(yaml, ConfigScope::Person).unwrap();
+        for scope in [ConfigScope::Project, ConfigScope::RunFlags] {
+            assert_eq!(
+                parse_config(yaml, scope).unwrap_err().rule,
+                "config_untrusted_forge_connector"
+            );
+        }
+        for scope in [
+            Some(ConfigScope::Project),
+            Some(ConfigScope::RunFlags),
+            None,
+        ] {
+            let mut untrusted = trusted.clone();
+            untrusted.scope = scope;
+            assert!(resolve_layers(&[untrusted]).run.forge.connector.is_none());
+        }
+        let off = parse_config(
+            "version: 1\nforge:\n  connector: null\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_layers(&[trusted, off]).run.forge,
+            ForgeConfig::default()
+        );
+        assert!(parse_config(&yaml.replace("team", "../bin"), ConfigScope::Machine).is_err());
+        let empty = serde_json::to_value(ForgeConfig::default()).unwrap();
+        assert!(empty.get("kind").is_none() && empty.get("token").is_none());
+    }
+
     #[test]
     fn installed_connectors_scope_repository_names_and_allow_nested_groups() {
         let mut forge = ForgeConfig {
-            kind: "connector:team".into(),
+            connector: Some(BridgeName::parse("team").unwrap()),
             repo: Some("org/platform/app.git".into()),
             ..Default::default()
         };
         let (project, name) = forge.repository_origin(None).unwrap();
         assert_eq!(name, "org/platform/app");
-        forge.kind = "connector:other".into();
+        forge.connector = Some(BridgeName::parse("other").unwrap());
         assert_ne!(forge.repository_origin(None).unwrap().0, project);
         forge.repo = Some("org/../app".into());
         assert!(forge.repository_origin(None).is_none());
@@ -5444,19 +5483,19 @@ mod tests {
             assert!(cfg.run.forge.repository_origin(Some(local)).is_none());
         }
         cfg.run.forge.repo =
-            Some("https://alice:secret@github.com/team/service.git?token=sensitive#ref".into());
+            Some("https://alice:secret@git.example/team/service.git?token=sensitive#ref".into());
         let expected = cfg.run.forge.repository_origin(None).unwrap();
         let wire = cfg.redacted_for_remote_wire();
         assert_eq!(wire.run.forge.repo.as_deref(), Some("team/service"));
-        assert_eq!(
-            wire.run.forge.repository_origin(None),
-            Some(expected.clone())
-        );
+        let (bare, name) = wire.run.forge.repository_origin(None).unwrap();
+        assert_eq!(name, expected.1);
+        assert_eq!(bare, ProjectId::from_origin("repository:team/service"));
+        assert_ne!(bare, expected.0);
         cfg.run.forge.repo = None;
         assert_eq!(
             cfg.run
                 .forge
-                .repository_origin(Some("git@github.com:team/service.git")),
+                .repository_origin(Some("git@git.example:team/service.git")),
             Some(expected)
         );
         cfg.run.forge.repo = Some("/Users/private".into());
@@ -5664,7 +5703,7 @@ mod tests {
         let org = parse_config(
             r#"version: 1
 network:
-  hosts: ["*.crates.io", "api.github.com"]
+  hosts: ["*.crates.io", "api.git.example"]
 merge_queue:
   mode: pr_api_strict
   on_stale_approval: require_reapproval
@@ -5679,7 +5718,7 @@ workspace:
         let proj = parse_config(
             r#"version: 1
 network:
-  hosts: ["index.crates.io", "static.crates.io", "*.evil.example", "*.github.com"]
+  hosts: ["index.crates.io", "static.crates.io", "*.evil.example", "*.git.example"]
 merge_queue:
   max_repairs: 2
 workspace:
@@ -5717,11 +5756,10 @@ env:
 network:
   upstream_proxy: "http://proxy.corp:8080"
 forge:
-  kind: github
+  connector: team
   remote: upstream
   repo: acme/yunta
   poll: 30s
-  token: { env: GH_TOKEN }
 permissions:
   read:
     mode: allowlist
@@ -5763,8 +5801,8 @@ permissions:
             Some("[yunta] ${inputs.request}")
         );
         assert_eq!(
-            resolved.run.forge.token,
-            Some(SecretSource::Env("GH_TOKEN".to_string()))
+            resolved.run.forge.connector,
+            Some(BridgeName::parse("team").unwrap())
         );
         assert_eq!(resolved.host.read.allow, vec!["~/.cargo/registry"]);
         #[cfg(feature = "full")]
@@ -6140,7 +6178,7 @@ runners:
     }
 
     #[test]
-    fn project_scope_forbids_exec_file_secrets_and_forge_token_and_narrows_env_pass() {
+    fn project_scope_forbids_exec_file_secrets_and_narrows_env_pass() {
         let exec_err = parse_config(
             "version: 1\nsecrets:\n  PWN: { exec: [\"sh\", \"-c\", \"id\"] }\n",
             ConfigScope::Project,
@@ -6162,18 +6200,11 @@ runners:
         .expect_err("project config must reject env secret source definitions");
         assert_eq!(env_err.rule, "config_project_secret_source");
 
-        let token_err = parse_config(
-            "version: 1\nforge:\n  token: { env: GH_TOKEN }\n",
-            ConfigScope::Project,
-        )
-        .expect_err("project config must reject forge.token");
-        assert_eq!(token_err.rule, "config_project_forge_token");
-
         let person = parse_config(
-            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\n  API_KEY: { env: API_KEY }\nforge:\n  token: { exec: [\"gh\", \"auth\", \"token\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
+            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\n  API_KEY: { env: API_KEY }\n  KEY_FROM_COMMAND: { exec: [\"read-key\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
             ConfigScope::Person,
         )
-        .expect("person config may declare env/file/exec secrets and forge.token");
+        .expect("person config may declare env/file/exec secrets");
         let project = parse_config(
             "version: 1\nenv:\n  pass: [CARGO_HOME, AWS_SECRET_ACCESS_KEY]\n",
             ConfigScope::Project,
@@ -6193,12 +6224,11 @@ runners:
             Some(&SecretSource::Env("API_KEY".to_string()))
         );
         assert_eq!(
-            resolved.run.forge.token,
-            Some(SecretSource::Exec(vec![
-                "gh".into(),
-                "auth".into(),
-                "token".into()
-            ]))
+            resolved
+                .host
+                .secrets
+                .get(&SecretName::parse("KEY_FROM_COMMAND").unwrap()),
+            Some(&SecretSource::Exec(vec!["read-key".into()]))
         );
 
         // Project layer cannot establish a fresh env.pass ceiling when no upper layer set one.
@@ -6512,7 +6542,7 @@ runners:
             "/dev/cu.usbserial-10",
             "com.apple.MTLCompilerService",
             "AGXDeviceUserClient",
-            "com.github.Electron.*",
+            "org.example.Desktop.*",
         ];
         let of_a_person = layer(ConfigScope::Person, &parts).unwrap();
         assert_eq!(of_a_person.config.host.system.allow, parts);

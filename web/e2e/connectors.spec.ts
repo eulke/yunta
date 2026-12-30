@@ -76,7 +76,7 @@ nodes:
   execFileSync("git", ["commit", "-qm", "Follow the pull request"], { cwd: repo });
   fs.writeFileSync(
     path.join(host.home, ".yunta/config.yaml"),
-    "prices: { source: off }\nforge: { kind: 'connector:github', repo: acme/shop, poll: 0s }\n",
+    "prices: { source: off }\nforge: { connector: github, repo: acme/shop, poll: 0s }\n",
     { mode: 0o600 },
   );
   host.tools.forge.enable(repo);
@@ -171,8 +171,28 @@ nodes:
     failures: [{ node: "publish", kind: "forge" }],
   });
   expect(unlinked.result.pull_request).toBeUndefined();
-  expect(host.tools.forge.changes).toEqual(["publish", "check", "ready"]);
   expect(host.tools.githubScopes()).toEqual(["acme", "acme/shop"]);
+
+  fs.writeFileSync(
+    path.join(host.home, ".yunta/config.yaml"),
+    "prices: { source: off }\nforge: { repo: acme/shop, poll: 0s }\n",
+  );
+  Object.assign(host.tools.env, {
+    GH_TOKEN: "unused-fixture",
+    GITHUB_TOKEN: "unused-fixture",
+    YUNTA_GITHUB_API_URL: host.tools.env.GITHUB_API_URL,
+  });
+  await host.restart();
+  await expect
+    .poll(async () => (await connection(page)).state, { timeout: 20_000 })
+    .toBe("running");
+  const disabled = await rpc(page, "run.start", { workflow: "track" });
+  expect(disabled.result).toMatchObject({
+    failures: [{ node: "publish", kind: "forge" }],
+  });
+  expect(disabled.result.pull_request).toBeUndefined();
+  expect(host.tools.forge.changes).toEqual(["publish", "check", "ready"]);
+  expect(host.tools.deniedRoutes).toEqual([]);
 });
 
 test("a checked release receives signed requests, survives a restart and leaves linked accounts on removal", async ({

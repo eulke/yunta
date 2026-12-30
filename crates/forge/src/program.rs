@@ -289,6 +289,7 @@ impl Operation {
 pub struct ProgramForge {
     provider: BridgeName,
     repository: String,
+    check_publication: Box<dyn Fn() -> Result<(), ForgeError> + Send + Sync>,
     call: Box<dyn Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync>,
 }
 
@@ -297,11 +298,13 @@ impl ProgramForge {
     pub fn new(
         provider: BridgeName,
         repository: String,
+        check_publication: impl Fn() -> Result<(), ForgeError> + Send + Sync + 'static,
         call: impl Fn(Operation) -> Result<Reply, ForgeError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             provider,
             repository,
+            check_publication: Box::new(check_publication),
             call: Box::new(call),
         }
     }
@@ -357,6 +360,10 @@ fn check_observation(observation: &PullRequestObservation, number: u64) -> Resul
 }
 
 impl ForgePort for ProgramForge {
+    fn check_publication(&self) -> Result<(), ForgeError> {
+        (self.check_publication)()
+    }
+
     fn connector(&self) -> Option<(&BridgeName, &str)> {
         Some((&self.provider, &self.repository))
     }
@@ -534,6 +541,7 @@ mod tests {
         ProgramForge::new(
             BridgeName::parse("alternate").expect("provider"),
             "teams/tools/app".into(),
+            || Ok(()),
             call,
         )
     }
@@ -620,7 +628,6 @@ mod tests {
         let result = forge.get_pull_request(number).unwrap();
         assert_eq!(result.state, PullRequestState::Merged);
         assert_eq!(result.merge_commit_sha, Some(merged));
-        assert!(forge.git_credentials("alternate").is_none());
         assert!(!forge.uses_synthetic_sync_shas());
     }
 

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "GitHub connector for the Yunta daemon and bridge."
+description = "GitHub REST and GraphQL client for the Yunta GitHub bridge."
 
 [dependencies]
 backon = { workspace = true, features = ["tokio-sleep"] }

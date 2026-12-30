@@ -26,8 +26,8 @@
 //!    permitted only in `yunta-tui`; `crossterm` is forbidden across all workspace crates;
 //!    `yunta-tui` and `yunta-desktop` never depend on each other or on `yunta-domain-wasm`.
 //! 9. A bridge, `yunta-bridge-<name>`, is a program of its own. No crate depends on one, and only
-//!    bridges depend on the toolkit, `yunta-bridge`, tests included. Only the Unix daemon and
-//!    the matching bridge can use a connector. Its only links to Yunta are the forge port,
+//!    bridges depend on the toolkit, `yunta-bridge`, tests included. Only the matching bridge
+//!    can use a connector. Its only links to Yunta are the forge port,
 //!    domain types and the blocking helper.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -359,22 +359,16 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             }
         }
 
-        // Rule 9: a bridge is a separate program. Only the daemon shares its connector.
         let bridge = pkg_name.strip_prefix(BRIDGES);
         for dep in &pkg.dependencies {
             let name = dep.name.as_str();
             let why = if name.starts_with(BRIDGES) || (name == BRIDGE_TOOLKIT && bridge.is_none()) {
                 "Yunta knows no bridge. Use the protocol for calls from a bridge."
             } else if let Some(provider) = name.strip_prefix(CONNECTORS) {
-                let daemon = pkg_name == "yunta"
-                    && dep
-                        .target
-                        .as_ref()
-                        .is_some_and(|t| t.to_string() == "cfg(unix)");
-                if daemon || bridge == Some(provider) {
+                if bridge == Some(provider) {
                     continue;
                 }
-                "only the matching bridge and the Unix daemon can use this connector"
+                "only the matching bridge can use this connector"
             } else if pkg_name.starts_with(CONNECTORS)
                 && name.starts_with("yunta-")
                 && !matches!(name, "yunta-blocking" | "yunta-domain" | "yunta-forge")
@@ -384,9 +378,9 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                 && dep.kind == DependencyKind::Normal
                 && name.starts_with("yunta-")
                 && name != BRIDGE_TOOLKIT
-                && !(bridge == Some("github") && name == "yunta-forge")
+                && name != "yunta-forge"
             {
-                "a bridge uses its toolkit and its own connector"
+                "a bridge uses its toolkit, the forge port and its own connector"
             } else {
                 continue;
             };
@@ -560,12 +554,12 @@ mod tests {
             dep["kind"] = json!("dev");
             dep
         };
-        let github = ["yunta-bridge", "yunta-forge", "tokio"].map(dep);
+        let forge = ["yunta-bridge", "yunta-forge", "tokio"].map(dep);
         let bridge = vec![dep("yunta-bridge"), for_tests("yunta-testkit")];
         let toolkit = ["yunta-client", "yunta-domain", "yunta-render"].map(dep);
         let sound = vec![
             pkg("yunta-bridge", toolkit.into()),
-            pkg("yunta-bridge-github", github.into()),
+            pkg("yunta-bridge-forest", forge.into()),
             pkg("yunta-bridge-pager", bridge),
         ];
         let found = check_metadata(&metadata_from_packages(sound, None));
@@ -576,7 +570,6 @@ mod tests {
             ("yunta-mcp", dep("yunta-bridge")),
             ("yunta-tui", for_tests("yunta-bridge-pager")),
             ("yunta-bridge", dep("yunta-bridge-pager")),
-            ("yunta-bridge-pager", dep("yunta-forge")),
             ("yunta-bridge-pager", dep("yunta-domain")),
         ] {
             let planted = vec![pkg(package, vec![dependency.clone()])];
@@ -586,13 +579,12 @@ mod tests {
         }
     }
 
-    /// A connector serves the Unix daemon and the bridge of the same name.
+    /// Only a connector's own bridge links its implementation.
     #[test]
     fn planted_rule_9_a_connector_cannot_reach_the_engine_in_either_direction() {
-        let connector = "yunta-connector-github";
+        let connector = "yunta-connector-forest";
         let sound = vec![
-            pkg("yunta", vec![dep_json(connector, false, Some("cfg(unix)"))]),
-            pkg("yunta-bridge-github", vec![dep(connector)]),
+            pkg("yunta-bridge-forest", vec![dep(connector)]),
             pkg(
                 connector,
                 ["yunta-forge", "yunta-blocking", "yunta-domain", "reqwest"]
@@ -605,6 +597,7 @@ mod tests {
 
         for (package, dependency) in [
             ("yunta", dep(connector)),
+            ("yunta", dep_json(connector, false, Some("cfg(unix)"))),
             ("yunta", dep_json(connector, false, Some("cfg(windows)"))),
             ("yunta-bridge-pager", dep(connector)),
             ("yunta-engine", dep(connector)),

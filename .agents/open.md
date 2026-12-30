@@ -80,11 +80,6 @@ Paths: `crates/domain/src/workflow.rs`
 
 `parse_on_failure` takes any key, so a misspelled failure kind routes nothing and no check says so. The parser refuses a key that is neither a failure kind nor `*`.
 
-### The forge token loader skips the organization layer
-Paths: `crates/cli/src/main.rs`, `crates/engine/src/engine.rs`
-
-`forge.token` is read from the machine and person layers only (`load_trusted_machine_person_config`), so an organization that sets it is ignored. It reads every trusted layer as the daemon does.
-
 ### A fallback whose name sorts first takes the default seat
 Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 

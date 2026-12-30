@@ -52,23 +52,33 @@ impl ForgeRegistry {
         let registry = self.clone();
         // A link can outlive a symlink to the checkout. Bind this port to the
         // folder the factory selected, even if the alias later moves with the project.
-        let checkout = root.canonicalize().ok();
+        let link = root.canonicalize().ok().map(|root| {
+            Arc::new(Link {
+                provider: provider.clone(),
+                project,
+                root,
+                repository: repository.clone(),
+            })
+        });
+        let active = move || -> Result<_, ForgeError> {
+            let daemon = registry
+                .0
+                .read()
+                .map_err(|_| unavailable())?
+                .upgrade()
+                .ok_or_else(unavailable)?;
+            Ok((daemon, link.clone().ok_or_else(refused)?))
+        };
+        let check = active.clone();
         Arc::new(ProgramForge::new(
-            provider.clone(),
-            repository.clone(),
+            provider,
+            repository,
+            move || {
+                let (daemon, link) = check()?;
+                link.resolve(&daemon).map(drop)
+            },
             move |operation| {
-                let daemon = registry
-                    .0
-                    .read()
-                    .map_err(|_| unavailable())?
-                    .upgrade()
-                    .ok_or_else(unavailable)?;
-                let link = Link {
-                    provider: &provider,
-                    project: &project,
-                    root: checkout.as_deref().ok_or_else(refused)?,
-                    repository: &repository,
-                };
+                let (daemon, link) = active()?;
                 yunta_blocking::run(|| {
                     let run = || runtime(&daemon, &link, operation);
                     match tokio::runtime::Handle::try_current() {
@@ -140,10 +150,10 @@ impl ForgeListener {
             return false;
         };
         let link = Link {
-            provider,
-            project,
-            root: &checkout,
-            repository,
+            provider: provider.clone(),
+            project: project.into(),
+            root: checkout,
+            repository: repository.into(),
         };
         link.resolve(daemon).is_ok_and(|(entry, source)| {
             entry.id == self.connection && entry.revision == self.revision && source == self.source
@@ -151,14 +161,14 @@ impl ForgeListener {
     }
 }
 
-struct Link<'a> {
-    provider: &'a BridgeName,
-    project: &'a str,
-    root: &'a Path,
-    repository: &'a str,
+struct Link {
+    provider: BridgeName,
+    project: String,
+    root: PathBuf,
+    repository: String,
 }
 
-impl Link<'_> {
+impl Link {
     /// A project can move after the engine creates the port. Check its name and
     /// folder together, even if another registered name still points to the old folder.
     fn check_project(&self, daemon: &Dispatcher) -> Result<(), ForgeError> {
@@ -168,7 +178,7 @@ impl Link<'_> {
             daemon
                 .engine()
                 .store_arc()
-                .get_project(self.project)
+                .get_project(&self.project)
                 .map_err(|_| unavailable())?
                 .map(PathBuf::from)
                 .ok_or_else(refused)?
@@ -184,7 +194,7 @@ impl Link<'_> {
             return Err(unavailable());
         }
         let service = &daemon.connectors;
-        let program = service.program(self.provider).map_err(|_| refused())?;
+        let program = service.program(&self.provider).map_err(|_| refused())?;
         let manifest = &program.manifest;
         let binding = manifest
             .binding
@@ -196,12 +206,13 @@ impl Link<'_> {
         let registry = service.registry().map_err(|_| unavailable())?;
         for entry in registry.entries.into_values().filter(|entry| {
             // A daemon poll has no human identity with which to satisfy an individual grant.
-            &entry.provider == self.provider
+            entry.provider == self.provider
                 && entry.access.users.is_none()
                 && service.permits(entry)
         }) {
             for source in &entry.policy.sources {
-                if source.facts.get(&binding.fact).map(String::as_str) != Some(self.repository)
+                if source.facts.get(&binding.fact).map(String::as_str)
+                    != Some(self.repository.as_str())
                     || !entry.bindings.contains_key(&source.id)
                 {
                     continue;
@@ -268,7 +279,7 @@ fn narrower_read(requested: ForgeAccess, operation: &mut Operation) -> bool {
 
 async fn runtime(
     daemon: &Dispatcher,
-    link: &Link<'_>,
+    link: &Link,
     mut operation: Operation,
 ) -> Result<Reply, ForgeError> {
     let (entry, source) = link.resolve(daemon)?;

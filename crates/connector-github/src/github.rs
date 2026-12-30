@@ -1,10 +1,9 @@
 //! GitHub REST and GraphQL [`ForgePort`] implementation over `reqwest` + `rustls`,
 //! `backon`, `parse_link_header`, `httpdate`, and `gix-url`.
 //!
-//! Uses a dedicated internal single-threaded Tokio worker so synchronous [`ForgePort`]
-//! calls work from sync tests, single-threaded runtimes, and the daemon's workers without
-//! panicking on runtime drop. A caller's thread waits for the answer through
-//! [`yunta_blocking::run`], so the other tasks of its runtime go on.
+//! A dedicated Tokio worker owns the HTTP runtime so synchronous [`ForgePort`] calls
+//! can run inside the bridge's runtime without dropping a nested runtime there.
+//! [`yunta_blocking::run`] lets other tasks proceed while the caller waits.
 //! Implements per-URL ETag conditional polling (`If-None-Match` -> `304 Not Modified`)
 //! across paginated review endpoints, RFC 8288 `Link` pagination with same-origin
 //! checks, jittered `backon` backoff honoring numeric and HTTP-date `Retry-After`
@@ -31,9 +30,8 @@ use url::Url;
 
 use yunta_domain::pull_request::PullRequestSettings;
 use yunta_forge::port::{
-    CommitCheckSpec, ForgeError, ForgePort, GitCredentials, PullRequestNeeds,
-    PullRequestObservation, PullRequestRecord, PullRequestSpec, PullRequestState,
-    PullRequestTarget,
+    CommitCheckSpec, ForgeError, ForgePort, PullRequestNeeds, PullRequestObservation,
+    PullRequestRecord, PullRequestSpec, PullRequestState, PullRequestTarget,
 };
 
 /// Default GitHub REST API root URL.
@@ -492,10 +490,6 @@ impl GitHubForge {
 }
 
 impl ForgePort for GitHubForge {
-    fn git_credentials(&self, trusted_kind: &str) -> Option<GitCredentials> {
-        crate::kind::git_credentials(trusted_kind)
-    }
-
     fn observe_pull_request(
         &self,
         number: u64,

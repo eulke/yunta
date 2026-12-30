@@ -77,7 +77,7 @@ Record a verified delivery by creating an empty `signed-delivery-<receipt>` in `
 
 ### Support pull requests
 
-Declare `forge: true`, `per_source: true` and a binding whose fact names the repository. The host resolves the selected program and the current project link before each operation. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
+Declare `forge: true`, `per_source: true` and a binding whose fact names the repository. The [trusted selector](../reference/cli-and-config.md#select-a-pull-request-connector) names the installed program. The host checks the project link before publishing a Git branch and again for each operation. A connector receives no Git transport credentials. In a scoped exchange, use the optional `forge` purpose to issue the least access the operation needs for that source. Return a permissions refusal when a requested scope is unavailable. The host can then request a narrower observation. A scope request without that purpose is for a listener.
 
 In forge mode, verify that the stable source ID still names the requested repository. Use the supplied token only for this operation. Report observations at one head and base. Leave unavailable facts unknown. Check the target before every change, leave matching values alone, and read back the result. The workflow decides which facts count as ready. Keep credentials, private errors and provider payloads out of the reply. The host asks the program to release the grant when the operation ends.
 

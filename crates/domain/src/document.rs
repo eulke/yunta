@@ -762,7 +762,7 @@ impl PacksLock {
             LockedPack {
                 version: "1.0.0".to_string(),
                 origin: PackOrigin::Git {
-                    url: "https://github.com/eulke/yunta.git".to_string(),
+                    url: "https://git.example/eulke/yunta.git".to_string(),
                     dir: Some("packs/fragua".to_string()),
                     reference: "main".to_string(),
                     commit: "0000000000000000000000000000000000000000".to_string(),

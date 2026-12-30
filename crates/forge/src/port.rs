@@ -101,13 +101,6 @@ pub struct CommitCheckSpec {
     pub receipt_digest: String,
 }
 
-/// The ambient Git credentials and allowed hosts of a trusted connector.
-/// Credentials never cross the connector program protocol.
-pub struct GitCredentials {
-    pub token: Option<String>,
-    pub hosts: Vec<String>,
-}
-
 /// The identity recorded at publication. A matching number alone cannot guard a write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequestTarget {
@@ -190,9 +183,10 @@ pub trait ForgePort: Send + Sync {
         None
     }
 
-    /// Trusted configuration selects which connector may provide ambient Git credentials.
-    fn git_credentials(&self, _trusted_kind: &str) -> Option<GitCredentials> {
-        None
+    /// Checks the project binding before publishing a Git branch. The operation
+    /// itself must still recheck the link because it can change during the push.
+    fn check_publication(&self) -> Result<(), ForgeError> {
+        Ok(())
     }
 
     /// Reads the requested evidence without interpreting workflow conditions.
@@ -237,10 +231,8 @@ pub trait ForgePort: Send + Sync {
 
     fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError>;
 
-    /// Resolves the repository's default base branch (for example `main` or `master`).
-    fn default_branch(&self) -> Result<String, ForgeError> {
-        Ok("main".to_string())
-    }
+    /// Resolves the repository's default base branch.
+    fn default_branch(&self) -> Result<String, ForgeError>;
 
     /// Gracefully stops any background forge worker thread.
     ///
@@ -248,10 +240,7 @@ pub trait ForgePort: Send + Sync {
     fn shutdown_blocking(&self) {}
 
     /// Updates the PR branch against `target_branch` via the forge API and returns the new synced head SHA.
-    fn sync_pr_branch(&self, number: u64, _target_branch: &str) -> Result<String, ForgeError> {
-        let pr = self.get_pull_request(number)?;
-        Ok(pr.head_sha)
-    }
+    fn sync_pr_branch(&self, number: u64, target_branch: &str) -> Result<String, ForgeError>;
 
     /// Merges pull request `#number` via the forge PR API strictly checking `expected_head_sha`
     /// (never executing a direct push to the target branch). Returns the resulting merge commit SHA.
@@ -259,16 +248,7 @@ pub trait ForgePort: Send + Sync {
         &self,
         number: u64,
         expected_head_sha: &str,
-    ) -> Result<String, ForgeError> {
-        let pr = self.get_pull_request(number)?;
-        if pr.head_sha != expected_head_sha {
-            return Err(ForgeError::Conflict(format!(
-                "PR #{number} head `{}` does not match expected `{expected_head_sha}`",
-                pr.head_sha
-            )));
-        }
-        Ok(format!("merge-{number}-{expected_head_sha}"))
-    }
+    ) -> Result<String, ForgeError>;
 
     /// True only for in-memory test doubles whose `sync_pr_branch` synthesizes non-Git SHAs.
     fn uses_synthetic_sync_shas(&self) -> bool {
@@ -303,30 +283,17 @@ impl ForgeFactory for StaticForgeFactory {
     }
 }
 
-/// Production fallback [`ForgePort`] used when no forge credentials or repository are configured.
-///
-/// Refuses forge operations with an explicit remediation message instead of faking pull requests
-/// in memory.
+/// Refuses pull request operations when there is no usable project binding.
 #[derive(Debug, Default, Clone)]
 pub struct UnconfiguredForge {
     reason: String,
-    credentials: Option<fn(&str) -> Option<GitCredentials>>,
 }
 
 impl UnconfiguredForge {
-    /// Creates an [`UnconfiguredForge`] with an actionable remediation message.
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            credentials: None,
         }
-    }
-
-    /// Git authentication can work before a project has a pull request repository.
-    #[must_use]
-    pub fn with_git_credentials(mut self, credentials: fn(&str) -> Option<GitCredentials>) -> Self {
-        self.credentials = Some(credentials);
-        self
     }
 
     fn err(&self) -> ForgeError {
@@ -335,8 +302,8 @@ impl UnconfiguredForge {
 }
 
 impl ForgePort for UnconfiguredForge {
-    fn git_credentials(&self, kind: &str) -> Option<GitCredentials> {
-        self.credentials?(kind)
+    fn check_publication(&self) -> Result<(), ForgeError> {
+        Err(self.err())
     }
 
     fn open_pull_request(

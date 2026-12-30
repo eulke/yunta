@@ -380,6 +380,7 @@ pub fn trigger_learning_proposals(
             vec![(target_path.clone(), markdown)]
         };
 
+        engine.check_forge_publication()?;
         let head_sha = commit_learning_branch(
             engine,
             &base_branch,

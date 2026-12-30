@@ -106,7 +106,10 @@ fn canonical_replay_corpus_folds_and_rebuilds_projections_deterministically() {
     let feat_state = fold_all(&load_fixture_events("gated_feature.jsonl"));
     assert_eq!(
         feat_state.external_refs,
-        ["tracker:ENG-42", "https://github.com/example/repo/pull/101"]
+        [
+            "tracker:ENG-42",
+            "https://git.example/example/repo/changes/101"
+        ]
     );
     assert!(feat_state.open_decisions.is_empty());
 

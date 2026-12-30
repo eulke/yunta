@@ -3,7 +3,7 @@
 //!
 //! A launch loads the bundle its live host config names ([`load_ca_bundle`]) and stages it into
 //! the process it starts. The daemon's own clients (knowledge search, webhooks, OIDC discovery and
-//! JWKS, the built-in gateway's upstream, the forge, the S3 store, the PostgreSQL store) start
+//! JWKS, the built-in gateway's upstream, the S3 store, the PostgreSQL store) start
 //! from [`http_client_builder`] or take the roots of the bundle the daemon started with
 //! ([`DaemonCaBundle`]), then add their own timeouts, redirect policy, proxy and resolver. A
 //! change to `network.ca_bundle` reaches the next launch at once and the daemon's clients at its

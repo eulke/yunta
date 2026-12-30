@@ -1,12 +1,8 @@
-//! GitHub connector for the Unix daemon and the GitHub bridge.
+//! GitHub's implementation of the forge port for the GitHub bridge.
 //!
-//! `kind` resolves trusted credentials and the repository. `github` implements
-//! the forge port over REST and GraphQL using the caller's trust store.
+//! The bridge supplies `github` with the repository, credential and HTTP trust settings.
 
 pub mod github;
-mod kind;
-
-pub use kind::git_credentials;
 
 /// Yunta marks its own comments so polling and webhooks ignore the same replies.
 pub const BRIDGE_COMMENT_MARK: &str = "<!-- yunta:bridge-github -->";

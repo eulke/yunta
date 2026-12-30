@@ -4481,7 +4481,6 @@ impl Dispatcher {
                 .await
                 .map_err(|e| join_err("config.save", e))?
                 .map_err(io_error_to_protocol)?;
-                // Evict cached peer engines so updated `forge.repo` / `forge.token` take effect immediately.
                 if scope == yunta_domain::config::ConfigScope::Person {
                     self.evict_all_cached_peer_engines();
                     self.engine.follow_price_source();
@@ -6485,6 +6484,7 @@ impl Dispatcher {
             Ok(())
         };
 
+        target_engine.check_forge_publication()?;
         let mut existing_draft = store
             .get_workflow_draft_pr(project_id, workflow_name)
             .map_err(store_err)?;

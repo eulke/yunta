@@ -31753,10 +31753,17 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "Forge connection settings (token never enters session `secrets`).",
+            "description": "The repository and its installed connector. Account grants stay with the host.",
             "properties": {
-              "kind": {
-                "type": "string"
+              "connector": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BridgeName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "poll": {
                 "$ref": "#/$defs/DurationSpec"
@@ -31777,21 +31784,9 @@
                   "string",
                   "null"
                 ]
-              },
-              "token": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/SecretSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             },
             "required": [
-              "kind",
               "remote",
               "poll"
             ],
@@ -35110,50 +35105,6 @@
           "SecretName": {
             "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
             "type": "string"
-          },
-          "SecretSource": {
-            "description": "Secret value source resolved only outside the box.",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "env": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "env"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "file": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "exec": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "exec"
-                ],
-                "type": "object"
-              }
-            ]
           },
           "Seq": {
             "description": "Per-run gap-free event sequence number starting at 1.",
@@ -73653,10 +73604,17 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "Forge connection settings (token never enters session `secrets`).",
+            "description": "The repository and its installed connector. Account grants stay with the host.",
             "properties": {
-              "kind": {
-                "type": "string"
+              "connector": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BridgeName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "poll": {
                 "$ref": "#/$defs/DurationSpec"
@@ -73677,21 +73635,9 @@
                   "string",
                   "null"
                 ]
-              },
-              "token": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/SecretSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             },
             "required": [
-              "kind",
               "remote",
               "poll"
             ],
@@ -78000,7 +77946,7 @@
               },
               "environments_registries_allow": {
                 "default": [],
-                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"registry.example\"]`).",
                 "items": {
                   "type": "string"
                 },
@@ -78559,7 +78505,7 @@
               },
               "environments_registries_allow": {
                 "default": [],
-                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"registry.example\"]`).",
                 "items": {
                   "type": "string"
                 },
@@ -79083,7 +79029,7 @@
               },
               "environments_registries_allow": {
                 "default": [],
-                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"registry.example\"]`).",
                 "items": {
                   "type": "string"
                 },
@@ -98636,10 +98582,17 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "description": "Forge connection settings (token never enters session `secrets`).",
+            "description": "The repository and its installed connector. Account grants stay with the host.",
             "properties": {
-              "kind": {
-                "type": "string"
+              "connector": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BridgeName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "poll": {
                 "$ref": "#/$defs/DurationSpec"
@@ -98660,21 +98613,9 @@
                   "string",
                   "null"
                 ]
-              },
-              "token": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/SecretSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             },
             "required": [
-              "kind",
               "remote",
               "poll"
             ],
@@ -101993,50 +101934,6 @@
           "SecretName": {
             "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
             "type": "string"
-          },
-          "SecretSource": {
-            "description": "Secret value source resolved only outside the box.",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "env": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "env"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "file": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "exec": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "exec"
-                ],
-                "type": "object"
-              }
-            ]
           },
           "Seq": {
             "description": "Per-run gap-free event sequence number starting at 1.",

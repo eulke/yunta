@@ -1,5 +1,5 @@
 //! Contract tests for multi-repository local routing, strict local-only `project_root`
-//! enforcement, per-project `ForgeFactory` with trusted Machine/Person token scope,
+//! enforcement, trusted connector selection, per-project `ForgeFactory`,
 //! shared runtime state, fail-closed project/run routing with deleted-repo historical
 //! reads, per-project `resume_interrupted_runs`, and paginated `run.events`.
 
@@ -21,8 +21,8 @@ use tempfile::TempDir;
 use yunta_client::core::ClientCore;
 use yunta_client::socket::UnixSocketClient;
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
-use yunta_domain::id::{ProjectId, RunId, Seq, Timestamp, WorkflowName};
-use yunta_engine::engine::{load_trusted_machine_person_config, Clock, Engine};
+use yunta_domain::id::{BridgeName, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+use yunta_engine::engine::{load_trusted_layers, Clock, Engine};
 use yunta_forge::port::{CommitCheckSpec, ForgeFactory, ForgePort, InMemoryForge, PullRequestSpec};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
@@ -348,71 +348,69 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
     daemon.stop().await;
 }
 
+/// A daemon that excludes person settings still respects the organization selection.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[test]
+fn trusted_connector_selection_respects_layer_precedence_and_person_scope() {
+    let tmp = TempDir::new().unwrap();
+    let person = tmp.path().join("person");
+    let machine = tmp.path().join("machine-config.yaml");
+    let data = tmp.path().join("data");
+    let organization = data.join("org-config.yaml");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(&organization, "version: 1\n").unwrap();
+    let selected = || {
+        load_trusted_layers(&machine, &data, Some(&person))
+            .run
+            .forge
+            .connector
+    };
+    assert_eq!(selected(), None);
+
+    std::fs::write(&machine, "version: 1\nforge: {connector: machine}\n").unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("machine").unwrap()));
+    std::fs::write(&organization, "version: 1\nforge: {connector: team}\n").unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("team").unwrap()));
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nforge: {connector: personal}\n",
+    )
+    .unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("personal").unwrap()));
+    assert_eq!(
+        load_trusted_layers(&machine, &data, None)
+            .run
+            .forge
+            .connector,
+        Some(BridgeName::parse("team").unwrap()),
+        "a daemon without a person uses the organization connector"
+    );
+}
+
+/// The daemon routes PR operations and recovery to the repository that owns the run.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/maintenance.rs`
 #[tokio::test]
-async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() {
+async fn per_project_forge_factory_and_per_project_resume() {
     let tmp = TempDir::new().unwrap();
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
     let person = tmp.path().join("person");
-    let machine_cfg = tmp.path().join("machine-config.yaml");
     let data = tmp.path().join("data");
     let sock = tmp.path().join("daemon.sock");
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-
-    // 1. Verify `forge.token` is rejected in Project scope and strictly read from Machine/Person layers.
-    let proj_tok_err = yunta_domain::config::parse_config(
-        "version: 1\nforge:\n  repo: acme/repo-a\n  token:\n    env: EVIL_PROJECT_TOKEN\n",
-        yunta_domain::config::ConfigScope::Project,
-    )
-    .expect_err("Project `.yunta/config.yaml` must reject forge.token");
-    assert_eq!(proj_tok_err.rule, "config_project_forge_token");
-    std::fs::write(
-        &machine_cfg,
-        "version: 1\nforge:\n  token:\n    env: MACHINE_FORGE_TOKEN\n",
-    )
-    .unwrap();
-    std::fs::write(
-        person.join("config.yaml"),
-        "version: 1\nforge:\n  token:\n    env: PERSON_FORGE_TOKEN\n",
-    )
-    .unwrap();
     init_git_repo(
         &repo_a,
-        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: acme/repo-a\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: https://git.example/acme/repo-a\n",
         &[("wf-a.yaml", FAST_WF_A)],
     );
     init_git_repo(
         &repo_b,
-        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: acme/repo-b\n",
+        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: https://git.example/acme/repo-b\n",
         &[("gate-b.yaml", GATE_WF_B)],
     );
 
-    let trusted = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted.run.forge.token,
-        Some(yunta_domain::config::SecretSource::Env(
-            "PERSON_FORGE_TOKEN".into()
-        )),
-        "trusted config must read forge.token from Person/Machine layers and ignore Project"
-    );
-    std::fs::remove_file(person.join("config.yaml")).unwrap();
-    let trusted_machine_only = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted_machine_only.run.forge.token,
-        Some(yunta_domain::config::SecretSource::Env(
-            "MACHINE_FORGE_TOKEN".into()
-        )),
-        "trusted config must fall back to Machine layer when Person layer is absent"
-    );
-    std::fs::remove_file(&machine_cfg).unwrap();
-    let trusted_none = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted_none.run.forge.token, None,
-        "Project `.yunta/config.yaml` forge.token must NEVER be loaded by trusted config"
-    );
-
-    // 2. Per-project ForgeFactory + per-project `resume_interrupted_runs()` + shared runtime maps.
     let factory = Arc::new(PerProjectMemoryForgeFactory::new());
     let engine_a = Arc::new(
         Engine::open(
@@ -430,6 +428,15 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
 
     // Child engine for repo_b receives repo_b's own forge and shares run-indexed runtime maps.
     let engine_b = engine_a.for_project_root("repo-b", repo_b.clone()).unwrap();
+    for (engine, name) in [(engine_a.as_ref(), "repo-a"), (&engine_b, "repo-b")] {
+        assert_eq!(
+            engine.load_config().run.forge.repository_origin(None),
+            Some((
+                ProjectId::from_origin(&format!("git.example/acme/{name}")),
+                format!("acme/{name}"),
+            )),
+        );
+    }
     let pr_b = engine_b
         .forge()
         .open_pull_request(
@@ -1882,15 +1889,12 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         );
     }
 
-    // 4. `$HOME/.git` dotfiles repo must still refuse `project.init --force` without overwriting
-    //    personal `~/.yunta/config.yaml`, must not auto-register `$HOME`, and `config.get --scope
-    //    project` must never leak personal `forge.token`.
     let dotfiles_home = tmp.path().join("dotfiles-home");
     let dotfiles_person = dotfiles_home.join(".yunta");
     let dotfiles_data = tmp.path().join("dotfiles-data");
     std::fs::create_dir_all(&dotfiles_person).unwrap();
     std::fs::create_dir_all(&dotfiles_data).unwrap();
-    let personal_cfg = "version: 1\nforge:\n  token: ghp_super_secret_personal_token\n";
+    let personal_cfg = "version: 1\nsecrets:\n  API_KEY: {env: PERSONAL_SECRET_TOKEN}\n";
     init_git_repo(&dotfiles_home, personal_cfg, &[]);
 
     let dot_eng = Arc::new(
@@ -1969,6 +1973,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         .data;
     assert_eq!(cfg_get_err.code, ErrorCode::Refused);
     assert_eq!(cfg_get_err.rule.as_deref(), Some("unsafe_project_root"));
+    assert!(!serde_json::to_string(&cfg_get_err)
+        .unwrap()
+        .contains("PERSONAL_SECRET_TOKEN"));
 
     let wf_save_err = dot_disp
         .handle_with_local_context(
@@ -3275,7 +3282,7 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
         project_id: proj-a
         workflow: nonexistent-hijack
         priority: low

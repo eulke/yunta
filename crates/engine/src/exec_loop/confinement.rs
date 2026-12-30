@@ -33,7 +33,7 @@ use yunta_workspace::git_folder::GitFolder;
 
 use crate::refusal::LaunchFailure;
 
-/// Resolves the secrets a launch declares from the live `secrets:` (never `forge.token`).
+/// Resolves the secrets a launch declares from the live `secrets:`.
 ///
 /// A name no trusted layer declares, or whose source gives no value, fails the launch: a run
 /// checks its secret names when it starts, but the host config is read again at every launch,
@@ -1756,7 +1756,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.run.judges.push("judge.sh".to_string());
         cfg.run.judges.push("tests/golden/**".to_string());
-        cfg.run.judges.push(".github/**".to_string());
+        cfg.run.judges.push(".ci/**".to_string());
         cfg.run
             .permissions
             .paths_deny
@@ -1764,8 +1764,8 @@ mod tests {
         std::fs::create_dir_all(tree.join("tests/golden")).expect("golden");
         std::fs::write(tree.join("tests/golden/a.snap"), "a").expect("a.snap");
         std::fs::write(tree.join("tests/golden/b.snap"), "b").expect("b.snap");
-        std::fs::create_dir_all(tree.join(".github/workflows")).expect("workflows");
-        std::fs::write(tree.join(".github/workflows/ci.yml"), "name: ci").expect("ci.yml");
+        std::fs::create_dir_all(tree.join(".ci/workflows")).expect("workflows");
+        std::fs::write(tree.join(".ci/workflows/ci.yml"), "name: ci").expect("ci.yml");
 
         let empty_approved = BTreeSet::new();
         for decl in builtin_declarations() {
@@ -1837,7 +1837,7 @@ mod tests {
 
         // Scoped JudgeChange approval lifts ONLY the approved judge files (`judge.sh` and
         // `tests/golden/a.snap`) while keeping unapproved sibling files (`tests/golden/b.snap`),
-        // unrelated judge globs (`.github`), `.git`, `.yunta`, and `paths_deny` protected.
+        // unrelated judge globs (`.ci`), `.git`, `.yunta`, and `paths_deny` protected.
         let partial_approved =
             BTreeSet::from(["judge.sh".to_string(), "tests/golden/a.snap".to_string()]);
         let approved = build_session_box(&SessionBoxInput {
@@ -1870,20 +1870,20 @@ mod tests {
         assert!(approved
             .protected
             .contains(&tree.join("tests/golden/b.snap")));
-        assert!(approved.protected.contains(&tree.join(".github")));
+        assert!(approved.protected.contains(&tree.join(".ci")));
         assert!(approved.protected.contains(&tree.join("secrets.env")));
         assert!(approved.protected.contains(&tree.join(".git")));
         assert!(approved.protected.contains(&tree.join(".yunta")));
 
-        // Nested approved judge file inside a recursive `**` judge glob (`.github/workflows/ci.yml`
-        // under `.github/**`): intermediate `.github/workflows` dir and approved leaf are omitted
+        // Nested approved judge file inside a recursive `**` judge glob (`.ci/workflows/ci.yml`
+        // under `.ci/**`): intermediate `.ci/workflows` dir and approved leaf are omitted
         // from `protected`, while sibling files and sibling subdirs stay protected in both
         // OS confinement and `DefaultPolicyBroker`.
-        std::fs::write(tree.join(".github/workflows/release.yml"), "name: release")
+        std::fs::write(tree.join(".ci/workflows/release.yml"), "name: release")
             .expect("release.yml");
-        std::fs::create_dir_all(tree.join(".github/scripts")).expect("scripts");
-        std::fs::write(tree.join(".github/scripts/check.sh"), "#!/bin/sh\n").expect("check.sh");
-        let nested_approved = BTreeSet::from([".github/workflows/ci.yml".to_string()]);
+        std::fs::create_dir_all(tree.join(".ci/scripts")).expect("scripts");
+        std::fs::write(tree.join(".ci/scripts/check.sh"), "#!/bin/sh\n").expect("check.sh");
+        let nested_approved = BTreeSet::from([".ci/workflows/ci.yml".to_string()]);
         let nested_conf = build_session_box(&SessionBoxInput {
             tree: &tree,
             project_root: &tree,
@@ -1907,19 +1907,15 @@ mod tests {
             host_paths: &host_paths,
         })
         .expect("build nested approved confinement");
-        assert!(!nested_conf.protected.contains(&tree.join(".github")));
+        assert!(!nested_conf.protected.contains(&tree.join(".ci")));
+        assert!(!nested_conf.protected.contains(&tree.join(".ci/workflows")));
         assert!(!nested_conf
             .protected
-            .contains(&tree.join(".github/workflows")));
-        assert!(!nested_conf
-            .protected
-            .contains(&tree.join(".github/workflows/ci.yml")));
+            .contains(&tree.join(".ci/workflows/ci.yml")));
         assert!(nested_conf
             .protected
-            .contains(&tree.join(".github/workflows/release.yml")));
-        assert!(nested_conf
-            .protected
-            .contains(&tree.join(".github/scripts")));
+            .contains(&tree.join(".ci/workflows/release.yml")));
+        assert!(nested_conf.protected.contains(&tree.join(".ci/scripts")));
 
         let uncond = unconditional_protected_patterns(&cfg.run);
         let broker_protected =
@@ -1927,7 +1923,7 @@ mod tests {
         let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
         let broker = yunta_providers::port::DefaultPolicyBroker::new(
             tree.clone(),
-            &[".github/workflows/ci.yml".to_string()],
+            &[".ci/workflows/ci.yml".to_string()],
             broker_protected,
             true,
         )
@@ -1936,15 +1932,15 @@ mod tests {
         .expect("broker");
         use yunta_providers::port::{PermissionDecision, PolicyBroker};
         assert!(matches!(
-            broker.authorize_write(&tree.join(".github/workflows/ci.yml")),
+            broker.authorize_write(&tree.join(".ci/workflows/ci.yml")),
             PermissionDecision::Allow
         ));
         assert!(matches!(
-            broker.authorize_write(&tree.join(".github/workflows/release.yml")),
+            broker.authorize_write(&tree.join(".ci/workflows/release.yml")),
             PermissionDecision::Deny { .. }
         ));
         assert!(matches!(
-            broker.authorize_write(&tree.join(".github/workflows/new.yml")),
+            broker.authorize_write(&tree.join(".ci/workflows/new.yml")),
             PermissionDecision::Deny { .. }
         ));
     }
@@ -2346,10 +2342,10 @@ mod tests {
         let home = tmp.path().join("home");
         let data = tmp.path().join("data");
         let project = tmp.path().join("repo");
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        for directory in KNOWN_CREDENTIAL_DIRS {
+            std::fs::create_dir_all(home.join(directory)).unwrap();
+        }
         std::fs::create_dir_all(home.join(".cargo")).unwrap();
-        std::fs::create_dir_all(home.join(".yunta")).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&project).unwrap();
 
@@ -2381,10 +2377,9 @@ mod tests {
                 &project.join("worktree"),
                 None,
             );
-            assert!(unreadable.contains(&home.join(".ssh")));
-            assert!(unreadable.contains(&home.join(".yunta")));
-            assert!(unreadable.contains(&home.join(".config/gh")));
-            assert!(unreadable.contains(&home.join("Library/Keychains")));
+            for directory in KNOWN_CREDENTIAL_DIRS {
+                assert!(unreadable.contains(&home.join(directory)), "{directory}");
+            }
             assert!(unreadable.contains(&home.join(".cargo/credentials.toml")));
             assert!(unreadable.contains(&home.join(".netrc")));
             assert!(!readable.contains(&PathBuf::from("/")));
@@ -2398,7 +2393,7 @@ mod tests {
             if mode != ReadMode::Open {
                 assert!(
                     readable.contains(&home.join(".config")),
-                    "trusted ~/.config must remain readable while ~/.config/gh stays unreadable"
+                    "trusted ~/.config must remain readable while its credential directories stay unreadable"
                 );
                 assert!(readable.contains(&home.join(".cargo")));
             }

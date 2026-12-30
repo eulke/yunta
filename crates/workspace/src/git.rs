@@ -75,13 +75,19 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
+/// HTTP Basic login supplied by the caller for authenticated Git operations.
+#[derive(Clone)]
+pub struct HttpsGitToken {
+    pub username: String,
+    pub token: String,
+}
+
 /// Explicit authentication context supplied strictly to network `git` operations
 /// (`push`, `fetch`, `clone`) while preserving hook-free, config-isolated execution.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RemoteGitAuth {
-    /// Optional HTTPS personal-access or bearer token delivered through an ephemeral `0600`
-    /// token file and `GIT_ASKPASS` helper (never written to git config or CLI args).
-    pub https_token: Option<String>,
+    /// The helper reads the token from an ephemeral `0600` file.
+    pub https_token: Option<HttpsGitToken>,
     /// Optional `SSH_AUTH_SOCK` socket path forwarded to SSH remotes.
     pub ssh_auth_sock: Option<PathBuf>,
     /// Optional explicit `GIT_SSH_COMMAND` forwarded to SSH remotes.
@@ -92,11 +98,9 @@ pub struct RemoteGitAuth {
 }
 
 impl RemoteGitAuth {
-    /// Captures ambient `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND` from the daemon environment
-    /// alongside an optional trusted `https_token` and optional HTTPS host allowlist.
+    /// Only the daemon's SSH agent and command are ambient Git credentials.
     #[must_use]
-    pub fn from_ambient(https_token: Option<String>, token_hosts: Vec<String>) -> Self {
-        let https_token = https_token.filter(|t| !t.trim().is_empty());
+    pub fn from_ambient() -> Self {
         let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -105,14 +109,9 @@ impl RemoteGitAuth {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         Self {
-            https_token,
             ssh_auth_sock,
             git_ssh_command,
-            token_hosts: token_hosts
-                .into_iter()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
-                .collect(),
+            ..Self::default()
         }
     }
 }
@@ -281,15 +280,16 @@ impl HermeticGit {
 
         // Keep the ephemeral token file alive across `cmd.output()` and auto-unlink on drop.
         let mut _token_file_guard: Option<tempfile::TempPath> = None;
-        let active_token = auth
+        let login = auth
             .https_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
+            .as_ref()
+            .map(|login| (login.username.trim(), login.token.trim()))
+            .filter(|(name, token)| !name.is_empty() && !token.is_empty());
         let allowed_hosts_csv = build_allowed_hosts_csv(&auth.token_hosts);
-        if let (Some(tok), Some(hosts_csv)) = (active_token, allowed_hosts_csv.as_deref()) {
+        if let (Some((username, tok)), Some(hosts_csv)) = (login, allowed_hosts_csv.as_deref()) {
             let token_path = write_ephemeral_token_file(&self.scratch_dir, tok)?;
             cmd.env("GIT_ASKPASS", &self.askpass_path)
+                .env("YUNTA_GIT_ASKPASS_USERNAME", username)
                 .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &token_path)
                 .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", hosts_csv);
             _token_file_guard = Some(token_path);
@@ -325,7 +325,7 @@ impl HermeticGit {
         drop(_token_file_guard);
         let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if let Some(tok) = active_token {
+        if let Some((_, tok)) = login {
             if stdout.contains(tok) {
                 stdout = stdout.replace(tok, "[REDACTED]");
             }
@@ -1530,7 +1530,7 @@ fn write_askpass_helper(scratch_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         "#!/bin/sh\n",
         "prompt=\"$1\"\n",
         "case \"$prompt\" in\n",
-        "  \"Username for \"*) printf '%s\\n' \"x-access-token\" ;;\n",
+        "  \"Username for \"*) printf '%s\\n' \"$YUNTA_GIT_ASKPASS_USERNAME\" ;;\n",
         "  \"Password for \"*)\n",
         "    host=\"${prompt#*://}\"\n",
         "    host=\"${host%%/*}\"\n",
@@ -1915,29 +1915,37 @@ mod tests {
         );
     }
 
+    fn token_for_git(token: &str) -> HttpsGitToken {
+        HttpsGitToken {
+            username: "builder".into(),
+            token: token.into(),
+        }
+    }
+
     #[test]
     fn remote_git_auth_filters_by_scheme_and_host_and_force_with_lease_repushes_safely() {
         let auth = RemoteGitAuth {
-            https_token: Some("ghp_secret_123".to_string()),
+            https_token: Some(token_for_git("fixture_secret_123")),
             ssh_auth_sock: Some(PathBuf::from("/tmp/agent.sock")),
             git_ssh_command: Some("ssh -o BatchMode=yes".to_string()),
-            token_hosts: vec!["github.com".to_string()],
+            token_hosts: vec!["git.example".to_string()],
         };
         // HTTPS to allowed host forwards token only (no SSH vars).
-        let gh = filter_auth_for_url("https://github.com/org/repo.git", &auth);
-        assert_eq!(gh.https_token.as_deref(), Some("ghp_secret_123"));
-        assert!(gh.ssh_auth_sock.is_none());
+        let allowed = filter_auth_for_url("https://git.example/org/repo.git", &auth);
+        let login = allowed.https_token.unwrap();
+        assert_eq!(login.username, "builder");
+        assert_eq!(login.token, "fixture_secret_123");
+        assert!(allowed.ssh_auth_sock.is_none());
 
-        // HTTPS to unrelated host never receives forge token.
         let other = filter_auth_for_url("https://evil.example/org/repo.git", &auth);
         assert!(other.https_token.is_none());
 
         // Plaintext non-loopback HTTP never receives token.
-        let http = filter_auth_for_url("http://github.com/org/repo.git", &auth);
+        let http = filter_auth_for_url("http://git.example/org/repo.git", &auth);
         assert!(http.https_token.is_none());
 
         // SSH remote receives SSH agent/command only (never HTTPS token).
-        let ssh = filter_auth_for_url("git@github.com:org/repo.git", &auth);
+        let ssh = filter_auth_for_url("git@git.example:org/repo.git", &auth);
         assert!(ssh.https_token.is_none());
         assert_eq!(ssh.ssh_auth_sock, Some(PathBuf::from("/tmp/agent.sock")));
         assert_eq!(ssh.git_ssh_command.as_deref(), Some("ssh -o BatchMode=yes"));
@@ -1950,22 +1958,22 @@ mod tests {
         // IPv6 host matching normalizes optional brackets across bare and bracketed allowlists,
         // allowing loopback HTTP and HTTPS while still rejecting plaintext non-loopback HTTP.
         let ipv6_bare_auth = RemoteGitAuth {
-            https_token: Some("ghp_v6_tok".to_string()),
+            https_token: Some(token_for_git("fixture_v6_tok")),
             ssh_auth_sock: None,
             git_ssh_command: None,
             token_hosts: vec!["::1".to_string(), "2001:db8::1".to_string()],
         };
         let ipv6_bracketed_auth = RemoteGitAuth {
-            https_token: Some("ghp_v6_tok".to_string()),
+            https_token: Some(token_for_git("fixture_v6_tok")),
             ssh_auth_sock: None,
             git_ssh_command: None,
             token_hosts: vec!["[::1]".to_string(), "[2001:db8::1]".to_string()],
         };
         for v6_auth in [&ipv6_bare_auth, &ipv6_bracketed_auth] {
             let lo = filter_auth_for_url("http://[::1]:8080/repo.git", v6_auth);
-            assert_eq!(lo.https_token.as_deref(), Some("ghp_v6_tok"));
+            assert_eq!(lo.https_token.unwrap().token, "fixture_v6_tok");
             let https_v6 = filter_auth_for_url("https://[2001:db8::1]/org/repo.git", v6_auth);
-            assert_eq!(https_v6.https_token.as_deref(), Some("ghp_v6_tok"));
+            assert_eq!(https_v6.https_token.unwrap().token, "fixture_v6_tok");
             let plain_v6 = filter_auth_for_url("http://[2001:db8::1]/org/repo.git", v6_auth);
             assert!(
                 plain_v6.https_token.is_none(),
@@ -2046,7 +2054,7 @@ mod tests {
 
         // Tiny loopback HTTP server returning 401 Basic challenge, recording Authorization headers,
         // and echoing the secret token in an error response to verify stderr scrubbing.
-        let secret_token = "ghp_super_secret_askpass_987654321";
+        let secret_token = "fixture_super_secret_askpass_987654321";
         let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2102,7 +2110,7 @@ mod tests {
         git.run(&repo, &["remote", "add", "origin", &allowed_url])
             .unwrap();
         let auth_loopback = RemoteGitAuth {
-            https_token: Some(secret_token.to_string()),
+            https_token: Some(token_for_git(secret_token)),
             ssh_auth_sock: None,
             git_ssh_command: None,
             token_hosts: vec!["127.0.0.1".to_string()],
@@ -2120,9 +2128,15 @@ mod tests {
             "stderr error must scrub active token: {err_msg}"
         );
 
-        // 1b. Direct askpass script check: bare-port IPv6, bracketed IPv6+port, and unlisted host.
         #[cfg(unix)]
         {
+            let login = Command::new(&git.askpass_path)
+                .arg("Username for 'https://git.example': ")
+                .env("YUNTA_GIT_ASKPASS_USERNAME", "builder")
+                .output()
+                .unwrap();
+            assert!(login.status.success());
+            assert_eq!(login.stdout, b"builder\n");
             let tok_tmp = write_ephemeral_token_file(&scratch, secret_token).unwrap();
             let allowed_ipv6 =
                 build_allowed_hosts_csv(&["2001:db8::1".to_string(), "::1".to_string()]).unwrap();
@@ -2185,7 +2199,7 @@ mod tests {
             "ephemeral token file must be unlinked on drop: {leftover_toks:?}"
         );
 
-        // 2. Untrusted `pushurl` override on a `github.com` fetch remote MUST NOT leak token!
+        // 2. Untrusted `pushurl` override on a `git.example` fetch remote MUST NOT leak token!
         captured_auth.lock().unwrap().clear();
         git.run(
             &repo,
@@ -2193,7 +2207,7 @@ mod tests {
                 "remote",
                 "set-url",
                 "origin",
-                "https://github.com/org/repo.git",
+                "https://git.example/org/repo.git",
             ],
         )
         .unwrap();
@@ -2202,16 +2216,16 @@ mod tests {
             &["remote", "set-url", "--push", "origin", &allowed_url],
         )
         .unwrap();
-        let auth_github_only = RemoteGitAuth {
-            https_token: Some(secret_token.to_string()),
+        let auth_trusted_only = RemoteGitAuth {
+            https_token: Some(token_for_git(secret_token)),
             ssh_auth_sock: None,
             git_ssh_command: None,
-            token_hosts: vec!["github.com".to_string()],
+            token_hosts: vec!["git.example".to_string()],
         };
-        let _ = git.push_branch_with_auth(&repo, "origin", "main", None, &auth_github_only);
+        let _ = git.push_branch_with_auth(&repo, "origin", "main", None, &auth_trusted_only);
         assert!(
             captured_auth.lock().unwrap().is_empty(),
-            "pushurl to untrusted host must NEVER receive github.com token"
+            "pushurl to untrusted host must NEVER receive git.example token"
         );
 
         // 3. Knowledge mirror refresh re-pins `origin` to new location so old host is not fetched.

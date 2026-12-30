@@ -330,21 +330,21 @@ mod tests {
     #[cfg(feature = "full")]
     #[test]
     fn rejects_unpinned_tag_and_unapproved_registry_before_pull() {
-        let unpinned = sample_spec("ghcr.io/org/postgres:16");
+        let unpinned = sample_spec("registry.example/org/postgres:16");
         assert!(matches!(
-            validate_environment_spec(&unpinned, &["ghcr.io".into()]),
+            validate_environment_spec(&unpinned, &["registry.example".into()]),
             Err(EnvValidationError::UnpinnedImage { .. })
         ));
 
         let digest = "a".repeat(64);
         let unapproved = sample_spec(&format!("evil.registry.io/org/postgres@sha256:{digest}"));
         assert!(matches!(
-            validate_environment_spec(&unapproved, &["ghcr.io".into()]),
+            validate_environment_spec(&unapproved, &["registry.example".into()]),
             Err(EnvValidationError::UnapprovedRegistry { .. })
         ));
 
-        let valid = sample_spec(&format!("ghcr.io/org/postgres@sha256:{digest}"));
-        assert!(validate_environment_spec(&valid, &["ghcr.io".into()]).is_ok());
+        let valid = sample_spec(&format!("registry.example/org/postgres@sha256:{digest}"));
+        assert!(validate_environment_spec(&valid, &["registry.example".into()]).is_ok());
 
         // Docker Hub alias normalization (`index.docker.io` / `registry-1.docker.io` <-> `docker.io`).
         let hub_alias = sample_spec(&format!("index.docker.io/library/postgres@sha256:{digest}"));

@@ -206,7 +206,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             vec![tree.join(".yunta"), tree.join(".git")],
             true,
         )
-        .with_protected_patterns(&[".github/**".to_string(), "*.lock".to_string()])
+        .with_protected_patterns(&[".ci/**".to_string(), "*.lock".to_string()])
         .unwrap(),
     );
     assert!(matches!(
@@ -214,7 +214,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         PermissionDecision::Deny { .. }
     ));
     assert!(matches!(
-        policy.authorize_write(&tree.join(".github/workflows/ci.yml")),
+        policy.authorize_write(&tree.join(".ci/workflows/ci.yml")),
         PermissionDecision::Deny { .. }
     ));
     assert!(matches!(
@@ -227,7 +227,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     layers.organization = Some("{ go_on_in: [tests/**] }".parse().unwrap());
     layers.person = Some("{ ask_after_files: 4 }".parse().unwrap());
     cfg.run.permissions.paths_deny = vec!["*.lock".to_string()];
-    cfg.run.judges = vec![".github/**".to_string()];
+    cfg.run.judges = vec![".ci/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
     let (events_read, events_taken) = (Arc::clone(&events_log), Arc::clone(&events_log));
@@ -614,11 +614,11 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         "protected-paths"
     );
 
-    // Protected globs (`paths_deny: *.lock`, `judges: .github/**`, `spec_protected_files`,
+    // Protected globs (`paths_deny: *.lock`, `judges: .ci/**`, `spec_protected_files`,
     // `**`, `**/*`, `*/**`, `[a-z]*/**`, `AGENTS.md`) must all be refused whole with `protected-paths`.
     for (rpc_id, bad_path) in [
         (61, "Cargo.lock"),
-        (62, ".github/workflows/ci.yml"),
+        (62, ".ci/workflows/ci.yml"),
         (63, "tests/spec_locked.rs"),
         (64, "AGENTS.md"),
         (65, "**"),
@@ -708,15 +708,15 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         PermissionDecision::Deny { .. }
     ));
 
-    // Verify `validate_tasks_static` detects directory-exact `task.scope = [".github"]`
-    // overlapping `judges = [".github/**"]` and opens a `JudgeChange` decision.
+    // Verify `validate_tasks_static` detects directory-exact `task.scope = [".ci"]`
+    // overlapping `judges = [".ci/**"]` and opens a `JudgeChange` decision.
     let judge_dir_plan = PlanDocument {
         steps: vec![PlanStep {
-            scope: vec![".github".to_string()],
+            scope: vec![".ci".to_string()],
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "FAIL_ON_BASE".into(),
                 proves: "judge dir check".into(),
-                proof: vec![".github".into()],
+                proof: vec![".ci".into()],
                 guard: false,
                 environment: None,
             }],
@@ -745,7 +745,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     );
     assert!(
         judge_dir_resp["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "directory-exact `.github` against judge `.github/**` must open JudgeChange decision: {judge_dir_resp}"
+        "directory-exact `.ci` against judge `.ci/**` must open JudgeChange decision: {judge_dir_resp}"
     );
     state.lock().unwrap().parked_decision = None;
 
@@ -5143,12 +5143,12 @@ async fn judge_change_deny_blocks_document_and_approve_allows_judge_edit() {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(proj.join(".yunta")).unwrap();
-    std::fs::create_dir_all(proj.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(proj.join(".ci/workflows")).unwrap();
     std::fs::write(proj.join("judge.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::write(proj.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    std::fs::write(proj.join(".ci/workflows/ci.yml"), "name: ci\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\njudges:\n  - judge.sh\n  - '.github/**'\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\njudges:\n  - judge.sh\n  - '.ci/**'\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -5293,7 +5293,7 @@ nodes:
                             assert_eq!(resp["result"]["isError"], false, "{resp}");
                         } else if turn.prompt.contains("Apply judge update") {
                             // Approved `judge.sh` is allowed inside the approved task scope,
-                            // while unrelated judge `.github/workflows/ci.yml` remains DENIED!
+                            // while unrelated judge `.ci/workflows/ci.yml` remains DENIED!
                             assert!(
                                 matches!(
                                     spec.policy.authorize_write(&spec.tree.join("judge.sh")),
@@ -5303,17 +5303,16 @@ nodes:
                             );
                             assert!(
                                 matches!(
-                                    spec.policy.authorize_write(
-                                        &spec.tree.join(".github/workflows/ci.yml")
-                                    ),
+                                    spec.policy
+                                        .authorize_write(&spec.tree.join(".ci/workflows/ci.yml")),
                                     PermissionDecision::Deny { .. }
                                 ),
-                                "unrelated judge .github/workflows/ci.yml must remain denied"
+                                "unrelated judge .ci/workflows/ci.yml must remain denied"
                             );
                             // `go_outside_plan` must ALWAYS refuse judge paths even after JudgeChange!
                             let sock = spec.mcp_socket.as_ref().unwrap();
                             let (mut reader, mut wr) = connect_mcp_socket(sock).await;
-                            for bad in ["judge.sh", ".github/workflows/ci.yml"] {
+                            for bad in ["judge.sh", ".ci/workflows/ci.yml"] {
                                 let rs = socket_rpc(
                                     &mut reader,
                                     &mut wr,
@@ -5338,7 +5337,7 @@ nodes:
                                 .unwrap();
                         } else if turn.prompt.contains("Post-fix scope tree check") {
                             // Downstream `scope: tree` agent node NEVER inherits task JudgeChange
-                            // exemptions: BOTH `judge.sh` AND `.github/workflows/ci.yml` stay DENIED!
+                            // exemptions: BOTH `judge.sh` AND `.ci/workflows/ci.yml` stay DENIED!
                             assert!(
                                 matches!(
                                     spec.policy.authorize_write(&spec.tree.join("judge.sh")),
@@ -5348,12 +5347,11 @@ nodes:
                             );
                             assert!(
                                 matches!(
-                                    spec.policy.authorize_write(
-                                        &spec.tree.join(".github/workflows/ci.yml")
-                                    ),
+                                    spec.policy
+                                        .authorize_write(&spec.tree.join(".ci/workflows/ci.yml")),
                                     PermissionDecision::Deny { .. }
                                 ),
-                                "scope: tree agent node must keep .github/workflows/ci.yml protected"
+                                "scope: tree agent node must keep .ci/workflows/ci.yml protected"
                             );
                         }
                         let _ = events_tx
@@ -8582,7 +8580,7 @@ env:
 forge:
   remote: upstream
   repo: acme/demo
-  token: { env: GH_TOKEN }
+  connector: team
 permissions:
   outside_plan: { ask_in: [src/**], ask_after_files: 2 }
 "#,
@@ -8681,7 +8679,10 @@ nodes:
         .expect("RunCreated present");
     assert_eq!(created_cfg.forge.remote, "upstream");
     assert_eq!(created_cfg.forge.repo.as_deref(), Some("acme/demo"));
-    assert!(created_cfg.forge.token.is_some());
+    assert_eq!(
+        created_cfg.forge.connector,
+        Some(yunta_domain::id::BridgeName::parse("team").unwrap())
+    );
     assert_eq!(
         created_cfg.default_loads,
         yunta_domain::config::LoadsPolicy::Person

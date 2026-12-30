@@ -627,7 +627,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
             "unsafe git URL `{bad_url}` must be rejected"
         );
     }
-    assert!(validate_git_knowledge_url("https://github.com/org/rules.git").is_ok());
+    assert!(validate_git_knowledge_url("https://git.example/org/rules.git").is_ok());
 }
 
 #[tokio::test]
@@ -1638,7 +1638,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
             "unsafe git location `{bad}` must be rejected"
         );
     }
-    assert!(validate_git_knowledge_url("git@github.com:org/rules.git").is_ok());
+    assert!(validate_git_knowledge_url("git@git.example:org/rules.git").is_ok());
 
     // 3. `RagAuthMode::ActorOidc` fails closed without an actor OIDC token even if a stored credential exists.
     engine

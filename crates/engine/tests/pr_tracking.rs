@@ -50,6 +50,10 @@ impl Fixture {
     }
 
     fn engine(&self) -> Arc<Engine> {
+        self.engine_with(self.forge.clone())
+    }
+
+    fn engine_with(&self, forge: Arc<dyn ForgePort>) -> Arc<Engine> {
         let root = self.dir.path();
         let elapsed = self.elapsed.clone();
         Arc::new(
@@ -57,7 +61,7 @@ impl Fixture {
                 root.join("repo"),
                 root.join("person"),
                 root.join("data"),
-                self.forge.clone(),
+                forge,
                 Arc::new(move || now().saturating_add_millis(elapsed.load(Ordering::Relaxed))),
                 true,
                 yunta_testkit::host::host_paths(root.join("home")),
@@ -535,4 +539,56 @@ async fn a_human_approval_cannot_enable_automatic_merge_of_a_different_commit() 
         .any(|event| matches!(&event.body,
         EventBody::NodeFailed { node, failure: yunta_domain::event::Failure::Forge { .. }, .. }
             if node.as_str() == "enable")));
+}
+
+/// A restarted daemon cannot follow a different provider's PR with the same number.
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/config.rs`, `crates/engine/src/target.rs`
+#[tokio::test]
+async fn the_connector_and_repository_stay_with_the_run_after_a_restart() {
+    use yunta_domain::id::BridgeName;
+    use yunta_forge::program::ProgramForge;
+
+    let f = Fixture::new();
+    let person = f.dir.path().join("person");
+    std::fs::create_dir_all(&person).unwrap();
+    let open = |provider: &str, repo: &str| {
+        std::fs::write(
+            person.join("config.yaml"),
+            format!("version: 1\nforge: {{ connector: {provider}, repo: {repo} }}\n"),
+        )
+        .unwrap();
+        let double = f.forge.clone();
+        let original = provider == "office" && repo == "org/app";
+        f.engine_with(Arc::new(ProgramForge::new(
+            BridgeName::parse(provider).unwrap(),
+            repo.into(),
+            || Ok(()),
+            move |op| {
+                assert!(original, "a different binding must receive no operation");
+                Ok(op.execute(double.as_ref()))
+            },
+        )))
+    };
+    let engine = open("office", "org/app");
+    let run = f
+        .start(
+            &engine,
+            r#"  watch:
+    kind: gate
+    after: [publish]
+    external: pull_request
+    options: [{id: done, on: ci_passed}, {id: merged}, {id: closed}]"#,
+        )
+        .await;
+    let end = engine.fold_run_state(&run).unwrap().last_seq;
+    drop(engine);
+    f.forge.set_facts(1, f.facts());
+    for (provider, repo) in [("other", "org/app"), ("office", "org/elsewhere")] {
+        let engine = open(provider, repo);
+        let err = engine.hear_from_the_forge(&run).await.unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("forge_binding_changed"));
+        assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, end);
+    }
+    let restored = open("office", "org/app");
+    assert!(restored.hear_from_the_forge(&run).await.unwrap());
 }

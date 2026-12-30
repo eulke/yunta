@@ -887,7 +887,7 @@ mod tests {
         let mut locked = LockedPack {
             version: "1.0.0".into(),
             origin: PackOrigin::Git {
-                url: "https://github.com/eulke/yunta.git".into(),
+                url: "https://git.example/eulke/yunta.git".into(),
                 dir: Some("packs/bugfix-repro".into()),
                 reference: "main".into(),
                 commit: "0000000000000000000000000000000000000000".into(),
