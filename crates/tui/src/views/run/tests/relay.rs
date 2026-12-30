@@ -4,7 +4,7 @@
 //! Which line goes where, and who may choose, is the script's.
 
 use ratatui::style::Modifier;
-use yunta_domain::config::ConfigScope;
+use yunta_domain::config::{ConfigScope, RunnerIcon};
 use yunta_domain::id::SessionId;
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_domain::settings::{form, ConfigEdit};
@@ -100,6 +100,108 @@ fn watched_by_an_admin(run: RecordedRun, size: (u16, u16), theme: &TuiTheme) -> 
 
 fn is_relay(stop: &Stop) -> bool {
     matches!(stop, Stop::Relay(_))
+}
+
+/// The two reviewers use one model. Their sessions arrive in the opposite order to the
+/// addresses, and another runner takes the second role.
+///
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/render/src/relay.rs`
+#[test]
+fn runner_icons_follow_the_session_in_the_thread_and_the_recipient_list() {
+    let mut run = RecordedRun::in_state("beside_reviewing").unwrap();
+    let sessions = &mut run.run.sessions;
+    let first = sessions
+        .iter_mut()
+        .find(|s| s.runner == "reviewer")
+        .unwrap();
+    first.icon = Some(RunnerIcon::Owl);
+    let model = (first.model.clone(), first.model_name.clone());
+    let second = sessions
+        .iter_mut()
+        .find(|s| s.runner == "reviewer-alt")
+        .unwrap();
+    (second.model, second.model_name) = model;
+    second.runner = "rescue".into();
+    second.icon = Some(RunnerIcon::Fox);
+    let entry = run.thread.entries.last_mut().unwrap();
+    let ThreadEntryBody::Step { by, .. } = &mut entry.body else {
+        panic!("the review has a row")
+    };
+    *by = Some("reviewer-alt · Opus 5.6 · High".into());
+    sessions.reverse();
+
+    let mut watched = Watched::open_run(run, SMALL, &TuiTheme::plain_ascii());
+    let grid = watched.at.look().grid();
+    assert!(grid.is_ascii(), "{grid}");
+    for words in [
+        "review [Owl] reviewer - Opus 5.6",
+        "review [Fox] rescue - reviewer-alt - Opus 5.6",
+        "[Owl] To review - reviewer",
+    ] {
+        assert!(grid.contains(words), "missing {words}\n{grid}");
+    }
+    let mut private = watched.clone();
+    private.letter('a');
+    let chat = private.at.look().grid();
+    assert!(chat.contains("Only you see it."), "{chat}");
+    assert!(!chat.contains("[Owl]") && !chat.contains("[Fox]"), "{chat}");
+    watched.walk("the recipients", &|stop| matches!(stop, Stop::Recipient));
+    watched.press(KeyCode::Enter);
+    let list = watched.at.look().grid();
+    assert!(list.contains("[Owl] To review - reviewer"), "{list}");
+    assert!(
+        list.contains("[Fox] rescue - To review - reviewer-alt"),
+        "{list}"
+    );
+    watched.press(KeyCode::Down);
+    watched.press(KeyCode::Enter);
+    let chosen = watched.at.look().grid();
+    assert!(
+        chosen.contains("[Fox] rescue - To review - reviewer-alt"),
+        "{chosen}"
+    );
+}
+
+/// The CLI substitutes a model inside the same session. The agent's name stays with
+/// the model that writes the answer and with the step in the record.
+///
+/// Reached by: `crates/render/src/relay.rs`, `crates/render/src/run_window/listening.rs`, `crates/engine/src/thread.rs`
+#[test]
+fn runner_icons_stay_with_the_runner_when_its_model_changes() {
+    let mut run = flagged_once("Opus 5.6", "Opus 4.8");
+    let agent = run.run.sessions.last_mut().unwrap();
+    agent.icon = Some(RunnerIcon::Owl);
+    let mut message = run.thread.entries.last().unwrap().clone();
+    message.id = "message:2".into();
+    message.body = ThreadEntryBody::Message {
+        session: agent.id.clone(),
+        to: "plan · builder".into(),
+        by: "you".into(),
+        text: "Check the tests.".into(),
+        interrupts: false,
+        idempotency_key: None,
+    };
+    run.thread.entries.push(message);
+    let mut watched = Watched::open_run(run, WIDE, &TuiTheme::plain_unicode());
+    let grid = watched.at.look().grid();
+    assert!(
+        grid.contains("To [Owl] plan · builder · Accepted by Yunta"),
+        "{grid}"
+    );
+    assert!(grid.contains("[Owl] builder · Opus 5.6"), "{grid}");
+    assert!(grid.contains("[Owl] builder · Opus 4.8"), "{grid}");
+    assert!(
+        grid.lines()
+            .any(|s| s.contains('⇄') && s.contains("[Owl] builder")),
+        "{grid}"
+    );
+    watched.letter('r');
+    watched.types("]]");
+    let usage = watched.at.look().grid();
+    assert!(usage.contains("[Owl] builder"), "{usage}");
+    watched.letter(']');
+    let record = watched.at.look().grid();
+    assert!(record.contains("[Owl] builder: Opus"), "{record}");
 }
 
 /// The same step before the model of the person came back.

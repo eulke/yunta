@@ -24,6 +24,7 @@ import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetsAt } from "../../components/QuotaWindows";
+import { partKey } from "../../lib/format";
 import { markOf } from "../../lib/marks";
 import type { ErrorCode, MeterLevel, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
@@ -50,6 +51,7 @@ import {
   RUN_ADDRESS,
   RunDaemon,
   renderRunApp,
+  type Sight,
   settle,
 } from "./runWindowApp";
 import {
@@ -123,7 +125,7 @@ function one<T extends HTMLElement = HTMLElement>(
 /** What a button is called: its words without whom it goes to or why it is off. */
 function labelOf(button: HTMLElement): string {
   const named_ = button.getAttribute("aria-label");
-  if (named_) return named_;
+  if (named_) return named_.replace(/^Send to .+$/, "Send");
   const copy = button.cloneNode(true) as HTMLElement;
   for (const aside of all("small, [hidden], .run-recommended", copy)) aside.remove();
   return words(copy);
@@ -132,6 +134,7 @@ function labelOf(button: HTMLElement): string {
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, model: null, off: null };
 const NOTE = { says: "", editable: true };
+const WAY = { picked: false, blocked: null };
 const PILL = ".run-goes-on > .pill";
 
 function shownButton(button: HTMLElement) {
@@ -139,7 +142,7 @@ function shownButton(button: HTMLElement) {
   expect(button.getAttribute("aria-disabled")).toBe(String(why !== null));
   return {
     label: labelOf(button),
-    to: words(button.querySelector("small")).replace(/^→ /, "") || null,
+    to: words(button.querySelector("small > span:last-child")) || null,
     main: button.dataset.main === "true",
     recommended: button.querySelector(".run-recommended") !== null,
     model: button.previousElementSibling?.matches(PILL)
@@ -153,6 +156,18 @@ function shownButton(button: HTMLElement) {
 function signOf(box: HTMLElement): string {
   const sign = box.querySelector<SVGElement>(".run-asked > svg");
   return sign?.dataset.mark ?? markOf("Asks", "nothing");
+}
+
+function shownWay(way: HTMLElement) {
+  const input = one<HTMLInputElement>("input", way);
+  const why = way.querySelector(".way-why");
+  expect(input.getAttribute("aria-disabled")).toBe(String(why !== null));
+  return {
+    name: words(one("b", way)),
+    says: words(one("small:not(.way-why)", way)),
+    picked: input.checked,
+    blocked: why && words(why),
+  };
 }
 
 /** What there is of each when a step leaves it out, and when the page has none of it. */
@@ -388,8 +403,8 @@ function found<T>(held: T | undefined | null, name: string): T {
   return held;
 }
 
-function refusal(code: ErrorCode, fix: string): ProtocolError {
-  return { code, fix };
+function refusal(code: ErrorCode, problem: string): ProtocolError {
+  return { code, problem };
 }
 
 /** Every field a step states. One it leaves out may read anything. */
@@ -420,6 +435,7 @@ class Driver {
   constructor(
     { at, role }: ScriptCase,
     readonly byHand: boolean,
+    private readonly sight: Sight,
   ) {
     this.daemon = new RunDaemon(at, role);
     this.app = renderRunApp(this.daemon);
@@ -467,6 +483,13 @@ class Driver {
       buttons.find((button) => labelOf(button) === label),
       label,
     );
+  }
+
+  /** Presses the words that open the ways the run can go, unless they are as `open` already. */
+  private async showLeeway(open: boolean) {
+    const opens = one(".run-leeway > [role=button]", this.box());
+    if (opens.getAttribute("aria-expanded") !== String(open)) await this.click(opens);
+    expect(opens.getAttribute("aria-expanded")).toBe(String(open));
   }
 
   private card(): HTMLElement {
@@ -545,15 +568,15 @@ class Driver {
   /** Opens the evidence of `part`, or what the thread shows of it. */
   private async open({ part, passage, removed }: ScriptPlace) {
     switch (part.kind) {
-      case "task":
+      case "step":
         await this.uncover();
-        await this.click(this.inTheThread(part));
+        await this.click(one("button", this.inTheThread(part)));
         return;
       case "choice":
+        // It is read where it stands: having it in front of them is all a person does.
         await this.uncover();
-        if (this.inTheThread(part).getAttribute("aria-expanded") !== "true") {
-          await this.click(this.inTheThread(part));
-        }
+        await this.sight.comes(found(this.inTheThread(part).closest(".plan-block"), "the choices"));
+        await settle();
         return;
       case "changed_file":
         await this.goTo(this.place, {
@@ -578,27 +601,15 @@ class Driver {
     }
   }
 
-  private inTheThread(part: Extract<Part, { kind: "task" | "choice" }>): HTMLElement {
-    const title = {
-      cap: "Cap the delay at one minute",
-      overflow: "Stop the overflow at attempt 64",
-    };
-    const says =
-      part.kind === "task" ? title[part.task as keyof typeof title] : "Where does the cap live?";
-    const rows = all(".run-card button.run-row");
-    return found(
-      rows.find((row) => words(row).includes(says)),
-      says,
-    );
+  private inTheThread(part: Extract<Part, { kind: "step" | "choice" }>): HTMLElement {
+    return one(`.plan-card [data-place="${partKey(part)}"]`);
   }
 
   /** What can be done with the place that is open: `Quote in note`, `Ask about this`. */
   private acts(place: ScriptPlace): HTMLElement[] {
-    const where =
-      place.part.kind === "choice"
-        ? found(this.inTheThread(place.part).nextElementSibling, "the choice")
-        : one(".run-side");
-    const rows = all(".run-acts", where);
+    if (place.part.kind === "choice")
+      return all("button", one(".plan-acts", this.inTheThread(place.part)));
+    const rows = all(".run-acts", one(".run-side"));
     // Under the chosen lines there are some of their own.
     return all("button", found(place.passage ? rows.at(-1) : rows[0], "what can be done"));
   }
@@ -630,26 +641,25 @@ class Driver {
         return this.click(this.button(ANSWER, found(waiting, question)));
       }
       case "write_to": {
-        const recipient = within(this.box()).getByRole("combobox", { name: "Recipient" });
-        await this.user.selectOptions(recipient, step.to);
-        return settle();
+        await this.click(within(this.box()).getByRole("button", { name: /^Recipient:/ }));
+        return this.click(screen.getByRole("menuitemradio", { name: step.to }));
       }
       case "write":
         return this.write(this.text, step.text);
       case "quote": {
         await this.open(step);
-        const quotes = this.acts(step).find((act_) => words(act_).startsWith("Quote in "));
+        const quotes = this.acts(step).find((act_) => labelOf(act_).startsWith("Quote in "));
         // Where nothing can be quoted there is nothing to press.
         return quotes && this.click(quotes);
       }
       case "ask_about": {
         await this.open(step);
-        const asks = this.acts(step).find((act_) => words(act_) === "Ask about this");
+        const asks = this.acts(step).find((act_) => labelOf(act_) === "Ask about this");
         return this.click(found(asks, "Ask about this"));
       }
       case "quote_offers": {
         await this.open(step);
-        const offers = this.acts(step).map(words);
+        const offers = this.acts(step).map(labelOf);
         expect(offers.filter((says) => says.startsWith("Quote"))).toEqual(
           step.says ? [step.says] : [],
         );
@@ -674,6 +684,17 @@ class Driver {
         else await this.user.keyboard("{Backspace}");
         return settle();
       }
+      case "show_leeway":
+        return this.showLeeway(step.open);
+      case "pick_leeway": {
+        await this.showLeeway(true);
+        const way = all(".run-ways .way", this.box()).find(
+          (row) => shownWay(row).name === step.option,
+        );
+        await this.click(one("label", found(way, step.option)));
+        // A pick closes them, and the script looks at them still.
+        return this.showLeeway(true);
+      }
       case "tap_amount": {
         const amounts = all(".run-amount .run-values > label", this.box());
         const tapped = amounts.find((amount) => words(amount) === step.amount);
@@ -696,6 +717,10 @@ class Driver {
         // A sheet covers the box, and its own button closes it.
         const done = this.byHand && screen.queryByRole("button", { name: "Done" });
         if (done) await this.click(done);
+        if (step.button === "Interrupt turn…") {
+          await this.click(within(this.box()).getByRole("button", { name: /^Recipient:/ }));
+          return this.click(screen.getByRole("menuitem", { name: step.button }));
+        }
         return this.click(this.button(step.button, one(".run-bar", this.box())));
       }
       case "open_models":
@@ -1021,8 +1046,16 @@ class Driver {
           notes: params.notes ?? [],
           answers: params.answers ?? {},
           model: params.model ?? undefined,
+          outside_plan: params.outside_plan ?? undefined,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        }).toEqual({
+          text: undefined,
+          notes: [],
+          answers: {},
+          model: undefined,
+          outside_plan: undefined,
+          ...answer,
+        });
         return;
       }
       case "interrupt_sent": {
@@ -1137,7 +1170,8 @@ class Driver {
         };
         if (!step.menu) return states(step, seen);
         const menu = (await this.menu()).map(words);
-        states(step, { ...seen, menu });
+        const expected = { ...step, menu: ["Record", ...step.menu] };
+        states(expected, { ...seen, menu });
         await this.user.keyboard("{Escape}");
         return settle();
       }
@@ -1145,11 +1179,13 @@ class Driver {
         expect(openPicker() !== null).toBe(step.open);
         return;
       case "meter_shows": {
-        const { step: _, left, ...stated } = step;
-        const meter = one(".run-meter");
+        const { step: _, left, amount, ...stated } = step;
+        const meter = one(".run-foot .run-meter");
         const reader = meter.getAttribute("aria-label")?.replace(/^Used /, "") ?? "";
-        expect(shownMeter(meter, reader)).toMatchObject(stated);
-        // The header has no room for what is left, and who hears it hears it.
+        expect(shownMeter(meter, reader)).toMatchObject({
+          ...stated,
+          amount: amount.replace(" of $", " / $"),
+        });
         if (left) expect(reader).toContain(left);
         return;
       }
@@ -1257,18 +1293,41 @@ class Driver {
     }
   }
 
-  private boxShows({ step: _, ...stated }: StepOf<"box_shows">) {
+  private async boxShows({ step: _, ...stated }: StepOf<"box_shows">) {
     expect(document.getElementById("run-confirmation"), "the box confirms").toBeNull();
     const box = this.box();
-    const select = box.querySelector("select[aria-label=Recipient]") as HTMLSelectElement | null;
-    const recipients = select
-      ? [...select.options].map(words)
-      : all(".run-to:not(.run-passing)", box).map(words);
+    const picker = box.querySelector<HTMLElement>('button[aria-label^="Recipient:"]');
+    const to =
+      picker?.getAttribute("aria-label")?.slice("Recipient: ".length) ??
+      (words(box.querySelector(".run-to:not(.run-passing)")) || undefined);
+    let recipients = to ? [to] : [];
+    const sending = stated.buttons?.some(({ label }) => label === "Send");
+    if (picker && (stated.recipients || sending)) {
+      await this.click(picker);
+      const menu = within(screen.getByRole("menu"));
+      const choices = menu.getAllByRole("menuitemradio");
+      recipients = choices.map(labelOf).filter((label) => label !== "Side chat");
+      const selected = found(
+        choices.find((item) => item.getAttribute("aria-checked") === "true"),
+        "recipient",
+      );
+      expect(labelOf(selected)).toBe(to);
+      if (sending) {
+        const asks = stated.buttons?.find(({ label }) => label === "Ask in side chat");
+        expect(to === "Side chat").toBe(Boolean(asks?.main));
+        if (asks) expect(menu.getByRole("menuitemradio", { name: "Side chat" })).toBeTruthy();
+        const interrupts = stated.buttons?.some(({ label }) => label === "Interrupt turn…");
+        const interrupt = menu.queryByRole("menuitem", { name: "Interrupt turn…" });
+        expect(Boolean(interrupt)).toBe(interrupts && !asks?.main);
+        if (interrupt) expect(interrupt.getAttribute("aria-disabled")).not.toBe("true");
+      }
+      await this.user.keyboard("{Escape}");
+      await settle();
+    }
     // What passes in a moment stands beside whom the box writes to, and not under what it asks.
     const passing = all(".run-passing", box).map(words);
     const reads = (it: string) => it === READING_OPTIONS;
     const why = all(".run-why .run-line:not([data-tone])", box).map(words);
-    const to = select ? words(select.selectedOptions[0]) : recipients[0];
     const off = all(".run-why .run-line[data-tone]", box).map(words).join(" ");
     const amount = shownAmount(box);
     const seen: Record<keyof ShownBox, unknown> = {
@@ -1277,6 +1336,8 @@ class Driver {
       recipients,
       done: all(".run-done .run-line", box).map(words),
       heading: words(box.querySelector(".run-asked h2")),
+      leeway: words(box.querySelector(".run-leeway")),
+      leeway_options: all(".run-ways .way", box).map(shownWay),
       details: [...all(".run-asked .run-line", box).map(words), ...passing.filter(reads)],
       unchecked_inputs: shownInputs(box),
       which: words(box.querySelector(".run-asked > .run-link")),
@@ -1294,7 +1355,16 @@ class Driver {
       why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
-    const { asks, buttons, notes, new_limit, may_not_fit, ...rest } = stated;
+    const {
+      asks,
+      buttons: actions,
+      notes,
+      leeway_options: ways,
+      new_limit,
+      may_not_fit,
+      ...rest
+    } = stated;
+    const buttons = sending ? actions?.filter((button) => button.main) : actions;
     // What the box asks says whom the answer is for, so nothing repeats it.
     const isSaid = to === undefined && /^(Answer|Start) /.test(stated.to ?? "");
     if (isSaid) expect(seen.heading).not.toBe("");
@@ -1306,6 +1376,7 @@ class Driver {
         ...(isSaid ? { to: undefined } : {}),
         ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
         ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
+        ...(ways ? { leeway_options: ways.map((way) => ({ ...WAY, ...way })) } : {}),
         ...(new_limit ? { new_limit: { ...NEW_LIMIT, ...new_limit } } : {}),
         ...(may_not_fit ? { may_not_fit: { ...PLAN_FIT, ...may_not_fit } } : {}),
       } as { step: "box_shows" },
@@ -1481,9 +1552,9 @@ afterEach(() => {
 
 describe.each(WAYS)("the window of a run, by its script, on $name", ({ byHand }) => {
   it.each(SCRIPT.cases)("$name", async (scriptCase) => {
-    onScreen({ byHand });
+    const sight = onScreen({ byHand });
     new Layout();
-    const driver = new Driver(scriptCase, byHand);
+    const driver = new Driver(scriptCase, byHand, sight);
     await settle();
     for (const [at, step] of scriptCase.steps.entries()) {
       try {

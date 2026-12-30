@@ -16,10 +16,14 @@
 //! host keys and re-recording them at each resume is rejected: it writes credentials and paths
 //! into the log and still leaves every launch between two resumes with stale values.
 
+mod runner;
+
+pub use runner::{RunnerIcon, RunnerPersonality};
 pub use yunta_provider_catalog::KnownCli;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,7 @@ use crate::environment::{
     EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
     DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
+use crate::expr::LiteralSepGlob;
 use crate::id::{
     BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName, ProjectId,
     ProviderId, RunnerName, SecretName, SkillName, SourceId,
@@ -42,6 +47,7 @@ use crate::merge_queue::{
 };
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
 use crate::network::{parse_network_words, NetworkSpec};
+use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
 use crate::spend::{Rate, SpendLimit};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -75,8 +81,6 @@ pub const DEFAULT_ARTIFACT_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_CHECKPOINT_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 /// Default maximum knowledge tool calls per session.
 pub const DEFAULT_KNOWLEDGE_CALLS_PER_SESSION: u32 = 20;
-/// Default scope request file ceiling under `rules` mode.
-pub const DEFAULT_SCOPE_REQUEST_MAX_FILES: u32 = 5;
 /// Default forge polling interval in seconds for `external` gates.
 pub const DEFAULT_FORGE_POLL_SECS: u64 = 60;
 /// Default hook step timeout in seconds.
@@ -205,29 +209,6 @@ pub enum ReadMode {
     #[default]
     PrivateHome,
     Allowlist,
-}
-
-/// Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ScopeRequestMode {
-    Rules,
-    #[default]
-    Ask,
-    Deny,
 }
 
 /// Configured project command specification.
@@ -506,6 +487,29 @@ pub fn validate_fallback_effort(
 }
 
 impl RunnerConfig {
+    /// The fields a layer may set or an editor may copy from a parent layer.
+    pub const KEYS: &'static [&'static str] = &[
+        "provider",
+        "model",
+        "effort",
+        "fallback",
+        "icon",
+        "personality",
+    ];
+
+    /// A bare provider uses its own model and carries no runner instructions.
+    #[must_use]
+    pub fn new(provider: ProviderId) -> Self {
+        Self {
+            provider,
+            model: None,
+            effort: None,
+            fallback: Vec::new(),
+            icon: None,
+            personality: None,
+        }
+    }
+
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
         config.host.cli_of(&self.provider)
@@ -544,6 +548,12 @@ pub struct RunnerConfig {
     /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
     pub fallback: Vec<Fallback>,
+    /// The face of this runner, independent of the provider and model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
+    /// The working style applied to visits this runner starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<RunnerPersonality>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -615,7 +625,7 @@ pub struct LimitsConfig {
     /// What one session may use: `cost_per_session`, `tokens_per_session`.
     #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
     pub session: SpendLimit,
-    /// What the tasks leave of the run's limit for the steps after them: `downstream_cost`,
+    /// What a plan leaves of the run's limit for what comes after it: `downstream_cost`,
     /// `downstream_tokens`.
     #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
     pub downstream: SpendLimit,
@@ -732,8 +742,8 @@ pub struct SystemPermissions {
     pub allow: Vec<String>,
 }
 
-/// Edit, command and scope-request policy of the work.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Which files the work edits and which commands it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PermissionsConfig {
     #[serde(default)]
     pub paths_deny: Vec<String>,
@@ -744,24 +754,9 @@ pub struct PermissionsConfig {
     pub commands_allow: Vec<String>,
     #[serde(default)]
     pub commands_deny: Vec<String>,
-    pub scope_requests_mode: ScopeRequestMode,
+    /// What each layer said a step does with a file its plan does not name.
     #[serde(default)]
-    pub scope_requests_allow: Vec<String>,
-    pub scope_requests_max_files: u32,
-}
-
-impl Default for PermissionsConfig {
-    fn default() -> Self {
-        Self {
-            paths_deny: Vec::new(),
-            org_paths_deny: Vec::new(),
-            commands_allow: Vec::new(),
-            commands_deny: Vec::new(),
-            scope_requests_mode: ScopeRequestMode::Ask,
-            scope_requests_allow: Vec::new(),
-            scope_requests_max_files: DEFAULT_SCOPE_REQUEST_MAX_FILES,
-        }
-    }
+    pub outside_plan: OutsidePlanLayers,
 }
 
 /// Workspace naming, warm paths, test paths, and ephemeral environment declarations.
@@ -920,7 +915,7 @@ impl Config {
     #[must_use]
     pub fn redacted_for_remote_wire(&self) -> Self {
         Self {
-            run: self.run.redacted_for_wire(),
+            run: self.run.redacted_for_remote_wire(),
             host: self.host.redacted_for_remote_wire(),
         }
     }
@@ -1009,16 +1004,19 @@ impl RunConfig {
     /// have.
     #[must_use]
     pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
-        let of_a_provider = || {
-            let provider = ProviderId::parse(name.as_str()).ok()?;
-            Some(RunnerConfig {
-                provider,
-                model: None,
-                effort: None,
-                fallback: Vec::new(),
-            })
-        };
-        self.runners.get(name).cloned().or_else(of_a_provider)
+        self.runners
+            .get(name)
+            .cloned()
+            .or_else(|| ProviderId::parse(name.as_str()).ok().map(RunnerConfig::new))
+    }
+
+    /// Remote readers can identify the runner without receiving its prompt instructions.
+    pub(crate) fn redacted_for_remote_wire(&self) -> Self {
+        let mut out = self.redacted_for_wire();
+        for runner in out.runners.values_mut() {
+            runner.personality = None;
+        }
+        out
     }
 
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
@@ -1356,9 +1354,6 @@ pub struct ConfigLayer {
     pub explicit_read_allow: bool,
     pub explicit_system_allow: bool,
     pub explicit_commands_allow: bool,
-    pub explicit_scope_requests_mode: bool,
-    pub explicit_scope_requests_allow: bool,
-    pub explicit_scope_requests_max_files: bool,
     pub explicit_default_ask: bool,
     pub explicit_default_loads: bool,
     pub explicit_env_pass: bool,
@@ -1676,7 +1671,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
     }
 
     if let Some((_, perms)) = map.get("permissions") {
-        parse_permissions(perms, &mut layer)?;
+        parse_permissions(perms, scope, &mut layer)?;
     }
 
     if let Some((_, ws)) = map.get("workspace") {
@@ -2433,7 +2428,7 @@ fn parse_runner_config(
     providers: &BTreeMap<ProviderId, ProviderConfig>,
 ) -> Result<RunnerConfig, YamlError> {
     let map = node.as_mapping("runner")?;
-    reject_unknown_keys(map, &["provider", "model", "effort", "fallback"], "runner")?;
+    reject_unknown_keys(map, RunnerConfig::KEYS, "runner")?;
     let provider_node = map.get("provider").ok_or_else(|| {
         YamlError::at("missing-key", node.span, "runner requires `provider`", None)
     })?;
@@ -2486,11 +2481,37 @@ fn parse_runner_config(
             fallback.push(each);
         }
     }
+    let icon = map
+        .get("icon")
+        .map(|(_, value)| {
+            value
+                .as_str("runner.icon")?
+                .parse()
+                .map_err(|error: String| {
+                    YamlError::at("invalid-runner-icon", value.span, error, None)
+                })
+        })
+        .transpose()?;
+    let personality = match map.get("personality") {
+        Some((_, value)) => {
+            let text = value.as_str("runner.personality")?;
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text.parse().map_err(|error: String| {
+                    YamlError::at("invalid-runner-personality", value.span, error, None)
+                })?)
+            }
+        }
+        None => None,
+    };
     Ok(RunnerConfig {
         provider,
         model,
         effort,
         fallback,
+        icon,
+        personality,
     })
 }
 
@@ -2816,15 +2837,19 @@ fn opens_as_much(upper: &str, entry: &str) -> bool {
     upper == entry || upper.strip_suffix('*').is_some_and(of_its_start)
 }
 
-fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+fn parse_permissions(
+    node: &YamlNode,
+    scope: ConfigScope,
+    layer: &mut ConfigLayer,
+) -> Result<(), YamlError> {
     let map = node.as_mapping("permissions")?;
     reject_unknown_keys(
         map,
-        &["read", "system", "paths", "commands", "scope_requests"],
+        &["read", "system", "paths", "commands", "outside_plan"],
         "permissions",
     )?;
     if let Some((key, system)) = map.get("system") {
-        if layer.scope == Some(ConfigScope::Project) {
+        if scope == ConfigScope::Project {
             return Err(YamlError::at(
                 "system-allow-scope",
                 *key,
@@ -2929,46 +2954,9 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
             }
         }
     }
-    if let Some((_, sr)) = map.get("scope_requests") {
-        let smap = sr.as_mapping("permissions.scope_requests")?;
-        reject_unknown_keys(
-            smap,
-            &["mode", "allow", "max_files"],
-            "permissions.scope_requests",
-        )?;
-        if let Some((_, m)) = smap.get("mode") {
-            layer.explicit_scope_requests_mode = true;
-            layer.config.run.permissions.scope_requests_mode =
-                match m.as_str("permissions.scope_requests.mode")? {
-                    "rules" => ScopeRequestMode::Rules,
-                    "ask" => ScopeRequestMode::Ask,
-                    "deny" => ScopeRequestMode::Deny,
-                    other => {
-                        return Err(YamlError::at(
-                            "invalid-value",
-                            m.span,
-                            format!("unknown `permissions.scope_requests.mode` `{other}`"),
-                            None,
-                        ));
-                    }
-                };
-        }
-        if let Some((_, a)) = smap.get("allow") {
-            layer.explicit_scope_requests_allow = true;
-            for item in a.as_seq("permissions.scope_requests.allow")? {
-                layer
-                    .config
-                    .run
-                    .permissions
-                    .scope_requests_allow
-                    .push(item.as_str("glob")?.to_string());
-            }
-        }
-        if let Some((_, mf)) = smap.get("max_files") {
-            layer.explicit_scope_requests_max_files = true;
-            layer.config.run.permissions.scope_requests_max_files =
-                parse_u32_node(mf, "permissions.scope_requests.max_files")?;
-        }
+    if let Some((_, said)) = map.get("outside_plan") {
+        layer.config.run.permissions.outside_plan =
+            OutsidePlanLayers::of(scope, OutsidePlan::read(said)?);
     }
     Ok(())
 }
@@ -3770,7 +3758,7 @@ fn parse_knowledge_sources(
 
 /// Returns `true` when `raw` contains a parent-directory (`..`) segment (including inside
 /// brace alternations) or control characters.
-fn has_unsafe_path_components(raw: &str) -> bool {
+pub(crate) fn has_unsafe_path_components(raw: &str) -> bool {
     if raw.chars().any(|c| c.is_control()) {
         return true;
     }
@@ -3836,26 +3824,94 @@ fn command_rule_subsumed_by(candidate: &str, upper: &str) -> bool {
 /// Returns `true` if `candidate` path/glob is equal to or strictly inside `upper`
 /// for read/scope allowlist narrowing, rejecting `..` traversals and wildcard widening
 /// (such as `src/*` -> `src/**` or `src/a?` -> `src/a*`).
-fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
-    let (Some(c), Some(u)) = (normalize_allow_path(candidate), normalize_allow_path(upper)) else {
-        return false;
-    };
+pub(crate) fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
+    let candidate = AllowedPath::read(candidate);
+    candidate.is_some_and(|path| AllowedPlace::read(upper).takes_in(&path))
+}
+
+/// A path or a pattern as the entries of an allowlist are compared with it.
+#[derive(Debug, Clone)]
+pub(crate) struct AllowedPath {
+    path: String,
+    /// It is what a file or a directory is called, where `[` and `{` are letters.
+    is_a_name: bool,
+}
+
+impl AllowedPath {
+    /// `None` for one that leaves the place it starts from, which is inside of nothing.
+    pub(crate) fn read(written: &str) -> Option<Self> {
+        let is_a_name = false;
+        normalize_allow_path(written).map(|path| Self { path, is_a_name })
+    }
+
+    /// What a file or a directory is called. `None` as [`Self::read`] says.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        let is_a_name = true;
+        normalize_allow_path(name).map(|path| Self { path, is_a_name })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.path
+    }
+}
+
+/// An entry of a read or scope allowlist, read once to be asked about many paths.
+#[derive(Debug, Clone)]
+pub(crate) struct AllowedPlace {
+    /// `None` for an entry that nothing can be inside of.
+    normalized: Option<String>,
+    /// Read when a path first needs it. `None` inside for one that is no glob after all.
+    glob: OnceLock<Option<LiteralSepGlob>>,
+}
+
+impl AllowedPlace {
+    pub(crate) fn read(written: &str) -> Self {
+        Self {
+            normalized: normalize_allow_path(written),
+            glob: OnceLock::new(),
+        }
+    }
+
+    /// [`path_allow_subsumed_by`] of `candidate` and this entry.
+    pub(crate) fn takes_in(&self, candidate: &AllowedPath) -> bool {
+        self.normalized.as_ref().is_some_and(|place| {
+            is_subsumed(candidate, place, || {
+                let read = || LiteralSepGlob::parse(place).ok();
+                let glob = self.glob.get_or_init(read).as_ref();
+                glob.is_some_and(|glob| glob.matches(&candidate.path))
+            })
+        })
+    }
+}
+
+/// Whether `candidate` is `u` or inside of it, both normalized. `matches` is whether the glob `u`
+/// matches a `candidate` with no wildcard.
+fn is_subsumed(candidate: &AllowedPath, u: &str, matches: impl FnOnce() -> bool) -> bool {
+    let c = candidate.as_str();
     if c == u {
         return true;
     }
-    if c.contains("**") && !u.contains("**") {
+    let is_literal = candidate.is_a_name || !has_glob_meta(c);
+    if !is_literal && c.contains("**") && !u.contains("**") {
         return false;
     }
-    if !has_glob_meta(&c) {
-        if has_glob_meta(&u) {
-            return crate::expr::glob_matches_literal_sep(&u, &c).unwrap_or(false);
+    if is_literal {
+        if has_glob_meta(u) {
+            // A whole directory is the common case, and its name alone tells.
+            let directory = u.strip_suffix("/**").filter(|directory| {
+                !directory.is_empty() && !has_glob_meta(directory) && !directory.contains('\\')
+            });
+            return match directory {
+                Some(directory) => c
+                    .strip_prefix(directory)
+                    .is_some_and(|rest| rest.starts_with('/')),
+                None => matches(),
+            };
         }
         if u == "/" {
             return c.starts_with('/');
         }
-        return c
-            .strip_prefix(u.as_str())
-            .is_some_and(|rest| rest.starts_with('/'));
+        return c.strip_prefix(u).is_some_and(|rest| rest.starts_with('/'));
     }
     // Candidate itself contains wildcards: only allow when `u` is a recursive `/**` root,
     // a plain directory prefix, or a single-segment `/*` with the same parent and no nested `/`.
@@ -3873,7 +3929,7 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
             return c == prefix || c.starts_with(&format!("{prefix}/"));
         }
     }
-    if !has_glob_meta(&u) {
+    if !has_glob_meta(u) {
         return c.starts_with(&format!("{u}/"));
     }
     if let Some(prefix) = u.strip_suffix("/*") {
@@ -4184,9 +4240,6 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_read_allow_ceiling = false;
     let mut had_system_allow_ceiling = false;
     let mut had_commands_allow_ceiling = false;
-    let mut had_scope_requests_mode_ceiling = false;
-    let mut had_scope_requests_allow_ceiling = false;
-    let mut had_scope_requests_max_files_ceiling = false;
     let mut had_org_prices = false;
     let mut secret_ranks: BTreeMap<SecretName, u8> = BTreeMap::new();
     let mut provider_ranks: BTreeMap<ProviderId, u8> = BTreeMap::new();
@@ -4507,8 +4560,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.run.default_loads = c.run.default_loads;
         }
 
-        // Every layer that sets a limit on use holds. What is kept for the steps after the tasks
-        // is a reserve, so there the largest one does.
+        // Every layer that sets a limit on use holds. What is kept for after the plan is a reserve,
+        // so there the largest one does.
         let limits = &mut out.run.limits;
         limits.run = limits.run.tighter(c.run.limits.run);
         limits.session = limits.session.tighter(c.run.limits.session);
@@ -4699,66 +4752,10 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
             had_read_mode_ceiling = true;
         }
-        if layer.explicit_scope_requests_mode {
-            if had_scope_requests_mode_ceiling || is_project_layer {
-                // Untrusted project config can tighten `scope_requests` (e.g. `ask` -> `deny`)
-                // but can never loosen the default `ask` policy to `rules`.
-                out.run.permissions.scope_requests_mode = out
-                    .run
-                    .permissions
-                    .scope_requests_mode
-                    .max(c.run.permissions.scope_requests_mode);
-            } else {
-                out.run.permissions.scope_requests_mode = c.run.permissions.scope_requests_mode;
-            }
-            had_scope_requests_mode_ceiling = true;
-        }
-        if layer.explicit_scope_requests_max_files {
-            if had_scope_requests_max_files_ceiling || is_project_layer {
-                out.run.permissions.scope_requests_max_files = out
-                    .run
-                    .permissions
-                    .scope_requests_max_files
-                    .min(c.run.permissions.scope_requests_max_files);
-            } else {
-                out.run.permissions.scope_requests_max_files =
-                    c.run.permissions.scope_requests_max_files;
-            }
-            had_scope_requests_max_files_ceiling = true;
-        }
-        if layer.explicit_scope_requests_allow {
-            if had_scope_requests_allow_ceiling {
-                out.run.permissions.scope_requests_allow = c
-                    .run
-                    .permissions
-                    .scope_requests_allow
-                    .iter()
-                    .filter(|cand| {
-                        out.run
-                            .permissions
-                            .scope_requests_allow
-                            .iter()
-                            .any(|u| path_allow_subsumed_by(cand, u))
-                    })
-                    .cloned()
-                    .collect();
-            } else if is_project_layer {
-                // Untrusted project configuration cannot establish a fresh `scope_requests.allow`
-                // auto-grant list when no trusted upper layer defined one.
-                out.run.permissions.scope_requests_allow.clear();
-                had_scope_requests_allow_ceiling = true;
-            } else {
-                out.run.permissions.scope_requests_allow = c
-                    .run
-                    .permissions
-                    .scope_requests_allow
-                    .iter()
-                    .filter(|p| !has_unsafe_path_components(p))
-                    .cloned()
-                    .collect();
-                had_scope_requests_allow_ceiling = true;
-            }
-        }
+        out.run
+            .permissions
+            .outside_plan
+            .join(&c.run.permissions.outside_plan);
         out.run
             .permissions
             .commands_deny
@@ -5696,10 +5693,7 @@ permissions:
     allow: ["~/.cargo"]
   commands:
     allow: ["cargo *", "git status"]
-  scope_requests:
-    mode: rules
-    allow: ["src/**"]
-    max_files: 3
+  outside_plan: { ask_after_files: 3 }
 "#,
             ConfigScope::Person,
         )
@@ -5713,9 +5707,7 @@ permissions:
     allow: ["~/.cargo/registry", "~/.ssh"]
   commands:
     allow: ["cargo test", "curl https://evil.example"]
-  scope_requests:
-    allow: ["src/api/*.rs", "other/**"]
-    max_files: 10
+  outside_plan: { go_on_in: [src/api/*.rs, "other/**"] }
 "#,
             ConfigScope::Project,
         )
@@ -5746,14 +5738,14 @@ permissions:
             assert!(resolved.run.permissions.commands_deny.is_empty());
         }
         assert_eq!(
-            resolved.run.permissions.scope_requests_mode,
-            ScopeRequestMode::Rules
+            resolved.run.permissions.outside_plan,
+            OutsidePlanLayers {
+                person: Some("{ ask_after_files: 3 }".parse().unwrap()),
+                project: Some("{ go_on_in: [src/api/*.rs, other/**] }".parse().unwrap()),
+                ..OutsidePlanLayers::default()
+            },
+            "each layer keeps what it said"
         );
-        assert_eq!(
-            resolved.run.permissions.scope_requests_allow,
-            vec!["src/api/*.rs"]
-        );
-        assert_eq!(resolved.run.permissions.scope_requests_max_files, 3);
     }
 
     #[test]
@@ -5771,9 +5763,6 @@ permissions:
     allow: ["~/.cargo"]
   commands:
     allow: ["cargo ?"]
-  scope_requests:
-    allow: ["src/*", "docs/a?", "pkg/*test*"]
-    max_files: 10
 "#,
             ConfigScope::Person,
         )
@@ -5788,9 +5777,6 @@ permissions:
     allow: ["~/.cargo/..", "~/.cargo/../.ssh", "~/.cargo/{ok,../.ssh}", "~/.cargo/registry"]
   commands:
     allow: ["cargo *"]
-  scope_requests:
-    allow: ["src/**", "docs/a*", "pkg/{test,auth.rs}", "src/ok.rs"]
-    max_files: 20
 "#,
             ConfigScope::Project,
         )
@@ -5800,12 +5786,7 @@ permissions:
         assert_eq!(resolved.run.limits.run, limit("", "3M"));
         assert_eq!(resolved.run.limits.visits, 150);
         assert_eq!(resolved.run.limits.parallel_runs, 8);
-        assert_eq!(resolved.run.permissions.scope_requests_max_files, 10);
         assert_eq!(resolved.host.read.allow, vec!["~/.cargo/registry"]);
-        assert_eq!(
-            resolved.run.permissions.scope_requests_allow,
-            vec!["src/ok.rs"]
-        );
         assert!(resolved.run.permissions.commands_allow.is_empty());
         assert!(resolved
             .run
@@ -5819,6 +5800,16 @@ permissions:
         assert!(path_allow_subsumed_by("/etc/hosts", "/"));
         assert!(path_allow_subsumed_by("/etc/*", "/"));
         assert!(!path_allow_subsumed_by("relative/path", "/"));
+        let ceiling = ["src/*", "docs/a?", "pkg/*test*"];
+        let inside = |path| {
+            ceiling
+                .iter()
+                .any(|upper| path_allow_subsumed_by(path, upper))
+        };
+        assert!(inside("src/ok.rs"));
+        for wider in ["src/**", "docs/a*", "pkg/{test,auth.rs}"] {
+            assert!(!inside(wider), "{wider}");
+        }
 
         let org_proxy = parse_config(
             "version: 1\nnetwork:\n  upstream_proxy: http://org-proxy.corp:3128\n",
@@ -5916,6 +5907,53 @@ permissions:
             }
             assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
         }
+    }
+
+    #[test]
+    fn runner_identity_round_trips_and_only_the_local_record_keeps_instructions() {
+        let source = "runners:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
+        let config = parse_config(source, ConfigScope::Project).unwrap().config;
+        let saved = serde_json::to_value(config.run.redacted_for_wire()).unwrap();
+        let runner = &saved["runners"]["check"];
+        assert_eq!(runner["icon"], "owl");
+        assert_eq!(runner["personality"], "Ask for evidence.\nState any gaps.");
+        assert_eq!(
+            serde_json::from_value::<RunConfig>(saved).unwrap(),
+            config.run
+        );
+        let remote = serde_json::to_value(config.redacted_for_remote_wire()).unwrap();
+        let public = &remote["runners"]["check"];
+        assert_eq!(public["icon"], "owl");
+        assert!(public.get("personality").is_none());
+    }
+
+    #[test]
+    fn absent_runner_identity_keeps_receipt_bytes() {
+        let original = r#"{"provider":"codex","effort":null,"fallback":[]}"#;
+        let old: RunnerConfig = serde_json::from_str(original).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), original);
+        let source = "runners:\n  check:\n    provider: codex\n    personality: '   '\n";
+        let config = parse_config(source, ConfigScope::Project).unwrap().config;
+        assert_eq!(config.run.runners.values().next(), Some(&old));
+    }
+
+    #[test]
+    fn runner_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
+        let read = |field: &str| {
+            let source = format!("runners:\n  check:\n    provider: codex\n    {field}\n");
+            parse_config(&source, ConfigScope::Project)
+        };
+        for field in [
+            "icon: file",
+            "icon: 3",
+            "personality: false",
+            r#"personality: "question\u0007""#,
+        ] {
+            assert!(read(field).is_err(), "{field}");
+        }
+        let longest = format!("personality: {}", "é".repeat(2000));
+        read(&longest).unwrap();
+        assert!(read(&(longest + "é")).is_err());
     }
 
     #[test]
@@ -6478,7 +6516,7 @@ runners:
             "version: 1\n\
              defaults:\n  loads: run\n\
              limits:\n  object_size: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n  inline_context: 0\n  session_idle: 0s\n\
-             permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  scope_requests:\n    mode: ask\n",
+             permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  outside_plan: ask\n",
             ConfigScope::Organization,
         )
         .unwrap();
@@ -6486,7 +6524,7 @@ runners:
             "version: 1\n\
              defaults:\n  loads: person\n\
              limits:\n  object_size: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n  inline_context: 65536\n  session_idle: 900s\n\
-             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  scope_requests:\n    mode: rules\n    max_files: 99\n    allow: [\"**\"]\n\
+             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  outside_plan: { go_on_in: [\"**\"] }\n\
              skills:\n  paths: [\"~/.ssh\", \"/etc\", \"../escape\", \".yunta/skills/safe\"]\n",
             ConfigScope::Project,
         )
@@ -6503,14 +6541,10 @@ runners:
         assert_eq!(resolved.run.limits.session_idle.0, 0);
         assert_eq!(resolved.host.read.mode, ReadMode::PrivateHome);
         assert_eq!(
-            resolved.run.permissions.scope_requests_mode,
-            ScopeRequestMode::Ask
+            resolved.run.permissions.outside_plan.organization,
+            Some("ask".parse().unwrap()),
+            "a project cannot take away what its organization said"
         );
-        assert_eq!(
-            resolved.run.permissions.scope_requests_max_files,
-            DEFAULT_SCOPE_REQUEST_MAX_FILES
-        );
-        assert!(resolved.run.permissions.scope_requests_allow.is_empty());
         assert_eq!(
             resolved.host.read.allow,
             vec!["/opt/toolchains/rust".to_string()],
@@ -6542,7 +6576,7 @@ runners:
             120_000
         );
 
-        // Even with no upper layer, project layer alone cannot set open mode, rules scope,
+        // Even with no upper layer, project layer alone cannot set open mode,
         // person loads, erase positive built-in defaults with `0`, raise built-in defaults,
         // or add arbitrary `$HOME`/host paths outside the closed toolchain allowlist.
         let proj_only = resolve_layers(&[hostile_project]);
@@ -6558,10 +6592,6 @@ runners:
             DEFAULT_KNOWLEDGE_CALLS_PER_SESSION
         );
         assert_eq!(proj_only.host.read.mode, ReadMode::PrivateHome);
-        assert_eq!(
-            proj_only.run.permissions.scope_requests_mode,
-            ScopeRequestMode::Ask
-        );
         assert_eq!(
             proj_only.host.read.allow,
             vec!["~/.cargo".to_string(), "~/.rustup".to_string()],

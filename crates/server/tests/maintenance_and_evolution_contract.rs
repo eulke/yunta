@@ -1126,3 +1126,54 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
     assert_eq!(replayed_corrupt.base_sha, initial_state.base_sha);
     assert_eq!(replayed_corrupt.last_seq, expected_seq);
 }
+
+#[tokio::test]
+async fn maintenance_gate_redacts_remote_paths_and_scrubs_internal_faults() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    for dir in [&repo, &person, &data, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let db_path = data.join("yunta.db");
+    let store = ControlStore::open_sqlite(&db_path).unwrap();
+    let inspection = inspect_sqlite_readonly(&db_path).unwrap();
+    drop(store);
+
+    let plan = build_sqlite_migration_plan(&db_path, &data, true, &inspection, None).unwrap();
+    let service = DaemonService::new_maintenance(MaintenanceContext {
+        project_root: repo.clone(),
+        person_dir: person.clone(),
+        data_dir: data.clone(),
+        db_path: db_path.clone(),
+        socket_path: tmp.path().join("d.sock"),
+        actor_id: "ana".into(),
+        external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(home.clone()),
+        forge: Arc::new(InMemoryForge::new()),
+        forge_factory: None,
+        clock: Arc::new(|| Timestamp::from_millis(1_780_000_000_000)),
+        runtime_cfg: DaemonRuntimeConfig {
+            storage_secrets: vec!["maint-secret-999".to_string()],
+            ..Default::default()
+        },
+        reason: format!("db {} locked with maint-secret-999", db_path.display()),
+        initial_plan: plan,
+    });
+
+    let remote_admin = AuthContext::remote_principal("remote-admin".into(), Role::Admin, None);
+    let resp = service
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), "run.start", json!({})),
+            Surface::Cli,
+            &remote_admin,
+        )
+        .await;
+    let err = resp.error.unwrap().data;
+    assert_eq!(err.rule.as_deref(), Some("migration_required"));
+    let reason = err.data["reason"].as_str().unwrap_or_default();
+    assert!(!reason.contains(&db_path.display().to_string()));
+    assert!(!reason.contains("maint-secret-999"));
+}

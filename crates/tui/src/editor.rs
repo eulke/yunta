@@ -175,6 +175,25 @@ pub(crate) fn edit_text(initial: &str) -> Result<String, (String, String)> {
     edit_staged(initial, ".txt", None, &editor_argv())
 }
 
+/// Summarizes an `io::Error` by kind without exposing raw OS error codes.
+pub(crate) fn describe_io_error(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "file or command was not found",
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        std::io::ErrorKind::AlreadyExists => "file already exists",
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+            "invalid file content or path"
+        }
+        std::io::ErrorKind::TimedOut => "operation timed out",
+        std::io::ErrorKind::Interrupted => "operation was interrupted",
+        std::io::ErrorKind::WouldBlock => "resource is temporarily busy",
+        std::io::ErrorKind::BrokenPipe => "pipe closed unexpectedly",
+        std::io::ErrorKind::UnexpectedEof => "unexpected end of file",
+        std::io::ErrorKind::Unsupported => "unsupported operation",
+        _ => "I/O error",
+    }
+}
+
 /// Opens a file where it is, at `line` when the editor takes one.
 pub(crate) fn open_file(path: &Path, line: Option<u32>) -> Result<(), String> {
     let mut argv = editor_argv();
@@ -187,7 +206,10 @@ pub(crate) fn open_file(path: &Path, line: Option<u32>) -> Result<(), String> {
     match status {
         Ok(status) if status.success() => Ok(()),
         Ok(_) => Err(format!("Editor `{program}` did not end well.")),
-        Err(error) => Err(format!("Could not launch editor `{program}`: {error}")),
+        Err(error) => Err(format!(
+            "Could not launch editor `{program}` ({}). Check $VISUAL or $EDITOR.",
+            describe_io_error(&error)
+        )),
     }
 }
 
@@ -202,23 +224,39 @@ fn edit_staged(
         .prefix("yunta-edit-")
         .suffix(suffix)
         .tempfile()
-        .map_err(|err| unchanged(format!("Could not create recovery buffer: {err}")))?;
+        .map_err(|err| {
+            unchanged(format!(
+                "Could not create recovery buffer ({}). Check temporary directory permissions.",
+                describe_io_error(&err)
+            ))
+        })?;
     staged
         .as_file_mut()
         .write_all(initial.as_bytes())
         .and_then(|()| staged.as_file_mut().flush())
-        .map_err(|err| unchanged(format!("Could not write the draft: {err}")))?;
+        .map_err(|err| {
+            unchanged(format!(
+                "Could not write the draft ({}). Check available disk space and permissions.",
+                describe_io_error(&err)
+            ))
+        })?;
     let mut full_argv = argv.to_vec();
     append_editor_target_args(&mut full_argv, staged.path(), jump_line);
     let (program, args) = full_argv
         .split_first()
         .ok_or_else(|| unchanged("No editor command configured ($VISUAL or $EDITOR).".into()))?;
-    let status = Command::new(program)
-        .args(args)
-        .status()
-        .map_err(|err| unchanged(format!("Could not launch editor `{program}`: {err}")))?;
-    let edited = std::fs::read_to_string(staged.path())
-        .map_err(|err| unchanged(format!("Could not read the edited draft: {err}")))?;
+    let status = Command::new(program).args(args).status().map_err(|err| {
+        unchanged(format!(
+            "Could not launch editor `{program}` ({}). Check $VISUAL or $EDITOR.",
+            describe_io_error(&err)
+        ))
+    })?;
+    let edited = std::fs::read_to_string(staged.path()).map_err(|err| {
+        unchanged(format!(
+            "Could not read the edited draft ({}).",
+            describe_io_error(&err)
+        ))
+    })?;
     if status.success() {
         return Ok(edited);
     }

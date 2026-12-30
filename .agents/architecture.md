@@ -8,9 +8,9 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 |---|---|---|
 | `yunta-blocking` | Work that waits without an `await` | nothing in workspace |
 | `yunta-provider-catalog` | Static CLI profiles (`wasm32`) | nothing in workspace |
-| `yunta-domain` | IDs, docs, YAML edits, expr, shell, policy, launch, drift, grants, naming, knowledge, metrics, learning, RAG, envs, queue, cluster, initiatives (`wasm32`) | `provider-catalog` |
+| `yunta-domain` | IDs, docs, plans, YAML edits, expr, shell, policy, launch, drift, grants, naming, knowledge, metrics, learning, RAG, envs, queue, cluster, initiatives (`wasm32`) | `provider-catalog` |
 | `yunta-domain-wasm` | WebAssembly bindings: workflow check, YAML edits, naming previews, code folds (`wasm32`) | `domain` |
-| `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and schema publisher | `domain` |
+| `yunta-contract` | What a session is told: tools, rules, refusals, document shapes, plan guide | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore`, `ControlStore`/`BlobBackend`, SQLite & Postgres (`LISTEN`), SigV4 S3 blobs, projections, kept words, side chats, backups | `blocking`, `domain` |
 | `yunta-sandbox` | `Confinement`, Seatbelt & `bwrap`, `HostPaths`, `CaBundle`, probe, hardlink audit, egress proxy, redactor, process sweep | `blocking`, `domain` |
 | `yunta-environments` | Service containers of a run, over Docker/Podman | `domain`, `sandbox` |

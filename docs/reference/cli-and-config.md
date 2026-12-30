@@ -14,6 +14,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `--server <url>` | `YUNTA_SERVER` | Connect to a remote HTTPS team server |
 | `--token <token>` | `YUNTA_TOKEN` | Authenticate to a remote server with a bearer token |
 | `--no-tui` | `YUNTA_NO_TUI` | Stay in plain CLI mode instead of launching the full-screen TUI |
+| `--verbose` | — | Show allowlisted technical metadata (`code`, `rule`, `fault_id`, `retry_after_ms`) on errors |
 
 ## Core workflow and run commands
 
@@ -134,7 +135,7 @@ Each limit has a key for its cost and one for its tokens. Write either, both or 
 | --- | --- |
 | `limits.cost_per_run`, `limits.tokens_per_run` | One run. The lower of this and the limit of the workflow holds, and what a person sets for one run replaces both. |
 | `limits.cost_per_session`, `limits.tokens_per_session` | One session of an agent. The lower of this and the limit of its step holds. |
-| `limits.downstream_cost`, `limits.downstream_tokens` | What the tasks of a plan leave of the run's limit for the steps after them, such as a review. |
+| `limits.downstream_cost`, `limits.downstream_tokens` | What a plan leaves of the run's limit for what comes after it, such as a review. |
 | `side_chat.cost_per_day`, `side_chat.tokens_per_day` | The questions of one person in the last 24 hours, in all runs. |
 
 - **Amounts:** a cost is `$25`, `25` or `0.50`, with up to six decimals. Tokens are `600000`, `600,000`, `600K`, `1.5M` or `1.5B`. Quote an amount with a comma inside `{ }`. Zero is refused.

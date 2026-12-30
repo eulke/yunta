@@ -1,0 +1,161 @@
+36 columns
+
+Today
+┌─ Invoices ───────────────────────┐
+│ [Download the invoices of these  │
+│ months]  1                       │
+│ ‹From October to December›  2    │
+│ invoices-from-october-to-        │
+│ december-2026.pdf ↗  3           │
+│ The link works for 7 days.       │
+│ No. 4412 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4411 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4410 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4409 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4408 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4407 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4406 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4405 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+└──────────────────────────────────┘
+After  the file is ready
+┌─ Invoices ───────────────────────┐
+│ [Download the invoices of these  │
+│ months]  1                       │
+│ ‹From October to December›  2    │
+│ invoices-from-october-to-        │
+│ december-2026.pdf ↗  3           │
+│ The link works for 7 days.       │
+│ No. 4412 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4411 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4410 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4409 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4408 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4407 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4406 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+│ No. 4405 · 29 Dec · US$1,180.00  │
+│ · waits for payment              │
+└──────────────────────────────────┘
+
+See it when
+  there is nothing in those months
+    ┌─ Invoices ───────────────────┐
+    │ [Download the invoices of    │
+    │ these months]  1             │
+    │ ‹From October to             │
+    │ December›  2                 │
+    │ invoices-from-october-to-    │
+    │ december-2026.pdf ↗  3       │
+    │ The link works for 7 days.   │
+    └──────────────────────────────┘
+  it takes more than a minute, so an
+  email says when it is ready
+    ┌─ Invoices ───────────────────┐
+    │ [Download the invoices of    │
+    │ these months]  1             │
+    │ ‹From October to             │
+    │ December›  2                 │
+    │ invoices-from-october-to-    │
+    │ december-2026.pdf ↗  3       │
+    │ The link works for 7 days.   │
+    │ No. 4412 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    │ No. 4411 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    │ No. 4410 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    │ No. 4409 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    └──────────────────────────────┘
+  it fails
+    ┌─ Invoices ───────────────────┐
+    │ [Download the invoices of    │
+    │ these months]  1             │
+    │ ‹From October to             │
+    │ December›  2                 │
+    │ invoices-from-october-to-    │
+    │ december-2026.pdf ↗  3       │
+    │ The link works for 7 days.   │
+    │ No. 4412 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    │ No. 4411 · 29 Dec ·          │
+    │ US$1,180.00 · waits for      │
+    │ payment                      │
+    └──────────────────────────────┘
+
+80 columns
+
+Today                                    After  the file is ready
+┌─ Invoices ──────────────────────────┐  ┌─ Invoices ──────────────────────────┐
+│ [Download the invoices of these     │  │ [Download the invoices of these     │
+│ months]  1                          │  │ months]  1                          │
+│ ‹From October to December›  2       │  │ ‹From October to December›  2       │
+│ invoices-from-october-to-december-  │  │ invoices-from-october-to-december-  │
+│ 2026.pdf ↗  3                       │  │ 2026.pdf ↗  3                       │
+│ The link works for 7 days.          │  │ The link works for 7 days.          │
+│ No. 4412 · 29 Dec · US$1,180.00 ·   │  │ No. 4412 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4411 · 29 Dec · US$1,180.00 ·   │  │ No. 4411 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4410 · 29 Dec · US$1,180.00 ·   │  │ No. 4410 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4409 · 29 Dec · US$1,180.00 ·   │  │ No. 4409 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4408 · 29 Dec · US$1,180.00 ·   │  │ No. 4408 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4407 · 29 Dec · US$1,180.00 ·   │  │ No. 4407 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4406 · 29 Dec · US$1,180.00 ·   │  │ No. 4406 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+│ No. 4405 · 29 Dec · US$1,180.00 ·   │  │ No. 4405 · 29 Dec · US$1,180.00 ·   │
+│ waits for payment                   │  │ waits for payment                   │
+└─────────────────────────────────────┘  └─────────────────────────────────────┘
+
+See it when
+  there is nothing in those months
+    ┌─ Invoices ───────────────────────────────────────────────────────────────┐
+    │ [Download the invoices of these months]  1                               │
+    │ ‹From October to December›  2                                            │
+    │ invoices-from-october-to-december-2026.pdf ↗  3                          │
+    │ The link works for 7 days.                                               │
+    └──────────────────────────────────────────────────────────────────────────┘
+  it takes more than a minute, so an email says when it is ready
+    ┌─ Invoices ───────────────────────────────────────────────────────────────┐
+    │ [Download the invoices of these months]  1                               │
+    │ ‹From October to December›  2                                            │
+    │ invoices-from-october-to-december-2026.pdf ↗  3                          │
+    │ The link works for 7 days.                                               │
+    │ No. 4412  29 Dec  US$1,180.00                          waits for payment │
+    │ No. 4411  29 Dec  US$1,180.00                          waits for payment │
+    │ No. 4410  29 Dec  US$1,180.00                          waits for payment │
+    │ No. 4409  29 Dec  US$1,180.00                          waits for payment │
+    └──────────────────────────────────────────────────────────────────────────┘
+  it fails
+    ┌─ Invoices ───────────────────────────────────────────────────────────────┐
+    │ [Download the invoices of these months]  1                               │
+    │ ‹From October to December›  2                                            │
+    │ invoices-from-october-to-december-2026.pdf ↗  3                          │
+    │ The link works for 7 days.                                               │
+    │ No. 4412  29 Dec  US$1,180.00                          waits for payment │
+    │ No. 4411  29 Dec  US$1,180.00                          waits for payment │
+    └──────────────────────────────────────────────────────────────────────────┘
+

@@ -141,8 +141,9 @@ impl SessionPolicy {
             let detail = format!("[{rule}] {message}");
             return Some(TurnedDown {
                 model: runs.id.clone(),
-                cause: SessionFailureCause::RefusedFinal {
-                    detail: detail.clone(),
+                cause: SessionFailureCause::PolicyRefused {
+                    rule: rule.to_string(),
+                    detail: message.clone(),
                 },
                 detail,
                 words: capital(&message),
@@ -271,7 +272,12 @@ mod tests {
         ];
         let cli = Some(KnownCli::Claude);
         SessionPolicy::new(
-            Arc::new(DefaultPolicyBroker::new("/tree".into(), &[], Vec::new(), true).unwrap()),
+            Arc::new(DefaultPolicyBroker::new(
+                "/tree".into(),
+                &[],
+                Vec::new(),
+                true,
+            )),
             SessionGate::default(),
             asked(model),
             ProviderModels {

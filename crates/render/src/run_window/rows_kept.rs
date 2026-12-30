@@ -17,7 +17,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use yunta_domain::mark::Mark;
-use yunta_protocol::thread::ThreadEntryBody::{self, Checks, Step};
+use yunta_domain::plan::card::PlanStanding;
+use yunta_protocol::thread::ThreadEntryBody::{self, Checks, Plan, Step};
 use yunta_protocol::thread::{RunThread, ThreadEntry};
 
 use super::earlier::mark_of;
@@ -64,8 +65,12 @@ pub fn held_open(
 
 /// Whether `row` shows what it has inside when nobody touched it: somebody works in it now, or it
 /// failed and what it did says why. Not one that is over, which a later visit made part of the past.
+/// A plan shows its card until another round replaces it.
 #[must_use]
 pub fn opens_by_itself(row: &ThreadEntry) -> bool {
+    if let Plan { card, .. } = &row.body {
+        return card.standing != PlanStanding::Replaced;
+    }
     let shows = matches!(
         mark_of(&row.body),
         Some(Mark::Running | Mark::FailedNeedsYou | Mark::Failed)

@@ -555,6 +555,8 @@ impl FallbackModel {
                 Some(_) => self.level().map(str::to_owned),
             },
             fallback: Vec::new(),
+            icon: holder.icon,
+            personality: holder.personality.clone(),
         }
     }
 }
@@ -1495,10 +1497,10 @@ mod tests {
 
     fn runner(model: Option<&str>, effort: Option<&str>, fallback: &[&str]) -> RunnerConfig {
         RunnerConfig {
-            provider: ProviderId::parse("claude").unwrap(),
             model: model.map(Into::into),
             effort: effort.map(Into::into),
             fallback: fallback.iter().map(|each| each.parse().unwrap()).collect(),
+            ..RunnerConfig::new(ProviderId::parse("claude").unwrap())
         }
     }
 

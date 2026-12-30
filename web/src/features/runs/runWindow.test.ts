@@ -33,17 +33,16 @@ import {
   failureSays,
   followsSay,
   type Granted,
+  howFarSays,
   messageSays,
   type Opens,
   type OutgoingMessage,
   outcomeRows,
   type PlanFit,
-  planSays,
   type Quoted,
   type Reaction,
   RunWindow,
   restsFolded,
-  standingSays,
   type TalkLine,
   type Ticket,
   TOOLS,
@@ -118,6 +117,25 @@ class Screen {
         }
         throw error;
       }
+    }
+  }
+
+  daemonRefuse(error: ProtocolError) {
+    const call = this.nextWhere(({ kind }) => kind !== "ask" && kind !== "stop_chat");
+    const { model } = this;
+    switch (call.kind) {
+      case "steer":
+        return this.react(model.messageRefused(call.ticket, error));
+      case "keep_note":
+        return this.react(model.noteRefused(call.ticket, error));
+      case "read_decision":
+        return this.react(model.decisionUnread(call.ticket, error));
+      case "resolve":
+        return this.react(model.answerRefused(call.ticket, error));
+      case "preview_grant":
+        return this.react(model.grantUnpreviewed(call.ticket, error));
+      default:
+        return this.react(model.refused(error));
     }
   }
 
@@ -244,6 +262,17 @@ class Screen {
       }
       case "set_amount":
         return this.act({ kind: "set_amount", amount: step.amount });
+      case "show_leeway":
+        expect(this.writing().leeway).not.toBeNull();
+        return this.act({ kind: "leeway", act: { kind: "show", open: step.open } });
+      case "pick_leeway": {
+        const rows = this.writing().leeway?.options?.rows;
+        const { choice } = found(
+          rows?.find(({ name }) => name === step.option),
+          step.option,
+        );
+        return this.act({ kind: "leeway", act: { kind: "pick", choice } });
+      }
       case "tap_amount": {
         const { choices } = found(this.amountField(), "an amount");
         const tapped = choices.find(({ amount }) => amount === step.amount);
@@ -277,7 +306,7 @@ class Screen {
         expect(this.model.header(this.now)?.offersCheckpoint).toBe(true);
         return this.act({ kind: "resume_from_checkpoint" });
       case "open_usage":
-        expect(this.model.header(this.now)?.meter).toBeTruthy();
+        expect(this.model.run?.usage.meter).toBeTruthy();
         return this.act({ kind: "usage", act: "open" });
       case "close_usage":
         return this.act({ kind: "usage", act: "close" });
@@ -299,7 +328,7 @@ class Screen {
       case "take_back":
         return this.act({ kind: "take_back", ticket: this.message(step.text, () => true) });
       case "open_place":
-        return this.act({ kind: "opened", part: step.part });
+        return this.act({ kind: "opened", part: step.part, document: null });
       case "open_row":
         return this.act({ kind: "listen_to", session: step.session });
       case "close_row":
@@ -400,24 +429,8 @@ class Screen {
         this.at = momentCalled(step.to);
         return this.react(model.noteKept(ticket, decisionAt(this.at, params.decision_id)));
       }
-      case "refuse": {
-        const error = refusal(step.code, step.fix);
-        const call = this.nextWhere(({ kind }) => kind !== "ask" && kind !== "stop_chat");
-        switch (call.kind) {
-          case "steer":
-            return this.react(model.messageRefused(call.ticket, error));
-          case "keep_note":
-            return this.react(model.noteRefused(call.ticket, error));
-          case "read_decision":
-            return this.react(model.decisionUnread(call.ticket, error));
-          case "resolve":
-            return this.react(model.answerRefused(call.ticket, error));
-          case "preview_grant":
-            return this.react(model.grantUnpreviewed(call.ticket, error));
-          default:
-            return this.react(model.refused(error));
-        }
-      }
+      case "refuse":
+        return this.daemonRefuse(refusal(step.code, step.fix));
       case "answered": {
         const { ticket } = this.next("resolve");
         this.at = momentCalled(step.to);
@@ -550,8 +563,16 @@ class Screen {
           notes: params.notes ?? [],
           answers: params.answers ?? {},
           model: params.model,
+          outside_plan: params.outside_plan,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        }).toEqual({
+          text: undefined,
+          notes: [],
+          answers: {},
+          model: undefined,
+          outside_plan: undefined,
+          ...answer,
+        });
         expect(params).toMatchObject({
           return_after_commit: true,
           supports_criterion_scopes: true,
@@ -638,7 +659,7 @@ class Screen {
         const seen = model.header(this.now);
         return states(step, {
           title: seen?.title,
-          standing: seen && standingSays(seen.standing),
+          standing: seen?.says,
           calm: seen?.calm,
           menu: seen?.menu.map(({ label }) => label),
           lines: texts(seen?.lines ?? []),
@@ -646,10 +667,10 @@ class Screen {
       }
       case "meter_shows": {
         const { step: _, ...shown } = step;
-        return meterShows(found(model.header(this.now)?.meter, "a meter"), shown);
+        return meterShows(found(model.run?.usage.meter, "a meter"), shown);
       }
       case "no_meter":
-        expect(found(model.header(this.now), "the header").meter).toBeNull();
+        expect(found(model.run, "the run").usage.meter ?? null).toBeNull();
         return;
       case "usage_card_shows": {
         const { step: _, meter, ...shown } = step;
@@ -704,7 +725,13 @@ class Screen {
       }
       case "waiting_shows":
         expect(model.waiting().map(({ decision: _, ...row }) => row)).toEqual(
-          step.decisions.map((row) => ({ detail: "", caution: null, answerable: true, ...row })),
+          step.decisions.map((row) => ({
+            detail: "",
+            caution: null,
+            notInThePlan: null,
+            answerable: true,
+            ...row,
+          })),
         );
         return;
       case "questions_show": {
@@ -890,8 +917,8 @@ function readMethod(call: Call): string | null {
   }
 }
 
-function refusal(code: ErrorCode, fix: string): ProtocolError {
-  return { code, fix };
+function refusal(code: ErrorCode, problem: string): ProtocolError {
+  return { code, problem };
 }
 
 /** What a row says of the facts its entry carries, one line for each. */
@@ -899,8 +926,6 @@ function entryLines(entry: ThreadEntryBody): string[] {
   switch (entry.kind) {
     case "request":
       return entry.follows ? [...followsSay(entry.follows)] : [];
-    case "plan":
-      return [planSays(entry.standing, entry.round)];
     case "changes":
       return [changesSay(entry.files)];
     case "checks":
@@ -910,6 +935,10 @@ function entryLines(entry: ThreadEntryBody): string[] {
       ];
     case "message":
       return [messageSays(entry.to, entry.interrupts)];
+    case "plan": {
+      const { title, says } = entry.card;
+      return [says ? `${title} · ${says}` : title];
+    }
     case "decision": {
       const says = decisionSays(entry.state);
       return says === null ? [] : [says];
@@ -954,6 +983,7 @@ function shownOpens(opens: Opens | null): ShownOpens | null {
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, off: null, model: null };
 const NOTE = { says: "", editable: true };
+const LEEWAY = { picked: false, blocked: null };
 
 /** What there is of each when a step leaves it out, and when the screen has none of it. */
 const NEW_LIMIT = { line: "", amount: "", was: null };
@@ -961,11 +991,14 @@ const PLAN_FIT: Required<ShownPlanFit> = { title: "", line: "", amount: "", expe
 const CHAT_COST: Required<ShownChatCost> = { answered_by: "", amount: "", level: "clear" };
 
 function withDefaults(step: StepOf<"box_shows">) {
-  const { buttons, notes, new_limit, may_not_fit } = step;
+  const { buttons: actions, notes, leeway_options: ways, new_limit, may_not_fit } = step;
+  const question = actions?.find(({ label, main }) => main && label === "Ask in side chat");
+  const buttons = question && actions?.some(({ label }) => label === "Send") ? [question] : actions;
   return {
     ...step,
     ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
     ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
+    ...(ways ? { leeway_options: ways.map((way) => ({ ...LEEWAY, ...way })) } : {}),
     ...(new_limit ? { new_limit: { ...NEW_LIMIT, ...new_limit } } : {}),
     ...(may_not_fit ? { may_not_fit: { ...PLAN_FIT, ...may_not_fit } } : {}),
   };
@@ -1029,6 +1062,7 @@ function shownChatCost(cost: ChatCost | null): Required<ShownChatCost> {
 function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
   const buttons = seen.buttons.map(({ press: _, model, ...button }) => ({
     ...button,
+    to: button.to?.node ?? null,
     model: model?.label ?? null,
   }));
   const notes = seen.notes.map(({ place, words, says, editable }) => ({
@@ -1043,6 +1077,8 @@ function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
     recipients: seen.shownRecipients.map(({ label }) => label),
     done: texts(seen.done),
     heading: seen.heading ?? "",
+    leeway: seen.leeway ? howFarSays(seen.leeway.line) : "",
+    leeway_options: seen.leeway?.options?.rows.map(({ choice: _, ...way }) => way) ?? [],
     details: texts(seen.details),
     unchecked_inputs: seen.uncheckedInputs,
     which: seen.which?.words ?? "",
@@ -1152,21 +1188,87 @@ describe("the window of a run, by its script", () => {
   });
 });
 
+function recipientsOf(model: RunWindow) {
+  const box = model.writingBox(SCRIPT.now);
+  if (box.kind !== "writing") throw new Error("the box accepts messages");
+  return box.shownRecipients;
+}
+
+it("addresses the selected session through a handoff even when runners share a model", () => {
+  const { run, thread } = momentCalled("building");
+  const [cap, overflow] = run.sessions;
+  const [toCap] = thread.addressees;
+  if (!cap || !overflow || !toCap) throw new Error("two tasks are at work");
+  cap.icon = "cat";
+  overflow.runner = "reserve";
+  overflow.icon = "owl";
+  thread.addressees.reverse();
+  const model = new RunWindow(run.id, "approver", "window");
+  model.runRead(run, SCRIPT.now);
+  model.threadRead(thread);
+  model.act({ kind: "write_to", to: toCap.to }, SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([
+    { runner: "reserve", icon: "owl", chosen: false },
+    { runner: "builder", icon: "cat", chosen: true },
+  ]);
+
+  const after = momentCalled("capping_on_sol");
+  after.thread.addressees.reverse();
+  const fallback = after.run.sessions.find((session) => session.goes_on_from === cap.id);
+  if (!fallback) throw new Error("another runner takes over");
+  fallback.icon = "fox";
+  const chosen = () => recipientsOf(model).find((recipient) => recipient.chosen);
+  model.threadRead(after.thread);
+  expect(chosen()).toMatchObject({ runner: null, icon: null });
+  model.runRead(after.run, SCRIPT.now);
+  expect(chosen()).toMatchObject({ runner: "second", icon: "fox" });
+});
+
+it("addresses the next agent by its single seat while other recipients stay neutral", () => {
+  const { run, thread } = momentCalled("before_building");
+  const node = run.route.nodes.find(({ path }) => path === "build");
+  if (!node) throw new Error("the build step is on the route");
+  const seat = {
+    role: "worker",
+    runner: "maker",
+    icon: "sprout",
+    model: "Opus 5.6",
+    picked: true,
+  } as const;
+  const model = new RunWindow(run.id, "approver", "window");
+  model.runRead(structuredClone(run), SCRIPT.now);
+  model.threadRead(thread);
+  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  node.seats = [seat];
+  model.runRead(structuredClone(run), SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([{ runner: "maker", icon: "sprout" }]);
+  node.seats.push({ ...seat, role: "reader", runner: "other" });
+  model.runRead(run, SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  const stopped = momentCalled("stopped_at_the_failure");
+  model.runRead(stopped.run, SCRIPT.now);
+  model.threadRead(stopped.thread);
+  expect(recipientsOf(model)).toMatchObject([
+    { runner: null, icon: null },
+    { runner: null, icon: null },
+  ]);
+});
+
 const PLAN = "01J0000000000000000000P1AN";
 const ASKS = "01J0000000000000000000ASKS";
 const CAP = {
-  part: { kind: "task", task: "cap" },
+  part: { kind: "step", step: "cap" },
   words: "Cap the delay at one minute",
 } as const;
 const DROPPED = "Not sent. The connection dropped before Yunta answered.";
 
 /** A person sends the plan back with words, and the page goes before the daemon answers. */
 const SENT_BACK: readonly Step[] = [
-  { step: "open_place", part: { kind: "task", task: "cap" } },
-  { step: "open_place", part: { kind: "task", task: "overflow" } },
+  { step: "open_place", part: { kind: "step", step: "cap" } },
+  { step: "open_place", part: { kind: "step", step: "overflow" } },
   { step: "open_place", part: { kind: "choice", id: "where" } },
   { step: "write", text: "Prove attempt 64." },
-  { step: "press", button: "Adjust plan with this note" },
+  { step: "press", button: "Request changes" },
   { step: "words_read", text: "Prove attempt 64." },
   { step: "words_would_go", by_option: { adjust: [] } },
   { step: "wait", ms: 400 },
@@ -1236,6 +1338,21 @@ const RELOADS: readonly Reload[] = [
     at: "capped",
     before: [{ step: "set_amount", amount: "45m" }],
     after: [{ step: "box_shows", amount: "45m" }],
+  },
+  {
+    keeps: "how far the run goes by itself, picked for a plan nobody approved yet",
+    at: "plan_gate",
+    before: [
+      { step: "show_leeway", open: true },
+      { step: "pick_leeway", option: "Stay inside the plan" },
+    ],
+    after: [
+      {
+        step: "box_shows",
+        leeway:
+          "It works on its own, inside the plan. It asks you again before it ships, or if it gets stuck. Only for this plan.",
+      },
+    ],
   },
   {
     keeps: "a message that did not arrive, until the person takes it back",
@@ -1308,7 +1425,7 @@ const RELOADS: readonly Reload[] = [
         step: "box_shows",
         notes: [
           {
-            place: "task cap",
+            place: "step cap",
             words: "Name the constant.",
             says: "Not kept. The connection dropped before Yunta answered.",
           },
@@ -1395,5 +1512,84 @@ describe("a page that reloads", () => {
     const screen = new Screen({ at: "plan_gate" });
     screen.runs([{ step: "open" }]);
     expect(screen.written).toBeNull();
+  });
+});
+
+describe("error presentation and follow-up lost-response handling", () => {
+  it("renders problem and optional fix without technical prefixes or data leaks", () => {
+    const model = new RunWindow(SCRIPT.run.id, "approver", "test");
+    model.act({ kind: "open" }, SCRIPT.now);
+    const moment = momentCalled("plan_gate");
+    model.runRead(moment.run, SCRIPT.now);
+    model.runUnread({
+      code: "unavailable",
+      rule: "custom_future_rule",
+      problem: "Daemon store is temporarily locked.",
+      fix: "Retry in a moment.",
+      fault_id: "flt_123",
+      data: { secret_workspace: "hidden-ws" },
+    });
+    const line = model.header(SCRIPT.now)?.lines.at(-1)?.text;
+    expect(line).toBe(
+      "Could not read the run. Daemon store is temporarily locked. Retry in a moment.",
+    );
+    expect(line).not.toContain("custom_future_rule");
+    expect(line).not.toContain("hidden-ws");
+
+    model.chatUnread({
+      code: "forbidden",
+      rule: "policy_denied",
+      problem: "Side chat is disabled by organization policy.",
+      data: { secret: "hidden-policy" },
+    });
+    expect(model.chatBox().off).toBe("Side chat is disabled by organization policy.");
+  });
+
+  it("distinguishes lost response from pre-send failure on follow-up starts", () => {
+    for (const lostRule of ["daemon_disconnected", "request_timeout", "http_body"]) {
+      const screen = new Screen({ at: "delivered" });
+      screen.runs([
+        { step: "open" },
+        { step: "write", text: "Follow up on billing." },
+        { step: "press", button: "Start follow-up" },
+        { step: "start_sent", request: "Follow up on billing." },
+      ]);
+      screen.daemonRefuse({
+        code: "unavailable",
+        rule: lostRule,
+        problem: "Connection dropped.",
+      });
+      screen.runs([
+        {
+          step: "box_shows",
+          done: [
+            "Yunta lost the connection before confirming whether the run started. Check runs.",
+          ],
+        },
+        // Retrying reuses the exact same idempotency_key.
+        { step: "press", button: "Start follow-up" },
+        { step: "start_sent", request: "Follow up on billing.", again: true },
+      ]);
+    }
+
+    const screen = new Screen({ at: "delivered" });
+    screen.runs([
+      { step: "open" },
+      { step: "write", text: "Follow up on billing." },
+      { step: "press", button: "Start follow-up" },
+      { step: "start_sent", request: "Follow up on billing." },
+    ]);
+    screen.daemonRefuse({
+      code: "unavailable",
+      rule: "network_unreachable",
+      problem: "Cannot reach the Yunta daemon.",
+      fix: "Check that the daemon is running and retry.",
+    });
+    screen.runs([
+      {
+        step: "box_shows",
+        done: ["Cannot reach the Yunta daemon. Check that the daemon is running and retry."],
+      },
+    ]);
   });
 });

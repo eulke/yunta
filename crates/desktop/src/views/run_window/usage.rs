@@ -1,4 +1,4 @@
-//! What the run uses, in its header: the meter, and the card it opens into. The card says how much,
+//! What the run uses, in its writing box. The meter opens a card that says how much,
 //! who used it, what is left of their plans and who pays, and leads to the limit and to the record.
 //!
 //! The window of the run decides when the card is open, see [`UsageAct`]. The focus goes into the
@@ -13,23 +13,26 @@ use yunta_domain::id::Timestamp;
 use yunta_domain::meter::Meter;
 use yunta_domain::spend::{Measure, MeterLevel};
 use yunta_protocol::usage::ModelUsageView;
-use yunta_render::run_window::{Action, UsageAct, UsageCard, OPEN_USAGE, RAISE_THE_LIMIT};
+use yunta_render::run_window::{
+    Action, Audience, UsageAct, UsageCard, OPEN_USAGE, RAISE_THE_LIMIT,
+};
 use yunta_render::usage::{
     ModelRow, NamedAmount, PartName, PlanWindow, BY_PROVIDER, RESETS, YOUR_PLANS,
 };
 
 use super::confirming::walk_text;
-use super::RunWindowView;
+use super::{RunWindowView, NARROW_TALK};
 use crate::theme::DesktopTheme;
-use crate::views::components::agent_mark;
+use crate::views::components::{agent_mark, tip};
 use crate::views::picker::{beside, entering, focus_ring, panel, text_link, walk_stops, Room};
 use crate::views::usage_meter::{
-    level_words, meter_line, part_key, percent_bar, spoken, usage_meter, LimitBar, MeterSize, Part,
+    compact_meter, level_words, part_key, percent_bar, spoken, usage_meter, LimitBar, MeterSize,
+    Part,
 };
 use crate::views::when::when;
 
-/// The meter of the header, which takes the focus back from what its card opened.
-pub(super) const BUTTON: &str = "run-usage-button";
+/// The meter takes the focus back when the card closes.
+const BUTTON: &str = "run-usage-button";
 
 const CARD: &str = "run-usage-card";
 
@@ -71,47 +74,54 @@ impl RunWindowView {
         self.handle(&BODY.into(), cx).focus(window, cx);
     }
 
-    pub(super) fn header_meter(
+    pub(super) fn run_meter(
         &mut self,
-        meter: &Meter,
+        audience: Option<Audience>,
         t: &DesktopTheme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        let meter = self.screen(cx)?.window.run()?.usage.meter.as_ref()?;
+        let private = audience == Some(Audience::SideChat);
+        let show_run = private && meter.percent.is_some() && self.shares.talk >= NARROW_TALK;
+        let used = if private { "Run used" } else { "Used" };
+        let label = format!("{used} {}", spoken(meter));
+        let hint = SharedString::from(format!("Run usage · {}", meter.reader));
+        let content = compact_meter(BUTTON, meter, t);
+        let theme = *t;
         let open = self.shows_the_usage(cx);
         let handle = self.handle(&BUTTON.into(), cx);
-        let surface = if open {
-            t.control_active()
-        } else {
-            t.surface_base()
-        };
         let button = div()
             .id(BUTTON)
             .role(Role::Button)
-            .aria_label(format!("Used {}", spoken(meter)))
+            .aria_label(label)
             .aria_expanded(open)
             .debug_selector(|| BUTTON.to_string())
             .track_focus(&handle)
             .min_w_0()
             .flex()
             .items_center()
-            .min_h(t.scaled(30.))
-            .px(t.scaled(10.))
-            .rounded(t.scaled(6.))
-            .border_1()
-            .border_color(if open {
-                t.border_default()
-            } else {
-                gpui::transparent_black()
-            })
-            .when(open, |button| button.bg(surface))
+            .min_h(t.scaled(32.))
+            .px(t.scaled(7.))
+            .rounded(t.scaled(8.))
+            .when(open, |button| button.bg(t.control_active()))
             .cursor_pointer()
             .hover(|button| button.bg(t.control_highlight()))
             .focus_visible(|button| button.shadow(focus_ring(t)))
+            .when(!open, |button| {
+                button.tooltip(move |_, cx| tip(hint.clone(), theme, cx))
+            })
             .on_click(cx.listener(|view, _, window, cx| view.toggle_the_usage(window, cx)))
-            .child(meter_line(BUTTON, meter, surface, t));
+            .when(show_run, |button| {
+                button
+                    .gap(t.scaled(6.))
+                    .text_size(t.scaled(12.))
+                    .text_color(t.ink_muted())
+                    .child("Run")
+            })
+            .child(content);
         let button = beside(button);
         if !open {
-            return button.into_any_element();
+            return Some(button.into_any_element());
         }
         let (view, t) = (cx.entity(), *t);
         let card = button.panel(1, move |room, _, cx| {
@@ -120,7 +130,7 @@ impl RunWindowView {
                 None => gpui::Empty.into_any_element(),
             })
         });
-        card.into_any_element()
+        Some(card.into_any_element())
     }
 
     fn card(

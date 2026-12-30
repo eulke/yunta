@@ -16,19 +16,21 @@ use yunta_domain::mark::{Mark, Marked};
 use yunta_render::mark::tone_of;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
-    Acknowledge, AmountField, Button, Confirmation, Granted, KeptNote, LimitForm, LineTone,
-    NoteGoing, NoteStanding, PlanFit, Press, TonedLine, Writing, WritingBox, READ_AGAIN,
-    UNCHECKED_INPUTS,
+    Acknowledge, AmountField, Button, Confirmation, Granted, KeptNote, LeewayField, LeewayOptions,
+    LeewayRow, LimitForm, LineTone, NoteGoing, NoteStanding, PlanFit, Press, TonedLine, Writing,
+    WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
 };
 
 use super::super::text_box::written_text;
 use super::super::usage;
-use super::pen::{after, indented, rows, Pen, RowInk, SIGN_CELLS};
+use super::super::ways::{Way, Ways, NAMES_AT};
+use super::pen::{after, indented, rows, warning, Pen, RowInk, SIGN_CELLS};
+use super::plan::words::{self, Words};
 use super::thread::shifted_by;
 use crate::geometry::display_width;
 use crate::intent::TextEditBuffer;
-use crate::state::run::laid::{Piece, PieceId, Roll, Row, Stop};
-use crate::state::run::{step_words, RunScreen};
+use crate::state::run::laid::{Piece, PieceId, Roll, Row, Spot, Stop, WAYS};
+use crate::state::run::{step_words, Keyboard, RunScreen};
 
 /// The rows a question takes over what scrolls. A longer one scrolls with the rest.
 const QUESTION_ROWS: usize = 3;
@@ -150,14 +152,55 @@ impl Paints<'_> {
         }
     }
 
-    /// What the box says about its heading, in line with the words after the sign.
-    fn under_the_heading(&self, writing: &Writing) -> Vec<Row> {
-        let by = if writing.heading.is_some() {
-            SIGN_CELLS
-        } else {
-            0
+    /// How far the run goes by itself after the yes, in words of which some open the other ways.
+    fn how_far(pen: Pen<'_>, leeway: &LeewayField) -> Vec<Row> {
+        let theme = pen.theme;
+        let line = &leeway.line;
+        let sign = match leeway.options {
+            Some(_) => theme.closes_glyph(),
+            None => theme.opens_glyph(),
         };
-        shifted_by(by, toned(self.pen.narrower(by), &writing.details))
+        let only_here = line.only_here.as_deref().unwrap_or_default();
+        let words = (Words::new(theme).plain(&line.before))
+            .on(Stop::Leeway)
+            // The sign goes with the last word, or a row could start with it.
+            .tone(Tone::Accent, &format!("{}\u{a0}{sign}", line.opens))
+            .off()
+            .plain(&format!("{}{only_here}", line.after));
+        words::rows(words.wrapped(pen.cells))
+    }
+
+    /// The ways the run can go, each a piece of its own: whoever stands on one sees all of it.
+    fn ways<'a>(&self, desk: &mut Desk, by: usize, options: &'a LeewayOptions) {
+        let pen = self.pen.narrower(by);
+        let mut title = vec![Row::default()];
+        title.extend(shifted_by(by, rows(pen.muted(&options.title))));
+        desk.scroll(WAYS, title);
+        let has_the_keys = self.screen.keyboard == Keyboard::Run;
+        let on = self.screen.on.as_ref().filter(|_| has_the_keys);
+        let way = |row: &'a LeewayRow| Way {
+            name: &row.name,
+            tag: None,
+            says: &row.says,
+            picked: row.picked,
+            blocked: row.blocked.as_deref(),
+            is_on: on == Some(&Stop::Way(row.choice)),
+        };
+        let ways: Vec<Way<'_>> = options.rows.iter().map(way).collect();
+        let list = Ways::of(&ways, pen.cells, pen.theme);
+        for (row, way) in options.rows.iter().zip(&ways) {
+            let mut painted = rows(list.rows(way));
+            if let Some(first) = painted.first_mut() {
+                first.spots.push(Spot {
+                    stop: Stop::Way(row.choice),
+                    column: NAMES_AT,
+                    cells: display_width(&pen.clean(way.name)),
+                    goes_on: false,
+                });
+            }
+            let id = PieceId::part(WAYS, row.choice.key());
+            desk.scroll_piece(Piece::new(id, shifted_by(by, painted)));
+        }
     }
 
     fn writing(&self, writing: &Writing) -> Desk {
@@ -176,7 +219,17 @@ impl Paints<'_> {
             self.about(&mut desk, Some(writing.asks.mark()), heading);
         }
         desk.scroll("done", self.toned(&writing.done));
-        desk.scroll("details", self.under_the_heading(writing));
+        // In line with the words of the heading, after its sign.
+        let by = writing.heading.as_ref().map_or(0, |_| SIGN_CELLS);
+        let under = self.pen.narrower(by);
+        if let Some(leeway) = &writing.leeway {
+            desk.scroll("leeway", shifted_by(by, Self::how_far(under, leeway)));
+        }
+        desk.scroll("details", shifted_by(by, toned(under, &writing.details)));
+        let options = writing.leeway.as_ref().and_then(|it| it.options.as_ref());
+        if let Some(options) = options {
+            self.ways(&mut desk, by, options);
+        }
         if let Some(fit) = &writing.may_not_fit {
             desk.scroll("may not fit", self.may_not_fit(fit));
         }
@@ -377,11 +430,15 @@ impl Paints<'_> {
         let mut left: Vec<RowInk> = Vec::new();
         let chosen = writing.recipients.iter().find(|to| to.chosen);
         if writing.recipients.len() > 1 {
-            let label = chosen.map_or("", |to| to.label.as_str());
-            let words = format!("{} {}", self.pen.clean(label), theme.opens_glyph());
+            let label = chosen
+                .map(|to| self.screen.recipient_label(to))
+                .unwrap_or_default();
+            let opens = format!(" {}", theme.opens_glyph());
+            let label = self.pen.narrower(display_width(&opens)).short(&label);
+            let words = format!("{label}{opens}");
             left.push(self.pen.row().stop(Stop::Recipient, words, theme.muted()));
         } else if let Some(alone) = writing.recipients.first() {
-            let label = self.pen.clean(&alone.label);
+            let label = self.pen.short(&self.screen.recipient_label(alone));
             left.push(self.pen.row().say(label, theme.muted()));
         }
         if let Some(note) = &writing.note {
@@ -404,7 +461,16 @@ impl Paints<'_> {
             return vec![act];
         };
         let opens = format!(" {}", theme.opens_glyph());
-        let label = self.pen.narrower(display_width(&opens)).short(&model.label);
+        let label =
+            crate::theme::with_runner(&model.label, None, model.runner.as_str(), model.icon);
+        let space = self.pen.narrower(display_width(&opens));
+        let mut label = space.short(&label);
+        if let (Some(_), Some(provider)) = (model.icon, &model.provider) {
+            let full = space.clean(&format!("{label} · {provider}"));
+            if display_width(&full) <= space.cells {
+                label = full;
+            }
+        }
         let style = if writing.off.is_some() {
             theme.muted()
         } else {
@@ -423,7 +489,8 @@ impl Paints<'_> {
         let theme = self.pen.theme;
         let mut words = button.label.clone();
         if let Some(to) = &button.to {
-            words = format!("{words} → {to}");
+            let arrow = if to.is_return() { "↩" } else { "→" };
+            words = format!("{words} {arrow} {}", to.node());
         }
         if button.recommended {
             words.push_str(" · recommended");
@@ -630,17 +697,25 @@ fn toned_lines(pen: Pen<'_>, lines: &[TonedLine]) -> Vec<ratatui::text::Line<'st
 }
 
 pub(super) fn toned(pen: Pen<'_>, lines: &[TonedLine]) -> Vec<Row> {
-    rows(toned_lines(pen, lines))
+    let said = lines.iter().map(|line| {
+        let said = rows(toned_lines(pen, std::slice::from_ref(line)));
+        match &line.opens {
+            Some(path) => warning(said, path),
+            None => said,
+        }
+    });
+    said.flatten().collect()
 }
 
 /// A row that is one thing from its first cell, with words in it or not.
 pub(super) fn whole_row(stop: Stop, row: Row) -> Row {
     let cells = row.line.width().max(1);
     Row {
-        spots: vec![crate::state::run::laid::Spot {
+        spots: vec![Spot {
             stop,
             column: 0,
             cells,
+            goes_on: false,
         }],
         ..row
     }

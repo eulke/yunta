@@ -1,22 +1,20 @@
 import { X } from "lucide-react";
 import { useMemo } from "react";
 import type { FindingView, RunThread } from "../../../protocol/generated";
-import { findingsOf, preparedBy, SENTENCES } from "../evidenceWords";
+import { findingsOf, HEADINGS, SENTENCES } from "../evidenceWords";
+import { PlainText } from "../PlainText";
+import { stepsOf } from "../plan/card";
 import { RecordEvidence } from "../record/RecordEvidence";
 import { useRunScreen } from "../runScreen";
 import { useWindow } from "../useLiveRun";
-import { ChoiceWords } from "./ChoiceWords";
-import { type Chosen, type Evidence, planOf, proofsOf } from "./evidence";
+import { type Chosen, type Evidence, type PlanInThread, planOf, searchOf } from "./evidence";
 import { FileEvidence } from "./FileEvidence";
 import { FindingsEvidence } from "./FindingsEvidence";
-import { PlanEvidence } from "./PlanEvidence";
+import { PlanEvidence, useReadPlan } from "./PlanEvidence";
 import { RoundEvidence } from "./RoundEvidence";
-import { TaskEvidence } from "./TaskEvidence";
 
 /** The id of the button that closes the evidence, which takes the focus when it opens. */
 export const CLOSE_EVIDENCE = "run-close-evidence";
-/** The id of the part of the pane that scrolls. */
-const EVIDENCE_BODY = "run-evidence-body";
 
 /** One thing of the run, beside its thread or over it. */
 export function EvidencePane({
@@ -30,55 +28,69 @@ export function EvidencePane({
 }) {
   const { live } = useRunScreen();
   const { thread } = useWindow(live);
-  const title = titleOf(thread, evidence);
+  const of = useSamePlan(planOf(thread, evidence));
+  const title = useTitle(evidence, of);
   return (
-    <aside className="run-side" aria-label={title}>
+    <aside className="run-side" aria-label={title.replaceAll("`", "")}>
       <header>
-        <h2>{title}</h2>
+        <h2>
+          <PlainText text={title} />
+        </h2>
         <button type="button" id={CLOSE_EVIDENCE} onClick={onClose}>
           <X aria-hidden />
           Close
         </button>
       </header>
       {/* Another thing starts at its top. */}
-      <div
-        key={evidence.kind === "record" ? evidence.section : title}
-        id={EVIDENCE_BODY}
-        className="run-side-body"
-      >
-        <Shown thread={thread} evidence={evidence} chosen={chosen} />
+      <div key={JSON.stringify(searchOf(evidence))} className="run-side-body">
+        <Shown thread={thread} evidence={evidence} of={of} chosen={chosen} />
       </div>
     </aside>
   );
 }
 
-function titleOf(thread: RunThread | null, evidence: Evidence): string {
-  const plan = planOf(thread, evidence);
+function useTitle(evidence: Evidence, of: PlanInThread | null): string {
+  const { data } = useReadPlan(of);
   switch (evidence.kind) {
-    case "task":
-      return plan?.tasks.find(({ id }) => id === evidence.task)?.title ?? evidence.task;
-    case "choice":
-      return plan?.choices.find(({ id }) => id === evidence.choice)?.question ?? evidence.choice;
-    case "plan":
-      return "The rest of the plan";
+    case "step": {
+      const row = of && stepsOf(of.plan.card.blocks).find(({ step }) => step.id === evidence.step);
+      return row ? `${row.step.number}. ${row.title.text}` : evidence.step;
+    }
+    case "proofs":
+      return HEADINGS.proofs;
+    case "touches":
+      return HEADINGS.touches;
+    case "cost":
+      return data?.panes.cost.title ?? (of && nameOfTheCost(of)) ?? "";
+    case "sources":
+      return HEADINGS.sources;
     case "file":
       return evidence.path;
     case "findings":
-      return evidence.finding === null ? "Findings" : "Finding";
+      return evidence.finding === null ? HEADINGS.findings : "Finding";
     case "round":
-      return "The round before";
+      return HEADINGS.round;
     case "record":
       return "Record";
   }
 }
 
+/** What the card calls the cost of its plan, until its pane is read. */
+function nameOfTheCost({ plan: { card } }: PlanInThread): string | undefined {
+  const facts = card.blocks.flatMap(({ body }) => (body.kind === "facts" ? body.facts : []));
+  return facts.find(({ evidence }) => evidence?.kind === "cost")?.name;
+}
+
 function Shown({
   thread,
   evidence,
+  of,
   chosen,
 }: {
   thread: RunThread | null;
   evidence: Evidence;
+  /** The plan it is of. */
+  of: PlanInThread | null;
   chosen: Chosen | null;
 }) {
   const findings = useFindings(thread);
@@ -97,39 +109,14 @@ function Shown({
     const shown = finding === null ? findings : findings.filter(({ id }) => id === finding);
     return <FindingsEvidence findings={shown} />;
   }
-  const plan = planOf(thread, evidence);
-  if (!plan) return <p className="run-quiet">{SENTENCES.no_plan}</p>;
-  if (evidence.kind === "plan") {
-    return (
-      <PlanEvidence
-        plan={plan}
-        preparedBy={preparedBy(thread.entries, plan.document)}
-        section={evidence.section}
-        chosen={chosen}
-      />
-    );
-  }
-  if (evidence.kind === "choice") {
-    const choice = plan.choices.find(({ id }) => id === evidence.choice);
-    return choice ? (
-      <>
-        <p>
-          <b>{choice.choice}</b>
-        </p>
-        <ChoiceWords document={plan.document} choice={choice} />
-      </>
-    ) : null;
-  }
-  const task = plan.tasks.find(({ id }) => id === evidence.task);
-  return task ? (
-    <TaskEvidence
-      document={plan.document}
-      proofs={proofsOf(plan.tasks)}
-      task={task}
-      chosen={chosen}
-      findings={findings}
-    />
-  ) : null;
+  if (!of) return <p className="run-quiet">{SENTENCES.no_plan}</p>;
+  return <PlanEvidence of={of} evidence={evidence} chosen={chosen} findings={findings} />;
+}
+
+/** The same plan while its entry says the same, for what it shows not to be painted again. */
+function useSamePlan(of: PlanInThread | null): PlanInThread | null {
+  const { entry, plan } = of ?? {};
+  return useMemo(() => (entry !== undefined && plan ? { entry, plan } : null), [entry, plan]);
 }
 
 /** The same list while the thread stays the same. */

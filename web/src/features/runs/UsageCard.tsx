@@ -1,24 +1,29 @@
-// What the run uses, in the header: the meter, and the card it opens into. The card says how much,
+// What the run uses: the meter and the card it opens into. The card says how much,
 // who used it, what is left of their plans and who pays, and leads to the limit and to the record.
 
 import { Picker, PickerList } from "../../components/Picker";
 import { resetsAt } from "../../components/QuotaWindows";
-import { LevelMark, LimitBar, UsageMeter } from "../../components/UsageMeter";
+import { LevelMark, LimitBar, MeterAmount, UsageMeter } from "../../components/UsageMeter";
 import { ALL_OF_IT } from "../../lib/meterLevel";
 import type { Meter } from "../../protocol/generated";
 import { ProviderMark } from "../models/ProviderMark";
 import { useRunScreen } from "./runScreen";
 import { OPEN_USAGE, RAISE_THE_LIMIT, type UsageAct, type UsageCard } from "./runWindow";
 import { lengthOf, type ModelRow, type NamedAmount, type PlanWindow } from "./usageWords";
-import { useWindow } from "./useLiveRun";
+import { useClock, useWindow } from "./useLiveRun";
 
 /** The id of the meter, which takes the focus back from what its card opened. */
 export const USAGE_BUTTON = "run-usage-button";
 const USAGE_CARD = "run-usage-card";
 
-export function HeaderMeter({ meter, now }: { meter: Meter; now: number }) {
+export function RunMeter() {
   const { live } = useRunScreen();
-  const card = useWindow(live).usageCard(now);
+  const model = useWindow(live);
+  const now = useClock(live);
+  const meter = model.run?.usage.meter;
+  if (!meter) return null;
+  const card = model.usageCard(now);
+  const { level, percent } = meter;
   const act = (does: UsageAct) => live.act({ kind: "usage", act: does });
   return (
     <Picker
@@ -33,9 +38,39 @@ export function HeaderMeter({ meter, now }: { meter: Meter; now: number }) {
           type="button"
           id={USAGE_BUTTON}
           className="run-meter"
+          data-level={level}
+          title={`Run usage · ${meter.reader}`}
           aria-label={`Used ${spoken(meter)}`}
         >
-          <UsageMeter of={meter} size="line" />
+          {percent != null ? (
+            <svg
+              className="run-arc usage-mark"
+              data-level={level}
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.6"
+              aria-hidden
+            >
+              <circle cx="10" cy="10" r="7.5" opacity=".23" />
+              <circle
+                cx="10"
+                cy="10"
+                r="7.5"
+                pathLength={ALL_OF_IT}
+                strokeDasharray={`${Math.min(percent, ALL_OF_IT)} ${ALL_OF_IT}`}
+                transform="rotate(-90 10 10)"
+              />
+              {level !== "clear" ? (
+                <path d="M10 6.5v4M10 13.5v.1" strokeWidth="2" strokeLinecap="round" />
+              ) : null}
+            </svg>
+          ) : level === "clear" ? (
+            "Used "
+          ) : (
+            <LevelMark level={level} />
+          )}
+          <MeterAmount of={meter} compact />
         </button>
       }
     >
@@ -44,7 +79,6 @@ export function HeaderMeter({ meter, now }: { meter: Meter; now: number }) {
   );
 }
 
-/** What a meter says aloud. It starts with the words on the screen, which is what a person says to press it. */
 function spoken({ amount, aside, reader }: Meter): string {
   const seen = [amount, aside].filter(Boolean).join(" ");
   return reader.startsWith(seen) ? reader : `${seen}, ${reader}`;

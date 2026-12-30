@@ -309,8 +309,14 @@ where
     T: Serialize + ReadBy + Send + 'static,
 {
     Ok(Answer(Box::new(move |reader| {
-        serde_json::to_value(view.read_by(reader))
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+        serde_json::to_value(view.read_by(reader)).map_err(|e| {
+            tracing::error!(error = %e, "failed serializing RPC answer");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed encoding server response",
+            )
+        })
     })))
 }
 
@@ -325,6 +331,7 @@ mod tests {
     use yunta_domain::meter::{Meter, Metered};
     use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
     use yunta_protocol::usage::LimitOrigin;
+    use yunta_testkit::plans;
 
     use super::*;
 
@@ -468,6 +475,7 @@ mod tests {
             "DecisionId" | "FindingId" | "InitiativeId" | "LeaseId" | "RunId" | "SessionId"
             | "WorkerId" => json!(RunId::example()),
             "Digest" => json!(Digest::example()),
+            "PlanDocument" => json!(plans::plan("words", vec![plans::step("words", "words")])),
             "ProjectId" => json!(ProjectId::example()),
             "SecretName" => json!("WORDS"),
             "Fallback" => json!("codex/words:high"),
@@ -501,15 +509,17 @@ mod tests {
         seen
     }
 
-    /// Whether what `schema` describes can hold a price: an amount, or a cost in words.
+    /// Whether what `schema` describes can hold a price: an amount, or a cost in words. What a
+    /// plan opens under `cost` is neither: it is sentences, which the engine words for their
+    /// reader.
     fn holds_a_price(schema: &Value) -> bool {
         fn says_a_cost(at: &Value) -> bool {
             match at {
                 Value::Object(fields) => {
-                    fields
-                        .get("properties")
-                        .is_some_and(|its| its["cost"] != Value::Null)
-                        || fields.values().any(says_a_cost)
+                    fields.get("properties").is_some_and(|its| {
+                        let sentences = its["cost"]["$ref"] == "#/$defs/CostPane";
+                        its["cost"] != Value::Null && !sentences
+                    }) || fields.values().any(says_a_cost)
                 }
                 Value::Array(items) => items.iter().any(says_a_cost),
                 _ => false,

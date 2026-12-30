@@ -37,7 +37,6 @@ nodes:
     after: [plan, coordination, spec]
     when: 'inputs.consult'
     ask: always
-    message: Approve the proposed scope, criteria and available proofs?
     shows: [nodes.plan.tasks, nodes.spec.spec?]
     options:
       - { id: approve, label: Approve plan }

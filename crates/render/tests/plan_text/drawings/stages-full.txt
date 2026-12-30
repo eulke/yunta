@@ -1,0 +1,172 @@
+36 columns
+
+Today
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+
+Write to both of them  steps 1, 2
+and 3
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  One switch goes back, in a minute
+
+Compare what they have  step 4
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  One switch goes back, in a minute
+
+Read from the new one, 5% of
+customers first  step 5
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  One switch goes back, in a minute
+
+Read from the new one, everybody
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  One switch goes back, in a minute
+
+Stop writing to the old one
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  No way back from here
+
+After
+  writes     Your site → Main
+             database, New database
+  reads      New database → Your
+             site
+  copies     Main database → New
+             database, Reports of
+             the month
+  compares   New database → Main
+             database
+  announces  New database → Search
+  The old invoices are copied at
+  night, and compared by day.
+  No way back from here
+
+80 columns
+
+Today
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+
+Write to both of them  steps 1, 2 and 3
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  One switch goes back, in a minute
+
+Compare what they have  step 4
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  One switch goes back, in a minute
+
+Read from the new one, 5% of customers first  step 5
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  One switch goes back, in a minute
+
+Read from the new one, everybody
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  One switch goes back, in a minute
+
+Stop writing to the old one
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  No way back from here
+
+After
+  writes     Your site → Main database, New database
+  reads      New database → Your site
+  copies     Main database → New database, Reports of the month
+  compares   New database → Main database
+  announces  New database → Search
+  The old invoices are copied at night, and compared by day.
+  No way back from here
+

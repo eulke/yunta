@@ -115,7 +115,7 @@ pub(crate) fn usage(models: Vec<ModelUsageView>, more: Metered) -> UsageView {
 /// A run `short` that is at `status` and used `usage`.
 pub(crate) fn run(short: &str, status: RunStatus, request: &str, usage: UsageView) -> RunView {
     let last = match status {
-        RunStatus::Running => StepStanding::Running,
+        RunStatus::Running | RunStatus::Held => StepStanding::Running,
         RunStatus::Waiting => StepStanding::Waiting {
             on: DecisionKind::Cap,
         },

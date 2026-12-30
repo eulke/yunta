@@ -14,10 +14,12 @@ use yunta_domain::mark::{Mark, Marked};
 use yunta_render::relay::{Along, Relay};
 use yunta_render::run_window::{Action, Said, TalkLine, ToolGroup, ToolRow};
 
-use super::super::piece::{Does, Piece, Telling, Voice};
+use super::super::paint::line_of_the_wording;
+use super::super::piece::{Byline, Does, Piece, Telling, Voice};
 use super::super::roll::{Goes, Line, Row};
 use super::super::text::{Spot, Words};
 use crate::run_window::RunScreen;
+use crate::views::components::RunnerMark;
 
 /// The lines of one part. A screen shows two or three parts, so little is painted beyond it.
 const PART_LINES: usize = 24;
@@ -271,6 +273,7 @@ fn one_session(
     above: f32,
 ) -> bool {
     let window = &tell.screen.window;
+    let runner = RunnerMark::of_session(window.run(), session);
     let mut comes = comes;
     let mut air = above;
     let from_before = if comes { Goes::Down } else { Goes::Nowhere };
@@ -335,7 +338,10 @@ fn one_session(
                     spot: spot(),
                     words: words.clone(),
                     voice,
-                    by: by.clone(),
+                    by: by.as_ref().map(|model| Byline {
+                        model: model.clone(),
+                        runner: runner.clone(),
+                    }),
                 };
                 let name = format!("{session}/say:{seq}:{part}");
                 tell.along(goes, |tell| part_row(tell, &name, *part, air, piece));
@@ -492,6 +498,9 @@ pub(in crate::views::run_window) fn part_of_a_text(
             if spot.part == part && *spot.text == *text =>
         {
             Some(words.plain.clone())
+        }
+        Piece::Plan(plan) => {
+            line_of_the_wording(plan, (&row.key, text), part).map(|line| line.to_string().into())
         }
         _ => None,
     })

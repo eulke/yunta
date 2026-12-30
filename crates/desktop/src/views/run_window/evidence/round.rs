@@ -1,11 +1,10 @@
 //! What was answered the last time a plan came to be read, and what came of it.
 
-use gpui::SharedString;
 use yunta_domain::id::DecisionId;
 use yunta_render::run_window::evidence::{round_before, NoteBefore, NOTHING_BEFORE_THIS_ROUND};
 use yunta_render::run_window::LineTone;
 
-use super::{entries, read};
+use super::read;
 use crate::views::run_window::piece::{Piece, Telling, Voice, SECTION};
 
 pub(super) fn before(tell: &mut Telling, decision: &DecisionId) {
@@ -13,7 +12,7 @@ pub(super) fn before(tell: &mut Telling, decision: &DecisionId) {
     let Some(view) = read(tell, paper, "the round before") else {
         return;
     };
-    let Some(before) = round_before(&view, entries(tell.screen)) else {
+    let Some(before) = round_before(&view, tell.screen.entries()) else {
         tell.say("nothing", 0., Voice::Soft, NOTHING_BEFORE_THIS_ROUND);
         return;
     };
@@ -29,8 +28,7 @@ pub(super) fn before(tell: &mut Telling, decision: &DecisionId) {
         }
         what_became_of(tell, at, note);
     }
-    let moved = before.moved.into_iter().map(SharedString::from);
-    tell.items("moved", "What changed since", moved, false);
+    tell.items("moved", "What changed since", before.moved, false);
 }
 
 fn what_became_of(tell: &mut Telling, at: usize, note: NoteBefore) {

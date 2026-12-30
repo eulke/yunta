@@ -6581,6 +6581,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "surco-term"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
+dependencies = [
+ "surco-core",
+ "surco-tokens",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "surco-tokens"
 version = "2.0.1"
 source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
@@ -8635,14 +8646,14 @@ dependencies = [
 
 [[package]]
 name = "yunta-blocking"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "yunta-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "backon",
@@ -8671,7 +8682,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "directories",
@@ -8712,7 +8723,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "brush-parser",
@@ -8723,9 +8734,11 @@ dependencies = [
  "globset",
  "indexmap 2.15.0",
  "ipnet",
+ "jiff 1.1.1",
  "oci-spec",
  "quick-xml 0.42.0",
  "regex",
+ "roxmltree",
  "saphyr-parser",
  "schemars 1.2.3",
  "serde",
@@ -8744,19 +8757,18 @@ dependencies = [
 
 [[package]]
 name = "yunta-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jsonrpsee-types",
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "yunta-domain",
 ]
 
 [[package]]
 name = "yunta-provider-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -8764,7 +8776,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "const-hex",
@@ -8789,12 +8801,14 @@ dependencies = [
 
 [[package]]
 name = "yunta-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dot-writer",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
  "surco-core",
+ "surco-term",
  "surco-tokens",
  "yunta-domain",
  "yunta-protocol",
@@ -8802,7 +8816,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -8840,7 +8854,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

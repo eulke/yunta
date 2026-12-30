@@ -6,13 +6,14 @@ export type ToldOfRuns = ReadonlyMap<string, RunView | null>;
 const waiting = new Set<Map<string, RunView | null>>();
 
 /**
- * Whether `run` was read before `other`, a view of the same run. At one revision that shows only
- * in its pull request, which goes on no further once it merged.
+ * A turn accumulates tokens between log entries. The next revision can settle them and
+ * start again at zero. A finished run can still see its pull request merge.
  */
 export function isOlder(run: RunView, other: RunView): boolean {
   const merged = (seen: RunView) => seen.pull_request?.state === "merged";
   if (run.revision !== other.revision) return run.revision < other.revision;
-  return merged(other) && !merged(run);
+  if (merged(run) !== merged(other)) return merged(other);
+  return (run.usage.meter?.in_progress.tokens ?? 0) < (other.usage.meter?.in_progress.tokens ?? 0);
 }
 
 /** The latest of a run as it was read just now and as it was `held`, if it was. */

@@ -126,7 +126,7 @@ impl TuiApp {
             }
         } else {
             match run.status {
-                RunStatus::Waiting | RunStatus::Running => Section::Active,
+                RunStatus::Waiting | RunStatus::Running | RunStatus::Held => Section::Active,
                 RunStatus::Stopped
                     if matches!(run.stop_reason, None | Some(StopReason::Person)) =>
                 {

@@ -45,10 +45,8 @@ impl Answerer {
         let runner = &self.runner;
         runner.model_name.clone().unwrap_or_else(|| {
             let rule = RunnerConfig {
-                provider: runner.provider_id.clone(),
                 model: runner.model.clone(),
-                effort: None,
-                fallback: Vec::new(),
+                ..RunnerConfig::new(runner.provider_id.clone())
             };
             rule_in_words(&rule, runner.declaration.builtin)
         })
@@ -222,7 +220,7 @@ impl Engine {
                 None => ProviderId::parse(name.as_str())
                     .ok()
                     .and_then(|provider| {
-                        as_of_today(name, &default_of(provider), config, &providers)
+                        as_of_today(name, &RunnerConfig::new(provider), config, &providers)
                     })
                     .map(|runner| light(runner, config, &providers)),
             }
@@ -268,15 +266,6 @@ pub(super) fn project_of(state: &RunState) -> &str {
         .map_or("default", yunta_domain::id::ProjectId::as_str)
 }
 
-fn default_of(provider: ProviderId) -> RunnerConfig {
-    RunnerConfig {
-        provider,
-        model: None,
-        effort: None,
-        fallback: Vec::new(),
-    }
-}
-
 /// `asks` at the version its provider lists today, or by its rule when no list says one.
 fn as_of_today(
     name: &RunnerName,
@@ -315,14 +304,13 @@ fn light(runner: ResolvedRunner, config: &Config, providers: &Providers<'_>) -> 
         .declaration
         .builtin
         .and_then(|cli| cli.profile().light);
-    let choice = choice.zip(RunnerName::parse(&runner.name).ok());
-    let light = choice.and_then(|(light, name)| {
+    let light = choice.and_then(|light| {
         let asks = RunnerConfig {
             model: light.model.map(str::to_owned),
             effort: light.effort.map(str::to_owned),
-            ..default_of(runner.provider_id.clone())
+            ..RunnerConfig::new(runner.provider_id.clone())
         };
-        as_of_today(&name, &asks, config, providers)
+        as_of_today(&runner.name, &asks, config, providers)
     });
     light.unwrap_or(runner)
 }

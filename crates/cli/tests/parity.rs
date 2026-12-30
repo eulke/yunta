@@ -451,6 +451,20 @@ nodes:
                     assert_eq!(sha2.len(), 40);
                 }
                 (
+                    yunta_domain::event::EventBody::ChangeRecorded {
+                        commit: sha1,
+                        change: c1,
+                    },
+                    yunta_domain::event::EventBody::ChangeRecorded {
+                        commit: sha2,
+                        change: c2,
+                    },
+                ) => {
+                    assert_eq!(c1, c2, "both runs changed the same files");
+                    assert_eq!(sha1.len(), 40);
+                    assert_eq!(sha2.len(), 40);
+                }
+                (
                     yunta_domain::event::EventBody::NodeStarted {
                         node: n1,
                         visit: visit_a,

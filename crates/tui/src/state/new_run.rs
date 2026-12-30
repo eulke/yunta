@@ -1009,7 +1009,9 @@ impl TuiApp {
     fn show_new_run(&mut self, id: NewRunId) -> UpdateOutcome {
         self.screen = ScreenId::NewRun;
         self.notice = None;
-        self.last_error = None;
+        self.clear_last_error_if(|source, _| {
+            matches!(source, Some(crate::state::ErrorSource::NewRunStart))
+        });
         self.new_runs.current = id;
         let mut effects = Vec::new();
         if self.is_in_maintenance() {
@@ -1125,7 +1127,7 @@ impl TuiApp {
         if !self.connection.connected {
             notice.says.push(Said {
                 lead: "Offline · showing last update".to_string(),
-                text: String::new(),
+                text: self.connection.detail.clone().unwrap_or_default(),
             });
         }
         if let Some(own) = screen.run.notice() {
@@ -1343,7 +1345,9 @@ impl TuiApp {
     /// Starts the run by `action`, unless this person may not start one. The daemon judges the
     /// request, so nothing the terminal knows of it keeps the start back.
     fn start_new_run(&mut self, action: Action) -> UpdateOutcome {
-        self.last_error = None;
+        self.clear_last_error_if(|source, _| {
+            matches!(source, Some(crate::state::ErrorSource::NewRunStart))
+        });
         if let Some(withheld) = self.start_withheld() {
             let screen = self.new_runs.current_mut();
             if let Some(way_out) = withheld.ways_out.into_iter().next() {
@@ -1772,11 +1776,15 @@ impl TuiApp {
             }
         }
         if project.is_none() {
+            let is_another = self.new_runs.opened_name() != Some(view.name.as_str());
             self.new_runs.opened_project = Some(ListedProject {
                 name: view.name.clone(),
                 path: view.path.clone(),
             });
             self.list_opened_runs();
+            if is_another {
+                effects.extend(self.preview_beside_the_project());
+            }
         }
         effects
     }
@@ -1897,9 +1905,17 @@ impl TuiApp {
             match id {
                 // Leaving a correction goes back to the run it corrects.
                 NewRunId::Correction(run) => {
-                    self.tell_about_run(run, format!("Nothing started. {}", error.fix));
+                    self.tell_about_run(
+                        run,
+                        format!(
+                            "Nothing started. {}",
+                            yunta_render::views::present_error(&error).inline_text()
+                        ),
+                    );
                 }
-                NewRunId::Project(_) => self.last_error = Some(error.clone()),
+                NewRunId::Project(_) => {
+                    self.set_last_error_for(crate::state::ErrorSource::NewRunStart, error.clone())
+                }
             }
         }
         if let Some(screen) = self.new_runs.get_mut(id) {

@@ -38,7 +38,7 @@ In **Fields**, pick a category or search for a setting, runner name, or model ID
 
 - In **Runners**, [choose the model of each runner](#choose-the-model-of-each-runner) and what takes over when it cannot run.
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
-- In **Limits**, the first lines say what a run, a session, the steps after the tasks and the side chat may use. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
+- In **Limits**, the first lines say what a run, a session and the side chat may use, and what a plan leaves for what comes after it. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
 - In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
 - **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
@@ -48,6 +48,7 @@ Choose **Validate** to check the draft. Open **Preview diff** to compare it with
 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
+- Select a runner's name or icon to edit its [identity](../reference/language.md#runner-identity). Choose an icon with the arrow keys and write how the runner should work in **Personality**. **Done** keeps your changes in the draft. **Cancel** or **Escape** discards this edit. To reset the identity, select **Use default** and clear the text. Save the draft to apply it.
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for.
 - Open **If it can't run** to choose who takes over, in order, when a provider refuses the account, out of quota for example, or a request it flags. Add another runner, or open **Another model** and pick a model of any provider: it takes the effort of the runner unless the [file](../reference/language.md#fallbacks-and-picks) says another. Each entry can be moved and removed. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The bin of a row removes a runner of this layer, and asks first when another runner falls back to it.
@@ -66,15 +67,15 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
-- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
+- The button beside **Start run** shows the current limit or **No limit**. Open it to set a cost, a token limit, or both. You can also see what recent runs of the workflow used. Once the run starts, the thread shows usage in the same place. [How limits work](costs-and-limits.md#set-a-limit)
 
 The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. The start checks again, and the page of the run says any warning this screen had not shown. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
-- The run opens as soon as the daemon accepts the request, with its box ready to write to its agent.
+- The run opens as soon as the daemon accepts it. If confirmation never arrives, check **Runs** first. **Try again** on the same draft lets the daemon return the run it already started. Editing the request or restarting the daemon can start a second run on retry.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
@@ -95,12 +96,12 @@ In **Runs**, choose **Running** for work in progress or **History** for complete
 
 A run reads as one thread. Your request comes first, and each step is a row under it. The step at work is open and shows what its agent says and the commands it runs. A step that failed is open too. Press any other row to open it.
 
-![A run waiting at its plan: the steps under the title, the plan card with its tasks, and the box with the two answers and where each one leads.](../assets/decision.png)
+![A run waiting at its plan: the steps under the title, the plan with what it brings, its picture and its four facts, and the box with what your yes starts, the two answers and where each one leads.](../assets/decision.png)
 
-- The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
+- The line under the title says what the run is doing and whether it needs you. When it waits for a day, it says when it goes on, in your time. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
-- The header says what the run cost so far, of its limit when it has one. Press it to see each model, what is still in progress, your plans, and **Raise the limit**. Each step has its cost beside its time.
-- Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
+- Usage stays beside the actions at the bottom of the message box, even when you confirm a decision. The total includes work in progress as the provider reports it. A ring fills as the run approaches its limit. If the run has no limit or ends, **Used** shows the total. Press the amount to see usage by model, work in progress, your plans, and **Raise the limit**. Each step shows its cost beside its time.
+- Press a step of the plan, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
 
@@ -108,7 +109,7 @@ The words of the agents stay with the run, so an earlier visit to a step still o
 
 ### What each sign means
 
-Every step, check, task and run has one sign for how it stands. The sign is the same in the line of steps, the thread, the lists, the map and the counts. A solid sign waits for a person's answer, and every other sign is an outline.
+Every run, step of the workflow, step of a plan and check has one sign for how it stands. The sign is the same in the line of steps, the thread, the plan, the lists, the map and the counts. A solid sign waits for a person's answer, and every other sign is an outline.
 
 | Sign | State |
 | --- | --- |
@@ -124,7 +125,8 @@ Every step, check, task and run has one sign for how it stands. The sign is the 
 Two more signs belong to a visit that is over. **←** says that a decision sent its work back. **?** in a ring says that its agent asked something and the next visit has the answer.
 
 - A step that has not started shows the icon of its kind in the line of steps, such as the diamond of a gate.
-- A count says its total first and then only what is wrong or waits: **7 tools · ✕ 1 failed**. The tasks and the checks fill up instead: **✓ 2/3** says that two of three are done. Point at a count, reach it with **Tab** or tap it to read every part.
+- A step of a plan shows its number until it ends, and then its sign. The arc turns around the number while somebody works on it, and the number is on a solid ground while the step needs you.
+- A count says its total first and then only what is wrong or waits: **7 tools · ✕ 1 failed**. The steps of a plan and the checks fill up instead: **✓ 2/3** says that two of three are done. Point at a count, reach it with **Tab** or tap it to read every part.
 - What goes on now has color. What is over is grey, such as a check that failed before a repair.
 
 ### When a run comes back to a step
@@ -134,6 +136,52 @@ An arrow and a number beside the name of a step, such as **↻ 4**, say that the
 Open the row of the step and press that line to list the earlier visits, with the repair that followed each one. Each opens what it printed or what its agent said. When somebody answered in between, the earlier rows stay in their place in the thread, closed and grey. A visit that comes while you read above the last line has a row of its own, so nothing you read moves. The rows join again once you are back there and the run goes on.
 
 `limits.visits` counts the visits to all the steps of the run. [Grant more](#answer-a-failure-or-a-limit) when the run reaches it.
+
+### Read a plan
+
+A plan is one card in the thread, in the order a person asks about it. The card is the same on the web, in Desktop and in the terminal, and `yunta read <run-id> --plan` and your assistant say it in the same words.
+
+1. What is true when it is done, and why, with what the agent read to say so.
+2. A picture of the change, such as the words before and after, the screens, the days or a route.
+3. Four facts: how long it takes, what it costs, what it touches and how far it can be undone.
+4. **Look at this first**, with what only you can weigh and the tests from before the run that the plan changes.
+5. What changes, how it works, the steps, what was chosen for you, what could go wrong and the limits. A part with nothing to say is not there.
+
+- Press a step to read what it does, the lines it changes and how it is checked. A link in the card opens the step, the choice or the evidence it names.
+- The bars beside the steps say when each one happens. Bars that start together are built at the same time. A dark bar decides when the plan ends, a light one has time to spare, and a diamond is a moment that needs you.
+- **Time and cost** come from the last 20 runs of the same workflow that built their plan, from the third one on. Until then the agent estimates them, and they say **estimated**. A plan with dates always keeps the ones its author gave. They inform you, and nothing stops when they pass. A plan that spends money on something, such as a trip, says that cost, and what its agents cost beside it.
+- **Touches** opens the list of every file and place the plan names, with the step that goes there. Once the plan is built, the list says what came of each file: added, changed, removed or not changed.
+- **Undo** says how far there is a way back. A line across the steps marks where going back starts to cost something or stops being possible. You are asked right before the first step that cannot be undone.
+- **Limits** says what stays the same, what was left out and what nobody checked.
+
+Write what you want to change and choose **Request changes**. Review your note and choose **Request changes** again to send it. If the workflow offers several ways to send the plan back, each keeps its own name. The next plan opens with **What your note changed**. The old words stay beside the new ones, struck through.
+
+While its steps are built, the card is **Plan in progress**, with how many are done beside its title, and shows where each one is. When they are done it stays as the receipt. It opens with **What differs from the plan you approved**, when something does, and compares the time and the cost with the ones it had planned. If the run ends before, the card is **Plan stopped** and says which steps stopped and which ones did not start.
+
+### When a step needs something outside the plan
+
+A step works on its own. When it needs a file its plan does not name, it takes it, goes on and says so. The file stands under the step, and in **What differs from the plan you approved**, with the reason the step gave and a link to the change. A test that was there before the run comes first, with what it expected, what it expects now and what the review thinks of it. When the run asks whether to deliver, it says how many of these files there are, and the text of the pull request lists them.
+
+You can be asked first instead. **More → Settings › Permissions** has the same four options for you and for the project. An organization can set its own in [its layer](../reference/cli-and-config.md#configuration-layers-and-merge-order), and the strictest one wins. When you approve a plan, press the underlined words in the box, such as **on its own**, to choose one for that plan alone.
+
+| Option | What a step does |
+| --- | --- |
+| **Go on and say so** | Takes the file and tells you. Yunta comes with this one. |
+| **Ask first in some cases** | Asks before it touches the places you list, or once it is past the number of files you give. It goes on in the rest. |
+| **Always ask first** | Waits for your answer, except in the places you list. Steps that do not depend on it go on. |
+| **Stay inside the plan** | Does without the file and says so. |
+
+The question says which file, why, and which steps go on meanwhile. Choose **Allow it**, **Allow all in this run** or **Do without it**. What you write with the answer goes to that step.
+
+Whatever you pick, no step can change the proofs of the plan or what your project lists in `judges`, and a person decides what cannot be undone. A step also asks you for one of the [settings of your tools](../explanation/security-and-sessions.md#the-settings-of-your-tools), such as `.vscode` or `.claude`, unless a place you list says its name or the step has to stay inside the plan.
+
+### When the plan needs a person
+
+A plan can have a step you decide, a step somebody else does, or a day to wait for. Before you approve it, the box names the steps that will ask you something. The run does everything else in the meantime.
+
+- **A step that asks first** opens a question with what happens when you say yes. Choose **Leave it out** to go on without it. The steps that wait for it are left out too, and the question names them.
+- **A step somebody else does** asks whether it is done. No answer means not yet.
+- **A day to wait for** needs nobody. The run says until when it waits, and goes on by itself when the day comes, also if the daemon was closed.
 
 ### When another model answers
 
@@ -148,21 +196,21 @@ The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line sa
 
 ### Write to an agent
 
-The box at the bottom names the agent it writes to, such as **To cap · builder**. When several work at once, it names the one whose row comes first. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
+The name under your message shows who receives it. When several agents work at once, the box starts with the first one in the thread. Press the name to choose another agent. Check the recipient, then press the send arrow. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
 
 - When the next agent has not started, your words wait in the box until it does.
-- **Interrupt turn…** ends the agent's turn and keeps the run open. What you wrote goes with it.
+- To end the agent's turn and keep the run open, press its name and choose **Interrupt turn…**. What you wrote goes with it.
 - Each agent, each decision and the side chat keep their own text. It is there when you leave the run, come back or reload the page. A message that was not sent also stays, at the end of the thread. Choose **Edit** to put it back in the box.
 
 ## Answer a decision
 
-When a run needs an answer, the box holds the question, what to know before you answer it, and one button for each option. The arrow in a button names the step that the answer leads to.
+When a run needs an answer, the box shows the question and one button for each option. An arrow and a step name show where the answer leads. A bent arrow sends the work back. You can write a note above the buttons.
 
-1. Read what the question is about. The plan and the changes are cards in the thread, and each task or file opens beside it.
+1. Read what the question is about. The [plan](#read-a-plan) and the changes are cards in the thread, and each step or file opens beside it.
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
 3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
 4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where each note goes, and what you have not opened. Notes from other people go with your answer too, and each one says who wrote it.
-5. Read to the end and confirm. When some tasks already ran and the rest may not fit in what the run has left, the box says so. It is an estimate from the average of the tasks that ran. If you left something unopened, open it or check that you go on without it.
+5. Read to the end and confirm. When some steps of the plan already ran and the rest may not fit in what the run has left, the box says so. It is an estimate from the average of the steps that ran. If you left something unopened, open it or check that you go on without it.
 
 If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer, and what you had written stays at its end as not sent.
 
@@ -207,7 +255,7 @@ To go on with the same model instead, choose the button beside it: **Retry** whe
 
 ## Ask about a run
 
-Choose **Side chat** to ask what a run is doing, why it did something or what comes next. A light model reads the run and answers beside the thread. It cannot change the run, and the agents never see it.
+Press the question bubble beside **⋯** or press **a** to open **Side chat**. Ask what a run is doing, why it did something or what comes next. A light model reads the run and answers beside the thread. It cannot change the run, and the agents never see it.
 
 1. Write a question, or choose one of those it suggests.
 2. Press **Enter** to ask. **Shift+Enter** adds a line.
@@ -215,7 +263,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 
 - To ask about a passage, choose its lines and then **Ask about this**.
 - The chat can draft a note, a message to an agent or a follow-up request. A button such as **Add to my note** puts the draft in the box. You send it.
-- If you write a question in the box, **Ask in side chat** takes its place as the main button.
+- If you let Yunta choose the recipient, a question can select **Side chat**. The lock marks a private question. To send it to the agent, press **Side chat** and choose the agent. Your choice stays with the draft until you send it or choose again, even if you erase all the text.
 - Only you see your questions. The line under an answer says which model wrote it and what it cost. That cost is yours and never counts for the run. When you have a limit for the day, the chat shows how much of it you used.
 
 [Choose who answers and how much a day can cost](configure.md#set-up-the-side-chat) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
@@ -225,7 +273,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 **⋯** in the header of a run holds the acts that no question asks for. Each one says what it does before you confirm.
 
 - **Stop run…** interrupts the work. A decision that is open stays open. You can answer it with **Answer** in the thread, and the run goes on when you resume it.
-- **Raise a limit…** adds to a limit of a step or of the whole run. A stopped run stays stopped after a grant. For the cost or the tokens of the run, **Raise the limit** in the header does the same.
+- **Raise a limit…** adds to a limit of a step or of the whole run. A stopped run stays stopped after a grant. For the cost or tokens of the run, you can also press the amount in the box and choose **Raise the limit**.
 - **Close run…** ends its sessions and removes its worktree and the local branch that is only its own. The record stays.
 - **Delete run…** also removes the record. It needs administrator access.
 
@@ -247,7 +295,7 @@ A finished run ends with its outcome: the pull request or the commit, the checks
 
 ## Read the record
 
-Choose **Record** for everything the run wrote down. Questions in the side chat are not in it.
+Choose **⋯ › Record** or press **[** for everything the run records. Questions in the side chat stay private.
 
 - **Events** lists each recorded event. Filter it by step or type, and open an event to read it whole.
 - **Receipt** checks the evidence when you open it, and lets you download it. A mismatch can also mean that another version of Yunta wrote the run. Keep the original and choose **Copy diagnostic** for the owner of the project.
@@ -294,6 +342,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 - **Cost limit** and **Tokens limit** say what each session of the step may use, or one run of the workflow when no step is selected. The dots show what the last ones used, so you can see if a limit is reasonable.
 - **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
 - **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
+- If the workflow map cannot load, your draft stays open in **YAML**. Choose **Retry** to load the map without discarding your edits.
 - Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
 
 [Write a workflow from scratch](writing-workflows.md) · [Share a workflow pack](writing-packs.md)
@@ -312,7 +361,10 @@ In **Workflows**, search by name or description and filter by source. Select a w
 
 `yunta open` mints a single-use login URL over the local Unix socket, starts a loopback HTTP listener, exchanges the token for an `HttpOnly` session cookie, strips the token from the URL, streams live updates over WebSocket, and closes after 10 minutes without browser connections.
 
+- **Error banners and boundaries:** Failed requests show the plain-English problem and recovery hint with optional **Retry** or dismiss actions, plus a collapsible **Technical details** panel with **Copy details** (`code`, `rule`, `fault_id`, and `retry_after_ms`, never raw `data`). Route and root error boundaries recover automatically from stale lazy-loaded bundles.
+- **Missing web bundle:** If a development daemon runs without an unpacked bundle, `yunta open` warns on `stderr` and browser navigation displays a self-contained HTML recovery page. Set `YUNTA_WEB_DIST` (or run `cargo xtask web` in a source checkout) to serve local web assets.
+
 > [!NOTE]
-> Treat the initial `yunta open` URL as a short-lived credential. Pass `YUNTA_NO_BROWSER=1` or `--json` for headless sessions. In a source checkout, run `cargo xtask web` (or set `YUNTA_WEB_DIST`) if a development binary reports a missing bundle.
+> Treat the initial `yunta open` URL as a short-lived credential. Pass `YUNTA_NO_BROWSER=1` or `--json` for headless sessions.
 
 [Connect a remote server](server.md) · [Use the terminal UI](tui.md) · [Use the desktop app](desktop.md)

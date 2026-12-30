@@ -123,6 +123,11 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         model,
                         effort,
                         fallback,
+                        icon: json_str(robj, "icon").map(str::parse).transpose()?,
+                        personality: json_str(robj, "personality")
+                            .filter(|t| !t.trim().is_empty())
+                            .map(str::parse)
+                            .transpose()?,
                     },
                 );
             }
@@ -1384,6 +1389,7 @@ nodes:
                     "description" | "title" | "message" => "Review the change",
                     "timeout" | "expires" => "10m",
                     "ask" => "always",
+                    "outside_plan" => r#"{"ask_in": ["migrations/**"], "ask_after_files": 4}"#,
                     "loads" => "run",
                     "on_expiry" => "ok",
                     "external" => "pull_request",

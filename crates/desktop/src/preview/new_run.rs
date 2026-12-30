@@ -91,7 +91,7 @@ pub(crate) fn workflows() -> Vec<WorkflowSummaryView> {
         ),
         listed(
             "fragua",
-            "Plan, gate review, task implementation, and independent verification.",
+            "Plan, gate review, implementation, and independent verification.",
             vec![request("What do you want to build")],
         ),
     ]
@@ -510,6 +510,7 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
         .into_iter()
         .map(|(name, config)| ExecutionRunner {
             name,
+            icon: config.icon,
             rule: models::rule_of(&config),
             model: models::today(&config),
             blocked: blocked(&config.provider),
@@ -612,7 +613,7 @@ fn target(run: &RunRequest) -> RunTargetView {
         writable_paths: if writes { paths(&["**"]) } else { Vec::new() },
         dynamic_scope: false,
         protected_paths: if writes {
-            paths(&[".git", ".yunta", "AGENTS.md", "CLAUDE.md"])
+            paths(&yunta_domain::protected::RULES_OF_A_RUN)
         } else {
             Vec::new()
         },

@@ -23,6 +23,7 @@ use super::suggestions::suggestions;
 use super::{Reader, LOST_AFTER_MS};
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
+use crate::thread::RunReader;
 
 /// 20 s: shorter than any proxy keeps a silent request, and long enough that a quiet chat is
 /// three requests a minute.
@@ -80,7 +81,10 @@ impl Engine {
             engine.open_question(&of, &by, question, about, until)
         })
         .await
-        .map_err(|err| ProtocolError::internal(err.to_string()))??;
+        .map_err(|err| {
+            tracing::error!(error = %err, "side chat ask task failed");
+            ProtocolError::internal("could not open the side-chat question")
+        })??;
         let answering = self
             .side_sessions()
             .starts(&asked.chat, asked.id, self.data_dir());
@@ -194,7 +198,10 @@ impl Engine {
         let (run, reader) = (run.clone(), reader.clone());
         tokio::task::spawn_blocking(move || engine.side_chat_view(&run, &reader))
             .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))?
+            .map_err(|err| {
+                tracing::error!(error = %err, "side chat read task failed");
+                ProtocolError::internal("could not read the side chat")
+            })?
     }
 
     fn side_chat_view(
@@ -208,6 +215,7 @@ impl Engine {
             events,
             thread,
             stage,
+            time: _,
         } = self.whereabouts(run, &reader.of_run)?;
         let (mut answered_by, mut day) = (None, None);
         let unavailable = if reader.can_ask {
@@ -294,8 +302,10 @@ impl Engine {
             .open_side_exchange(&SideQuestion {
                 chat: chat.clone(),
                 at: now,
-                body: serde_json::to_string(&exchange)
-                    .map_err(|err| ProtocolError::internal(err.to_string()))?,
+                body: serde_json::to_string(&exchange).map_err(|err| {
+                    tracing::error!(error = %err, "failed to serialize side-chat exchange");
+                    ProtocolError::internal("could not save the side-chat question")
+                })?,
                 ledger: ledger.clone(),
                 limits: SideChatLimits {
                     lost_before: self.lost_before(),
@@ -318,13 +328,17 @@ impl Engine {
             }),
             SideChatOpening::Busy => Err(ProtocolError::refused(
                 "side_chat_busy",
-                "Your last question about this run is still being answered. Wait for it, or stop it.",
-            )),
+                "your last question about this run is still being answered",
+            )
+            .with_fix("Wait for the current answer to finish, or stop it.")),
             SideChatOpening::DayLimitReached => {
                 let over = self.day_is_over(reader, day)?;
                 Err(over.map_or_else(
                     // The day moved on between the two reads.
-                    || ProtocolError::refused(DAY_LIMIT, "Ask it again."),
+                    || {
+                        ProtocolError::refused(DAY_LIMIT, "daily side-chat limit reset at midnight")
+                            .with_fix("Ask it again.")
+                    },
                     refused,
                 ))
             }
@@ -372,12 +386,12 @@ impl Engine {
             }
             ReferenceTarget::Line { path, line, .. } => Some(line_label(path, *line)),
             ReferenceTarget::Task { document, task } => {
-                let plan = self.run_plan(run, document)?.plan;
-                let known = plan.tasks.iter().any(|known| known.id == *task);
+                let plan = self.run_plan(run, document, &RunReader::default())?.plan;
+                let known = plan.steps.iter().any(|known| known.id == *task);
                 known.then(|| task_label(task))
             }
             ReferenceTarget::Choice { document, choice } => {
-                let plan = self.run_plan(run, document)?.plan;
+                let plan = self.run_plan(run, document, &RunReader::default())?.plan;
                 let known = plan.choices.iter().any(|known| known.id == *choice);
                 known.then(|| choice_label(choice))
             }
@@ -395,8 +409,9 @@ impl Engine {
         let label = label.ok_or_else(|| {
             ProtocolError::invalid(
                 "side_chat_about_unknown",
-                "The run has nothing by that reference. Ask without `about`, or with one the run shows.",
+                "the run has nothing matching that reference",
             )
+            .with_fix("Ask without `about`, or pick a reference the run shows.")
         })?;
         Ok(RunReference { label, to })
     }
@@ -413,11 +428,8 @@ fn only_reads() -> SideChatRefusal {
 }
 
 fn refused(refusal: SideChatRefusal) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Refused,
-        Some(&refusal.code),
-        format!("{} {}", refusal.message, refusal.fix),
-    )
+    ProtocolError::new(ErrorCode::Refused, Some(&refusal.code), refusal.message)
+        .with_fix(refusal.fix)
 }
 
 fn mark_of(chat: &SideChat) -> Result<String, ProtocolError> {
@@ -425,7 +437,10 @@ fn mark_of(chat: &SideChat) -> Result<String, ProtocolError> {
     const LENGTH: usize = 16;
     let mut said = Vec::new();
     chat.serialize(&mut serde_json::Serializer::new(&mut said))
-        .map_err(|err| ProtocolError::internal(err.to_string()))?;
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to serialize side-chat state marker");
+            ProtocolError::internal("could not compute the side-chat state marker")
+        })?;
     let digest = Digest::of_bytes(&said);
     Ok(digest.hex().chars().take(LENGTH).collect())
 }

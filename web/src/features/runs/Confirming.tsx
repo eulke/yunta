@@ -3,6 +3,7 @@ import { OperationInputs } from "../../components/OperationInputs";
 import { AmountToAdd, GrantedLimit } from "./AmountToAdd";
 import { evidenceAt } from "./evidence/evidence";
 import { Lines } from "./Lines";
+import { addressOf, cardPartAt } from "./places";
 import { keepFocus, oncePerPress } from "./presses";
 import { useRunScreen } from "./runScreen";
 import {
@@ -13,6 +14,7 @@ import {
   READ_AGAIN,
   UNCHECKED_INPUTS,
 } from "./runWindow";
+import { RunMeter } from "./UsageCard";
 
 /** The id of the confirmation, which takes the focus when it opens. */
 export const CONFIRMATION = "run-confirmation";
@@ -65,41 +67,43 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
         </p>
       </div>
       <div className="run-bar">
-        <button
-          type="button"
-          className="run-button"
-          data-quiet
-          aria-disabled={sending}
-          onMouseDown={keepFocus}
-          onClick={() => live.act({ kind: "back" })}
-        >
-          Back
-        </button>
-        <span className="run-spring" />
-        {confirmation.readsAgain ? (
+        <RunMeter />
+        <div className="run-sign-buttons">
           <button
             type="button"
             className="run-button"
-            data-main
+            data-quiet
+            aria-disabled={sending}
             onMouseDown={keepFocus}
-            onClick={() => live.act({ kind: "read_again" })}
+            onClick={() => live.act({ kind: "back" })}
           >
-            {READ_AGAIN}
+            Back
           </button>
-        ) : (
-          <button
-            type="button"
-            className="run-button"
-            data-main
-            aria-disabled={off}
-            aria-describedby={why}
-            onMouseDown={keepFocus}
-            onKeyDown={oncePerPress}
-            onClick={confirm}
-          >
-            {confirmation.confirm}
-          </button>
-        )}
+          {confirmation.readsAgain ? (
+            <button
+              type="button"
+              className="run-button"
+              data-main
+              onMouseDown={keepFocus}
+              onClick={() => live.act({ kind: "read_again" })}
+            >
+              {READ_AGAIN}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="run-button"
+              data-main
+              aria-disabled={off}
+              aria-describedby={why}
+              onMouseDown={keepFocus}
+              onKeyDown={oncePerPress}
+              onClick={confirm}
+            >
+              {confirmation.confirm}
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );
@@ -153,7 +157,7 @@ function Going({ note: { place, words, goes, warning } }: { note: NoteGoing }) {
 
 /** The places nobody opened. Each opens from here, and the check goes on without them. */
 function Unopened({ unopened: { heading, places, words, accepted } }: { unopened: Acknowledge }) {
-  const { live, open } = useRunScreen();
+  const { live, open, goToPart } = useRunScreen();
   return (
     <div className="run-unopened">
       <Lines lines={[{ tone: "caution", text: heading }]} />
@@ -161,11 +165,20 @@ function Unopened({ unopened: { heading, places, words, accepted } }: { unopened
         {places
           .filter(({ opened }) => !opened)
           .map(({ id, label }) => {
-            const evidence = evidenceAt({ place: id });
+            const address = addressOf(live.model, live.model.decisionInTheBox(), id);
+            const evidence = evidenceAt(address);
+            const part = cardPartAt(live.model.thread, address);
             return (
               <li key={id}>
-                {evidence ? (
-                  <button type="button" className="run-link" onClick={() => open(evidence)}>
+                {evidence || part ? (
+                  <button
+                    type="button"
+                    className="run-link"
+                    onClick={() => {
+                      if (evidence) open(evidence);
+                      else if (part) goToPart(part.entry, part.block, null);
+                    }}
+                  >
                     {label}
                   </button>
                 ) : (

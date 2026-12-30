@@ -82,7 +82,7 @@ impl Submission<'_> {
             method: Method::IngestionSubmit.name().into(),
             allowed: error.is_none(),
             error_code: error.map(|error| error.code),
-            rule: error.and_then(|error| error.rule.clone()),
+            rule: error.and_then(|error| error.rule.as_deref().map(str::to_owned)),
             workspace: to.workspace.clone(),
             project: Some(to.project_id.clone()),
             workflow: Some(to.workflow.clone()),
@@ -478,13 +478,13 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
                 .map_or_else(String::new, |id| format!(" for `{id}`"));
             format!(
                 "`{}` in `{}`{team}: {}",
-                one.workflow, one.project, one.error.fix
+                one.workflow, one.project, one.error.problem
             )
         })
         .collect::<Vec<_>>()
         .join("; ");
     first
-        .with_fix(format!("No run started. {reasons}"))
+        .with_problem(format!("No run started. {reasons}"))
         .with_data(places)
 }
 

@@ -504,7 +504,11 @@ class Driver {
         this.take("run.preflight", { mode: "readiness" }, step);
         break;
       case "start_sent":
-        this.take("run.start", { return_after_commit: true }, step);
+        this.take(
+          "run.start",
+          { return_after_commit: true, idempotency_key: expect.any(String) },
+          step,
+        );
         break;
       case "models_listed":
       case "models_asked":

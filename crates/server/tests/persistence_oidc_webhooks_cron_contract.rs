@@ -533,6 +533,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -552,6 +553,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -1714,6 +1716,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;

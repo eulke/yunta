@@ -17,7 +17,7 @@ import { formatRelativeExpiry, shortRunId } from "./format";
 const words = (entries: readonly CodeEntry[]) =>
   entries.map((entry) => (isFold(entry) ? entry.says : entry.text));
 const reader = codeReaderFromDisk();
-const rowsOfPlannedCode = (code: string) => rowsOfPlannedCodeBy(code, reader);
+const rowsOfPlannedCode = (code: string, from = 1) => rowsOfPlannedCodeBy(code, from, reader);
 
 describe("the lines of a plan's code", () => {
   it("reads a patch, and tells what changed inside a line", () => {
@@ -50,6 +50,11 @@ describe("the lines of a plan's code", () => {
     const rows = rowsOfPlannedCode(code);
     expect(rows.every(({ kind }) => kind === "context")).toBe(true);
     expect(rows.map(({ text }) => text)).toEqual(code.split("\n"));
+  });
+
+  it("counts on from the number the plan gives the first one", () => {
+    const rows = rowsOfPlannedCode("let a = 1;\nlet b = 2;", 13);
+    expect(rows.map(({ number }) => number)).toEqual([13, 14]);
   });
 
   it("knows a patch by the names of its file too", () => {
@@ -127,6 +132,7 @@ describe("what rests folded", () => {
     Array.from({ length: count }, (_, at) => ` line ${from + at}`);
   const change: Code = {
     kind: "planned",
+    from: 1,
     text: ["@@ -1,24 +1,25 @@", ...lines(12), "+added", ...lines(12, 13)].join("\n"),
   };
   const proof: Code = {

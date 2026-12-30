@@ -18,13 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::config::{provider_name, KnownCli};
-use yunta_domain::document::TasksDocument;
 use yunta_domain::event::{CapKind, LimitStop, RunStatus};
 use yunta_domain::fold::{RunState, SessionOrigin, SessionSpend};
 use yunta_domain::grant::{at_cap, who_reached};
-use yunta_domain::id::{NodePath, ProviderId, RunId, SessionId, Timestamp};
+use yunta_domain::id::{NodePath, ProviderId, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::name_of;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::quota::QuotaWindow;
 use yunta_domain::spend::{
@@ -294,33 +294,35 @@ pub enum LimitRoom {
     NextPeriod { starts_at: Timestamp },
 }
 
-/// The rest of a plan that may not fit in what its run has left: the one estimate Yunta makes of
-/// what a run will use.
+/// The rest of a plan that may not fit in what its run has left, by what its own steps used so far.
+/// Not the forecast of the plan's card, which comes from earlier runs and is there before any step
+/// starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanFitView {
-    /// `$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.`
+    /// `$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.`
     pub line: String,
     /// What the run used of the limit the plan may not fit in. With two, the one that falls
     /// shorter, which can be another than the one its usage shows.
     pub meter: Meter,
-    /// What the tasks that did not start may use, in the unit of `meter.bar`.
+    /// What the steps that did not start may use, in the unit of `meter.bar`.
     pub expected: u64,
-    /// How many tasks did not start.
-    pub tasks: u64,
+    /// How many steps did not start.
+    pub steps: u64,
 }
 
 impl PlanFitView {
-    /// Whether the tasks of `plan` that did not start at `node` may not fit in what the run of
+    /// Whether the steps of `plan` that did not start at `node` may not fit in what the run of
     /// `state` has left, by what each one that started used on average so far. `live` and
-    /// `organization` are as in [`UsageView::of`]. `None` when they fit in every limit, when all
-    /// started, and when none did.
+    /// `organization` are as in [`UsageView::of`], and nobody does the steps of `left_out` any
+    /// more. `None` when the others fit in every limit, when all started, and when none did.
     #[must_use]
     pub fn of(
         state: &RunState,
         live: &BTreeMap<SessionId, Spend>,
         organization: SpendLimit,
         node: &NodePath,
-        plan: &TasksDocument,
+        plan: &PlanDocument,
+        left_out: &BTreeSet<TaskId>,
     ) -> Option<Self> {
         let mut started = BTreeSet::new();
         let mut used = Used::default();
@@ -335,14 +337,18 @@ impl PlanFitView {
                 used = used.plus(open.used.used());
             }
         }
-        let waiting = plan.tasks.iter().filter(|task| !started.contains(&task.id));
-        let tasks = u64::try_from(waiting.count()).ok().filter(|it| *it > 0)?;
+        // What somebody else does uses nothing of the run.
+        let of_an_agent = plan.steps.iter().filter(|step| step.is_built());
+        let waiting = of_an_agent
+            .map(|step| &step.id)
+            .filter(|step| !started.contains(step) && !left_out.contains(step));
+        let steps = u64::try_from(waiting.count()).ok().filter(|it| *it > 0)?;
         let average_of = u64::try_from(started.len()).ok().filter(|it| *it > 0)?;
 
         let kept = state.config.limits.downstream.as_used();
         let metered = run_metered(state, live, organization);
         let metered = Metered {
-            // The tasks leave it to the steps after them.
+            // The plan leaves it to what comes after it.
             reserved: metered.reserved.plus(kept),
             ..metered
         };
@@ -353,10 +359,10 @@ impl PlanFitView {
         let short = Measure::ALL.into_iter().filter_map(|measure| {
             let limit = metered.limit.of(measure)?;
             let left = limit.saturating_sub(taken.of(measure));
-            let expected = used.of(measure).saturating_mul(tasks).div_ceil(average_of);
+            let expected = used.of(measure).saturating_mul(steps).div_ceil(average_of);
             (expected > left).then_some((measure, limit, left, expected))
         });
-        // The one that has the smaller part of what the tasks need.
+        // The one that has the smaller part of what the steps need.
         let (measure, limit, _, expected) =
             short.min_by(|(_, _, left, needs), (_, _, other_left, other_needs)| {
                 let part = u128::from(*left) * u128::from(*other_needs);
@@ -370,17 +376,17 @@ impl PlanFitView {
         if metered.spent.plus(metered.in_progress).of(measure) > limit {
             left.push_str(" the limit");
         } else if kept.of(measure) > 0 {
-            left.push_str(" for the tasks");
+            left.push_str(" for the plan");
         }
         let amount = match measure {
             Measure::Cost => measure.rounded(expected),
             Measure::Tokens => format!("{} tokens", measure.rounded(expected)),
         };
         Some(Self {
-            line: format!("{left}. {} about {amount}.", rest_of_plan(tasks)),
+            line: format!("{left}. {} about {amount}.", rest_of_plan(steps)),
             meter,
             expected,
-            tasks,
+            steps,
         })
     }
 
@@ -399,7 +405,7 @@ impl PlanFitView {
             u64::try_from(share.div_ceil(u128::from(whole.max(1)))).unwrap_or(u64::MAX)
         });
         Self {
-            line: format!("{} more than what is left.", rest_of_plan(self.tasks)),
+            line: format!("{} more than what is left.", rest_of_plan(self.steps)),
             expected: share.unwrap_or_default(),
             meter,
             ..self
@@ -465,11 +471,11 @@ fn sentence_start(words: &str) -> String {
 }
 
 /// Who may use what an estimate says, up to its amount.
-fn rest_of_plan(tasks: u64) -> String {
-    let who = if tasks == 1 {
-        "the task".to_string()
+fn rest_of_plan(steps: u64) -> String {
+    let who = if steps == 1 {
+        "the step".to_string()
     } else {
-        format!("the {tasks} tasks")
+        format!("the {steps} steps")
     };
     format!("At the average so far, {who} that did not start may use")
 }
@@ -786,6 +792,17 @@ pub fn sessions_cost<'a>(
     sessions: impl IntoIterator<Item = &'a SessionId>,
     live: &BTreeMap<SessionId, Spend>,
 ) -> Option<String> {
+    sessions_meter(state, sessions, live).map(|meter| meter.reader)
+}
+
+/// What `sessions` of a run used together, with no limit beside it. `live` is what the turns under
+/// way used so far. `None` when they used nothing.
+#[must_use]
+pub fn sessions_meter<'a>(
+    state: &RunState,
+    sessions: impl IntoIterator<Item = &'a SessionId>,
+    live: &BTreeMap<SessionId, Spend>,
+) -> Option<Meter> {
     let mut spent = Spend::default();
     let mut at_least = false;
     for session in sessions {
@@ -798,7 +815,7 @@ pub fn sessions_cost<'a>(
             at_least |= !open.under_way;
         }
     }
-    cost_in_words(spent.used(), at_least)
+    amount_alone(spent.used(), at_least)
 }
 
 /// What `used` cost, in words. `None` when it is nothing.
@@ -829,15 +846,11 @@ impl OpenTurn {
             .cloned()
             .unwrap_or_default();
         let reserved = allocation.map_or(SpendLimit::NONE, |(_, turn)| turn.reserved);
-        let goes_on = match state.status {
-            RunStatus::Running | RunStatus::Waiting => true,
-            RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed => false,
-        };
         let watched = live.is_some() || state.active_sessions.contains_key(session);
         Some(Self {
             reserved: reserved.left(&used.used()).as_used(),
             used,
-            under_way: goes_on && watched,
+            under_way: state.status.is_live() && watched,
         })
     }
 }
@@ -1643,7 +1656,7 @@ mod tests {
         );
     }
 
-    /// A plan of `tasks`, whose first ones ran in the sessions of `spent`.
+    /// A run that builds a plan, whose first steps ran in the sessions of `spent`.
     fn building(limits: SpendLimit, spent: &[(&str, ModelSpend)]) -> RunState {
         let bodies = (1..).zip(spent).flat_map(|(n, (task, spent))| {
             let mut opened = opens(n, "build", "claude", FABLE);
@@ -1655,22 +1668,35 @@ mod tests {
         run(limits, bodies.collect::<Vec<_>>())
     }
 
-    fn plan_of(tasks: &[&str]) -> TasksDocument {
-        let tasks: Vec<_> = tasks
-            .iter()
-            .map(|id| serde_json::json!({ "id": id, "title": id, "scope": [], "criteria": [] }))
-            .collect();
-        serde_json::from_value(serde_json::json!({ "summary": "Build it", "tasks": tasks }))
-            .unwrap()
+    fn plan_of(steps: &[&str]) -> PlanDocument {
+        let step = |id: &&str| serde_json::json!({ "id": id, "title": id, "does": id, "takes": "5m", "scope": [], "criteria": [] });
+        let steps: Vec<_> = steps.iter().map(step).collect();
+        serde_json::from_value(serde_json::json!({
+            "claim": "It is built", "why": { "reason": "Somebody asked", "from": ["The request"] },
+            "steps": steps, "limits": { "same": [] }, "sources": { "read": ["The request"] },
+        }))
+        .unwrap()
+    }
+
+    /// What is said of `plan` with every step of it to do and nobody at work.
+    fn fits(state: &RunState, plan: &PlanDocument) -> Option<PlanFitView> {
+        fits_without(state, plan, &[])
+    }
+
+    fn fits_without(
+        state: &RunState,
+        plan: &PlanDocument,
+        left_out: &[&str],
+    ) -> Option<PlanFitView> {
+        let left_out = left_out.iter().map(|id| TaskId::parse(*id).unwrap());
+        let (nobody, build) = (BTreeMap::new(), node("build"));
+        let left_out = left_out.collect();
+        PlanFitView::of(state, &nobody, SpendLimit::NONE, &build, plan, &left_out)
     }
 
     #[test]
     fn a_plan_that_may_not_fit_is_estimated_by_what_its_tasks_used_on_average() {
-        let nobody = BTreeMap::new();
         let six = plan_of(&["a", "b", "c", "d", "e", "f"]);
-        let fits = |state: &RunState, plan: &TasksDocument| {
-            PlanFitView::of(state, &nobody, SpendLimit::NONE, &node("build"), plan)
-        };
         let started = [
             ("a", reported(FABLE, 1_000_000, "2.60")),
             ("b", reported(FABLE, 2_000_000, "3")),
@@ -1679,15 +1705,22 @@ mod tests {
         let short = fits(&state, &six).unwrap();
         assert_eq!(
             short.line,
-            "$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20."
+            "$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20."
         );
-        assert_eq!((short.expected, short.tasks), (usd("11.20").micros(), 4));
+        assert_eq!((short.expected, short.steps), (usd("11.20").micros(), 4));
         assert_eq!(short.meter.amount, "$5.60 of $15");
 
         assert_eq!(fits(&state, &plan_of(&["a", "b", "c"])), None, "it fits");
         assert_eq!(fits(&state, &plan_of(&["a", "b"])), None, "all started");
         assert_eq!(fits(&building(limit("$15"), &[]), &six), None, "none did");
         assert_eq!(fits(&building(SpendLimit::NONE, &started), &six), None);
+
+        let mut two_by_somebody_else = six.clone();
+        for step in &mut two_by_somebody_else.steps[4..] {
+            step.who = Some("The clinic".into());
+        }
+        assert_eq!(fits(&state, &two_by_somebody_else), None, "it fits");
+        assert_eq!(fits_without(&state, &six, &["e", "f"]), None, "it fits");
 
         for (cost, start) in [
             ("$5.60", "Nothing left. At"),
@@ -1697,13 +1730,13 @@ mod tests {
             assert!(line.starts_with(start), "{line}");
         }
 
-        // What the tasks leave to the steps after them is not theirs to use.
+        // What the plan leaves to what comes after it is not its own to use.
         let mut leaves = state.clone();
         leaves.config.limits.downstream = limit("$4");
         let short = fits(&leaves, &plan_of(&["a", "b", "c", "d"])).unwrap();
         assert_eq!(
             short.line,
-            "$5.40 left for the tasks. At the average so far, the 2 tasks that did not start may \
+            "$5.40 left for the plan. At the average so far, the 2 steps that did not start may \
              use about $5.60."
         );
         assert_eq!(fits(&leaves, &plan_of(&["a", "b", "c"])), None, "it fits");
@@ -1716,10 +1749,11 @@ mod tests {
             limit("$8"),
             &node("build"),
             &plan_of(&["a", "b", "c"]),
+            &BTreeSet::new(),
         );
         assert_eq!(
             short.unwrap().line,
-            "$1 left. At the average so far, the task that did not start may use about $3.50."
+            "$1 left. At the average so far, the step that did not start may use about $3.50."
         );
     }
 
@@ -1735,12 +1769,10 @@ mod tests {
         ];
         let state = building(limits, &started);
         let six = plan_of(&["a", "b", "c", "d", "e", "f"]);
-        let nobody = BTreeMap::new();
-        let short = PlanFitView::of(&state, &nobody, SpendLimit::NONE, &node("build"), &six);
-        let short = short.unwrap();
+        let short = fits(&state, &six).unwrap();
         assert_eq!(
             short.line,
-            "1.00M left. At the average so far, the 4 tasks that did not start may use about \
+            "1.00M left. At the average so far, the 4 steps that did not start may use about \
              6.00M tokens."
         );
         assert_eq!(short.meter.measure, Measure::Tokens);
@@ -1752,13 +1784,11 @@ mod tests {
     fn a_plan_that_may_not_fit_says_no_amount_to_who_may_not_see_prices() {
         let started = [("a", reported(FABLE, 10, "10"))];
         let state = building(limit("$15"), &started);
-        let nobody = BTreeMap::new();
-        let plan = plan_of(&["a", "b"]);
-        let short = PlanFitView::of(&state, &nobody, SpendLimit::NONE, &node("build"), &plan);
+        let short = fits(&state, &plan_of(&["a", "b"]));
         let hidden = short.unwrap().without_prices();
         assert_eq!(
             hidden.line,
-            "At the average so far, the task that did not start may use more than what is left."
+            "At the average so far, the step that did not start may use more than what is left."
         );
         assert_eq!(hidden.meter.amount, "66% of its limit");
         let bar = hidden.meter.bar.unwrap();
@@ -1791,6 +1821,7 @@ mod tests {
         let claude = ProviderId::parse("claude").unwrap();
         let runner = |name: &str, model: Option<&str>| ExecutionRunner {
             name: RunnerName::parse(name).unwrap(),
+            icon: None,
             provider: claude.clone(),
             rule: name.to_string(),
             model: model.map(|id| ExactModel {

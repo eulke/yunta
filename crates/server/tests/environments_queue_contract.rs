@@ -15,19 +15,19 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_client::http::HttpClient;
-use yunta_domain::document::{TaskItem, TasksDocument};
 use yunta_domain::environment::{
     env_vars_for_endpoints, EnvResetStrategy, EnvServiceReadiness, EnvServiceResources,
     EnvServiceSpec, EnvironmentSpec, DEFAULT_ENV_MAX_TTL_SECS, ENV_TEARDOWN_BUDGET_MS,
 };
 use yunta_domain::event::{EventBody, FlakeClass, RunStatus, Surface};
 use yunta_domain::flakiness::{diagnose_stability_runs, FlakeDiagnosis};
-use yunta_domain::id::{OptionId, TaskId, Timestamp};
+use yunta_domain::id::{OptionId, Timestamp};
 use yunta_domain::ingestion::{validate_adoption_level_2_tasks, AdoptionLevel};
 use yunta_domain::merge_queue::{
     verify_direct_push_allowed, MergeQueueConfig, MergeQueueItem, MergeQueueItemState,
     MergeQueueMode, MergeRepairSpec,
 };
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestSpec};
@@ -41,6 +41,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_testkit::plans;
 
 const SIMPLE_CFG: &str = r#"version: 1
 runners:
@@ -437,6 +438,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -472,6 +474,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -639,6 +642,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -794,6 +798,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -864,18 +869,11 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .unwrap();
     assert_eq!(promoted.effective_level, AdoptionLevel::FullEvidence);
 
-    let mut code_unproven = TasksDocument::example();
-    code_unproven.tasks = vec![TaskItem {
-        id: TaskId::parse("edit-src").unwrap(),
-        title: "Edit code".into(),
+    let mut code_unproven = PlanDocument::example();
+    code_unproven.steps = vec![PlanStep {
         scope: vec!["src/main.rs".into()],
-        criteria: Vec::new(),
-        changes: Vec::new(),
-        uses: Vec::new(),
-        depends_on: Vec::new(),
-        invariants: Vec::new(),
-        notes: None,
         unproven: Some("manual check".into()),
+        ..plans::step("edit-src", "Edit code")
     }];
     assert!(
         validate_adoption_level_2_tasks(AdoptionLevel::FullEvidence, &code_unproven, false)
@@ -886,18 +884,11 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         validate_adoption_level_2_tasks(AdoptionLevel::FullEvidence, &code_unproven, true).is_ok()
     );
 
-    let mut docs_unproven = TasksDocument::example();
-    docs_unproven.tasks = vec![TaskItem {
-        id: TaskId::parse("edit-docs").unwrap(),
-        title: "Update docs".into(),
+    let mut docs_unproven = PlanDocument::example();
+    docs_unproven.steps = vec![PlanStep {
         scope: vec!["docs/index.md".into()],
-        criteria: Vec::new(),
-        changes: Vec::new(),
-        uses: Vec::new(),
-        depends_on: Vec::new(),
-        invariants: Vec::new(),
-        notes: None,
         unproven: Some("prose only".into()),
+        ..plans::step("edit-docs", "Update docs")
     }];
     assert!(
         validate_adoption_level_2_tasks(AdoptionLevel::FullEvidence, &docs_unproven, false).is_ok()

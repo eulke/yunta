@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy};
+use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy, RunnerIcon};
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
+    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
 use yunta_domain::event::{
     CapKind, DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
@@ -20,6 +20,9 @@ use yunta_domain::id::{
 };
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::plan::approval::PlanApproval;
+use yunta_domain::plan::card::{PlanCard, PlanStepState};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
 use yunta_domain::spend::{LimitRefusal, Measure, Prices, SpendLimit, TokenTotals};
@@ -27,7 +30,6 @@ use yunta_domain::visits::VisitsSign;
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
-use crate::thread::TaskState;
 use crate::usage::{LimitOrigin, LimitReachedView, LowQuotaView, PlanFitView, UsageView};
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
@@ -115,33 +117,38 @@ pub struct RunView {
     /// step waits for its answer: a resume goes back to that question, which takes the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_on: Option<StoppedSessionView>,
+    /// When a held run goes on by itself: the first of the days its plan waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_at: Option<Timestamp>,
 }
 
 /// How far a run had come when a view of it was read. Of two views of one run, the one that saw it
 /// further was read later.
 ///
-/// The forge goes on answering about the pull request of a run whose log is closed, so at one
-/// revision that is what tells them apart: a pull request goes on no further once it merged.
+/// Between log entries an open turn accumulates tokens. Its settlement advances the revision
+/// and can reset the count to zero. After the run ends its pull request can still merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RunProgress {
-    revision: u64,
+    pub revision: u64,
     merged: bool,
-}
-
-impl RunProgress {
-    #[must_use]
-    pub fn of(revision: u64, pull_request: Option<&PullRequestView>) -> Self {
-        Self {
-            revision,
-            merged: pull_request.is_some_and(PullRequestView::is_merged),
-        }
-    }
+    in_progress_tokens: u64,
 }
 
 impl RunView {
     #[must_use]
     pub fn progress(&self) -> RunProgress {
-        RunProgress::of(self.revision, self.pull_request.as_ref())
+        RunProgress {
+            revision: self.revision,
+            merged: self
+                .pull_request
+                .as_ref()
+                .is_some_and(PullRequestView::is_merged),
+            in_progress_tokens: self
+                .usage
+                .meter
+                .as_ref()
+                .map_or(0, |meter| meter.in_progress.tokens),
+        }
     }
 
     /// The last delivery judgment only applies to the commit it checks.
@@ -277,6 +284,8 @@ pub struct SeatView {
     /// Which reviewer it is, or its runner when the step has one session.
     pub role: RunnerName,
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
@@ -292,7 +301,7 @@ pub struct SeatView {
 pub struct TaskView {
     pub id: String,
     pub title: String,
-    pub state: TaskState,
+    pub state: PlanStepState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -344,11 +353,26 @@ pub struct DecisionView {
     pub node: NodePath,
     pub open: bool,
     pub question: String,
+    /// What to know to answer. For a question about one step, what the plan says to look at: `After
+    /// 4 days with no difference.` For a gate that shows the change, what was left out of it:
+    /// `Steps 7 and 8 were left out.`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub menu: Vec<DecisionMenuEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<RecommendationView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<TasksDocument>,
+    pub plan: Option<PlanDocument>,
+    /// `plan` as a person reads it, the same as in the thread of its run: proposed at the gate that
+    /// shows it, and as building it stands at any other decision. The engine gives one with every
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<PlanCard>,
+    /// What a yes to `plan` starts, how far the run goes by itself from there, and the ways it can
+    /// go for this plan alone. Absent once it is answered, and where no step waits to go by the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PlanApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<QuestionsDocument>,
     #[serde(default)]
@@ -402,6 +426,8 @@ pub struct StoppedSessionView {
     pub step: NodePath,
     /// The runner the workflow asks for, whose sessions the pick is for.
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The one reviewer the pick is for, when it cannot be for every session of `runner`: the step
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -771,6 +797,10 @@ pub struct DecisionMenuEntry {
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
+    /// The steps of the plan that nobody does once it is taken: `Steps 7 and 8 stay undone.`
+    /// Absent on every option but the one that leaves a step out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaves_undone: Option<String>,
 }
 
 impl DecisionView {
@@ -960,6 +990,9 @@ pub struct SessionView {
     pub node: NodePath,
     pub visit: u32,
     pub runner: String,
+    /// The runner's icon when this session opens. A rebind leaves earlier sessions alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: String,
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1772,6 +1805,8 @@ pub struct ProviderStatusView {
 /// The model of one runner: what its configuration says and what that is today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerModelView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub rule: ModelRule,
     /// The rule in words: `Latest Opus`.
     pub label: String,
@@ -2220,6 +2255,8 @@ pub struct ExecutionSeat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionRunner {
     pub name: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: ProviderId,
     /// What its configuration says, in words: `Latest Opus`.
     pub rule: String,
@@ -2396,7 +2433,7 @@ impl PreflightReport {
     }
 
     /// The rule of the error a start is refused with, whose data is the report.
-    pub const REFUSAL_RULE: &'static str = "preflight_blocked";
+    pub const REFUSAL_RULE: &'static str = crate::error::rule::PREFLIGHT_BLOCKED;
 
     /// Whether nothing blocks: the report has no issue.
     #[must_use]
@@ -2439,8 +2476,9 @@ impl PreflightReport {
 
     /// The error a start is refused with: `None` when the report has no issue. Its code is
     /// `Invalid` when the caller fixes an issue by changing the request and `Refused`
-    /// otherwise, its rule is [`Self::REFUSAL_RULE`], its fix is the
-    /// [`leading issue`](Self::leading_issue)'s fix, and its data is this report.
+    /// otherwise, its rule is [`Self::REFUSAL_RULE`], its `problem` is the
+    /// [`leading issue`](Self::leading_issue)'s message, its `fix` is the leading issue's fix,
+    /// and its data is this report.
     #[must_use]
     pub fn refusal(&self) -> Option<ProtocolError> {
         let leading = self.leading_issue()?;
@@ -2450,7 +2488,8 @@ impl PreflightReport {
             ErrorCode::Refused
         };
         Some(
-            ProtocolError::new(code, Some(Self::REFUSAL_RULE), leading.fix.clone())
+            ProtocolError::new(code, Some(Self::REFUSAL_RULE), leading.message.clone())
+                .with_fix(leading.fix.clone())
                 .with_data(serde_json::to_value(self).unwrap_or_default()),
         )
     }
@@ -2730,7 +2769,8 @@ mod tests {
         let refused = caller.refusal().unwrap();
         assert_eq!(refused.code, ErrorCode::Invalid);
         assert_eq!(refused.rule.as_deref(), Some(PreflightReport::REFUSAL_RULE));
-        assert_eq!(refused.fix, "fix 0");
+        assert_eq!(refused.problem, "issue 0");
+        assert_eq!(refused.fix.as_deref(), Some("fix 0"));
         assert_eq!(PreflightReport::of_refusal(&refused), Some(caller));
 
         let machine = report(
@@ -2772,7 +2812,9 @@ mod tests {
         );
         let leading = denied.leading_issue().unwrap();
         assert_eq!(leading.kind.rule(), "policy_provider_denied");
-        assert_eq!(denied.refusal().unwrap().fix, "fix 2");
+        let refusal = denied.refusal().unwrap();
+        assert_eq!(refusal.problem, "issue 2");
+        assert_eq!(refusal.fix.as_deref(), Some("fix 2"));
 
         let undenied = report(
             PreflightMode::Launch,
@@ -3002,6 +3044,7 @@ mod tests {
             node: NodePath::parse("sort").unwrap(),
             visit: 1,
             runner: "builder".to_string(),
+            icon: None,
             provider: "claude".to_string(),
             cli: None,
             model: "claude-opus-5-6".to_string(),

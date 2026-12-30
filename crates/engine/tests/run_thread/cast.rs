@@ -25,6 +25,8 @@ use yunta_providers::port::{
     SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase,
     Turn, TurnUsage,
 };
+use yunta_sandbox::confinement::{wrap_command, Confinement};
+use yunta_sandbox::process::{ConfinedChild, ProcessMark};
 use yunta_testkit::agent_double::says_model;
 
 /// What every turn of an agent uses, by the model that answers.
@@ -45,9 +47,26 @@ pub enum Act {
     },
     /// Starts a command and stays in it until the test lets go of this name.
     StaysIn(&'static str, String),
+    /// Tells the others by this name that it is there.
+    Arrives(&'static str),
+    /// Does nothing until an agent is there by this name: two that work at once share one clock, so
+    /// without an order when each of them starts and ends is up to the machine.
+    WaitsFor(&'static str),
     /// Leaves this text in a file of the worktree, or takes the file away.
     Writes(&'static str, Option<String>),
     Calls(&'static str, Value),
+    /// Asks to edit a file out of its reach, for this reason. When a person has to answer, the
+    /// turn ends there.
+    NeedsFile(&'static str, &'static str),
+    /// The same for two files, in two calls that go out at once.
+    NeedsBoth([&'static str; 2], &'static str),
+    /// Calls a tool that refuses the call, and says this among the rest.
+    IsRefused(&'static str, Value, &'static str),
+    /// Runs a command in the box of its session, which lets it through or does not.
+    InTheBox {
+        command: &'static str,
+        is_let: bool,
+    },
     /// The CLI says that this model answers from here on, its own or one in its place.
     AnswersAs(&'static str),
     Fails(SessionFailureCause),
@@ -130,6 +149,7 @@ impl Hands {
 struct Held {
     names: BTreeSet<&'static str>,
     there: BTreeSet<&'static str>,
+    refuses_interrupts: bool,
 }
 
 #[derive(Clone)]
@@ -139,6 +159,8 @@ pub struct Cast {
     held: Arc<watch::Sender<Held>>,
     /// The commands that hold an agent, by what they run, until the engine hears of them.
     stays: Arc<Mutex<BTreeMap<String, &'static str>>>,
+    /// The turns of every agent, as each one was told.
+    told: Arc<Mutex<Vec<String>>>,
 }
 
 impl Cast {
@@ -148,12 +170,15 @@ impl Cast {
             hands,
             held: Arc::new(watch::Sender::new(Held::default())),
             stays: Arc::default(),
+            told: Arc::default(),
         }
     }
 
+    /// Holds the next agent that comes to `name`, whoever was there before.
     pub fn hold(&self, name: &'static str) {
         self.held.send_modify(|held| {
             held.names.insert(name);
+            held.there.remove(name);
         });
     }
 
@@ -163,12 +188,23 @@ impl Cast {
         });
     }
 
+    pub fn refuse_interrupts(&self) {
+        self.held.send_modify(|held| held.refuses_interrupts = true);
+    }
+
     /// Waits until the agent is held at `name`, with everything it did before on record.
     pub async fn is_there(&self, name: &'static str) {
         let mut held = self.held.subscribe();
         held.wait_for(|held| held.there.contains(name))
             .await
             .unwrap();
+    }
+
+    /// What each turn that says `words` told its agent, in the order they came.
+    pub fn told(&self, words: &str) -> Vec<String> {
+        let turns = self.told.lock().unwrap();
+        let said = turns.iter().filter(|turn| turn.contains(words));
+        said.cloned().collect()
     }
 
     /// Hears what the engine heard. The engine writes a command down right after it says that it
@@ -180,10 +216,14 @@ impl Cast {
             .and_then(|call| call.command.as_ref());
         let name = command.and_then(|command| self.stays.lock().unwrap().remove(command));
         if let Some(name) = name {
-            self.held.send_modify(|held| {
-                held.there.insert(name);
-            });
+            self.arrives(name);
         }
+    }
+
+    fn arrives(&self, name: &'static str) {
+        self.held.send_modify(|held| {
+            held.there.insert(name);
+        });
     }
 
     async fn plays(&self, stage: &Stage, acts: Vec<Act>) -> Result<(), SessionFailureCause> {
@@ -212,6 +252,8 @@ impl Cast {
                         .unwrap();
                     stage.ends(call, &command, "").await;
                 }
+                Act::Arrives(name) => self.arrives(name),
+                Act::WaitsFor(name) => self.is_there(name).await,
                 Act::Writes(path, text) => {
                     self.hands.pass(6);
                     let file = stage.tree.join(path);
@@ -225,8 +267,29 @@ impl Cast {
                 }
                 Act::Calls(tool, arguments) => {
                     self.hands.pass(2);
-                    let socket = stage.socket.as_deref().expect("a session has its tools");
-                    calls(socket, tool, arguments).await;
+                    stage.calls(tool, arguments).await;
+                }
+                Act::NeedsFile(path, reason) => {
+                    self.hands.pass(2);
+                    if stage.needs(path, reason).await {
+                        return Ok(());
+                    }
+                }
+                Act::NeedsBoth([one, other], reason) => {
+                    self.hands.pass(2);
+                    let waits = tokio::join!(stage.needs(one, reason), stage.needs(other, reason));
+                    if waits.0 || waits.1 {
+                        return Ok(());
+                    }
+                }
+                Act::IsRefused(tool, arguments, says) => {
+                    self.hands.pass(2);
+                    let said = stage.asks(tool, arguments).await.unwrap_err().to_string();
+                    assert!(said.contains(says), "`{tool}` said {said}");
+                }
+                Act::InTheBox { command, is_let } => {
+                    self.hands.pass(2);
+                    assert_eq!(stage.runs_in_the_box(command).await, is_let, "{command}");
                 }
                 Act::AnswersAs(model) => stage.shows(says_model(ModelReport::of(model))).await,
                 Act::Fails(cause) => return Err(cause),
@@ -239,6 +302,8 @@ impl Cast {
 struct Stage {
     events: mpsc::Sender<SessionEvent>,
     tree: PathBuf,
+    confinement: Confinement,
+    mark: ProcessMark,
     socket: Option<PathBuf>,
     calls: AtomicI64,
 }
@@ -247,6 +312,31 @@ impl Stage {
     async fn shows(&self, event: SessionEvent) {
         // The engine may have closed the session meanwhile.
         let _ = self.events.send(event).await;
+    }
+
+    /// A refusal is the script's mistake, so it stops the test with what the tool said.
+    async fn calls(&self, tool: &str, arguments: Value) -> Value {
+        let answer = self.asks(tool, arguments.clone()).await;
+        answer.unwrap_or_else(|refused| panic!("`{tool}` refused {arguments}: {refused}"))
+    }
+
+    async fn asks(&self, tool: &str, arguments: Value) -> Result<Value, Value> {
+        let socket = self.socket.as_deref().expect("a session has its tools");
+        calls(socket, tool, arguments).await
+    }
+
+    /// Asks for a file out of its reach, and says whether a person answers first.
+    async fn needs(&self, path: &str, reason: &str) -> bool {
+        let asks = json!({ "files": [path], "why": reason });
+        let answer = self.calls("go_outside_plan", asks).await;
+        answer["structuredContent"]["result"]["waiting"].is_string()
+    }
+
+    async fn runs_in_the_box(&self, command: &str) -> bool {
+        let command = ["-c".to_owned(), command.to_owned()];
+        let boxed = wrap_command(&self.confinement, Path::new("/bin/sh"), &command).unwrap();
+        let mut runs = ConfinedChild::spawn(boxed, self.mark.clone()).unwrap();
+        runs.wait_command_status().await.unwrap().success()
     }
 
     async fn starts(&self, command: &str) -> i64 {
@@ -277,8 +367,8 @@ fn command_event(call: i64, command: &str, phase: ToolPhase, prints: Option<&str
     }
 }
 
-/// A refusal is the script's mistake, so it stops the test with what the tool said.
-async fn calls(socket: &Path, tool: &str, arguments: Value) {
+/// What the tool says, or what it says to refuse the call.
+async fn calls(socket: &Path, tool: &str, arguments: Value) -> Result<Value, Value> {
     let (reads, mut writes) = UnixStream::connect(socket).await.unwrap().into_split();
     let mut lines = BufReader::new(reads).lines();
     let opens = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -292,11 +382,14 @@ async fn calls(socket: &Path, tool: &str, arguments: Value) {
     let sent = format!("{opens}\n{ready}\n{call}\n");
     writes.write_all(sent.as_bytes()).await.unwrap();
     while let Some(line) = lines.next_line().await.unwrap() {
-        let reply: Value = serde_json::from_str(&line).unwrap();
+        let mut reply: Value = serde_json::from_str(&line).unwrap();
         if reply["id"] == 2 {
             let refused = reply["result"]["isError"] == true || !reply["error"].is_null();
-            assert!(!refused, "`{tool}` refused {call}: {reply}");
-            return;
+            return if refused {
+                Err(reply)
+            } else {
+                Ok(reply["result"].take())
+            };
         }
     }
     panic!("the run closed `{tool}` without an answer");
@@ -330,7 +423,7 @@ impl ProviderRuntime for Actor {
             Ok(Session {
                 control: Arc::new(Strings {
                     turns: turns_in,
-                    interrupted,
+                    interrupted: (!held.borrow().refuses_interrupts).then_some(interrupted),
                 }),
                 events,
                 capabilities: CapabilitySet::default(),
@@ -351,12 +444,15 @@ async fn acts(
     let stage = Stage {
         events,
         tree: spec.tree.clone(),
+        confinement: spec.launch.confinement.clone(),
+        mark: spec.process_mark.clone(),
         socket: spec.mcp_socket.clone(),
         calls: AtomicI64::new(0),
     };
     while let Some(turn) = turns.recv().await {
         prompt.push('\n');
         prompt.push_str(&turn.prompt);
+        cast.told.lock().unwrap().push(turn.prompt.clone());
         let script = (cast.script)(&Scene {
             prompt: &prompt,
             model: spec.model.as_deref().unwrap_or_default(),
@@ -392,7 +488,7 @@ async fn acts(
 
 struct Strings {
     turns: mpsc::Sender<Turn>,
-    interrupted: Arc<Notify>,
+    interrupted: Option<Arc<Notify>>,
 }
 
 impl SessionControl for Strings {
@@ -405,7 +501,10 @@ impl SessionControl for Strings {
 
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            self.interrupted.notify_one();
+            let Some(interrupted) = &self.interrupted else {
+                return Err(ProviderError::Protocol("cannot interrupt".into()));
+            };
+            interrupted.notify_one();
             Ok(())
         })
     }

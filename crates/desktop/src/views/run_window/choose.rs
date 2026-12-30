@@ -1,4 +1,4 @@
-//! The lists that open from a control: the values of a select, and the menu of the header.
+//! The lists that open from a control, including the recipient and run menus.
 //!
 //! The focus stays on the control and the arrows walk the list, so closing it takes the person
 //! nowhere. One list is open at a time.
@@ -9,19 +9,25 @@ use gpui::{
     div, prelude::*, AnyElement, Context, Div, FocusHandle, KeyDownEvent, MouseDownEvent, Role,
     ScrollHandle, SharedString, Stateful, Window,
 };
+use yunta_render::run_window::{Action, Audience, Press};
 
 use super::piece::Does;
 use super::RunWindowView;
+use crate::run_window::{Evidence, RecordSection};
 use crate::theme::DesktopTheme;
+use crate::views::components::{Icon, RunnerMark};
 use crate::views::picker::{beside, select_list, select_option, Room, Select};
 
 /// The width a select may take. Two reviewers of one step differ in the end of their names, which
 /// has to show.
 const SELECT_MOST: f32 = 270.;
 
+pub(super) const OPEN_RECORD: Does = Does::Show(Evidence::Record(RecordSection::Events), None);
+
 #[derive(Debug, Clone)]
 pub(super) struct Value {
     pub(super) label: SharedString,
+    pub(super) runner: Option<RunnerMark>,
     pub(super) picked: bool,
     pub(super) does: Does,
 }
@@ -122,12 +128,50 @@ impl RunWindowView {
                 let id = format!("{}-value-{at}", open.of);
                 let active = at == open.active;
                 let does = value.does.clone();
-                select_option(id.into(), value.label.clone(), value.picked, active, &t)
-                    .when(is_menu, |row| row.role(Role::MenuItem))
-                    .when(active, |row| row.aria_active_descendant())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.pick(&does, window, cx);
-                    }))
+                let recipient = matches!(
+                    does,
+                    Does::Act(Action::WriteTo(_) | Action::AddressMessage(_))
+                );
+                let private = does == Does::Act(Action::AddressMessage(Audience::SideChat));
+                let leading = if private {
+                    Some(
+                        Icon::Lock
+                            .draw(&t, 18., t.tone_accent_fg())
+                            .into_any_element(),
+                    )
+                } else {
+                    value
+                        .runner
+                        .as_ref()
+                        .map(|runner| runner.draw(&id, &t, 18.).into_any_element())
+                };
+                select_option(
+                    id.into(),
+                    value.label.clone(),
+                    leading,
+                    value.picked,
+                    active,
+                    &t,
+                )
+                .when(is_menu, |row| row.role(Role::MenuItem))
+                .when(is_menu && recipient, |row| {
+                    row.role(Role::MenuItemRadio)
+                        .aria_toggled(value.picked.into())
+                })
+                .when(private, |row| {
+                    row.aria_description("Only you")
+                        .child(div().text_color(t.ink_muted()).child("Only you"))
+                })
+                .when(does == Does::Act(Action::Press(Press::Interrupt)), |row| {
+                    row.mt(t.scaled(5.))
+                        .border_t_1()
+                        .border_color(t.border_subtle())
+                })
+                .when(does == OPEN_RECORD, |row| row.aria_keyshortcuts("["))
+                .when(active, |row| row.aria_active_descendant())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.pick(&does, window, cx);
+                }))
             }))
             .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                 // A press on the control closes the list by itself.

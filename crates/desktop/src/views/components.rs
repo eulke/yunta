@@ -7,8 +7,8 @@ use gpui::{
     div, percentage, prelude::*, svg, AnyView, App, Context, Div, ElementId, FontWeight, Hsla,
     Render, Role, SharedString, Stateful, Svg, Transformation, Window,
 };
-use yunta_domain::config::KnownCli;
-use yunta_domain::id::NodePath;
+use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::id::{NodePath, SessionId};
 use yunta_domain::mark::Marked;
 use yunta_domain::model::capital;
 use yunta_domain::outline::StepStanding;
@@ -69,6 +69,11 @@ pub(crate) enum Icon {
     More,
     Branch,
     Recommended,
+    Lock,
+    Undo,
+    Quote,
+    Ask,
+    Proof,
 }
 
 impl Icon {
@@ -116,6 +121,11 @@ impl Icon {
             Self::Swap => "M 16 3L20 7L16 11M 20 7H4M 8 21L4 17L8 13M 4 17H20",
             Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
             Self::Branch => "M 6 3V15M 21 6A3 3 0 1 1 15 6A3 3 0 1 1 21 6M 9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M 18 9A9 9 0 0 1 9 18",
+            Self::Lock => "M 5 11H19Q21 11 21 13V20Q21 22 19 22H5Q3 22 3 20V13Q3 11 5 11ZM 7 11V7A5 5 0 0 1 17 7V11",
+            Self::Undo => "M 9 14L4 9L9 4M 4 9H14.5A5.5 5.5 0 0 1 14.5 20H11",
+            Self::Quote => "M 16 3A2 2 0 0 0 14 5V11A2 2 0 0 0 16 13A1 1 0 0 1 17 14V15A2 2 0 0 1 15 17A1 1 0 0 0 14 18V20A1 1 0 0 0 15 21A6 6 0 0 0 21 15V5A2 2 0 0 0 19 3ZM 5 3A2 2 0 0 0 3 5V11A2 2 0 0 0 5 13A1 1 0 0 1 6 14V15A2 2 0 0 1 4 17A1 1 0 0 0 3 18V20A1 1 0 0 0 4 21A6 6 0 0 0 10 15V5A2 2 0 0 0 8 3Z",
+            Self::Ask => "M 7.9 20A9 9 0 1 0 4 16.1L2 22ZM 9.1 9A3 3 0 0 1 15 10Q15 12 12 13M 12 17V17.1",
+            Self::Proof => "M 8.5 2H15.5M 10 2V8L4.2 19Q3.5 22 6 22H18Q20.5 22 19.8 19L14 8V2M 6.5 15H17.5",
             Self::Recommended => "M 7 10V22M 15 6L14 10H20Q22 10.5 21.7 12.6L19.4 20.6Q18.8 22 17.5 22H4Q2 22 2 20V12Q2 10 4 10H7L11 2Q15 2 15 6",
         };
         let data = format!(
@@ -204,6 +214,88 @@ impl RenderOnce for Chevron {
         Icon::Next
             .draw(&t, size, t.ink_muted())
             .with_transformation(Transformation::rotate(percentage(0.25 * down)))
+    }
+}
+
+/// The face belongs to the runner even if another provider supplies its model.
+pub(crate) fn runner_face(icon: Option<RunnerIcon>, t: &DesktopTheme, size: f32) -> Svg {
+    let (image, color): (&[u8], usize) = match icon.unwrap_or(RunnerIcon::Helmet) {
+        RunnerIcon::Helmet => (
+            include_bytes!("../../../../web/src/brand/runners/helmet.svg"),
+            0,
+        ),
+        RunnerIcon::Robot => (
+            include_bytes!("../../../../web/src/brand/runners/robot.svg"),
+            1,
+        ),
+        RunnerIcon::Cat => (
+            include_bytes!("../../../../web/src/brand/runners/cat.svg"),
+            7,
+        ),
+        RunnerIcon::Owl => (
+            include_bytes!("../../../../web/src/brand/runners/owl.svg"),
+            4,
+        ),
+        RunnerIcon::Fox => (
+            include_bytes!("../../../../web/src/brand/runners/fox.svg"),
+            2,
+        ),
+        RunnerIcon::Wizard => (
+            include_bytes!("../../../../web/src/brand/runners/wizard.svg"),
+            6,
+        ),
+        RunnerIcon::Sprout => (
+            include_bytes!("../../../../web/src/brand/runners/sprout.svg"),
+            5,
+        ),
+        RunnerIcon::Astronaut => (
+            include_bytes!("../../../../web/src/brand/runners/astronaut.svg"),
+            3,
+        ),
+    };
+    svg()
+        .data(image)
+        .size(t.scaled(size))
+        .flex_shrink_0()
+        .text_color(t.series(color))
+}
+
+/// A configured face beside a step or model, where the runner's name needs a label of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunnerMark {
+    name: SharedString,
+    icon: RunnerIcon,
+}
+
+impl RunnerMark {
+    pub(crate) fn new(name: &str, icon: Option<RunnerIcon>) -> Option<Self> {
+        let icon = icon?;
+        (!name.is_empty()).then(|| Self {
+            name: name.to_owned().into(),
+            icon,
+        })
+    }
+
+    pub(crate) fn of_session(run: Option<&RunView>, id: &SessionId) -> Option<Self> {
+        let session = run?.sessions.iter().find(|session| session.id == *id)?;
+        Self::new(&session.runner, session.icon)
+    }
+
+    pub(crate) fn draw(&self, of: &str, t: &DesktopTheme, size: f32) -> Stateful<Div> {
+        let label = SharedString::from(format!("Runner: {}", self.name));
+        let id = SharedString::from(format!("{of}/runner"));
+        let selector = id.to_string();
+        let theme = *t;
+        div()
+            .id(id)
+            .debug_selector(move || selector)
+            .role(Role::Image)
+            .aria_label(label.clone())
+            .tooltip(move |_, cx| tip(label.clone(), theme, cx))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(runner_face(Some(self.icon), t, size))
     }
 }
 

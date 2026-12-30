@@ -27,7 +27,10 @@ impl LaunchFailure {
     pub(crate) fn into_text(self, remote: bool) -> String {
         match self {
             Self::Refused(issue) => format!("{}; {}", issue.message(remote), issue.fix(remote)),
-            Self::Engine(err) => err.fix,
+            Self::Engine(err) => match err.fix.as_deref() {
+                Some(fix) => format!("{}; {fix}", err.problem),
+                None => err.into_inner().problem,
+            },
         }
     }
 }
@@ -54,8 +57,9 @@ pub fn launch_refusal(issue: impl Into<LaunchIssue>, remote: bool) -> ProtocolEr
     ProtocolError::new(
         error_code(&issue),
         Some(issue.code()),
-        format!("{}; {}", issue.message(remote), issue.fix(remote)),
+        issue.message(remote),
     )
+    .with_fix(issue.fix(remote))
 }
 
 /// The refusal of a request that `issues` stop: the first, as `resolve_provider` orders them.

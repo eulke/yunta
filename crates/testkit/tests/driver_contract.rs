@@ -122,15 +122,12 @@ mod unix_driver_contract {
 
             let sock_path = sess_dir.join("yunta.sock");
             let server = TestToolServer::bind(&sock_path).await.unwrap();
-            let policy = Arc::new(
-                DefaultPolicyBroker::new(
-                    tree.clone(),
-                    &["src/**".to_string()],
-                    vec![tree.join(".yunta")],
-                    true,
-                )
-                .unwrap(),
-            );
+            let policy = Arc::new(DefaultPolicyBroker::new(
+                tree.clone(),
+                &["src/**".to_string()],
+                vec![tree.join(".yunta")],
+                true,
+            ));
             let host_paths = yunta_testkit::host::host_paths(root.path().join("home"));
             let data_dir = root.path().join("data");
             let conversation_dir = root.path().join("conversation");

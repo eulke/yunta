@@ -69,7 +69,7 @@ pub(super) fn receipt(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
         return;
     };
     let accepted = receipt.accepted_without_evidence.iter();
-    let accepted = accepted.map(|one| accepted_says(one).into());
+    let accepted = accepted.map(accepted_says);
     tell.items("accepted", "Accepted without evidence", accepted, false);
     models(tell, &receipt);
     super::details::audited(tell, run);
@@ -94,7 +94,7 @@ fn models(tell: &mut Telling, receipt: &Receipt) {
         }
         let who = Who {
             before: SharedString::default(),
-            titles: false,
+            runner: None,
             after: figure.label().unwrap_or_default().to_string().into(),
             heard: heard(&figure).into(),
             figure,

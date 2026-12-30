@@ -1159,7 +1159,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
 
     // Duplicate/smuggled `%74=leak` alongside `?t=` must fail closed with 400 without consuming the token.
     let path_and_query = format!("{expected_path}?t={}", created.token);
-    let dup_req = format!("{path_and_query}&place=task:auth&lines=12-24&%74=leak");
+    let dup_req = format!("{path_and_query}&place=step:auth&lines=12-24&%74=leak");
     let (dup_status, _, _) = send_req(
         addr,
         &format!("GET {dup_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -1171,7 +1171,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
     );
 
     // Clean deep-link with safe query params (`place` & `lines`) redeems once and preserves them verbatim.
-    let deep_req = format!("{path_and_query}&place=task:auth&lines=12-24");
+    let deep_req = format!("{path_and_query}&place=step:auth&lines=12-24");
     let (status, headers, _) = send_req(
         addr,
         &format!("GET {deep_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -1187,7 +1187,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
         .expect("Location header present");
     assert_eq!(
         location,
-        format!("{expected_path}?place=task:auth&lines=12-24"),
+        format!("{expected_path}?place=step:auth&lines=12-24"),
         "GateLink 303 redirect must strip t/token/next while preserving place & lines"
     );
     let cookie = extract_set_cookie(&headers).expect("session cookie minted");
@@ -1704,6 +1704,116 @@ async fn opened_places_cookie_sync_sets_no_store_and_enforces_origin_csrf() {
     let get_json: serde_json::Value = serde_json::from_slice(&get_body).unwrap();
     assert_eq!(get_json["decision_id"], dec_id);
     assert_eq!(get_json["places"], json!(["overview"]));
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn http_missing_bundle_and_rest_errors_use_clean_html_and_protocol_error_envelopes() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let empty_dist = tmp.path().join("empty-web-dist");
+    std::fs::create_dir_all(&empty_dist).unwrap();
+
+    let engine = Engine::open(
+        project,
+        person,
+        data,
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    let disp = Arc::new(
+        Dispatcher::new(Arc::new(engine), tmp.path().join("d.sock"), "ana".into()).unwrap(),
+    );
+    let srv = RemoteServer::bind_with_web_dist(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&disp),
+        empty_dist.clone(),
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+
+    if !yunta_server::web_assets::has_web_bundle(Some(&empty_dist)) {
+        // Browser document navigation with missing bundle renders clean CSP HTML without `cargo xtask web`.
+        let (html_st, html_hdrs, html_body) = send_req(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(html_st, 200);
+        assert!(html_hdrs
+            .to_ascii_lowercase()
+            .contains("content-type: text/html"));
+        let html_str = String::from_utf8_lossy(&html_body);
+        assert!(html_str.contains("Web UI unavailable"));
+        assert!(!html_str.contains("cargo xtask web"));
+
+        // JSON Accept on missing bundle returns ProtocolError JSON.
+        let (json_st, _, json_body) = send_req(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(json_st, 503);
+        let bundle_err: yunta_protocol::error::ProtocolError =
+            serde_json::from_slice(&json_body).unwrap();
+        assert_eq!(bundle_err.rule.as_deref(), Some("web_bundle_unavailable"));
+    }
+
+    // Missing /assets/* returns ProtocolError JSON (`asset_not_found`) without `cargo xtask web`.
+    let (asset_st, _, asset_body) = send_req(
+        addr,
+        &format!(
+            "GET /assets/missing-123.js HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(asset_st, 404);
+    let asset_err: yunta_protocol::error::ProtocolError =
+        serde_json::from_slice(&asset_body).unwrap();
+    assert_eq!(asset_err.code, yunta_protocol::error::ErrorCode::NotFound);
+    assert_eq!(asset_err.rule.as_deref(), Some("asset_not_found"));
+    assert!(!asset_err.problem.contains("cargo xtask web"));
+
+    // REST 404 and /internal/opened-places 401 return unified ProtocolError JSON.
+    let (nf_st, _, nf_body) = send_req(
+        addr,
+        &format!("GET /no-such-route HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(nf_st, 404);
+    let nf_err: yunta_protocol::error::ProtocolError = serde_json::from_slice(&nf_body).unwrap();
+    assert_eq!(nf_err.code, yunta_protocol::error::ErrorCode::NotFound);
+    assert_eq!(nf_err.rule.as_deref(), Some("not_found"));
+
+    let (unauth_st, _, unauth_body) = send_req(
+        addr,
+        &format!(
+            "GET /internal/opened-places HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(unauth_st, 401);
+    let unauth_err: yunta_protocol::error::ProtocolError =
+        serde_json::from_slice(&unauth_body).unwrap();
+    assert_eq!(
+        unauth_err.code,
+        yunta_protocol::error::ErrorCode::Unauthenticated
+    );
+    assert_eq!(unauth_err.rule.as_deref(), Some("unauthenticated"));
 
     srv.stop().await;
 }

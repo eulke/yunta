@@ -1,0 +1,49 @@
+36 columns
+
+Databases, with the copy of every
+night  steps 1 and 2
+  Today  ░░░░░░░░  US$101,250,000.50
+  After  ███████    US$98,640,000.25
+Servers
+  Today  ░              US$2,480,500
+  After  █              US$2,480,500
+Internationalization  step 4
+  Today                         US$0
+  After  █                US$118,250
+Mail  step 3
+  Today  ░                 US$86,400
+  After                         US$0
+Searching  step 5
+  Today  ░                US$412,000
+  After  █                US$398,750
+Support
+  Today  ░                US$975,300
+  After  █              US$1,020,000
+Everything else that nobody looks at
+step 2
+  Today                         US$1
+  After                         US$1
+A year, for the three countries
+  Today            US$105,204,201.50
+  After            US$102,657,501.25
+
+80 columns
+
+Databases, with the copy    Today  ░░░░░░░░░░░░░░░░░░░░░░░░░░  US$101,250,000.50
+of every night  steps 1     After  █████████████████████████    US$98,640,000.25
+and 2
+Servers                     Today  ░                                US$2,480,500
+                            After  █                                US$2,480,500
+Internationalization        Today                                           US$0
+step 4                      After  █                                  US$118,250
+Mail  step 3                Today  ░                                   US$86,400
+                            After                                           US$0
+Searching  step 5           Today  ░                                  US$412,000
+                            After  █                                  US$398,750
+Support                     Today  ░                                  US$975,300
+                            After  █                                US$1,020,000
+Everything else that        Today                                           US$1
+nobody looks at  step 2     After                                           US$1
+A year, for the three       Today                              US$105,204,201.50
+countries                   After                              US$102,657,501.25
+

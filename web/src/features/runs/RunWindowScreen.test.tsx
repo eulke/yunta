@@ -3,12 +3,13 @@
 // while the run goes on, what opens beside it, where the focus goes, what its keys do, and what a
 // person wrote is still there after. `RunWindow.script.test.tsx` runs the script on the same page.
 //
-// Reached by: `web/src/routes/router.tsx`, `web/src/lib/settleAfterPress.ts`.
+// Reached by: `web/src/routes/router.tsx`, `web/src/lib/settleAfterPress.ts`, `web/src/features/runs/Box.tsx`, `web/src/features/runs/runWindow.ts`.
 
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { meterOf } from "../../components/usageCases";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { RouteStop, SubscriptionEvent, ThreadEntry } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import {
@@ -17,6 +18,7 @@ import {
   Layout,
   offScreen,
   onScreen,
+  paneIsRead,
   passes,
   ROW,
   RUN_ADDRESS,
@@ -37,7 +39,8 @@ type Said = VoicePage["items"][number];
 class ForgetfulDaemon extends RunDaemon {
   protected override answerRead(asked: Asked): void {
     if (asked.method !== "run.thread") super.answerRead(asked);
-    else asked.refuse({ code: "refused", fix: "Its workflow is gone. `yunta status` shows it." });
+    else
+      asked.refuse({ code: "refused", problem: "Its workflow is gone. `yunta status` shows it." });
   }
 }
 
@@ -193,7 +196,7 @@ describe("the thread under the person who reads", () => {
     expect(underTheFold()).toBeGreaterThan(ROW);
     await app.user.type(message(), "Keep the constant private.");
     expect(underTheFold()).toBeGreaterThan(ROW);
-    await app.user.click(button("Send"));
+    await app.user.click(button("Send to cap · builder"));
     await layout.changed();
     expect(underTheFold()).toBe(0);
     expect(thread().textContent).toContain("Keep the constant private.");
@@ -209,6 +212,151 @@ describe("the thread under the person who reads", () => {
     await app.user.click(button("Ask in side chat"));
     await layout.changed();
     expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("sends a question to an agent only after the writer chooses that agent", async () => {
+    const { user, daemon } = await open("building");
+    await user.type(message(), "Is it on track?");
+    expect(button("Ask in side chat")).toBeTruthy();
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
+    expect(daemon.sent).toEqual([]);
+    expect(button("Send to cap · builder")).toBeTruthy();
+    await user.click(message());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent.map(({ method }) => method)).toEqual(["session.steer"]);
+  });
+
+  it("keeps a draft private when the writer selects Side chat and edits the text", async () => {
+    const { user, daemon } = await open("building");
+    await user.type(message(), "Explain the change");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await user.type(message(), " in one line.");
+    expect(daemon.sent).toEqual([]);
+    cleanup();
+    renderRunApp(daemon, RUN_ADDRESS);
+    await settle();
+    expect(message().value).toBe("Explain the change in one line.");
+    expect(button("Ask in side chat")).toBeTruthy();
+    await user.click(message());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
+  });
+
+  it("shows the selected session's runner even when the next agent uses the same model", async () => {
+    const daemon = new RunDaemon("building");
+    for (const session of daemon.at.run.sessions) {
+      session.icon = session.id === CAP_AGENT ? "owl" : "cat";
+    }
+    const { user } = await open("building", { daemon });
+    const recipient = button(/^Recipient:/);
+    expect(recipient.querySelector('[data-face="owl"]')).toBeTruthy();
+    expect(recipient.title).toContain("Runner builder");
+    expect(recipient.getAttribute("aria-description")).toBe("Runner builder · owl");
+    await user.click(recipient);
+    const next = screen.getByRole("menuitemradio", { name: "To overflow · builder" });
+    expect(next.querySelector('[data-face="cat"]')).toBeTruthy();
+    expect(next.title).toContain("Runner builder");
+    await user.click(next);
+    expect(recipient.querySelector('[data-face="cat"]')).toBeTruthy();
+    await user.click(recipient);
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    expect(recipient.querySelector("[data-face]")).toBeNull();
+    expect(recipient.getAttribute("aria-label")).toBe("Recipient: Side chat");
+    expect(recipient.getAttribute("aria-description")).toBe("Only you");
+    expect(recipient.title).not.toContain("builder");
+  });
+
+  it("keeps Side chat selected while the writer replaces the entire message", async () => {
+    const { user, daemon } = await open("building");
+    await user.type(message(), "Explain the change.");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await user.clear(message());
+    await user.type(message(), "Describe the risk.");
+    expect(daemon.sent).toEqual([]);
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "side_chat.ask", params: { question: "Describe the risk." } },
+    ]);
+  });
+
+  it("respects the agent chosen before the writer types a question", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
+    await user.type(message(), "Can you add a test?");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "session.steer", params: { message: "Can you add a test?" } },
+    ]);
+    await user.type(message(), "What changed?");
+    expect(button("Recipient: Side chat")).toBeTruthy();
+  });
+
+  it("keeps an empty private draft when the agent starts and a decision opens", async () => {
+    const app = await open("before_building");
+    await app.user.click(button(/^Recipient:/));
+    await app.user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await moves(app, "scope_asked");
+    expect(button("Recipient: Side chat")).toBeTruthy();
+    await app.user.type(message(), "Explain the risk.");
+    await app.user.keyboard("{Control>}{Enter}{/Control}");
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
+  });
+
+  it("restores the recipient of an empty draft for the second agent after a reload", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To overflow · builder" }));
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    cleanup();
+    renderRunApp(daemon, RUN_ADDRESS);
+    await settle();
+    expect(button("Recipient: Side chat")).toBeTruthy();
+    await user.type(message(), "Explain the risks.");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
+    expect(button("Recipient: To overflow · builder")).toBeTruthy();
+  });
+
+  it("sends to another chosen agent without redirecting the first private draft", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await user.type(message(), "Explain the change.");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To overflow · builder" }));
+    await user.type(message(), "Can you add a test?");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "session.steer", params: { session_id: "01J000000000000000000S0VER" } },
+    ]);
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
+    expect(message().value).toBe("Explain the change.");
+    expect(button("Recipient: Side chat")).toBeTruthy();
+  });
+
+  it("keeps an existing question out of the run if the side chat stops answering", async () => {
+    const { user, daemon } = await open("building");
+    await user.type(message(), "What did it cost?");
+    await user.click(button("Side chat"));
+    await act(async () => daemon.chatIs("unavailable"));
+    await settle();
+    expect(screen.getByText(/Nothing here answers questions/)).toBeTruthy();
+    await user.click(button("Recipient: Side chat"));
+    expect(screen.queryByRole("menuitem", { name: "Interrupt turn…" })).toBeNull();
+    await user.keyboard("{Escape}");
+    await settle();
+    await user.click(message());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toEqual([]);
+    expect((document.getElementById("run-question") as HTMLTextAreaElement).value).toBe(
+      "What did it cost?",
+    );
   });
 
   it("stays where they read when something over it grows or the box takes more room", async () => {
@@ -277,16 +425,20 @@ describe("the thread under the person who reads", () => {
   it("keeps the plan they read when another round replaces it, until they follow the end", async () => {
     const app = await open("plan_gate");
     const { thread: told } = app.daemon.at;
-    const card = () => document.querySelector("#entry-plan\\:plan\\:1 .run-card");
+    const isOpen = () =>
+      document.querySelector("#entry-plan\\:plan\\:1 .plan-card[data-line=false]") !== null;
+    expect(isOpen()).toBe(true);
     await scrollTo(ROW);
     told.entries = told.entries.map((row) =>
-      row.body.kind === "plan" ? { ...row, body: { ...row.body, standing: "replaced" } } : row,
+      row.body.kind === "plan"
+        ? { ...row, body: { ...row.body, card: { ...row.body.card, standing: "replaced" } } }
+        : row,
     );
     await arrive(app);
-    expect(card()).toBeTruthy();
+    expect(isOpen()).toBe(true);
     await app.user.click(button("1 new"));
     await arrive(app);
-    expect(card()).toBeNull();
+    expect(isOpen()).toBe(false);
   });
 
   it("closes the step that ends while they follow it", async () => {
@@ -486,28 +638,69 @@ describe("the thread under the person who reads", () => {
     expect(Layout.under("plan:plan:1")).toBe(before);
   });
 
-  it("goes to the step a stop of the rail names, opens it and gives it the focus", async () => {
+  it("keeps the draft while the reader visits an earlier step and returns to the latest row", async () => {
     const app = await open("building");
     const stops: RouteStop[] = [
       { node: "plan", label: "plan", kind: "agent", standing: { kind: "done" } },
+      { node: "build", label: "build", kind: "agent", standing: { kind: "running" } },
       { node: "ship", label: "ship", kind: "gate", standing: { kind: "ahead" } },
     ];
     app.daemon.at.run.route.stops = stops;
     await arrive(app);
+    await app.user.type(message(), "Check attempt 64.");
     const rail = screen.getByRole("list", { name: "Steps" });
-    expect(within(rail).getAllByRole("button")).toHaveLength(1);
+    expect(within(rail).getAllByRole("button")).toHaveLength(2);
     await app.user.click(within(rail).getByRole("button", { name: /plan/ }));
     const entry = document.getElementById("entry-step:plan:1");
     expect(document.activeElement).toBe(entry);
     expect(Layout.under("step:plan:1")).toBe(GAP);
     expect(entry?.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+    await app.user.click(within(rail).getByRole("button", { name: /build/ }));
+    expect(document.activeElement?.id).toBe("entry-step:build:overflow");
+    expect(message().value).toBe("Check attempt 64.");
+    expect(app.daemon.sent).toEqual([]);
+  });
+
+  it("sends answers forward to the step that asked the questions", async () => {
+    await open("questions");
+    expect(button(/Send answers.*goes to plan/)).toBeTruthy();
+  });
+
+  it("keeps the chosen route's name when a plan has two ways back", async () => {
+    const daemon = new RunDaemon("plan_gate");
+    const menu = daemon.at.decisions[0]?.menu;
+    const adjust = menu?.find((entry) => entry.option === "adjust");
+    if (!menu || !adjust) throw new Error("the plan has no way back");
+    menu.push({ ...adjust, option: "restart", label: "Start over" });
+    const { user } = await open("plan_gate", { daemon });
+    await user.type(message(), "Cover the overflow.");
+    expect(button(/Adjust plan with this note.*returns to plan/)).toBeTruthy();
+    await user.click(button(/Start over with this note.*returns to plan/));
+    expect(confirmation()?.textContent).toContain("Confirm: Start over");
+    expect(button("Start over")).toBeTruthy();
+  });
+
+  it("names the way forward and the way back before a plan is signed", async () => {
+    const { user, daemon } = await open("plan_gate");
+    expect(button(/Adjust plan.*returns to plan/)).toBeTruthy();
+    await user.click(button(/Approve plan.*goes to build/));
+    expect(confirmation()).toBeTruthy();
+    await user.click(button("Back"));
+    await user.type(message(), "Cover the overflow.");
+    await user.click(button(/Request changes.*returns to plan/));
+    expect(confirmation()?.textContent).toContain("Goes back to plan.");
+    expect(daemon.sent).toMatchObject([
+      { method: "decision.get", params: { text: "Cover the overflow." } },
+    ]);
+    await user.click(button("Back"));
+    expect(message().value).toBe("Cover the overflow.");
   });
 });
 
 describe("what an address opens", () => {
   it("is the decision it names, in the box and at its place of the thread", async () => {
     await open("failed_and_scope_asked", { at: `${RUN_ADDRESS}/decisions/${SCOPE}` });
-    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Let step 2 change src/clock.rs?" })).toBeTruthy();
     expect(Layout.under("decision:scope")).toBeLessThanOrEqual(GAP);
   });
 
@@ -528,19 +721,23 @@ describe("what an address opens", () => {
     await app.user.type(message(), "Count them too.");
     await act(() => app.router.navigate({ to: `${RUN_ADDRESS}/decisions/${SCOPE}` as never }));
     await settle();
-    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Let step 2 change src/clock.rs?" })).toBeTruthy();
     // What was written for the failure stays with the failure.
     expect(message().value).toBe("");
   });
 
   it.each([
-    ["place=task:cap", "Cap the delay at one minute"],
+    ["place=step:cap", "1. Cap the delay at one minute"],
     ["place=file:src/retry.rs&lines=8", "src/retry.rs"],
-    ["place=choice:where", "Where does the cap live?"],
+    ["place=proofs", "How each change is checked"],
+    ["place=touches", "What it touches"],
+    ["place=cost", "Cost"],
+    ["place=sources", "Where this plan comes from"],
     ["record=usage", "Record"],
     ["record=receipt", "Record"],
   ])("is the evidence %s names", async (search, title) => {
     await open("plan_gate", { at: `${RUN_ADDRESS}?${search}` });
+    await paneIsRead();
     expect(within(evidence() as HTMLElement).getByRole("heading", { level: 2 }).textContent).toBe(
       title,
     );
@@ -550,7 +747,7 @@ describe("what an address opens", () => {
     const app = await open("plan_gate");
     await app.user.click(button(/Cap the delay at one minute/));
     await settle();
-    expect(app.router.state.location.search).toMatchObject({ place: "task:cap" });
+    expect(app.router.state.location.search).toMatchObject({ place: "step:cap" });
     await app.user.click(within(evidence() as HTMLElement).getByRole("button", { name: "Close" }));
     await settle();
     expect(app.router.state.location.search).toEqual({});
@@ -645,7 +842,9 @@ describe("the picker of the model a stopped run goes on with", () => {
 
   it("closes first with Escape, and gives the focus back to its pill", async () => {
     const app = await open("stopped");
-    await app.user.click(button("Record"));
+    await app.user.click(button("More actions"));
+    await app.user.click(screen.getByRole("menuitem", { name: "Record" }));
+    await settle();
     expect(evidence()).toBeTruthy();
     await app.user.click(pill());
     expect(picker()?.contains(document.activeElement)).toBe(true);
@@ -710,6 +909,7 @@ describe("one thing at a time where the page is narrow", () => {
     );
     await app.user.click(button(/Cap the delay at one minute/));
     expect([evidence() !== null, sideChat()]).toEqual([true, null]);
+    await paneIsRead();
     const [quote] = within(evidence() as HTMLElement).getAllByRole("button", { name: /^Quote in/ });
     await app.user.click(quote as HTMLElement);
     expect(evidence()).toBeNull();
@@ -733,20 +933,35 @@ describe("one thing at a time where the page is narrow", () => {
 });
 
 describe("the keys", () => {
+  it("returns focus to More actions when the reader closes the record", async () => {
+    const { user } = await open("plan_gate");
+    const more = button("More actions");
+    more.focus();
+    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("menuitem", { name: "Record" }));
+    await settle();
+    expect(evidence()?.querySelector("h2")?.textContent).toBe("Record");
+    await user.keyboard("{Escape}");
+    await settle();
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(more);
+  });
+
   it("walk the places of the decision, open the record and the side chat, and go to the box", async () => {
     const app = await open("plan_gate");
     const { keyboard } = app.user;
     const shown = () => evidence()?.querySelector("h2")?.textContent;
     document.body.focus();
     await keyboard("j");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await keyboard("j");
-    expect(shown()).toBe("Stop the overflow at attempt 64");
+    expect(shown()).toBe("2. Stop the overflow at attempt 64");
     await keyboard("k");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await settle();
     await keyboard("n");
-    expect(shown()).toBe("The rest of the plan");
+    // Both steps were opened, so what is left to read is on the card itself.
+    expect(document.activeElement?.id).toBe("plan:plan:1/block:choices");
     await keyboard("[[");
     expect(shown()).toBe("Record");
     await keyboard("[[");
@@ -817,6 +1032,64 @@ describe("the keys", () => {
     await app.user.click(within(sideChat() as HTMLElement).getByRole("textbox"));
     await app.user.keyboard("{Escape}");
     expect(sideChat()).toBeNull();
+  });
+});
+
+describe("how far the run goes by itself after the yes", () => {
+  const opens = () => document.querySelector(".run-leeway > [role=button]") as HTMLElement;
+  const ways = () => screen.queryByRole("radiogroup", { name: "Only for this plan" });
+  const way = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
+
+  it("is changed with the keyboard alone, and closes with Escape before what was open", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(button("More actions"));
+    await app.user.click(screen.getByRole("menuitem", { name: "Record" }));
+    await settle();
+    expect(evidence()).toBeTruthy();
+    opens().focus();
+    await app.user.keyboard("{Enter}");
+    expect(opens().getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(opens());
+    way("Go on and say so").focus();
+    await app.user.keyboard("{ArrowDown}");
+    expect([way("Always ask first").checked, ways() !== null], "a walk is no choice yet").toEqual([
+      true,
+      true,
+    ]);
+    await app.user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(way("Stay inside the plan"));
+    await app.user.keyboard("{Escape}");
+    expect([ways(), evidence() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(opens());
+    expect(opens().textContent).toBe("on its own, inside the plan");
+    await app.user.keyboard(" ");
+    expect(way("Stay inside the plan").checked).toBe(true);
+    await app.user.keyboard(" ");
+    expect(ways()).toBeNull();
+    await app.user.keyboard("{Escape}");
+    expect(evidence()).toBeNull();
+  });
+
+  it("closes at a pick with the pointer, with the person on the words that say it", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(opens());
+    await app.user.click(way("Always ask first"));
+    expect(ways()).toBeNull();
+    expect(document.activeElement).toBe(opens());
+    expect(opens().textContent).toBe("asks you before it goes outside the plan");
+  });
+
+  it("leaves in reach what the organization rules out, with its reason", async () => {
+    const app = await open("plan_gate_with_a_floor");
+    await app.user.click(opens());
+    const out = way("Go on and say so");
+    const why = document.getElementById(out.getAttribute("aria-describedby") ?? "");
+    expect(why?.textContent).toMatch(/Here you can only be stricter\.$/);
+    way("Ask first in some cases").focus();
+    await app.user.keyboard("{ArrowUp}");
+    expect([document.activeElement, out.checked]).toEqual([out, false]);
+    await app.user.click(out);
+    expect([ways() !== null, way("Ask first in some cases").checked]).toEqual([true, true]);
   });
 });
 
@@ -956,15 +1229,26 @@ describe("what goes on by itself", () => {
     expect(said).toEqual(["The change is ready for you"]);
   });
 
-  it("says where the thread goes why there is none, and offers no box to write in", async () => {
-    await open("ship_gate", { daemon: new ForgetfulDaemon("ship_gate") });
-    expect(thread().textContent).toBe(
+  it("lets someone retry an unreadable thread or open its record without offering to send", async () => {
+    const app = await open("ship_gate", { daemon: new ForgetfulDaemon("ship_gate") });
+    const alert = within(thread()).getByRole("alert");
+    expect(alert.textContent).toContain(
       "Could not read the run. Its workflow is gone. yunta status shows it.",
     );
     expect(screen.getAllByText(/Its workflow is gone/)).toHaveLength(1);
     expect(document.getElementById("run-message")).toBeNull();
     expect(button("Side chat")).toBeTruthy();
-    expect(button("Record")).toBeTruthy();
+
+    app.daemon.reads.length = 0;
+    app.daemon.holds = true;
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(app.daemon.reads).toContain("run.thread");
+    app.daemon.holds = false;
+    app.daemon.answerReads();
+    await settle();
+
+    await app.user.click(button("More actions"));
+    expect(screen.getByRole("menuitem", { name: "Record" })).toBeTruthy();
   });
 
   it("says once why nobody reads a message yet", async () => {
@@ -1054,5 +1338,36 @@ describe("what goes on by itself", () => {
     await moves(app, "delivered");
     expect(sideChat()).toBeNull();
     expect(button("Side chat").textContent).toBe(before);
+  });
+
+  it("surfaces opened-places failures in the box with Retry instead of swallowing them silently", async () => {
+    const daemon = new RunDaemon("plan_gate");
+    let failPlaces = true;
+    const openedPlacesSpy = vi
+      .spyOn(yuntaClient, "getOpenedPlaces")
+      .mockImplementation(async () => {
+        if (failPlaces) {
+          throw new YuntaRpcError(
+            {
+              code: "unavailable",
+              rule: "store_locked",
+              problem: "Could not read opened places.",
+              fix: "Retry shortly.",
+            },
+            503,
+          );
+        }
+        return ["overview"];
+      });
+
+    const app = await open("plan_gate", { daemon });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not read opened places.");
+    expect(openedPlacesSpy).toHaveBeenCalled();
+
+    failPlaces = false;
+    await app.user.click(button("Retry"));
+    await settle();
+    expect(screen.queryByText("Could not read opened places.")).toBeNull();
   });
 });

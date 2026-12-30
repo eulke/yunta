@@ -23,7 +23,7 @@ use super::model_picker::{self, Extras};
 use super::popup::{cells, ends, flow, on_border, rule, Popup, Region};
 use super::rail::rail_lines;
 use super::text_box::{cut_short, read_text, wrapped, written_text};
-use super::{cell_at, error_line, render_key_bar, usage};
+use super::{cell_at, error_summary_rows, render_key_bar, usage};
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
 use crate::state::model_picker::as_open;
 use crate::state::new_run::{
@@ -401,8 +401,8 @@ impl View<'_> {
         let theme = self.theme;
         let warning = theme.tone(Tone::Warning);
         let mut said = Region::default();
-        if let Some(error) = &self.app.last_error {
-            said.extend(wrapped(&error_line(error), width), theme.tone(Tone::Danger));
+        if let Some(error) = error_summary_rows(self.app, width) {
+            said.extend(error, theme.tone(Tone::Danger));
         }
         if let Some(notice) = &self.app.notice {
             said.extend(wrapped(&theme.words(notice), width), theme.body());

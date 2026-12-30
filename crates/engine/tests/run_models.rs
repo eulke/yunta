@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::sync::Notify;
+use yunta_domain::config::RunnerIcon::{Fox, Owl};
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, Failure, RunStatus, SessionFailureCause as LoggedCause,
@@ -52,6 +53,7 @@ use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
+use yunta_testkit::plans;
 use yunta_testkit::usage::{request_of, turn_of};
 
 const RUNNERS: &str = "version: 1
@@ -267,6 +269,7 @@ async fn answer(
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await
 }
@@ -288,6 +291,7 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
         ]),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await.unwrap()
 }
@@ -306,6 +310,7 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&go, alice()).await.unwrap()
 }
@@ -344,9 +349,11 @@ fn asked_of_the_clis(engine: &Engine, run: &RunView) -> Vec<String> {
 }
 
 /// The sessions of `engine` run in `mode` from here on.
-fn from_here_on(engine: &Engine, mode: ProtocolTestMode) {
-    let factory = ProtocolTestProvider::factory(mode, TestProviderTrace::new());
+fn from_here_on(engine: &Engine, mode: ProtocolTestMode) -> Arc<TestProviderTrace> {
+    let trace = TestProviderTrace::new();
+    let factory = ProtocolTestProvider::factory(mode, Arc::clone(&trace));
     engine.set_provider_factory(factory);
+    trace
 }
 
 fn quota_spent(first: usize) -> ProtocolTestMode {
@@ -357,6 +364,176 @@ fn refused_by(provider: &str, cause: SessionFailureCause) -> ProtocolTestMode {
     ProtocolTestMode::RefusedBy {
         provider: provider.to_owned(),
         cause,
+    }
+}
+
+/// A pick and a model in the list work for the same runner. A named fallback brings its own
+/// instructions. None of these instructions are workflow templates.
+///
+/// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/model_views.rs`
+#[tokio::test]
+async fn each_model_gets_only_its_runners_personality() {
+    let project = Project::new(&[("build", BUILD)]);
+    let builder = "Check the diff.\nKeep ${inputs.missing} literal.";
+    let spare = "Use café in examples.";
+    project.configure(
+        "version: 1
+runners:
+  builder:
+    provider: claude
+    model: opus
+    icon: owl
+    fallback: [codex/gpt-6.2-sol, spare]
+    personality: |
+      Check the diff.
+      Keep ${inputs.missing} literal.
+  spare: { provider: codex, model: gpt-astra, icon: fox, personality: Use café in examples. }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let trace = from_here_on(&engine, quota_spent(2));
+    let report = preflight(&engine, &request("build", &[]));
+    let runners = report
+        .execution
+        .runners
+        .iter()
+        .map(|r| (r.name.as_str(), r.icon));
+    assert_eq!(
+        runners.collect::<Vec<_>>(),
+        [("builder", Some(Owl)), ("spare", Some(Fox))]
+    );
+    let run = start(&engine, "build", &["claude-haiku-5-5"]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(run.route.nodes[0].seats[0].icon, Some(Owl));
+    let icons = run.sessions.iter().map(|session| session.icon);
+    assert_eq!(icons.collect::<Vec<_>>(), [Some(Owl), Some(Owl), Some(Fox)]);
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [
+            "build: claude-haiku-5-5",
+            "build: gpt-6.2-sol",
+            "build: gpt-6.3-astra"
+        ]
+    );
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    for (prompt, own) in prompts.iter().zip([builder, builder, spare]) {
+        for style in [builder, spare] {
+            assert_eq!(
+                prompt.matches(style).count(),
+                usize::from(style == own),
+                "{prompt}"
+            );
+        }
+        assert!(prompt.contains("Build it"), "{prompt}");
+    }
+    let counts = run.sessions[2].accounting.as_ref().unwrap();
+    let (style, _) = prompts[2].split_once("## Visit").unwrap();
+    assert_eq!(counts.prompt_parts["personality"], style.len() as u64);
+}
+
+/// An icon alone leaves every byte of the visit as it is for a runner with no personality.
+///
+/// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[tokio::test]
+async fn a_runner_without_a_personality_keeps_the_original_prompt() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let original = "## Visit `build` (visit #1)\n\nBuild it\n\n\
+                    ### Declared Outputs (submit via `submit`, in the shape your contract shows)\n\
+                    - `summary`: text";
+    for field in ["", ", icon: owl", ", personality: '   '"] {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude{field} }}\n  \
+             other: {{ provider: claude, personality: Write a checklist. }}\n"
+        ));
+        let trace = from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(*trace.received_prompts.lock().unwrap(), [original]);
+        let counts = run.sessions[0].accounting.as_ref().unwrap();
+        assert!(!counts.prompt_parts.contains_key("personality"));
+    }
+}
+
+/// A retry reads the personality the run froze. A rebind takes the new one.
+///
+/// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn a_run_keeps_the_personality_until_rebind() {
+    let project = Project::new(&[("build", BUILD)]);
+    let set = |style, icon| {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude, icon: {icon}, personality: {style} }}\n"
+        ))
+    };
+    let (first, second) = ("Give an example.", "Lead with the result.");
+    set(first, "owl");
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let trace = from_here_on(&engine, quota_spent(2));
+    let run = start(&engine, "build", &[]).await;
+    set(second, "owl");
+    let decision = failure(&engine, &run);
+    let shown = serde_json::to_string(&decision).unwrap();
+    assert!(!shown.contains(first) && !shown.contains(second), "{shown}");
+    let drift = decision.config_drift.unwrap();
+    assert!(
+        drift.runners[0].to.contains("Personality updated"),
+        "{drift:?}"
+    );
+    set(second, "fox");
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(failure(&engine, &run).stopped_on.unwrap().icon, Some(Owl));
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let icons = run.sessions.iter().map(|session| session.icon);
+    assert_eq!(icons.collect::<Vec<_>>(), [Some(Owl), Some(Owl), Some(Fox)]);
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    for (prompt, own) in prompts.iter().zip([first, first, second]) {
+        assert_eq!(prompt.contains(first), own == first, "{prompt}");
+        assert_eq!(prompt.contains(second), own == second, "{prompt}");
+    }
+}
+
+/// An adaptive runner and its fallback can ask for the same model at the same effort. A restart
+/// keeps the runner that was at work, even when its provider opens a fresh conversation.
+///
+/// Reached by: `crates/engine/src/exec_loop/cut.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
+#[tokio::test]
+async fn a_task_keeps_its_runners_personality_when_the_fallback_matches_its_effort() {
+    let workflow = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  plan: { kind: agent, runner: planner, prompt: Plan it, outputs: { tasks: tasks } }
+  approve: { kind: gate, after: [plan], options: [{ id: go }] }
+  build: { kind: tasks, after: [approve], plan: nodes.plan.tasks, prompt: Build it }
+"#;
+    let project = Project::new(&[("build", workflow)]);
+    project.configure(
+        "version: 1
+runners:
+  planner: { provider: codex, model: gpt-astra }
+  builder: { provider: claude, model: opus, effort: adaptive, fallback: [spare], personality: Show the diff. }
+  spare: { provider: claude, model: opus, effort: high, personality: List risks. }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let run = start(&engine, "build", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let first = from_here_on(&engine, ProtocolTestMode::WaitForSteerOrInterrupt);
+    stop_the_daemon_in(&engine, passes_its_gate(&engine, &run)).await;
+    drop(engine);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let next = from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+    let run = goes_on_by_itself(&engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(ran(&run)[1..], ["build builder: Opus 5.6 high"; 2]);
+    for trace in [first, next] {
+        let prompts = trace.received_prompts.lock().unwrap();
+        let prompt = &prompts[0];
+        assert!(prompt.contains("Show the diff."), "{prompt}");
+        assert!(!prompt.contains("List risks."), "{prompt}");
     }
 }
 
@@ -689,7 +866,7 @@ async fn a_model_in_a_list_is_checked_as_a_runner_is() {
         let model = model.as_ref().map(ToString::to_string);
         assert_eq!(model.as_deref(), stands_for, "{next}");
         let refused = engine.start_run(&request("build", &[]), alice()).await;
-        let refused = refused.err().and_then(|refusal| refusal.rule);
+        let refused = refused.err().and_then(|refusal| refusal.into_inner().rule);
         assert_eq!(refused.as_deref(), stops, "{next}: {report:#?}");
         assert_eq!(report.ok(), stops.is_none(), "{next}: {report:#?}");
         assert_eq!(report.warnings, Vec::from_iter(warns), "{next}");
@@ -1446,13 +1623,13 @@ nodes:
   plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
   impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
 "#;
-    let plan = serde_json::json!({
-        "summary": "Write the result",
-        "tasks": [{
+    let plan = plans::filled(serde_json::json!({
+        "claim": "Write the result",
+        "steps": [{
             "id": "t1", "title": "Write it", "scope": ["src/**"],
             "criteria": [{ "cmd": "test -s src/result.txt", "proves": "it is there", "proof": [] }]
-        }]
-    });
+        }],
+    }));
     let project = Project::new(&[("impl", workflow)]);
     for stops_first in [false, true] {
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
@@ -2204,7 +2381,7 @@ async fn a_model_sent_after_another_resume_hears_that_the_run_goes_on() {
         let checked = engine.launches_of_a_resume(&one_for_both).unwrap_err();
         let recorded = engine.commit_resume(&one_for_both, alice());
         assert_eq!(recorded.unwrap_err(), checked);
-        checked.rule.unwrap()
+        checked.into_inner().rule.unwrap().into_string()
     };
     assert_eq!(why(), "reviewers_share_model");
     let plain = to_resume(&stopped, None, None);
@@ -2273,7 +2450,7 @@ async fn a_failure_that_waits_takes_the_model_with_its_answer() {
             .expect_err(model);
         assert_eq!(refused.rule.as_deref(), Some("failure_waits"), "{model}");
         assert_eq!(
-            refused.fix,
+            refused.problem,
             "build failed and waits for an answer. Answer it with retry and the model."
         );
         assert_eq!(events(&engine, &run), before, "{model}");
@@ -2422,6 +2599,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     let run = engine.resolve_decision(&send(Some("opus")), alice()).await;
     let run = run.unwrap();
@@ -2447,7 +2625,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
             (None, false),
         ] {
             let again = engine.resolve_decision(&send(model), alice()).await;
-            let rule = again.err().and_then(|refused| refused.rule);
+            let rule = again.err().and_then(|refused| refused.into_inner().rule);
             let expected = (!same).then_some("decision_already_resolved");
             assert_eq!(rule.as_deref(), expected, "{model:?}");
         }
@@ -2471,7 +2649,7 @@ async fn reviewers_that_must_differ_never_share_a_model() {
     assert_eq!(issues, [said]);
     let refused = engine.start_run(&same, alice()).await.unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("reviewers_share_model"));
-    assert!(refused.fix.starts_with(said), "{refused:?}");
+    assert!(refused.problem.starts_with(said), "{refused:?}");
     assert!(engine.list_runs().unwrap().is_empty());
 }
 
@@ -3023,12 +3201,15 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     let engine = project.engine_before_codex_lists(quota_spent(1));
     let run = start(&engine, "build", &[]).await;
     let before = events(&engine, &run);
-    let astra = "Codex has not listed its models, so the newest GPT Astra is not known. Pick a \
-                 version, or look for new models and try again.";
+    let astra = (
+        "Codex has not listed its models, so the newest GPT Astra is not known.".to_string(),
+        "Pick a version, or look for new models and try again.".to_string(),
+    );
     let refused = |answered: Result<RunView, ProtocolError>| {
         let refusal = answered.map(|run| ran(&run)).unwrap_err();
         assert_eq!(refusal.rule.as_deref(), Some("models_not_listed"));
-        refusal.fix
+        let refusal = refusal.into_inner();
+        (refusal.problem, refusal.fix.unwrap_or_default())
     };
 
     project.configure(&RUNNERS.replace(
@@ -3050,8 +3231,10 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     let said = refused(resume(&engine, &stopped, Some("codex"), None).await);
     assert_eq!(
         said,
-        "Codex has not listed its models, so its default is not known. Pick a version, or look \
-         for new models and try again."
+        (
+            "Codex has not listed its models, so its default is not known.".to_string(),
+            "Pick a version, or look for new models and try again.".to_string(),
+        )
     );
     assert_eq!(events(&engine, &run), before);
 }
@@ -3146,12 +3329,12 @@ async fn a_rebind_a_start_would_refuse_is_withheld() {
         let of_a_start = started.map(|run| ran(&run)).unwrap_err();
         assert_eq!(of_a_start.rule.as_deref(), Some(rule));
         let withheld = rebind_withheld(&engine, &run);
-        assert_eq!(withheld.as_ref(), Some(&of_a_start.fix), "{is}");
+        assert_eq!(withheld.as_ref(), Some(&of_a_start.problem), "{is}");
         let refused = answer(&engine, &run, "rebind", None).await;
         let refused = refused.map(|run| ran(&run)).unwrap_err();
         assert_eq!(
-            (&refused.rule, &refused.fix),
-            (&of_a_start.rule, &of_a_start.fix),
+            (&refused.rule, &refused.problem, &refused.fix),
+            (&of_a_start.rule, &of_a_start.problem, &of_a_start.fix),
             "{is}"
         );
         assert_eq!(events(&engine, &run), before);
@@ -3200,7 +3383,8 @@ async fn a_level_written_wrong_in_a_list_is_refused_as_in_a_pick() {
         let started = engine.start_run(&request("build", &[]), alice()).await;
         let started = started.map(|run| ran(&run)).unwrap_err();
         assert_eq!(started.rule.as_deref(), Some("effort_not_offered"));
-        assert_eq!(started.fix, format!("{message} {levels}"));
+        assert_eq!(started.problem, message);
+        assert_eq!(started.fix.as_deref(), Some(levels));
     }
 
     project.configure(
@@ -3910,7 +4094,7 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("runner_for_reviewers"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "review has several reviewers, each with its own runner. Pick a model for one of them, as \
          review@reviewer=codex/gpt-6.3-astra."
     );
@@ -3933,7 +4117,7 @@ async fn a_runner_with_no_step_to_take_is_refused() {
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("runner_without_step"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "This run left no step halfway, so spare has none to take. Pick a model for a step to \
          come, as <step>=codex/gpt-6.3-astra."
     );

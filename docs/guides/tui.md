@@ -28,14 +28,16 @@ The same key can do different things on another screen. The last row shows the k
 
 A run has the same thread, box and side chat as [in the browser](web.md#follow-a-run). It opens ready to read, at the question or the failure when there is one. Press `m` to write in the box and `Esc` to go back to reading.
 
-1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a task or a file. `G` goes to the end.
+1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a part of the [plan](web.md#read-a-plan) or a file. `G` goes to the end.
 2. To comment on a passage, open it, choose its lines with `Shift+↑` and `Shift+↓`, and press `n`. Write the note and keep it.
-3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
+3. Press the number of an option, or write first and then choose the option with `Tab`. `↩` points back to a step. `→` shows where the run goes next. In ASCII these read `<-` and `->`. `Enter` on an empty text never answers.
 4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
+
+When you write a note on a plan with one way back, **Request changes** appears both in the box and in the confirmation. If the workflow offers several ways back, each keeps its own name.
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
-Each step, check, task and run starts with its sign. The [states](web.md#what-each-sign-means) are the ones of the browser. A reversed sign waits for a person's answer. In a terminal without these signs, or with `--glyphs ascii`, the second one shows.
+Each step, check and run starts with its sign. A step of a plan starts with its number, and its sign goes after it. The [states](web.md#what-each-sign-means) are the ones of the browser. A reversed sign waits for a person's answer. In a terminal without these signs, or with `--glyphs ascii`, the second one shows.
 
 | Sign | State |
 | --- | --- |
@@ -54,7 +56,8 @@ Each step, check, task and run starts with its sign. The [states](web.md#what-ea
 - [When another model answers](web.md#when-another-model-answers), `⇄` starts the line where it came in and `┆` runs beside what it does. Press `Enter` on that line to read what happened, and `f` to choose who takes over the next time, which an administrator can. `Esc` comes back. A terminal without those signs shows `~`, `:` and `->`.
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
-- When the daemon stops, nothing can be signed. Yunta looks for it every second, and the run catches up when it is back.
+- When the daemon stops, nothing can be signed. The header displays the connection error detail, and Yunta looks for it every second so the run catches up when it is back.
+- An error stays until the failed operation succeeds or you dismiss it. When you finish typing, press `E` to see the full message, recovery steps, and technical details. Scroll with `j` and `k` or jump to the bottom with `End`. Press `E` again to collapse the message or `X` to dismiss it. `Esc` dismisses the details. On a filtered list, `Esc` clears the filter first.
 - What you write stays while `yunta tui` runs.
 
 ### Keys while you read a run
@@ -64,6 +67,7 @@ Each step, check, task and run starts with its sign. The [states](web.md#what-ea
 | `m` | Write in the box |
 | `1` to `9` | Choose an option of the decision |
 | `d` | Go to the decision that waits |
+| `o` | While you approve a plan, say how far its steps go [outside it](web.md#when-a-step-needs-something-outside-the-plan) |
 | `a` | Ask in the side chat |
 | `r` | Open the record |
 | `t` | Open or fold the tools of the step |
@@ -84,6 +88,7 @@ An act that changes the run asks first. `a` and `r` work while it asks, and the 
 | Where you are | What to do |
 | --- | --- |
 | The box | `Enter` sends. `Ctrl+N` adds a line, `Tab` goes to the buttons and `Ctrl+E` opens the text in `$VISUAL` or `$EDITOR`. |
+| The plan | `[` and `]` go to the previous or the next part. `Enter` opens a step or follows a link. `n` quotes what you are on, and `a` asks about it. [What a plan says](web.md#read-a-plan) |
 | Evidence | `↑` and `↓` move by line. `[` and `]` open the previous or the next thing. `n` quotes the lines, `a` asks about them, and `e` opens the file in your editor. `Tab` goes to the run. |
 | The side chat | `Enter` asks and `Ctrl+N` adds a line. `↑` goes to the suggestions, and `Tab` goes to the run. [What the chat can do](web.md#ask-about-a-run) |
 | The record | `[` and `]` open the previous or the next section. `Enter` opens an event, and `v` verifies the receipt. |
@@ -110,7 +115,7 @@ An option shows when there is something to choose. The line under the box says w
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
-- The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same.
+- The run opens as soon as the daemon accepts the request, ready for you to write to its agent. `Esc` leaves New run without canceling the request. If the connection drops, check your runs before retrying. **Try again** reuses the same request key until you edit the draft. After a daemon restart, a retry can start a second run.
 - The start checks the run once more and can warn of something New run had not shown, such as a model its provider does not list. The run says it over the box: `Claude Code does not list claude-opus-6-0. Yunta passes it as you wrote it.`
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
@@ -134,7 +139,9 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
 - Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
 - Press `→` on a runner and `Enter` to choose who takes over, in order, when its provider refuses the account or a request is flagged. `Enter` adds the runner you are on. On **Another model** it opens the models of every provider: `/` searches them, `Enter` adds one and `Esc` closes them. A [model in the list](../reference/language.md#fallbacks-and-picks) shows its name and level, with its provider at the right. `x` removes a row and, from two on, `←` and `→` move it. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
+- Press `f` on a runner to edit its [identity](../reference/language.md#runner-identity). Use `←` and `→` to choose an icon or `Home` to reset it. Press `Tab` for **Personality** and `Ctrl+N` for a new line. `Enter` keeps the edit in the draft and `Esc` cancels it. Press `w` to save.
 - Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
+- Press `Enter` on **When a step needs something outside the plan** to see [its options](web.md#when-a-step-needs-something-outside-the-plan). Move with `↑` and `↓`, and pick one with `Enter`. `e` writes the places where a step asks or goes on, `x` removes one, and `r` goes back to what the other layers say.
 - Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.
 - Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.
 - Each limit of cost and tokens is one line with two amounts, such as `$25` and `40M`. An empty amount is no limit.

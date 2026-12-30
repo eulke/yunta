@@ -1,0 +1,129 @@
+== 100 columns, closed
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mNothing is written until you answer^[[0m                               ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m─────────────────────────────────────────────────────────────────────────────────── 15 more above ──^[[0m
+ ^[[0;1mSteps^[[0m
+ ^[[0;94m█ ^[[0;90mdecides when it ends^[[0m   ^[[0;94m▒·· ^[[0;90mhas time to spare^[[0m
+                                                                   ^[[0;90m0^[[0m      ^[[0;90m2^[[0m      ^[[0;90m4^[[0m      ^[[0;90m6^[[0m     ^[[0;90m8 min^[[0m
+ ^[[0;94m1^[[0m  ^[[0;1mCap the delay at one minute^[[0m                                    ^[[0;94m████████████████████████████████^[[0m
+    ^[[0;90msrc/retry.rs^[[0m
+ ^[[0;94m2^[[0m  ^[[0;1mStop the overflow at attempt 64^[[0m                                ^[[0;94m▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒^[[0;90m····^[[0m
+    ^[[0;90msrc/retry.rs · 1 min to spare^[[0m
+
+ ^[[0;1mChoices made for you^[[0m
+ ^[[0;1mWhere does the limit live?^[[0m
+^[[0;96m▸^[[0;94m●^[[0m ^[[0;1;44mIn a constant^[[0m  ^[[0;90mNobody asked to change it.^[[0m
+ ^[[0;90m5 more below ·^[[0m ^[[0;94mG^[[0;90m goes to the end^[[0m
+^[[0;90m┌ ^[[0;7;33m?^[[0;90m ^[[0;1;33mChanges 1 file on a branch.^[[0;90m ───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m   It works ^[[0;94mon its own ▾^[[0m. It asks you again before it ships, or if it gets stuck.                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  Enter^[[0m Quote in note^[[0;1m  a^[[0m Ask about this^[[0;1m  1 2^[[0m Answer^[[0;1m  o^[[0m Change it for this plan^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 100 columns, open
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mNothing is written until you answer^[[0m                               ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m─────────────────────────────────────────────────────────────────────────────────── 15 more above ──^[[0m
+ ^[[0;1mSteps^[[0m
+ ^[[0;94m█ ^[[0;90mdecides when it ends^[[0m   ^[[0;94m▒·· ^[[0;90mhas time to spare^[[0m
+                                                                   ^[[0;90m0^[[0m      ^[[0;90m2^[[0m      ^[[0;90m4^[[0m      ^[[0;90m6^[[0m     ^[[0;90m8 min^[[0m
+ ^[[0;94m1^[[0m  ^[[0;1mCap the delay at one minute^[[0m                                    ^[[0;94m████████████████████████████████^[[0m
+    ^[[0;90msrc/retry.rs^[[0m
+ ^[[0;94m2^[[0m  ^[[0;1mStop the overflow at attempt 64^[[0m                                ^[[0;94m▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒^[[0;90m····^[[0m
+ ^[[0;90m10 more below ·^[[0m ^[[0;94mG^[[0;90m goes to the end^[[0m
+^[[0;90m┌ ^[[0;7;33m?^[[0;90m ^[[0;1;33mChanges 1 file on a branch.^[[0;90m ───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90mOnly for this plan^[[0m                                                                             ^[[0;90m│^[[0m
+^[[0;90m│^[[0;96m▸^[[0m  ^[[0;94m●  ^[[0;1;44mGo on and say so^[[0m      ^[[0;90mYou see it on the step, and again before it ships. Changes to^[[0m         ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                            ^[[0;90mexisting tests come first.^[[0m                                            ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mAlways ask first      ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan  ^[[0;90mThe step does without it and says so.^[[0m                                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m1 more above^[[0m ^[[0;90m─┘^[[0m
+^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 100 columns, another one picked
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mNothing is written until you answer^[[0m                               ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m─────────────────────────────────────────────────────────────────────────────────── 15 more above ──^[[0m
+ ^[[0;1mSteps^[[0m
+ ^[[0;94m█ ^[[0;90mdecides when it ends^[[0m   ^[[0;94m▒·· ^[[0;90mhas time to spare^[[0m
+                                                                   ^[[0;90m0^[[0m      ^[[0;90m2^[[0m      ^[[0;90m4^[[0m      ^[[0;90m6^[[0m     ^[[0;90m8 min^[[0m
+ ^[[0;94m1^[[0m  ^[[0;1mCap the delay at one minute^[[0m                                    ^[[0;94m████████████████████████████████^[[0m
+    ^[[0;90msrc/retry.rs^[[0m
+ ^[[0;94m2^[[0m  ^[[0;1mStop the overflow at attempt 64^[[0m                                ^[[0;94m▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒^[[0;90m····^[[0m
+ ^[[0;90m10 more below ·^[[0m ^[[0;94mG^[[0;90m goes to the end^[[0m
+^[[0;90m┌ ^[[0;7;33m?^[[0;90m ^[[0;1;33mChanges 1 file on a branch.^[[0;90m ───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90mOnly for this plan^[[0m                                                                             ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mGo on and say so      ^[[0;90mYou see it on the step, and again before it ships. Changes to^[[0m         ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                            ^[[0;90mexisting tests come first.^[[0m                                            ^[[0;90m│^[[0m
+^[[0;90m│^[[0;96m▸^[[0m  ^[[0;94m●  ^[[0;1;44mAlways ask first^[[0m      ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan  ^[[0;90mThe step does without it and says so.^[[0m                                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m1 more above^[[0m ^[[0;90m─┘^[[0m
+^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 100 columns, closed again, for this plan alone
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mNothing is written until you answer^[[0m                               ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m─────────────────────────────────────────────────────────────────────────────────── 15 more above ──^[[0m
+ ^[[0;1mSteps^[[0m
+ ^[[0;94m█ ^[[0;90mdecides when it ends^[[0m   ^[[0;94m▒·· ^[[0;90mhas time to spare^[[0m
+                                                                   ^[[0;90m0^[[0m      ^[[0;90m2^[[0m      ^[[0;90m4^[[0m      ^[[0;90m6^[[0m     ^[[0;90m8 min^[[0m
+ ^[[0;94m1^[[0m  ^[[0;1mCap the delay at one minute^[[0m                                    ^[[0;94m████████████████████████████████^[[0m
+    ^[[0;90msrc/retry.rs^[[0m
+ ^[[0;94m2^[[0m  ^[[0;1mStop the overflow at attempt 64^[[0m                                ^[[0;94m▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒^[[0;90m····^[[0m
+    ^[[0;90msrc/retry.rs · 1 min to spare^[[0m
+
+ ^[[0;1mChoices made for you^[[0m
+ ^[[0;1mWhere does the limit live?^[[0m
+ ^[[0;90m6 more below ·^[[0m ^[[0;94mG^[[0;90m goes to the end^[[0m
+^[[0;90m┌ ^[[0;7;33m?^[[0;90m ^[[0;1;33mChanges 1 file on a branch.^[[0;90m ───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0;96m▸^[[0m  It ^[[0;1;94;44masks you before it goes outside the plan ▾^[[0m, before it ships, and if it gets stuck. Only for ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   this plan.                                                                                     ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  Enter^[[0m Change it for this plan^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 100 columns, on one nobody can pick
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mNothing is written until you answer^[[0m                               ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m──────────────────────────────────────────────────────────────────────────────────── 5 more above ──^[[0m
+ ^[[0;1mPlan^[[0m
+
+ ^[[0;1mCaps the delay and stops the overflow.^[[0m
+ Each delay doubles with no limit.
+ ^[[0;90mThe request^[[0m
+
+ ^[[0;90m20 more below ·^[[0m ^[[0;94mG^[[0;90m goes to the end^[[0m
+^[[0;90m┌ ^[[0;7;33m?^[[0;90m ^[[0;1;33mChanges 1 file on a branch.^[[0;90m ───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m   ^[[0;90mOnly for this plan^[[0m                                                                             ^[[0;90m│^[[0m
+^[[0;90m│^[[0;96m▸^[[0m  ^[[0;90m○  ^[[0;1;44mGo on and say so^[[0m         ^[[0;90mYou see it on the step, and again before it ships. Changes to^[[0m      ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                               ^[[0;90mexisting tests come first.^[[0m                                         ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                               ^[[0;90mYour organization picked “Ask first in some cases”. Here you can^[[0m   ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                               ^[[0;90monly be stricter.^[[0m                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mAsk first in some cases  ^[[0;90mIn migrations/**. It goes on in the rest.^[[0m                          ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;94m●  ^[[0;1mAlways ask first^[[0m         ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m               ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan     ^[[0;90mThe step does without it and says so.^[[0m                              ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m5 more above^[[0m ^[[0;90m─┘^[[0m
+^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys

@@ -278,7 +278,7 @@ impl Dispatcher {
                     }),
                 }
             }
-            RunStatus::Running | RunStatus::Waiting | RunStatus::Stopped => None,
+            RunStatus::Running | RunStatus::Waiting | RunStatus::Held | RunStatus::Stopped => None,
         }
     }
 
@@ -359,7 +359,7 @@ impl Dispatcher {
                 Err(err) => {
                     errors.push(format!(
                         "stage `{}` cannot resolve an authorized consumer workspace for `{}`: {}",
-                        stage.id, stage.project_id, err.fix
+                        stage.id, stage.project_id, err.problem
                     ));
                     continue;
                 }
@@ -832,7 +832,7 @@ impl Dispatcher {
             .map(|r| r.status)
             .unwrap_or(RunStatus::Closed);
         match owner_status {
-            RunStatus::Running | RunStatus::Waiting => {
+            RunStatus::Running | RunStatus::Waiting | RunStatus::Held => {
                 self.append_parent_initiative_event(
                     &spec.id,
                     ParentInitiativeEvent {
@@ -1971,12 +1971,14 @@ fn decision_kind_label(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
-        DecisionKind::Scope => "scope",
+        DecisionKind::OutsidePlan => "outside plan",
         DecisionKind::Contest => "contest",
         DecisionKind::JudgeChange => "judge change",
         DecisionKind::Failure => "failure",
         DecisionKind::Cap => "cap",
         DecisionKind::Reopen => "reopen",
+        DecisionKind::StartStep => "start step",
+        DecisionKind::StepDone => "step done",
     }
 }
 

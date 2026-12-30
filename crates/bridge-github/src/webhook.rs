@@ -18,7 +18,6 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::ingestion::{
     ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTriggerActor,
 };
@@ -232,7 +231,7 @@ fn ignored(why: &str) -> Value {
 /// goes before one that stopped, and that before one that is over.
 fn about(runs: Vec<RunView>) -> Option<RunView> {
     runs.into_iter().max_by_key(|run| {
-        let at_work = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        let at_work = run.status.is_live();
         (at_work, !run.status.is_final(), run.id.clone())
     })
 }
@@ -249,8 +248,11 @@ impl GitHub {
             return Ok(json!({ "ok": true, "event": "ping" }));
         }
         let event: Event = serde_json::from_slice(body).map_err(|why| {
-            let why = format!("malformed GitHub webhook JSON: {why}");
-            ProtocolError::invalid("invalid_payload", why)
+            tracing::debug!(%why, "malformed GitHub webhook JSON");
+            ProtocolError::invalid(
+                "invalid_payload",
+                "The GitHub webhook payload is not valid JSON.",
+            )
         })?;
         let is_of_pull_request = matches!(kind, "pull_request" | "pull_request_review");
         if is_of_pull_request && delivery.is_none() {
@@ -283,17 +285,22 @@ impl GitHub {
     /// The repository of `event`, when this bridge is for it.
     fn repository_of(&self, event: &Event) -> Result<Repository, ProtocolError> {
         let sent = event.repository.as_ref().ok_or_else(|| {
-            let why = "GitHub webhook payload missing `repository`";
-            ProtocolError::invalid("missing_repository", why)
+            ProtocolError::invalid(
+                "missing_repository",
+                "GitHub webhook payload is missing `repository`.",
+            )
         })?;
         let sent = sent.named().ok_or_else(|| {
-            let why = "GitHub webhook `repository` must include non-empty owner and name";
-            ProtocolError::invalid("invalid_repository", why)
+            ProtocolError::invalid(
+                "invalid_repository",
+                "GitHub webhook `repository` must include non-empty owner and name.",
+            )
         })?;
         match &self.config.repository {
             Some(own) if *own != sent => {
-                let why =
-                    format!("GitHub webhook repository `{sent}` does not match configured `{own}`");
+                let why = format!(
+                    "GitHub webhook repository `{sent}` does not match configured `{own}`."
+                );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("repository_mismatch"),
@@ -444,8 +451,10 @@ impl GitHub {
 
 /// The refusal of an event that nothing tells from the same one sent again.
 fn without_a_name() -> ProtocolError {
-    let why = "GitHub webhook requires a non-empty X-GitHub-Delivery header";
-    ProtocolError::invalid("missing_delivery_id", why)
+    ProtocolError::invalid(
+        "missing_delivery_id",
+        "GitHub webhook requires a non-empty `X-GitHub-Delivery` header.",
+    )
 }
 
 #[cfg(test)]
@@ -453,6 +462,7 @@ fn without_a_name() -> ProtocolError {
 mod tests {
     use super::*;
     use crate::comment::tests::run_of;
+    use yunta_bridge::domain::event::RunStatus;
     use yunta_bridge::domain::id::RunId;
 
     /// Several runs can have opened one pull request, and it is news for the one at work.
@@ -462,10 +472,11 @@ mod tests {
         let mut runs = Vec::new();
         assert_eq!(about(runs.clone()), None);
         for (last, status) in [
-            (4, RunStatus::Finished),
-            (3, RunStatus::Stopped),
+            (5, RunStatus::Finished),
+            (4, RunStatus::Stopped),
             (1, RunStatus::Waiting),
-            (2, RunStatus::Running),
+            (2, RunStatus::Held),
+            (3, RunStatus::Running),
         ] {
             runs.push(run_of(10, &id(last), status));
             let run = about(runs.clone()).unwrap();

@@ -5,17 +5,20 @@
 mod choices;
 mod controls;
 mod editor;
+mod leeway;
 mod lines;
 mod runners;
+mod written;
 
 use super::*;
 use crate::workspace::{ConfigScopeEditorState, SettingsAt};
 use choices::*;
+pub(in crate::views::factory_views) use leeway::{LeewayEdit, LeewayView};
 use lines::{empty_means, inherited, lines_of, AmountLine, LimitPart};
 use runners::Place;
 pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerConfig};
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 use yunta_protocol::methods::ProjectUsageView;
 
@@ -162,7 +165,7 @@ impl Kind {
             Self::List => Ok(Value::Array(
                 raw.lines().map(|v| Value::String(v.to_string())).collect(),
             )),
-            Self::Json => serde_json::from_str(raw).map_err(|err| err.to_string()),
+            Self::Json => serde_json::from_str(raw).map_err(|_| "Enter valid JSON.".to_owned()),
             _ => Ok(Value::String(raw.into())),
         }
     }
@@ -312,7 +315,14 @@ impl FactoryWorkspaceView {
             label,
             true,
             t,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
+                if !this.settings.advanced
+                    && !this
+                        .runners
+                        .update(cx, |runners, cx| runners.apply_identity(window, cx))
+                {
+                    return;
+                }
                 this.disarm_destructive();
                 this.settings.advanced = !this.settings.advanced;
                 if !this.settings.advanced {
@@ -335,7 +345,17 @@ impl FactoryWorkspaceView {
             && (self.settings.section == RUNNERS || !self.settings.query(cx).is_empty())
     }
 
-    /// Tells the table of runners where it is before the page paints.
+    /// Whether the page is the section of how far a step goes by itself.
+    fn is_on_the_leeway(&self, store: &DesktopStore, cx: &App) -> bool {
+        let editor = store.config_editors.get(&store.active_settings_scope);
+        let form = editor.and_then(|editor| editor.fields.as_ref().ok());
+        let mut fields = form.into_iter().flat_map(|form| &form.fields);
+        let of_it = fields.find(|field| field.leeway.is_some());
+        self.settings.query(cx).is_empty()
+            && of_it.is_some_and(|field| field.section == self.settings.section)
+    }
+
+    /// Tells the runners and the leeway where they are before the page paints.
     pub(super) fn place_runners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
         let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
@@ -351,36 +371,51 @@ impl FactoryWorkspaceView {
                 .update(cx, |search, cx| search.clear(cx));
         }
         let store = self.store.read(cx);
+        let width = super::super::components::pane_width(store, self.origin, window);
         let place = Place {
             shows: self.shows_runners(store, cx),
-            width: super::super::components::pane_width(store, self.origin, window),
+            width,
             query: self.settings.query(cx),
         };
+        let on_its_page = self.is_on_the_leeway(store, cx);
+        self.leeway
+            .update(cx, |leeway, cx| leeway.paints_in(width, on_its_page, cx));
         self.runners
             .update(cx, |runners, cx| runners.paints_at(place, window, cx));
     }
 
     pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {
-        self.patch_settings(edits.0.clone(), cx);
+        self.patch_settings(edits.edits.clone(), cx);
         if self.settings.error.is_some() {
             self.runners
-                .update(cx, |runners, cx| runners.read_again(cx));
+                .update(cx, |runners, cx| runners.read_again(edits, cx));
         }
     }
 
-    /// The draft of `scope` with the runner being added in it. `None` when the draft refuses it.
+    pub(super) fn edit_leeway(&mut self, edit: &LeewayEdit, cx: &mut Context<Self>) {
+        self.patch_settings(vec![edit.edit.clone()], cx);
+        // It is said where it is written, and nothing a person wrote is lost.
+        if let Some(why) = self.settings.error.take() {
+            let on = edit.on.clone();
+            self.leeway
+                .update(cx, |leeway, cx| leeway.is_refused(on, why, cx));
+        }
+    }
+
+    /// The draft of `scope` with any open identity and new runner. Keep both if the patch fails.
     pub(super) fn draft_to_save(
         &mut self,
         scope: ConfigScope,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx));
+        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx))?;
         if !edits.is_empty() {
             self.patch_settings(edits, cx);
         }
         if self.settings.error.is_some() {
             return None;
         }
+        self.runners.update(cx, |runners, cx| runners.accepted(cx));
         let editor = self.store.read(cx).config_editors.get(&scope)?;
         Some(editor.draft_source.clone())
     }
@@ -925,6 +960,9 @@ impl FactoryWorkspaceView {
             .when(self.shows_runners(store, cx), |page| {
                 page.track_scroll(self.runners.read(cx).page())
             })
+            .when_some(self.leeway.read(cx).page(), |page, scroll| {
+                page.track_scroll(scroll)
+            })
             .child(notices);
         let mut body = col(t).p(t.space(Space::Lg));
         let mut head = row(t);
@@ -937,7 +975,7 @@ impl FactoryWorkspaceView {
             ConfigScope::Organization => "Organization policy".into(),
         };
         head = head.child(super::super::components::heading(title, 16., t));
-        if ed.is_dirty() {
+        if ed.is_dirty() || self.runners.read(cx).has_identity_edit(cx) {
             head = head.child(hint("Unsaved changes", t));
         }
         if store.new_run().is_some() && scope == ConfigScope::Project {
@@ -989,6 +1027,8 @@ impl FactoryWorkspaceView {
         let is_policy = scope == ConfigScope::Organization;
         if !is_policy {
             let mut tabs = row(t).gap(t.space(Space::Xxs));
+            let of_the_leeway = form.fields.iter().find(|field| field.leeway.is_some());
+            let of_the_leeway = of_the_leeway.map(|field| field.section.as_str());
             let mut sections = Vec::new();
             for section in form
                 .fields
@@ -1013,7 +1053,8 @@ impl FactoryWorkspaceView {
                 let id = format!("settings-section-{section}");
                 let current = query.is_empty() && self.settings.section == section;
                 let name = section.to_string();
-                let is_unfinished = section == RUNNERS && self.runners.read(cx).is_unfinished(cx);
+                let is_unfinished = (section == RUNNERS && self.runners.read(cx).is_unfinished(cx))
+                    || (Some(section) == of_the_leeway && self.leeway.read(cx).is_unfinished(cx));
                 let label = if is_unfinished {
                     format!("{section} · unfinished")
                 } else {
@@ -1067,14 +1108,20 @@ impl FactoryWorkspaceView {
                 return is_policy || field.section == self.settings.section;
             }
             let part = (field.section == LIMITS).then(|| LimitPart::of(field).title());
+            let options = field.leeway.iter().flat_map(|leeway| &leeway.options);
+            let path = field.path.join(".");
             let words = [
                 field.row.as_deref().unwrap_or_default(),
                 &field.label,
-                &field.path.join("."),
+                &path,
                 &field.description,
                 &field.section,
                 part.unwrap_or_default(),
             ];
+            let words = words
+                .into_iter()
+                .chain(options.map(|way| way.name.as_str()));
+            let words: Vec<&str> = words.collect();
             words.join(" ").to_lowercase().contains(&query)
         };
         for line in lines_of(fields) {
@@ -1092,6 +1139,7 @@ impl FactoryWorkspaceView {
                     let fields = &line;
                     self.amount_line(AmountLine { name, fields }, ed, form, editable, t, cx)
                 }
+                None if first.leeway.is_some() => div().child(self.leeway.clone()),
                 None => {
                     let value = value_at(&form.values, &first.path);
                     self.field_row(first, value, editable, t, cx)
@@ -1154,9 +1202,8 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
         if form.fields.iter().any(|f| &f.path == path) {
             return;
         }
-        let is_in_table = |group: &str, key: &str| {
-            group == "runners" && ["provider", "model", "effort", "fallback"].contains(&key)
-        };
+        let is_in_table =
+            |group: &str, key: &str| group == "runners" && RunnerConfig::KEYS.contains(&key);
         if matches!(path.as_slice(), [key] if key == "version")
             || matches!(path.as_slice(), [group, _, key] if is_in_table(group, key))
         {
@@ -1215,6 +1262,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             effective: None,
             options,
             rules: None,
+            leeway: None,
         });
     }
     let mut fields = Vec::new();

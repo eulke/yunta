@@ -12,7 +12,7 @@
 
 mod bridges;
 mod link;
-mod models;
+pub(crate) mod models;
 mod new_run;
 mod plans_and_prices;
 mod run_window;
@@ -55,10 +55,13 @@ use yunta_protocol::views::{
 use yunta_render::provider_probe::ProviderProbe;
 use yunta_render::run_window::record::ReceiptStanding;
 
+use crate::errors::{
+    decode_protocol_error, present_protocol_inline, task_failed_message, task_failed_protocol_error,
+};
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WindowOrigin,
-    WorkflowEditorState,
+    DaemonProblem, DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind,
+    WindowOrigin, WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -1061,8 +1064,9 @@ impl DesktopTransport for TargetDesktopTransport {
                     ProtocolError::new(
                         ErrorCode::Internal,
                         Some("lock_poisoned"),
-                        "daemon target lock poisoned",
+                        "Could not switch daemon target.",
                     )
+                    .with_fix("Try again or restart the desktop app if the problem persists.")
                 })?;
                 let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 *cur = (g, next);
@@ -1150,8 +1154,8 @@ async fn fetch_all_runs_pages(
                 }),
             )
             .await?;
-        let page: Page<RunView> = serde_json::from_value(val)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
+        let page: Page<RunView> =
+            serde_json::from_value(val).map_err(|e| decode_protocol_error(&e))?;
         all_runs.extend(page.items);
         match page.next_cursor {
             Some(next) if !next.is_empty() => {
@@ -1554,7 +1558,7 @@ impl DaemonConnection {
                                 let reason = fresh_status
                                     .as_ref()
                                     .and_then(|st| st.maintenance_reason.clone())
-                                    .unwrap_or_else(|| err.to_string());
+                                    .unwrap_or_else(|| present_protocol_inline(&err));
                                 let eff_role = transport.connected_role().or(role);
                                 let migration_plan =
                                     fetch_migration_plan_for_role(transport.as_ref(), eff_role)
@@ -1808,24 +1812,19 @@ impl DaemonConnection {
                             nobody_answers = err.code == ErrorCode::Unavailable;
                             Vec::new()
                         };
-                        let msg = err.to_string();
-                        s.connection_state = ConnectionState::Disconnected(msg.clone());
-                        s.operational_state = OperationalState::Error(msg.clone());
-                        s.status_notice = Some(StatusNotice {
-                            message: msg,
-                            is_error: true,
-                        });
+                        let problem = DaemonProblem::from_protocol_error(&err);
+                        s.connection_state = ConnectionState::Disconnected(problem.clone());
+                        s.operational_state = OperationalState::Error(problem);
+                        s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         cx.notify();
                         closed
                     }
                     Err(join_err) => {
-                        let msg = format!("daemon task failed: {join_err}");
-                        s.connection_state = ConnectionState::Disconnected(msg.clone());
-                        s.operational_state = OperationalState::Error(msg.clone());
-                        s.status_notice = Some(StatusNotice {
-                            message: msg,
-                            is_error: true,
-                        });
+                        let err = task_failed_protocol_error("refreshing daemon state", &join_err);
+                        let problem = DaemonProblem::from_protocol_error(&err);
+                        s.connection_state = ConnectionState::Disconnected(problem.clone());
+                        s.operational_state = OperationalState::Error(problem);
+                        s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         cx.notify();
                         Vec::new()
                     }
@@ -1886,9 +1885,8 @@ impl DaemonConnection {
             let status_res = runtime
                 .spawn(async move {
                     let val = transport.invoke(Method::DaemonStatus, json!({})).await?;
-                    let status = serde_json::from_value::<DaemonStatusView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })?;
+                    let status = serde_json::from_value::<DaemonStatusView>(val)
+                        .map_err(|e| decode_protocol_error(&e))?;
                     let plan_fetch = if status.maintenance_reason.is_some() {
                         Some(
                             fetch_migration_plan_for_role(
@@ -1945,16 +1943,25 @@ impl DaemonConnection {
                             ErrorCode::Unauthenticated | ErrorCode::Forbidden
                         ) =>
                     {
-                        let msg = err.to_string();
-                        store.update(cx, |s, cx| {
-                            s.connection_state = ConnectionState::Disconnected(msg.clone());
-                            s.operational_state = OperationalState::Error(msg.clone());
-                            s.status_notice = Some(StatusNotice {
-                                message: msg,
-                                is_error: true,
-                            });
+                        let closed = store.update(cx, |s, cx| {
+                            let handles = s.apply_daemon_switched(s.active_daemon.clone());
+                            s.connected_role = None;
+                            let problem = DaemonProblem::from_protocol_error(&err);
+                            s.connection_state = ConnectionState::Disconnected(problem.clone());
+                            s.operational_state = OperationalState::Error(problem);
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             cx.notify();
+                            handles
                         });
+                        if !closed.is_empty() {
+                            cx.defer(move |cx| {
+                                for handle in closed {
+                                    // best-effort: torn-off window may already have closed.
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                            });
+                        }
                         // best-effort: stop polling on terminal authentication or role rejection.
                         let _ = entity.update(cx, |conn, _| {
                             conn._maintenance_poll_task = None;
@@ -2289,9 +2296,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<DecisionView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<DecisionView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) == req_epoch {
@@ -2330,10 +2336,7 @@ impl DaemonConnection {
                             ) {
                                 s.loaded_decisions.remove(&dec_key);
                             }
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -2436,14 +2439,15 @@ impl DaemonConnection {
             let value = transport
                 .invoke_for_generation(expected, Method::RunVerify, params)
                 .await
-                .map_err(|error| error.to_string())?;
-            serde_json::from_value(value).map_err(|error| error.to_string())
+                .map_err(|error| present_protocol_inline(&error))?;
+            serde_json::from_value(value)
+                .map_err(|error| present_protocol_inline(&decode_protocol_error(&error)))
         });
         let store = self.store.clone();
         cx.spawn(async move |_, cx| {
             let result = task
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| task_failed_message("verifying the receipt", &error))
                 .and_then(|result| result);
             if epoch.load(Ordering::Acquire) == expected {
                 cx.update(|cx| {
@@ -2606,10 +2610,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -2673,9 +2674,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<ProjectInitView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -2691,10 +2691,7 @@ impl DaemonConnection {
                             s.init_preview = Some(view);
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -2785,10 +2782,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    let init_view =
-                        serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                        })?;
+                    let init_view = serde_json::from_value::<ProjectInitView>(val)
+                        .map_err(|e| decode_protocol_error(&e))?;
 
                     let workflows = transport
                         .invoke(
@@ -2890,10 +2885,7 @@ impl DaemonConnection {
                             s.recheck_new_runs();
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -2937,9 +2929,8 @@ impl DaemonConnection {
                     let val = transport
                         .invoke(Method::MigrationPlan, json!(MigrationPlanParams::default()))
                         .await?;
-                    serde_json::from_value::<MigrationPlanView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<MigrationPlanView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -2960,7 +2951,7 @@ impl DaemonConnection {
                             s.apply_migration_plan(Some(plan));
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.migration_plan_error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -3061,9 +3052,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<MigrationApplyResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<MigrationApplyResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -3133,15 +3123,12 @@ impl DaemonConnection {
                                 s.cancel_submit_migration_confirmation();
                             }
                             should_reload_plan = true;
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(err) => {
                             s.cancel_submit_migration_confirmation();
                             s.status_notice = Some(StatusNotice {
-                                message: format!("migration apply failed: {err}"),
+                                message: task_failed_message("applying migrations", &err),
                                 is_error: true,
                             });
                         }
@@ -3252,13 +3239,9 @@ impl DaemonConnection {
                     });
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
+                    let notice = StatusNotice::of_protocol_error(&err);
                     // best-effort: UI context may be closing during shutdown.
                     cx.update(|cx: &mut App| {
-                        let notice = StatusNotice {
-                            message: msg,
-                            is_error: true,
-                        };
                         let still_maintenance = store.update(cx, |s, cx| {
                             s.status_notice = Some(notice.clone());
                             cx.notify();
@@ -3273,7 +3256,7 @@ impl DaemonConnection {
                     });
                 }
                 Err(join_err) => {
-                    let msg = format!("daemon switch failed: {join_err}");
+                    let msg = task_failed_message("switching daemons", &join_err);
                     // best-effort: UI context may be closing during shutdown.
                     cx.update(|cx: &mut App| {
                         let notice = StatusNotice {
@@ -3422,19 +3405,15 @@ impl DaemonConnection {
                     });
                 }
                 Ok(Err(err)) => {
-                    let msg = err.to_string();
                     cx.update(|cx: &mut App| {
                         store.update(cx, |s, cx| {
-                            s.status_notice = Some(StatusNotice {
-                                message: msg,
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             cx.notify();
                         });
                     });
                 }
                 Err(join_err) => {
-                    let msg = format!("daemon connect failed: {join_err}");
+                    let msg = task_failed_message("connecting to the daemon", &join_err);
                     cx.update(|cx: &mut App| {
                         store.update(cx, |s, cx| {
                             s.status_notice = Some(StatusNotice {
@@ -3595,14 +3574,14 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(err) => {
                             s.status_notice = Some(StatusNotice {
-                                message: format!("editor handoff failed: {err}"),
+                                message: task_failed_message(
+                                    "opening the file in your editor",
+                                    &err,
+                                ),
                                 is_error: true,
                             });
                         }
@@ -3673,17 +3652,18 @@ impl DaemonConnection {
                             json!(WorkflowGetParams { name, place: None }),
                         )
                         .await?;
-                    serde_json::from_value::<WorkflowSourceView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkflowSourceView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
-            if epoch_ref.load(Ordering::Acquire) == req_epoch {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 if let Ok(mut in_flight) = loading_wf_ref.lock() {
                     in_flight.remove(&wf_key);
                 }
-            } else {
                 return;
+            }
+            if let Ok(mut in_flight) = loading_wf_ref.lock() {
+                in_flight.remove(&wf_key);
             }
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
@@ -3700,10 +3680,7 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -3746,9 +3723,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<WorkflowCheckView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkflowCheckView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -3763,10 +3739,7 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -3837,9 +3810,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<WorkflowSaveResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkflowSaveResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -3862,7 +3834,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if err.code == ErrorCode::Conflict {
                                 let found = err
                                     .data
@@ -3914,7 +3886,9 @@ impl DaemonConnection {
         let seq = s.config_scope_seq(scope);
         let params = ConfigEditParams {
             scope: scope.api_scope().into(),
-            project: s.config_target(scope),
+            // A person's layer counts as much as the one of the project they look at, and only
+            // beside it can the daemon say which of the two is stricter.
+            project: s.config_project.clone(),
             source: editor.draft_source.clone(),
             edits: Vec::new(),
         };
@@ -3956,8 +3930,11 @@ impl DaemonConnection {
                                 }
                             }
                         }
-                        Ok(Err(err)) => editor.preview_error = Some(err.fix),
-                        Err(err) => editor.preview_error = Some(err.to_string()),
+                        Ok(Err(err)) => editor.preview_error = Some(present_protocol_inline(&err)),
+                        Err(err) => {
+                            editor.preview_error =
+                                Some(task_failed_message("previewing settings", &err));
+                        }
                     }
                     cx.notify();
                 })
@@ -4064,10 +4041,7 @@ impl DaemonConnection {
                             );
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4219,7 +4193,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if err.code == ErrorCode::Conflict {
                                 let found = err
                                     .data
@@ -4238,7 +4212,7 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
+                                message: task_failed_message("saving settings", &err),
                                 is_error: true,
                             })
                         }
@@ -4299,7 +4273,9 @@ impl DaemonConnection {
                     });
                     (sc, keep)
                 };
-                if !preserve_local_draft {
+                if preserve_local_draft {
+                    self.preview_settings(active, cx);
+                } else {
                     self.load_config_scope(active, cx);
                 }
                 self.load_migration_plan(cx);
@@ -4320,9 +4296,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let val = transport.invoke(Method::MetricsSummary, json!({})).await?;
-                    serde_json::from_value::<MetricsSummaryView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<MetricsSummaryView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -4336,13 +4311,10 @@ impl DaemonConnection {
                             s.health_policy_off = None;
                         }
                         Ok(Err(err)) if err.code == ErrorCode::Refused => {
-                            s.health_policy_off = Some(err.to_string());
+                            s.health_policy_off = Some(present_protocol_inline(&err));
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4368,25 +4340,15 @@ impl DaemonConnection {
                         .invoke(Method::KnowledgeSources, json!({"project_id":project_id}))
                         .await
                         .and_then(|v| {
-                            serde_json::from_value::<KnowledgeSourcesResult>(v).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<KnowledgeSourcesResult>(v)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     let proposals_res = transport
                         .invoke(Method::LearningProposals, json!({}))
                         .await
                         .and_then(|v| {
-                            serde_json::from_value::<LearningProposalsResult>(v).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<LearningProposalsResult>(v)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     (sources_res, proposals_res)
                 })
@@ -4402,19 +4364,19 @@ impl DaemonConnection {
                             match sources_res {
                                 Ok(r) => s.knowledge_sources = r.sources,
                                 Err(err) => {
-                                    errors.push(format!("knowledge.sources: {err}"));
+                                    errors.push(present_protocol_inline(&err));
                                 }
                             }
                             match proposals_res {
                                 Ok(r) => s.learning_proposals = r.proposals,
                                 Err(err) => {
-                                    errors.push(format!("learning.proposals: {err}"));
+                                    errors.push(present_protocol_inline(&err));
                                 }
                             }
                             if errors.is_empty() {
                                 s.knowledge_error = None;
                             } else {
-                                let msg = errors.join("; ");
+                                let msg = errors.join(" ");
                                 s.knowledge_error = Some(msg.clone());
                                 s.status_notice = Some(StatusNotice {
                                     message: msg,
@@ -4423,7 +4385,7 @@ impl DaemonConnection {
                             }
                         }
                         Err(join_err) => {
-                            let msg = format!("knowledge refresh failed: {join_err}");
+                            let msg = task_failed_message("loading knowledge sources", &join_err);
                             s.knowledge_error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -4490,9 +4452,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<KnowledgeSearchResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<KnowledgeSearchResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -4503,10 +4464,7 @@ impl DaemonConnection {
                     match res {
                         Ok(Ok(found)) => s.knowledge_hits = found.hits,
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4568,12 +4526,9 @@ impl DaemonConnection {
                                 is_error: false,
                             }
                         }
-                        Ok(Err(err)) => StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        },
+                        Ok(Err(err)) => StatusNotice::of_protocol_error(&err),
                         Err(err) => StatusNotice {
-                            message: format!("knowledge sync failed: {err}"),
+                            message: task_failed_message("syncing knowledge sources", &err),
                             is_error: true,
                         },
                     });
@@ -4641,10 +4596,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4673,9 +4625,8 @@ impl DaemonConnection {
                             json!(MergeQueueStatusParams::default()),
                         )
                         .await?;
-                    serde_json::from_value::<MergeQueueStatusView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<MergeQueueStatusView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -4688,10 +4639,7 @@ impl DaemonConnection {
                     match res {
                         Ok(Ok(mq)) => s.merge_queue = Some(mq),
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4753,12 +4701,9 @@ impl DaemonConnection {
                                 is_error: false,
                             }
                         }
-                        Ok(Err(err)) => StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        },
+                        Ok(Err(err)) => StatusNotice::of_protocol_error(&err),
                         Err(err) => StatusNotice {
-                            message: format!("merge queue action failed: {err}"),
+                            message: task_failed_message("updating the merge queue", &err),
                             is_error: true,
                         },
                     });
@@ -4786,9 +4731,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let val = transport.invoke(Method::InitiativeList, json!({})).await?;
-                    serde_json::from_value::<InitiativeListResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<InitiativeListResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -4801,10 +4745,7 @@ impl DaemonConnection {
                     match res {
                         Ok(Ok(list)) => s.initiatives = list.initiatives,
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -4862,12 +4803,9 @@ impl DaemonConnection {
                                 is_error: false,
                             }
                         }
-                        Ok(Err(err)) => StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        },
+                        Ok(Err(err)) => StatusNotice::of_protocol_error(&err),
                         Err(err) => StatusNotice {
-                            message: format!("initiative action failed: {err}"),
+                            message: task_failed_message("updating the initiative", &err),
                             is_error: true,
                         },
                     });
@@ -4903,13 +4841,8 @@ impl DaemonConnection {
                         )
                         .await
                         .and_then(|val| {
-                            serde_json::from_value::<Page<PackSummary>>(val).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<Page<PackSummary>>(val)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     let global_res = if is_remote || transport.current_generation() != req_epoch {
                         None
@@ -4925,13 +4858,8 @@ impl DaemonConnection {
                                 )
                                 .await
                                 .and_then(|val| {
-                                    serde_json::from_value::<Page<PackSummary>>(val).map_err(|e| {
-                                        ProtocolError::new(
-                                            ErrorCode::Internal,
-                                            Some("decode"),
-                                            e.to_string(),
-                                        )
-                                    })
+                                    serde_json::from_value::<Page<PackSummary>>(val)
+                                        .map_err(|e| decode_protocol_error(&e))
                                 }),
                         )
                     };
@@ -4947,19 +4875,13 @@ impl DaemonConnection {
                         match project_res {
                             Ok(page) => s.packs = page.items,
                             Err(err) => {
-                                s.status_notice = Some(StatusNotice {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
+                                s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             }
                         }
                         match global_res {
                             Some(Ok(page)) => s.global_packs = page.items,
                             Some(Err(err)) => {
-                                s.status_notice = Some(StatusNotice {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
+                                s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             }
                             None => s.global_packs.clear(),
                         }
@@ -5000,13 +4922,8 @@ impl DaemonConnection {
                         .invoke_for_generation(generation, Method::ProviderProbe, params)
                         .await
                         .and_then(|val| {
-                            serde_json::from_value::<ProviderProbeResult>(val).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<ProviderProbeResult>(val)
+                                .map_err(|e| decode_protocol_error(&e))
                         })
                 })
                 .await;
@@ -5015,8 +4932,10 @@ impl DaemonConnection {
             }
             let probe = match res {
                 Ok(Ok(result)) => ProviderProbe::Answered(Box::new(result)),
-                Ok(Err(err)) => ProviderProbe::Failed(err.fix),
-                Err(join) => ProviderProbe::Failed(join.to_string()),
+                Ok(Err(err)) => ProviderProbe::Failed(present_protocol_inline(&err)),
+                Err(join) => {
+                    ProviderProbe::Failed(task_failed_message("probing the provider", &join))
+                }
             };
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
@@ -5050,9 +4969,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let val = transport.invoke(Method::ProviderStatus, json!({})).await?;
-                    serde_json::from_value::<Vec<ProviderStatusView>>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<Vec<ProviderStatusView>>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -5063,10 +4981,7 @@ impl DaemonConnection {
                     match res {
                         Ok(Ok(list)) => s.providers = list,
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(_) => {}
                     }
@@ -5098,7 +5013,7 @@ async fn save_checked_layer(
         )
         .await?;
     let check = serde_json::from_value::<WorkflowCheckView>(check)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
+        .map_err(|e| decode_protocol_error(&e))?;
     if !check.ok {
         let message = check
             .diagnostics
@@ -5192,14 +5107,14 @@ async fn fetch_migration_plan_for_role(
     {
         Ok(val) => match serde_json::from_value::<MigrationPlanView>(val) {
             Ok(plan) => MigrationPlanFetch::Loaded(plan),
-            Err(err) => {
-                MigrationPlanFetch::TransientError(format!("failed decoding migration plan: {err}"))
-            }
+            Err(err) => MigrationPlanFetch::TransientError(present_protocol_inline(
+                &decode_protocol_error(&err),
+            )),
         },
         Err(err) if err.code == ErrorCode::Forbidden => {
-            MigrationPlanFetch::RoleDenied(err.to_string())
+            MigrationPlanFetch::RoleDenied(present_protocol_inline(&err))
         }
-        Err(err) => MigrationPlanFetch::TransientError(err.to_string()),
+        Err(err) => MigrationPlanFetch::TransientError(present_protocol_inline(&err)),
     }
 }
 

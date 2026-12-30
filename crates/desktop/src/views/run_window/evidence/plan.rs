@@ -1,120 +1,126 @@
-//! What a plan says besides its tasks: how it works, what it leaves out, what can go wrong.
+//! What stands beside the card of a plan: one of its steps, or what one of its links leads to.
 
-use yunta_domain::document::{Part, Passage, PlanChoice, TasksDocument};
-use yunta_domain::id::Digest;
-use yunta_render::run_window::evidence::{prepared_by, prepared_says, proofs_say};
-use yunta_render::run_window::Quoted;
+use yunta_domain::plan::card::{CostPane, SourcesPane, TouchRow, TouchesPane};
+use yunta_protocol::thread::RunPlan;
+use yunta_render::run_window::evidence::{heading, NO_STEP};
 
-use super::{planned_code, read, Desk};
-use crate::run_window::Pointed;
-use crate::views::run_window::piece::{Does, Piece, Telling, Voice, SECTION};
-use crate::views::run_window::thread::why;
+use super::{read, step, Desk};
+use crate::run_window::plan::PlanInThread;
+use crate::run_window::{Evidence, PlanPage};
+use crate::views::run_window::piece::{Telling, Voice, SECTION};
+use crate::views::run_window::plan::{OnPlan, PlanRow, PlanSays, Presses, Touched};
 
-pub(super) fn rest(tell: &mut Telling, desk: &mut Desk, document: &Digest) {
-    let Some(held) = read(tell, tell.screen.shelf.plans.get(document), "the plan") else {
+/// Around each thing the plan touches: a line stands between two of them.
+const AROUND_A_TOUCH: f32 = 7.;
+
+/// Between two bars of what the cost pays for.
+const NEXT_AMOUNT: f32 = 8.;
+
+pub(super) fn beside(tell: &mut Telling, desk: &mut Desk, of: PlanInThread, shown: &Evidence) {
+    let paper = tell.screen.shelf.plans.get(of.document);
+    let Some(held) = read(tell, paper, "the plan") else {
         return;
     };
-    let plan = &held.plan;
-    how_it_works(tell, document, plan);
-    for (at, shape) in plan.shapes.iter().enumerate() {
-        if at == 0 {
-            tell.heading("shapes", SECTION, "Shapes");
+    let on = OnPlan {
+        entry: of.entry.to_string().into(),
+        document: of.document.clone(),
+    };
+    let panes = &held.panes;
+    match shown {
+        Evidence::Step { step: id, .. } => {
+            match panes.steps.iter().find(|pane| pane.step.id == *id) {
+                Some(pane) => step::step(tell, desk, &on, &held, pane),
+                None => tell.say("missing", 0., Voice::Soft, NO_STEP),
+            }
         }
-        let name = format!("shape:{}", shape.name);
-        let says = format!("`{}` in `{}`", shape.name, shape.file);
-        tell.say(&name, 6., Voice::Body, says);
-        if let Some(code) = &shape.code {
-            let part = Part::Shape {
-                name: shape.name.clone(),
-            };
-            let name = format!("{name}/code");
-            planned_code(tell, desk, &name, document, code, part, &shape.file);
-        }
-    }
-    let choices: Vec<PlanChoice> = plan.choices.clone();
-    for (at, choice) in choices.iter().enumerate() {
-        if at == 0 {
-            tell.heading("choices", SECTION, "Choices made for you");
-        }
-        let name = format!("choice:{}", choice.id);
-        tell.say(&name, 8., Voice::Soft, choice.question.clone());
-        let chose = format!("{name}/chose");
-        tell.say(&chose, 2., Voice::Strong, choice.choice.clone());
-        why(tell, &name, document, choice);
-    }
-    let left = ("out_of_scope", "Out of scope", Part::OutOfScope);
-    listed(tell, document, left, &plan.out_of_scope);
-    let risks = ("risks", "Risks", Part::Risks);
-    listed(tell, document, risks, &plan.risks);
-    tell.heading("proofs", SECTION, "Its proofs");
-    tell.say("proofs/say", 4., Voice::Body, proofs_say(&held));
-    let thread = tell.screen.window.thread();
-    if let Some(by) = thread.and_then(|thread| prepared_by(thread, document)) {
-        tell.say("prepared", SECTION, Voice::Soft, prepared_says(by));
+        Evidence::Plan { page, .. } => match page {
+            PlanPage::Proofs => proofs(tell, desk, &on, &held),
+            PlanPage::Touches => touches(tell, &on, &panes.touches),
+            PlanPage::Cost => cost(tell, &on, &panes.cost),
+            PlanPage::Sources => sources(tell, &panes.sources),
+        },
+        _ => {}
     }
 }
 
-fn how_it_works(tell: &mut Telling, document: &Digest, plan: &TasksDocument) {
-    let texts = [&plan.description, &plan.design];
-    let texts: Vec<&String> = texts.into_iter().flatten().collect();
-    if texts.is_empty() {
-        return;
+/// Each step of the plan with what proves it, or why nothing does.
+fn proofs(tell: &mut Telling, desk: &mut Desk, on: &OnPlan, read: &RunPlan) {
+    let steps = read.panes.steps.iter().filter_map(|pane| {
+        let mut planned = read.plan.steps.iter();
+        let planned = planned.find(|step| step.id == pane.step.id)?;
+        let says = !planned.criteria.is_empty() || planned.unproven.is_some();
+        says.then_some((&pane.step, planned))
+    });
+    for (at, (step, planned)) in steps.enumerate() {
+        let title = PlanSays::ProofOf {
+            step: step.clone(),
+            title: planned.title.clone(),
+        };
+        let mut title = PlanRow::beside(on, title);
+        let presses = Presses::of(&tell.screen.window, on);
+        title.presses = presses.steps("", [step]).all();
+        let title = tell.plan_row(&format!("of:{}", step.id), title);
+        tell.add(title.above(if at == 0 { 0. } else { SECTION }));
+        if let Some(why) = &planned.unproven {
+            let name = format!("unproven:{}", step.id);
+            tell.say(&name, 4., Voice::Body, why.clone());
+        }
+        step::what_proves_it(tell, desk, on, read, planned);
     }
-    tell.heading("how", 0., "How it works");
-    for (at, text) in texts.iter().enumerate() {
-        tell.say(&format!("how/{at}"), 6., Voice::Body, (*text).clone());
-    }
-    tell.notes_on("how", 6., &Part::Plan, None);
-    let whole = Quoted {
-        part: Part::Plan,
-        passage: None,
-        document: Some(document.clone()),
-        removed: false,
-        words: texts.last().map(|text| (*text).clone()).unwrap_or_default(),
-    };
-    tell.acts("how/acts", 8., whole);
 }
 
-/// What a plan lists, one line each. The one a person points at offers what to do with it.
-fn listed(
-    tell: &mut Telling,
-    document: &Digest,
-    (name, title, part): (&str, &str, Part),
-    items: &[String],
-) {
-    let pointed = tell.screen.pointed().filter(|at| at.part == part).cloned();
-    for (at, item) in items.iter().enumerate() {
-        if at == 0 {
-            tell.heading(name, SECTION, title.to_string());
+/// Every file the plan touches and everything outside of the repository, with the step that does.
+fn touches(tell: &mut Telling, on: &OnPlan, touches: &TouchesPane) {
+    touched(tell, on, "touches", &touches.rows, false);
+    if touches.outside.is_empty() && touches.nothing_outside.is_none() {
+        return;
+    }
+    tell.heading("outside", SECTION, heading::OUTSIDE);
+    touched(tell, on, "outside", &touches.outside, true);
+    if let Some(nothing) = &touches.nothing_outside {
+        tell.say("nothing", 4., Voice::Body, nothing.clone());
+    }
+}
+
+fn touched(tell: &mut Telling, on: &OnPlan, name: &str, rows: &[TouchRow], outside: bool) {
+    for (at, row) in rows.iter().enumerate() {
+        let says = PlanSays::Touched(Box::new(Touched {
+            row: row.clone(),
+            outside,
+        }));
+        let mut put = PlanRow::beside(on, says).bottom(AROUND_A_TOUCH);
+        if at > 0 {
+            put.air.line = true;
+            put.air.under = AROUND_A_TOUCH;
         }
-        let line = u32::try_from(at + 1).unwrap_or(u32::MAX);
-        let passage = Some(Passage {
-            start: line,
-            end: line,
-        });
-        let here = Pointed {
-            part: part.clone(),
-            passage,
-            removed: false,
-        };
-        let is_chosen = pointed.as_ref() == Some(&here);
-        let row = format!("{name}/{line}");
-        let piece = Piece::Pointable {
-            words: item.clone().into(),
-            chosen: is_chosen,
-            does: Does::Point((!is_chosen).then_some(here)),
-        };
-        tell.press(&row, 2., piece);
-        tell.notes_on(&row, 4., &part, passage);
-        if is_chosen {
-            let place = Quoted {
-                part: part.clone(),
-                passage,
-                document: Some(document.clone()),
-                removed: false,
-                words: item.clone(),
-            };
-            tell.acts(&format!("{row}/acts"), 4., place);
-        }
+        let presses = Presses::of(&tell.screen.window, on);
+        put.presses = presses.steps("", &row.steps).all();
+        let put = tell.plan_row(&format!("{name}/{at}"), put);
+        tell.add(put);
+    }
+}
+
+/// What the cost of the plan pays for, and where the figure comes from.
+fn cost(tell: &mut Telling, on: &OnPlan, cost: &CostPane) {
+    for (at, row) in cost.rows.iter().enumerate() {
+        let mut put = PlanRow::beside(on, PlanSays::Amount(Box::new(row.clone())));
+        let presses = Presses::of(&tell.screen.window, on);
+        put.presses = presses.steps("", &row.steps).all();
+        let put = tell.plan_row(&format!("amount:{at}"), put);
+        tell.add(put.above(if at == 0 { 0. } else { NEXT_AMOUNT }));
+    }
+    for (at, note) in cost.notes.iter().enumerate() {
+        let above = if at == 0 { 12. } else { 4. };
+        tell.say(&format!("note:{at}"), above, Voice::Soft, note.clone());
+    }
+}
+
+/// What the planner read to write the plan, what it could not, and who it was.
+fn sources(tell: &mut Telling, sources: &SourcesPane) {
+    tell.items("read", heading::READ, &sources.read, false);
+    tell.items("missed", heading::MISSED, &sources.missed, false);
+    if let Some(by) = &sources.planned_by {
+        tell.heading("by", SECTION, heading::PLANNED_BY);
+        tell.say("by/who", 4., Voice::Body, by.clone());
     }
 }

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use surco_cli::ColorWhen;
 use yunta_domain::event::{DecisionKind, RunStatus};
-use yunta_domain::id::{NodePath, RunId};
+use yunta_domain::id::{NodePath, RunId, Timestamp};
 use yunta_domain::mark::Mark;
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::spend::{Measure, Rate, SpendLimit, TokenTotals, Usd, Used};
@@ -81,6 +81,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         workflow: "yunta/fix".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status,
         stop_reason: None,
         limit_reached: None,
@@ -184,12 +185,16 @@ fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
     }
 }
 
+fn typed_page(method: Method, val: &Value) -> Option<surco_core::Document> {
+    yunta_render::method_views::render_method_typed(method, val, Reading::at(Timestamp::example()))
+}
+
 #[test]
 fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
     let ack = json!({ "ok": true, "detail": "done" });
-    assert!(yunta_render::method_views::render_method_typed(Method::DaemonStop, &ack).is_some());
+    assert!(typed_page(Method::DaemonStop, &ack).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_none(),
+        typed_page(Method::ProjectInit, &ack).is_none(),
         "AckResult must not decode as ProjectInitView"
     );
     let init_view = serde_json::to_value(yunta_protocol::views::ProjectInitView {
@@ -207,16 +212,14 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         detail: Some("preview".into()),
     })
     .unwrap();
+    assert!(typed_page(Method::ProjectInit, &init_view).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &init_view).is_some()
-    );
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::RunGet, &json!({})).is_none(),
+        typed_page(Method::RunGet, &json!({})).is_none(),
         "empty object must not pretend to match RunView in typed dispatch"
     );
 
     let run = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
-    assert!(yunta_render::method_views::render_method_typed(Method::RunGet, &run).is_some());
+    assert!(typed_page(Method::RunGet, &run).is_some());
 
     let daemon = serde_json::to_value(DaemonStatusView {
         version: "0.1.0".into(),
@@ -237,22 +240,20 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         notices: Vec::new(),
     })
     .unwrap();
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::DaemonStatus, &daemon).is_some()
-    );
+    assert!(typed_page(Method::DaemonStatus, &daemon).is_some());
 }
 
 #[test]
 fn parses_note_address_with_and_without_passage() {
     let (part, passage) =
-        parse_note_address("4-6@task:global-flag:crates/cli/src/pack.rs").unwrap();
-    assert_eq!(part.to_string(), "task:global-flag:crates/cli/src/pack.rs");
+        parse_note_address("4-6@step:global-flag:crates/cli/src/pack.rs").unwrap();
+    assert_eq!(part.to_string(), "step:global-flag:crates/cli/src/pack.rs");
     let p = passage.unwrap();
     assert_eq!(p.start, 4);
     assert_eq!(p.end, 6);
 
-    let (plain_part, no_passage) = parse_note_address("task:global-flag").unwrap();
-    assert_eq!(plain_part.to_string(), "task:global-flag");
+    let (plain_part, no_passage) = parse_note_address("step:global-flag").unwrap();
+    assert_eq!(plain_part.to_string(), "step:global-flag");
     assert!(no_passage.is_none());
 }
 
@@ -1129,6 +1130,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let out_pf = format_method_output(
         Method::RunPreflight,
@@ -1502,6 +1504,54 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     }
 }
 
+/// A person who reads a plan in a terminal has all of it, whatever the width: no sentence and no
+/// drawing is cut, and each part shows the address a note on it takes. A line of the code it
+/// changes is one line, and cut when it does not fit.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/render/src/plan/card.rs`, `crates/render/src/columns.rs`, `crates/testkit/data/plan_cards.json`
+#[tokio::test]
+async fn a_plan_prints_whole_in_a_terminal() {
+    let cards = include_str!("../../../testkit/data/plan_cards.json");
+    let cards: Value = serde_json::from_str(cards).unwrap();
+    let plan = include_str!("../../../testkit/data/plans/move.json");
+    let shown = json!({
+        "plan": serde_json::from_str::<Value>(plan).unwrap(),
+        "card": cards["cards"]["move/proposed"]["card"],
+        "panes": cards["cards"]["move/proposed"]["panes"],
+        "base_criteria": [], "proof_files": {},
+    });
+    let accepted = json!({ "items": [{
+        "run": RunId::example(), "seq": 1, "at": 1, "actor": yunta_domain::event::Actor::engine(),
+        "body": {
+            "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+            "doc_kind": "tasks", "digest": yunta_domain::id::Digest::of_bytes(b"plan"),
+        },
+    }]});
+    for columns in [36, 60, 80, 120] {
+        let responses = vec![Ok(accepted.clone()), Ok(shown.clone())];
+        let tx = RecordingTransport::with_responses(responses);
+        let stream = StreamContext {
+            measured_columns: Some(columns),
+            ..StreamContext::non_tty()
+        };
+        let args = argv(&["read", RunId::example().as_str(), "--plan"]);
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        for cut in out.stdout.lines().filter(|line| line.contains('…')) {
+            let code = cut.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+            let code = json!(code.trim_end_matches('…')).to_string();
+            assert!(
+                plan.contains(code.trim_matches('"')),
+                "{cut}\n{}",
+                out.stdout
+            );
+        }
+        for address in ["claim", "1@look_first", "2@risks", "step:"] {
+            assert!(out.stdout.contains(address), "{address}:\n{}", out.stdout);
+        }
+    }
+}
+
 /// A visit is read with who worked in it. It says neither the model that answered in the one
 /// before nor the one that comes in after it, and a change of model is said once.
 ///
@@ -1863,6 +1913,29 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     );
 }
 
+/// A terminal says the day as its reader counts days, and a pipe the instant.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/views.rs`
+#[tokio::test]
+async fn status_says_when_a_run_that_waits_for_a_day_goes_on() {
+    let mut run = sample_run_view(RunStatus::Held);
+    run.resumes_at = Some(Timestamp::from_millis(1_766_570_300_000));
+    let args = argv(&["status", run.id.as_str(), "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(json!(run));
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let says = out.stdout.lines().nth(1).unwrap_or_default();
+    assert_eq!(says, "Resumes any moment", "{}", out.stdout);
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(
+        pipe.stdout.contains("Resumes 2025-12-24"),
+        "{}",
+        pipe.stdout
+    );
+}
+
 /// The line of a step says each of its conversations by the model a person picked and the one that
 /// answers now, wherever the conversation began, and nothing goes below it.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/relay.rs`
@@ -2159,6 +2232,27 @@ async fn a_followed_run_the_engine_failed_to_drive_exits_1() {
     }
 }
 
+/// A run that waits for a day goes on by itself, so whoever follows it follows it through the
+/// wait.
+///
+/// Reached by: `crates/domain/src/event.rs`
+#[tokio::test]
+async fn a_followed_run_is_followed_through_a_wait_for_a_day() {
+    let id = RunId::example();
+    let views = [RunStatus::Held, RunStatus::Running, RunStatus::Held].map(sample_run_view);
+    let finished = sample_run_view(RunStatus::Finished);
+    let told = views.iter().chain([&finished]);
+    let told = told.map(|view| Ok(serde_json::to_value(view).unwrap()));
+    let transport = RecordingTransport::with_responses(told.collect());
+    let args = argv(&["--json", "status", id.as_str(), "--follow"]);
+    let out = run_cli_with_context(&args, &transport, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<RunView>(&out.stdout).unwrap(),
+        finished
+    );
+}
+
 /// `yunta run` asks the preflight only where its warnings print, so `--json` asks none. A
 /// preflight that reaches no daemon ends the command with its one error, and the start does not
 /// wait for that daemon again; an error a daemon answered with leaves the verdict to
@@ -2190,7 +2284,7 @@ async fn a_preflight_that_reaches_no_daemon_ends_yunta_run_there() {
     assert_eq!(methods(&tx), vec![Method::RunPreflight]);
     assert_ne!(out.exit_code, 0);
     assert_eq!(
-        out.stderr.matches(&unreached.fix).count(),
+        out.stderr.matches(&unreached.problem).count(),
         1,
         "the error prints once: {}",
         out.stderr
@@ -2237,6 +2331,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let always_flags = GlobalFlags {
         color: ColorWhen::Always,
@@ -2331,8 +2426,12 @@ async fn open_prints_token_query_param_matching_server() {
         "http://127.0.0.1:54321/?t=web-tok-100&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
     );
     assert!(
-        out_warn.stderr.contains("cargo xtask web") && out_warn.stderr.contains("YUNTA_WEB_DIST"),
-        "expected actionable bundle warning on stderr, got: {}",
+        out_warn
+            .stderr
+            .contains("web UI bundle is unavailable on this daemon")
+            && !out_warn.stderr.contains("cargo xtask web")
+            && !out_warn.stderr.contains("YUNTA_WEB_DIST"),
+        "expected clean user-facing bundle warning on stderr, got: {}",
         out_warn.stderr
     );
     let out_json_ok = run_cli_with_context(
@@ -3094,7 +3193,7 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     );
     assert_eq!(
         determine_auto_open_tui(
-            &parse(&["decide", "VWXY01", "--note", "task:a", "fix"]),
+            &parse(&["decide", "VWXY01", "--note", "step:a", "fix"]),
             true,
             true,
             clean_env
@@ -3142,21 +3241,33 @@ fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ul
     r_wait.id = RunId::from_parts(1_700_000_000_001, 1);
     let mut r_run = sample_run_view(RunStatus::Running);
     r_run.id = RunId::from_parts(1_700_000_000_002, 2);
+    let mut r_held = sample_run_view(RunStatus::Held);
+    r_held.id = RunId::from_parts(1_700_000_000_005, 5);
     let mut r_stop = sample_run_view(RunStatus::Stopped);
     r_stop.id = RunId::from_parts(1_700_000_000_003, 3);
     let mut r_fin = sample_run_view(RunStatus::Finished);
     r_fin.id = RunId::from_parts(1_700_000_000_004, 4);
 
-    let runs = vec![r_fin.clone(), r_stop.clone(), r_run.clone(), r_wait.clone()];
+    let runs = vec![
+        r_fin.clone(),
+        r_stop.clone(),
+        r_held.clone(),
+        r_run.clone(),
+        r_wait.clone(),
+    ];
     let groups = yunta_render::views::grouped_runs(&runs);
-    let listed = groups.iter().map(|(group, held)| (*group, held[0].status));
+    let listed = groups.iter().map(|(group, held)| {
+        let held = held.iter().map(|run| run.status);
+        (*group, held.collect::<Vec<_>>())
+    });
     assert_eq!(
         listed.collect::<Vec<_>>(),
         [
-            (RunGroup::NeedsYou, RunStatus::Waiting),
-            (RunGroup::Running, RunStatus::Running),
-            (RunGroup::Stopped, RunStatus::Stopped),
-            (RunGroup::Over, RunStatus::Finished),
+            (RunGroup::NeedsYou, vec![RunStatus::Waiting]),
+            // A day to come needs nobody.
+            (RunGroup::Running, vec![RunStatus::Held, RunStatus::Running]),
+            (RunGroup::Stopped, vec![RunStatus::Stopped]),
+            (RunGroup::Over, vec![RunStatus::Finished]),
         ]
     );
 
@@ -3164,6 +3275,7 @@ fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ul
     let list_text = surco_markdown::page(&list_doc);
     assert!(list_text.contains("needs you"));
     assert!(list_text.contains("running"));
+    assert!(list_text.contains("resumes later"));
     assert!(list_text.contains("stopped"));
     assert!(list_text.contains("Finished and closed"));
     assert!(list_text.contains(r_stop.id.short_id()));
@@ -3393,6 +3505,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let report_of = |kinds: Vec<PreflightIssueKind>| {
         let issues: Vec<PreflightIssue> = kinds
@@ -4089,6 +4202,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
             question: "Approve untrusted external input before opening any agent session?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").unwrap(),
                 offered: true,
@@ -4103,9 +4217,12 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
                 recommended: false,
                 label: "Approve".to_string(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],
@@ -6006,4 +6123,305 @@ async fn the_link_of_an_account_is_sent_as_it_was_written() {
         assert_eq!(out.exit_code, 0, "{args:?}: {out:?}");
         assert_eq!(tx.recorded(), [(method, sent)], "{args:?}");
     }
+}
+
+/// Scripts can show the invalid command or argument separately from the usage hint.
+/// Reached by: `crates/cli/src/commands/mod.rs`, `crates/cli/src/help.rs`
+#[tokio::test]
+async fn json_usage_errors_separate_the_offending_input_from_the_fix() {
+    let transport = RecordingTransport::new(Value::Null);
+    for (args, input, hint) in [
+        (
+            &["--json", "not-a-real-subcommand"][..],
+            "not-a-real-subcommand",
+            "yunta",
+        ),
+        (
+            &["--json", "--no-such-option"],
+            "--no-such-option",
+            "yunta --help",
+        ),
+        (&["--json", "--color", "bad"], "--color", "never"),
+        (&["--json", "run"], "WORKFLOW", "yunta run"),
+    ] {
+        let output = run_cli_with_context(&argv(args), &transport, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 2);
+        assert!(output.stdout.is_empty());
+        let error: ProtocolError = serde_json::from_str(&output.stderr).unwrap();
+        assert_eq!(error.rule.as_deref(), Some("cli_usage"));
+        assert!(error.problem.contains(input), "{}", error.problem);
+        assert!(!error.problem.contains('\n'), "{}", error.problem);
+        assert!(
+            error.fix.as_deref().is_some_and(|fix| fix.contains(hint)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn render_error_output_formats_cleanly_supports_verbose_and_never_leaks_data() {
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::{PreflightIssue, PreflightIssueKind, PreflightReport};
+
+    let base_flags = GlobalFlags {
+        json: false,
+        tsv: false,
+        color: ColorWhen::Never,
+        glyphs: None,
+        socket: None,
+        server: None,
+        token: None,
+        no_tui: false,
+        verbose: false,
+    };
+
+    let err = ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some("rate_limited"),
+        "The provider rate limit was reached.",
+    )
+    .with_fix("Wait briefly before retrying.")
+    .with_fault_id("flt_deadbeef")
+    .with_retry_after_ms(2_500)
+    .with_data(json!({ "offeredPlaces": ["secret-internal-workspace"] }));
+
+    let default_out = render_error_output(&err, &base_flags, StreamContext::non_tty());
+    assert_eq!(default_out.exit_code, 1);
+    assert!(default_out.stdout.is_empty());
+    assert!(default_out
+        .stderr
+        .contains("The provider rate limit was reached."));
+    assert!(default_out
+        .stderr
+        .contains("fix: Wait briefly before retrying."));
+    assert!(default_out.stderr.contains("Fault ID: flt_deadbeef"));
+    assert!(!default_out.stderr.contains("[rate_limited]"));
+    assert!(!default_out.stderr.contains("code:"));
+    assert!(!default_out.stderr.contains("retry_after_ms:"));
+    assert!(!default_out.stderr.contains("secret-internal-workspace"));
+
+    let verbose_flags = GlobalFlags {
+        verbose: true,
+        ..base_flags.clone()
+    };
+    let verbose_out = render_error_output(&err, &verbose_flags, StreamContext::non_tty());
+    assert_eq!(verbose_out.exit_code, 1);
+    assert!(verbose_out.stderr.contains("code: unavailable"));
+    assert!(verbose_out.stderr.contains("rule: rate_limited"));
+    assert!(verbose_out.stderr.contains("fault_id: flt_deadbeef"));
+    assert!(verbose_out.stderr.contains("retry_after_ms: 2500"));
+    assert!(!verbose_out.stderr.contains("secret-internal-workspace"));
+
+    let json_flags = GlobalFlags {
+        json: true,
+        ..base_flags.clone()
+    };
+    let json_out = render_error_output(&err, &json_flags, StreamContext::non_tty());
+    assert_eq!(json_out.exit_code, 1);
+    let parsed: Value = serde_json::from_str(&json_out.stderr).expect("valid error JSON");
+    assert_eq!(parsed["code"], "unavailable");
+    assert_eq!(parsed["rule"], "rate_limited");
+    assert_eq!(parsed["fault_id"], "flt_deadbeef");
+    assert_eq!(parsed["retry_after_ms"], 2_500);
+
+    let conflict =
+        ProtocolError::conflict("revision_conflict", json!("rev 4"), "The workflow changed.");
+    assert_eq!(
+        render_error_output(&conflict, &base_flags, StreamContext::non_tty()).exit_code,
+        2
+    );
+
+    let report = PreflightReport {
+        outline: Default::default(),
+        execution: Default::default(),
+        target: None,
+        mode: PreflightMode::Launch,
+        workflow: "yunta/fix".into(),
+        base_sha: None,
+        follows: None,
+        warnings: Vec::new(),
+        issues: vec![PreflightIssue {
+            kind: PreflightIssueKind::WorkflowNotFound {
+                workflow: "yunta/fix".into(),
+            },
+            message: "Workflow `yunta/fix` was not found.".into(),
+            fix: "Check the workflow name.".into(),
+            remediation: None,
+        }],
+        project_initialized: true,
+        inputs: Vec::new(),
+    };
+    let refusal = report.refusal().expect("blocked preflight refusal");
+    let refusal_verbose = render_error_output(&refusal, &verbose_flags, StreamContext::non_tty());
+    assert_eq!(refusal_verbose.exit_code, 2);
+    assert!(refusal_verbose.stderr.contains("code: invalid"));
+    assert!(refusal_verbose.stderr.contains("rule: preflight_blocked"));
+}
+
+#[tokio::test]
+async fn migrated_cli_commands_render_json_and_verbose_errors_uniformly() {
+    let cases: &[(&[&str], u8, &str)] = &[
+        (&["doctor", "--box"], 2, "missing_box_command"),
+        (
+            &[
+                "work",
+                "submit",
+                "--key",
+                "k1",
+                "--workflow",
+                "wf",
+                "ws",
+                "req",
+                "--input",
+                "missing_equals",
+            ],
+            2,
+            "invalid_input",
+        ),
+        (
+            &["config", "save", "/nonexistent/yunta-config.yaml"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["policy", "save", "/nonexistent/yunta-policy.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["workspace", "save", "/nonexistent/yunta-ws.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &[
+                "organization",
+                "save",
+                "--file",
+                "/nonexistent/yunta-org.json",
+            ],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["team", "save", "--file", "/nonexistent/yunta-team.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["check", "./definitely-missing-wf.yaml"],
+            2,
+            "workflow_file_not_found",
+        ),
+    ];
+
+    for (args, expected_exit, expected_rule) in cases {
+        let tx = RecordingTransport::new(json!({}));
+
+        let text_out = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(text_out.exit_code, *expected_exit, "{args:?}: {text_out:?}");
+        assert!(text_out.stdout.is_empty(), "{args:?}: {text_out:?}");
+        assert!(!text_out.stderr.contains("code:"), "{args:?}: {text_out:?}");
+        assert!(
+            !text_out.stderr.contains("error[not-found]"),
+            "{args:?}: {text_out:?}"
+        );
+
+        let json_args = [&["--json"][..], *args].concat();
+        let json_out = run_cli_with_context(&argv(&json_args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            json_out.exit_code, *expected_exit,
+            "{json_args:?}: {json_out:?}"
+        );
+        assert!(json_out.stdout.is_empty(), "{json_args:?}: {json_out:?}");
+        let parsed: Value = serde_json::from_str(&json_out.stderr).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON stderr for {json_args:?}: {e}\n{}",
+                json_out.stderr
+            )
+        });
+        assert_eq!(parsed["rule"], *expected_rule, "{json_args:?}: {parsed}");
+
+        let verbose_args = [&["--verbose"][..], *args].concat();
+        let verbose_out =
+            run_cli_with_context(&argv(&verbose_args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            verbose_out.exit_code, *expected_exit,
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+        assert!(
+            verbose_out.stderr.contains("code:"),
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+        assert!(
+            verbose_out
+                .stderr
+                .contains(&format!("rule: {expected_rule}")),
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+    }
+
+    // Remote `ProtocolError` with `--verbose` displays allowlisted technical metadata while
+    // keeping default mode clean and excluding `data`.
+    let rpc_err = ProtocolError::new(
+        ErrorCode::Forbidden,
+        Some("policy_denied"),
+        "This role cannot start a run.",
+    )
+    .with_fix("Ask an administrator for runner access.")
+    .with_data(json!({ "offeredPlaces": ["hidden-ws"] }));
+    let tx_default = RecordingTransport::with_responses(vec![Err(rpc_err.clone())]);
+    let out_default = run_cli_with_context(
+        &argv(&["stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_default,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_default.exit_code, 1);
+    assert!(!out_default.stderr.contains("code:"));
+    assert!(!out_default.stderr.contains("hidden-ws"));
+
+    let tx_verbose = RecordingTransport::with_responses(vec![Err(rpc_err)]);
+    let out_verbose = run_cli_with_context(
+        &argv(&["--verbose", "stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_verbose,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_verbose.exit_code, 1);
+    assert!(out_verbose.stderr.contains("code: forbidden"));
+    assert!(out_verbose.stderr.contains("rule: policy_denied"));
+    assert!(!out_verbose.stderr.contains("hidden-ws"));
+
+    // Direct handler fallback (`PackAction::Update` without source) also honors `--json` & `--verbose`.
+    let json_flags = GlobalFlags {
+        json: true,
+        tsv: false,
+        color: ColorWhen::Never,
+        glyphs: None,
+        socket: None,
+        server: None,
+        token: None,
+        no_tui: false,
+        verbose: false,
+    };
+    let tx_pack = RecordingTransport::new(json!({}));
+    let ctx_pack = CommandCtx {
+        flags: &json_flags,
+        stream: StreamContext::non_tty(),
+        transport: &tx_pack,
+    };
+    let pack_out = ops::handle_pack(
+        &ctx_pack,
+        crate::cli::PackAction::Update {
+            source: None,
+            from: None,
+            global: false,
+            yes: false,
+        },
+    )
+    .await;
+    assert_eq!(pack_out.exit_code, 2);
+    let pack_json: Value = serde_json::from_str(&pack_out.stderr).expect("pack update JSON err");
+    assert_eq!(pack_json["rule"], "missing_pack_source");
 }

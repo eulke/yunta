@@ -13,14 +13,13 @@ use yunta_render::run_window::{
     Action, ChatAct, Header, MenuAct, MenuItem, TonedLine, RESUME_FROM_CHECKPOINT,
 };
 
-use super::choose::Value;
+use super::choose::{Value, OPEN_RECORD};
 use super::paint::ink_of;
 use super::piece::Does;
 use super::text::{Spot, Words};
-use super::{RunWindowView, Side, ONE_LINE_HEADER};
-use crate::run_window::{Evidence, RecordSection};
+use super::{RunWindowView, Side};
 use crate::theme::DesktopTheme;
-use crate::views::components::{icon_button, run_identity, Icon};
+use crate::views::components::{icon_button, run_identity, tip, Icon};
 use crate::views::factory_views::run_destination;
 use crate::views::picker::focus_ring;
 use crate::views::route_rail::pressable_rail;
@@ -115,7 +114,7 @@ pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
         .flex_shrink_0()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(sign_ink(header.standing.mark(), t))
-        .child(header.standing.words())
+        .child(SharedString::from(header.says.clone()))
 }
 
 fn crumbs(run: &RunView, t: &DesktopTheme) -> Div {
@@ -166,18 +165,18 @@ impl RunWindowView {
         let standing = div()
             .id("run-status")
             .role(Role::Status)
-            .aria_label(header.standing.words())
+            .aria_label(SharedString::from(header.says.clone()))
             .aria_description(sentences(&[&header.calm, &moment]))
             .debug_selector(|| "run-status".to_string())
             .flex()
             .child(status(header, t));
         let calm = div()
+            .flex_1()
             .min_w_0()
             .text_color(t.ink_muted())
             .child(SharedString::from(header.calm.clone()));
         let ways = self.ways_out_of_the_thread(&header.menu, t, cx);
-        let used = (header.meter.as_ref()).map(|meter| self.header_meter(meter, t, cx));
-        let mut meta = div()
+        let meta = div()
             .w_full()
             .flex()
             .items_center()
@@ -185,36 +184,9 @@ impl RunWindowView {
             .mt(t.scaled(3.))
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.))
-            .child(standing);
-        let under = if self.shares.talk < ONE_LINE_HEADER {
-            meta = meta.child(div().flex_1());
-            let says = !header.calm.is_empty() || used.is_some();
-            says.then(|| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_x(t.scaled(8.))
-                    .text_size(t.scaled(13.))
-                    .line_height(t.scaled(20.))
-                    .child(calm)
-                    .children(used.map(|used| div().min_w_0().mr(t.scaled(-10.)).child(used)))
-            })
-        } else {
-            // The room around the words of the meter is part of the gap to what stands beside it,
-            // so what the run waits for keeps to one line.
-            let used = used.map(|used| {
-                div()
-                    .min_w_0()
-                    .ml(t.scaled(-4.))
-                    .mr(t.scaled(-6.))
-                    .child(used)
-            });
-            meta = meta.child(calm.flex_1()).children(used);
-            None
-        };
-        let meta = meta.children(ways);
+            .child(standing)
+            .child(calm)
+            .children(ways);
         let shows = gone.unwrap_or(1.);
         let lines = self.header_lines(header, t, cx);
         // A short window needs the height for the thread, and its record says the same.
@@ -243,8 +215,7 @@ impl RunWindowView {
                             .text_ellipsis()
                             .child(title),
                     )
-                    .child(meta)
-                    .children(under),
+                    .child(meta),
             )
             .children(rail)
             .children(lines);
@@ -328,41 +299,43 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let record = Does::Show(Evidence::Record(RecordSection::Events), None);
-        let id = "run-record".into();
-        let record = self
-            .link(&id, &"Record".into(), &record, 13., t, cx)
-            .aria_keyshortcuts("[")
-            .flex_shrink_0();
-        let mut ways = vec![record.into_any_element()];
+        let button = |id, label, icon| {
+            icon_button(id, label, icon, false, t)
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .focus_visible(|button| button.shadow(focus_ring(t)))
+        };
+        let mut ways = Vec::new();
         let window = self.screen(cx).map(|screen| &screen.window);
         if window.is_some_and(|window| !window.side_chat_is_open()) {
-            let opens = Does::Act(Action::Chat(ChatAct::Open));
-            let button = self
-                .small_button(&"run-side-chat".into(), &"Side chat".into(), &opens, t, cx)
+            let handle = self.handle(&"run-side-chat".into(), cx);
+            let theme = *t;
+            let chat = button("run-side-chat", "Side chat", Icon::Ask)
+                .track_focus(&handle)
                 .aria_keyshortcuts("a")
-                .flex_row_reverse()
-                .gap(t.scaled(6.))
-                .ml(t.scaled(4.))
-                .child(Icon::Note.draw(t, 15., t.ink_muted()));
-            ways.push(button.into_any_element());
+                .tooltip(move |_, cx| tip("Side chat (A)".into(), theme, cx))
+                .on_click(cx.listener(|view, _, _, cx| view.act(Action::Chat(ChatAct::Open), cx)));
+            ways.push(chat.into_any_element());
         }
-        let values = menu.iter().filter_map(|item| {
+        let mut values = vec![Value {
+            label: "Record".into(),
+            runner: None,
+            picked: false,
+            does: OPEN_RECORD,
+        }];
+        values.extend(menu.iter().filter_map(|item| {
             let does = self.picks(item.does, cx)?;
             Some(Value {
                 label: item.label.into(),
+                runner: None,
                 picked: false,
                 does,
             })
-        });
-        let values: Vec<Value> = values.collect();
+        }));
         let label = "More actions";
         let handle = self.handle(&"run-menu".into(), cx);
-        let button = icon_button("run-menu", label, Icon::More, false, t)
-            .aria_expanded(self.is_list_open("run-menu"))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus_visible(|button| button.shadow(focus_ring(t)));
+        let button =
+            button("run-menu", label, Icon::More).aria_expanded(self.is_list_open("run-menu"));
         let menu = self.opens(
             button,
             &handle,
@@ -426,7 +399,7 @@ impl RunWindowView {
 
     /// Why nobody can tell what the run did, where the thread goes.
     pub(super) fn untold(
-        &self,
+        &mut self,
         header: &Header,
         t: &DesktopTheme,
         cx: &Context<Self>,
@@ -434,6 +407,13 @@ impl RunWindowView {
         let untold = self.screen(cx)?.window.untold()?;
         let at = header.lines.iter().position(|line| *line == untold)?;
         let says = self.toned(at, &untold, t, cx).w_full();
+        let retry = self.small_button(
+            &"run-thread-retry".into(),
+            &"Retry".into(),
+            &Does::RetryThread,
+            t,
+            cx,
+        );
         Some(
             div()
                 .size_full()
@@ -442,7 +422,17 @@ impl RunWindowView {
                 .items_start()
                 .px(t.scaled(self.gutter(Side::Thread)))
                 .py(t.scaled(18.))
-                .child(says.max_w(t.scaled(COLUMN_WIDTH))),
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(t.scaled(COLUMN_WIDTH))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(t.scaled(10.))
+                        .child(says)
+                        .child(retry),
+                ),
         )
     }
 

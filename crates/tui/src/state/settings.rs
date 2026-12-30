@@ -2,10 +2,13 @@
 //! Local edits are checked before changing the draft. A late server preview
 //! can update effective labels for the matching generation, never the source.
 //!
-//! The runners of a layer have lines among its fields and rules of their own: [`runners`].
+//! The runners of a layer have lines among its fields and rules of their own: [`runners`]. So does
+//! what a step does outside its plan, in [`leeway`].
 
 mod controls;
 pub(crate) mod fallbacks;
+pub(crate) mod identity;
+pub(crate) mod leeway;
 pub(crate) mod runners;
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,7 @@ type Edited = Result<Vec<Effect>, String>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
     pub runners: runners::Runners,
+    leeway: leeway::LeewayDraft,
     pub form: Option<ConfigForm>,
     pub cursor: usize,
     pub advanced: bool,
@@ -47,6 +51,9 @@ pub(crate) struct Fields {
 #[derive(Clone, Debug)]
 pub(crate) enum Edit {
     Field(Box<ConfigField>),
+    Identity(identity::Identity),
+    /// What a step does outside its plan.
+    Leeway(leeway::LeewayKeys),
     Search(usize),
     Pick {
         field: Box<ConfigField>,
@@ -78,6 +85,8 @@ impl Edit {
             Self::Name(PRICES) => "Model to price, by its ID".into(),
             Self::Name(_) => "Dotted field path".into(),
             Self::Search(_) => "Find a setting".into(),
+            // Its control says its own title.
+            Self::Leeway(_) | Self::Identity(_) => String::new(),
             Self::Pick { field, .. } => field.label.clone(),
             Self::Order { field, adding, .. } => {
                 if adding.is_some() {
@@ -117,10 +126,17 @@ fn layer(scope: SettingsScope) -> Option<ConfigScope> {
 }
 
 impl ScopeConfigState {
-    pub(super) fn rebuild_fields(&mut self, scope: SettingsScope) -> Option<Effect> {
+    /// Reads the fields from the source of the layer. `opened` is the project the terminal was
+    /// opened in.
+    pub(super) fn rebuild_fields(
+        &mut self,
+        scope: SettingsScope,
+        opened: Option<&str>,
+    ) -> Option<Effect> {
         let draft = form(&self.source, layer(scope)?, &[], None);
+        self.fields.leeway = leeway::LeewayDraft::default();
         match draft {
-            Ok(draft) => Some(self.set_form(scope, draft)),
+            Ok(draft) => Some(self.set_form(scope, draft, opened)),
             Err(error) => {
                 self.fields.form = None;
                 self.fields.error = Some(error);
@@ -129,17 +145,35 @@ impl ScopeConfigState {
         }
     }
 
-    fn set_form(&mut self, scope: SettingsScope, mut draft: ConfigForm) -> Effect {
+    fn set_form(
+        &mut self,
+        scope: SettingsScope,
+        mut draft: ConfigForm,
+        opened: Option<&str>,
+    ) -> Effect {
         let selected = self.fields.selected().map(|f| f.path.clone());
         add_named_fields(&mut draft);
+        if let Some(before) = &self.fields.form {
+            draft.keep_the_other_layers(before);
+        }
         self.fields.runners.settings.form_read(&draft);
         self.fields.form = Some(draft);
         self.fields.list_runners(selected.as_deref());
         self.fields.error = None;
         self.fields.preview_error = None;
         self.fields.generation = self.fields.generation.wrapping_add(1);
+        self.preview(scope, opened)
+    }
+
+    /// Asks what the draft comes to with the other layers.
+    fn preview(&self, scope: SettingsScope, opened: Option<&str>) -> Effect {
         Effect::PreviewSettings {
             scope,
+            // The daemon reads the layer of a project where the terminal was opened. A person's own
+            // belongs to none, so it takes a name to say that a project is stricter.
+            project: opened
+                .filter(|_| scope == SettingsScope::Person)
+                .map(str::to_owned),
             source: self.source.clone(),
             generation: self.fields.generation,
         }
@@ -160,6 +194,9 @@ impl Fields {
                     local.rules = field.rules;
                     if local.kind != "toggle" {
                         local.options = field.options;
+                    }
+                    if field.leeway.is_some() {
+                        local.leeway = field.leeway;
                     }
                     if !field.description.trim().is_empty() {
                         local.description = field.description;
@@ -218,6 +255,7 @@ fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigFie
         options: Vec::new(),
         effective: None,
         rules: None,
+        leeway: None,
     }
 }
 
@@ -288,13 +326,27 @@ fn add_named_fields(form: &mut ConfigForm) {
 }
 
 impl TuiApp {
+    /// Asks again what a person's own settings come to, once the project they look at is known.
+    pub(super) fn preview_beside_the_project(&self) -> Option<Effect> {
+        let own = &self.person_config;
+        let scope = SettingsScope::Person;
+        let shows = own.loaded && own.fields.form.is_some();
+        shows.then(|| own.preview(scope, self.new_runs.opened_name()))
+    }
+
     pub(super) fn paste_setting(&mut self, raw: &str) {
         if let Some(edit) = &mut self.editing_field {
-            if edit.command() {
-                if !self.settings_edit_line.insert_command(raw) {
-                    self.config_state_mut(self.settings_scope).fields.error =
-                        Some("Paste contains unsafe terminal controls. Nothing inserted.".into());
-                }
+            if let Edit::Leeway(keys) = edit {
+                keys.paste(raw);
+                return;
+            }
+            if let Edit::Identity(identity) = edit {
+                identity.on = identity::Field::Personality;
+            }
+            if edit.command() || matches!(edit, Edit::Identity(_)) {
+                let inserted = self.settings_edit_line.insert_literal(raw);
+                self.config_state_mut(self.settings_scope).fields.error = (!inserted)
+                    .then(|| "Paste contains unsafe terminal controls. Nothing inserted.".into());
                 return;
             }
             if matches!(edit, Edit::Order { adding: None, .. } | Edit::Remove { .. }) {
@@ -315,7 +367,7 @@ impl TuiApp {
         self.config_state_mut(self.settings_scope).fields.error = None;
     }
 
-    fn close_setting(&mut self) {
+    pub(super) fn close_setting(&mut self) {
         self.editing_settings = false;
         self.editing_field = None;
         self.settings_edit_line.clear();
@@ -330,12 +382,11 @@ impl TuiApp {
         let edit = match edit {
             ConfigEdit::Set { path, value } => {
                 if let Some(form) = &cfg.fields.form {
-                    let option = value_text(&value);
                     if let Some(reason) = form
                         .fields
                         .iter()
                         .find(|f| f.path == path)
-                        .and_then(|f| Choices::blocked(f, &option))
+                        .and_then(|f| Choices::blocked(f, &f.option_of(&value)))
                     {
                         return Err(reason.into());
                     }
@@ -370,6 +421,7 @@ impl TuiApp {
 
     fn keep_draft(&mut self, draft: ConfigForm, focus: Option<Vec<String>>) -> Edited {
         let scope = self.settings_scope;
+        let opened = self.new_runs.opened_name().map(str::to_owned);
         let cfg = self.config_state_mut(scope);
         if draft.source == cfg.source {
             self.close_setting();
@@ -378,7 +430,7 @@ impl TuiApp {
         }
         cfg.source.clone_from(&draft.source);
         cfg.dirty = true;
-        let effect = cfg.set_form(scope, draft);
+        let effect = cfg.set_form(scope, draft, opened.as_deref());
         if let Some(index) = focus.and_then(|path| {
             cfg.fields
                 .form
@@ -398,6 +450,7 @@ impl TuiApp {
         let text = self.settings_edit_line.as_str().to_owned();
         let action = match edit {
             Edit::Search(_) | Edit::Pick { .. } | Edit::Order { .. } => return self.choose(edit),
+            Edit::Leeway(_) | Edit::Identity(_) => return Ok(Vec::new()),
             Edit::Field(f) => {
                 let current = self
                     .config_state(self.settings_scope)
@@ -520,6 +573,12 @@ impl TuiApp {
             if matches!(edit, Edit::Order { adding: None, .. }) {
                 return self.order_key(key, edit);
             }
+            if let Edit::Leeway(keys) = edit {
+                return self.leeway_key(key, keys);
+            }
+            if let Edit::Identity(identity) = edit {
+                return self.identity_key(key, identity);
+            }
             let menu = edit.menu_cursor();
             match key.code {
                 KeyCode::Esc => {
@@ -560,7 +619,7 @@ impl TuiApp {
                 KeyCode::Char('n')
                     if key.modifiers.contains(KeyModifiers::CONTROL) && edit.command() =>
                 {
-                    self.settings_edit_line.insert_command("\n");
+                    self.settings_edit_line.insert_break();
                 }
                 KeyCode::Left => self.settings_edit_line.move_left(),
                 KeyCode::Right => self.settings_edit_line.move_right(),
@@ -592,13 +651,21 @@ impl TuiApp {
             .ok_or("Open Advanced YAML to repair this layer.")?;
         let selected = fields.selected().ok_or("No field selected.")?.clone();
         if let Some(line) = runner_line(&selected) {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char(' ') => return self.open_runner_line(line),
-                KeyCode::Char('x') => return self.remove_runner_line(line),
+            match (key.code, line) {
+                (KeyCode::Enter | KeyCode::Char(' '), line) => return self.open_runner_line(line),
+                (KeyCode::Char('f'), runners::RunnerLine::Runner(runner)) => {
+                    return self.edit_identity(runner)
+                }
+                (KeyCode::Char('x'), line) => return self.remove_runner_line(line),
                 _ => {}
             }
         }
         let value = local_value(form, &selected.path);
+        let leeway = selected.leeway.as_ref().and_then(|_| fields.leeway());
+        let own_leeway = leeway.filter(leeway::LeewayView::is_set_here);
+        if let Some(view) = own_leeway.filter(|_| key.code == KeyCode::Char('x')) {
+            return self.reset_leeway(&view);
+        }
         match key.code {
             KeyCode::Char('+') => return self.add_runner(),
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
@@ -629,6 +696,7 @@ impl TuiApp {
                     return self.apply_setting(ConfigEdit::Unset { path });
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if selected.leeway.is_some() => self.open_leeway(),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if selected.kind == "toggle"
                     && value.is_some_and(Value::is_boolean)
@@ -700,6 +768,7 @@ impl TuiApp {
                 }
                 KeyCode::Home | KeyCode::Char('g') => Some(0),
                 KeyCode::End | KeyCode::Char('G') => Some(total.saturating_sub(1)),
+                KeyCode::Char('f') if fields.selected().and_then(runner_line).is_some() => None,
                 KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a' | 'p') => None,
                 _ => return None,
             };

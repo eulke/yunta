@@ -2,33 +2,33 @@
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Needs you  Nothing is written until you answer                       $0.12   r Record  a Side chat
       ✓ plan ↻ 2 ── ✓ spec ── ? approve-plan ── implement ── review ── tests ── ◆ ship ── pr
-────────────────────────────────────────────────────────────────────────────────────────────── 8 more above ──
-      › Add a proof that attempts 0 to 4 keep today's delays.
-        Ask for changes · you chose it
+───────────────────────────────────────────────────────────────────────────────────────────── 14 more above ──
+      Plan  round 2
+      What changes  How  Steps  Choices  Risks  Limits
 
-      ✓ plan ↻ 2 Answered your 2 notes                                                     $0.03  14 s ▾
-      ✓ spec Proofs for 3 tasks                                                            $0.03  10 s ▾
+      What your notes changed
+      Step 1  how it is proven
 
-      Plan round 2 · 1 task changed
       Every wait goes through one capped function, and attempt 64 stops overflowing.
-      1  Cap the delay at 30 seconds                                                             changed
-         src/retry.rs · with a proof · covers your note
-      2  Stop attempt 64 from overflowing
-         src/attempt.rs · with a proof
-      3  State the cap in the webhook guide
-         docs/webhooks.md · with a proof
+      Somebody asked for it
+      The request
 
-      Choices made for you
-         Where does the cap live?
-         One constant in src/retry.rs                                                                  ▾
-         What happens from attempt 64 on?
-         It keeps waiting 30 seconds                                                                   ▾
+      Time                     Cost                     Touches                  Undo
+      about 10 min             not known yet            3 files                  All of it
+      estimated                too few past runs        and their tests          until you ship
 
-         How it works · 1 risk · 1 left out
+      How it works
+      Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64
+      overflows the shift. retry_delay_ms multiplies with saturation and takes the smaller of the result
+      and MAX_RETRY_DELAY_MS. Attempt::factor shifts with a check.
 
-     ┌ ? Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐
-     │   Round 2. One task changed with your notes.                                                     │
+      Steps
+      34 more below · G goes to the end
+     ┌ ? Changes 3 files on a branch. ──────────────────────────────────────────────────────────────────┐
+     │   It asks you before it goes outside the plan ▾, before it ships, and if it gets stuck.          │
+     │   Approve the plan and its proofs before anyone writes code?                                     │
+     │   Round 2. One step changed with your notes.                                                     │
      │ What should change in the plan?                                                                  │
-     │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │
+     │                                         2 [Ask for changes ↩ plan]  1 [Approve plan → implement] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-  1 2 Answer  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys
+  1 2 Answer  o Change it for this plan  m Write  Tab Next  [ ] Parts  a Side chat  r Record  Esc Back  ? Keys

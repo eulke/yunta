@@ -7,19 +7,22 @@
 use std::collections::BTreeSet;
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
+use yunta_domain::document::{DocumentKind, RecommendationDocument};
 use yunta_domain::event::{DecisionKind, Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::visits::{StepOutcome, StepVisit, VisitTarget, VisitsSign};
 use yunta_protocol::thread::{StepDoes, ThreadEntryBody, VisitState};
 use yunta_protocol::views::FindingView;
 
+use super::plan::Followed;
 use super::repeats::VisitTold;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::model_views::Worker;
+use crate::outside;
 
 /// Which part of the step the row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,8 +84,8 @@ pub(super) struct Work {
     pub(super) findings: Vec<FindingId>,
     /// Who wrote the notes its agent answered, one for each.
     pub(super) answered: Vec<String>,
-    /// The notes among those it says it followed, with who wrote each and what it is about.
-    pub(super) followed: Vec<(String, Part)>,
+    /// The notes among those it says it followed.
+    pub(super) followed: Vec<Followed>,
     pub(super) pull_request: Option<u64>,
     pub(super) end: Option<(Timestamp, End)>,
     pub(super) asked: Option<String>,
@@ -130,6 +133,16 @@ impl Work {
             Share::Whole => step_name(&self.node),
             Share::Reviewer(role) => format!("{} · {role}", step_name(&self.node)),
             Share::Task(task) => task.to_string(),
+        }
+    }
+
+    /// Who asks something, in the middle of a sentence.
+    pub(super) fn asks_as(&self) -> String {
+        let step = outside::named(&step_name(&self.node));
+        match &self.share {
+            Share::Whole => step,
+            Share::Reviewer(role) => format!("{role} of {step}"),
+            Share::Task(task) => outside::named(task.as_str()),
         }
     }
 
@@ -290,7 +303,7 @@ impl Work {
                 match &self.lost {
                     Some(cause) => format!(
                         "{} · it starts again with the answer",
-                        from.clean(&words::session_failure(cause))
+                        from.clean(&words::session_failure(cause, from.remote))
                     ),
                     None => "It starts again with the answer".to_owned(),
                 }
@@ -353,14 +366,14 @@ impl Work {
 fn document(kind: DocumentKind, digest: &Digest, from: &Sources<'_>) -> Option<String> {
     match kind {
         DocumentKind::Tasks => {
-            let plan: TasksDocument = from.document(digest)?;
+            let plan: PlanDocument = from.document(digest)?;
             Some(super::plan::proofs(&plan, None))
         }
         DocumentKind::Spec => {
             let spec: yunta_domain::document::SpecDocument = from.document(digest)?;
             Some(format!(
                 "Proofs for {}",
-                counted(spec.tasks.len(), "task", "tasks")
+                counted(spec.tasks.len(), "step", "steps")
             ))
         }
         DocumentKind::Questions => {

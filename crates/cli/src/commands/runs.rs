@@ -5,14 +5,17 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use serde_json::{json, Value};
 use surco_cli::{LiveRegion, TerminalEnv};
 use surco_tokens::Tone;
 use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
 use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, RunStatus, StopReason};
+use yunta_domain::id::Timestamp;
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::ModelPick;
+use yunta_domain::plan::figures::resumes;
 use yunta_domain::spend::{MeterLevel, WrittenLimit};
 use yunta_domain::visits::VisitsSign;
 use yunta_protocol::error::ProtocolError;
@@ -145,6 +148,10 @@ pub(super) fn terminal_summary(
             run.revision
         ),
     );
+    if let Some(at) = run.resumes_at {
+        let now = Timestamp::from_millis(jiff::Timestamp::now().as_millisecond());
+        line(Tone::Info, resumes(at, now, &TimeZone::system()));
+    }
     let applied = match method {
         Method::DecisionResolve => applied_lines(&serde_json::from_value(value.clone()).ok()?),
         Method::RunResume => {
@@ -293,7 +300,7 @@ pub(super) fn terminal_summary(
         }
     } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
         line(Tone::Accent, format!("  yunta verify {id}"));
-    } else if run.status == RunStatus::Running {
+    } else if run.status.goes_on_by_itself() {
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
@@ -327,7 +334,7 @@ pub(super) fn append_next_command(
                 }
             } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
                 out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
-            } else if run.status == RunStatus::Running {
+            } else if run.status.goes_on_by_itself() {
                 out.push_str(&format!(
                     "Follow progress with yunta status {id} --follow\n"
                 ));
@@ -400,9 +407,10 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
             Err(err) => return ctx.render_error(&err),
         };
         let Some(source) = run_from_result(Method::RunGet, &value) else {
-            return ctx.render_error(&ProtocolError::internal(
-                "Cannot read the run to follow. Inspect it with yunta status.",
-            ));
+            return ctx.render_error(
+                &ProtocolError::internal("Cannot read the run to follow.")
+                    .with_fix("Inspect it with `yunta status`."),
+            );
         };
         project = project.or(source.project);
         workspace = source.target.and_then(|target| target.workspace);
@@ -535,16 +543,14 @@ async fn preflight(
 /// prints that report, as JSON with `--json`, and exits with the report's code; any other error
 /// prints as an error, an unknown name as a usage error.
 fn start_refused(ctx: &CommandCtx<'_>, err: &ProtocolError) -> CliOutput {
-    if let Some(report) = PreflightReport::of_refusal(err) {
-        let rendered = if ctx.flags.json {
-            format!(
+    if ctx.flags.json {
+        if let Some(report) = PreflightReport::of_refusal(err) {
+            let rendered = format!(
                 "{}\n",
                 serde_json::to_string_pretty(&report).unwrap_or_default()
-            )
-        } else {
-            ctx.draw(&yunta_render::views::render_preflight(&report), true)
-        };
-        return CliOutput::err(rendered, preflight_exit_code(&report));
+            );
+            return CliOutput::err(rendered, preflight_exit_code(&report));
+        }
     }
     let mut out = ctx.render_error(err);
     if err.code == yunta_protocol::error::ErrorCode::NotFound {
@@ -756,7 +762,7 @@ async fn follow_until_settled(
     let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
         return Ok(FollowResult::Settled(current));
     };
-    if initial_view.status != RunStatus::Running {
+    if !initial_view.status.goes_on_by_itself() {
         return Ok(FollowResult::Settled(current));
     }
 
@@ -801,7 +807,7 @@ async fn follow_until_settled(
                                     break Some(Ok(current));
                                 };
                                 progress.say(ctx, &view);
-                                if view.status != RunStatus::Running {
+                                if !view.status.goes_on_by_itself() {
                                     break Some(Ok(current));
                                 }
                             }
@@ -818,7 +824,7 @@ async fn follow_until_settled(
                                         break Some(Ok(current));
                                     };
                                     progress.say(ctx, &view);
-                                    if view.status != RunStatus::Running {
+                                    if !view.status.goes_on_by_itself() {
                                         break Some(Ok(current));
                                     }
                                 }
@@ -848,7 +854,7 @@ async fn follow_until_settled(
             return Ok(FollowResult::Settled(current));
         };
         progress.say(ctx, &view);
-        if view.status != RunStatus::Running {
+        if !view.status.goes_on_by_itself() {
             progress.end();
             return Ok(FollowResult::Settled(current));
         }
@@ -955,7 +961,7 @@ async fn read_step(
         let thread = ctx.invoke(Method::RunThread, json!({ "run_id": view.id }));
         let thread: RunThread = decoded(thread.await?)?;
         let visit = visit.unwrap_or(node.visits);
-        yunta_render::method_views::render_run_visit(&thread, &node.path, visit)
+        yunta_render::method_views::render_run_visit(&thread, &node.path, visit, ctx.reading())
     };
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
@@ -1000,7 +1006,8 @@ async fn read_plan(
 
 fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolError> {
     serde_json::from_value(value).map_err(|err| {
-        ProtocolError::internal(format!("the daemon answered in an unknown shape: {err}"))
+        tracing::warn!(error = %err, "unexpected daemon payload shape");
+        ProtocolError::internal("The daemon answered in an unknown shape.")
     })
 }
 
@@ -1104,7 +1111,7 @@ fn growing_region(ctx: &CommandCtx<'_>) -> Option<LiveRegion<io::Stderr>> {
     let env = TerminalEnv::from_lookup(
         |name| {
             let asked = (name == super::YUNTA_ENV_NAMES.glyphs).then(|| glyphs.clone());
-            asked.flatten().or_else(|| std::env::var(name).ok())
+            asked.flatten().or_else(|| ctx.stream.env_var(name))
         },
         &super::YUNTA_ENV_NAMES,
         ctx.stream.stdout_tty,
@@ -1192,9 +1199,9 @@ pub(super) async fn handle_resume(
         Ok(answer) => answer,
         Err(mut err) => {
             if let Some(RunGrantResult { granted, .. }) = granted {
-                err.fix = format!(
+                err.problem = format!(
                     "{}. {granted}, and that stands: try again without --grant.",
-                    err.fix.trim_end_matches('.')
+                    err.problem.trim_end_matches('.')
                 );
             }
             return ctx.render_error(&err);
@@ -1376,10 +1383,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             let page: Page<DecisionSummaryView> = match serde_json::from_value(list_val) {
                 Ok(p) => p,
                 Err(e) => {
+                    tracing::warn!(error = %e, "invalid decision list payload");
                     return ctx.render_error(&ProtocolError::new(
                         yunta_protocol::error::ErrorCode::Internal,
                         Some("invalid_decision_list"),
-                        format!("invalid decision list: {e}"),
+                        "The daemon returned an unreadable decision list.",
                     ));
                 }
             };
@@ -1392,12 +1400,15 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 let err = ProtocolError::invalid(
                     "ambiguous_decision",
                     format!(
-                        "run `{}` has {}; pass `--decision <id>` with one of: {}",
+                        "Run `{}` has {}.",
                         args.run,
                         counted(page.items.len(), "open decision", "open decisions"),
-                        ids.join(", ")
                     ),
-                );
+                )
+                .with_fix(format!(
+                    "Pass `--decision <id>` with one of: {}",
+                    ids.join(", ")
+                ));
                 return ctx.render_error(&err);
             }
             match page.items.first() {
@@ -1464,10 +1475,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         let dec_view = match serde_json::from_value::<DecisionView>(dec_val) {
             Ok(v) => v,
             Err(err) => {
+                tracing::warn!(error = %err, "failed to decode decision snapshot");
                 return ctx.render_error(&ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Internal,
                     Some("invalid_decision_view"),
-                    format!("failed to decode decision snapshot: {err}"),
+                    "The daemon returned an unreadable decision snapshot.",
                 ));
             }
         };
@@ -1496,6 +1508,12 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             goes_to.push_str(&line);
             goes_to.push('\n');
         }
+        let picked = args.outside_plan.as_ref().zip(dec_view.approval.as_ref());
+        if let Some((picked, approval)) = picked {
+            let [_, how_far] = approval.lines(Some(picked));
+            goes_to.push_str(&how_far);
+            goes_to.push('\n');
+        }
     }
 
     if let Some(opt) = args.option {
@@ -1508,6 +1526,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             "text": args.text,
             "answers": answers,
             "notes": notes,
+            "outside_plan": args.outside_plan,
             "supports_criterion_scopes": true,
         });
         let mut answer = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
@@ -1736,6 +1755,11 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 entry.option, decision.id
             ));
         }
+        if let Some([yes, ..]) = decision.approval.as_ref().map(|plan| plan.yes.as_slice()) {
+            out.stdout.push_str(&format!(
+                "To pick another way only for this plan, answer {yes} with --outside-plan <value>.\n"
+            ));
+        }
     } else {
         if decision.open && summary.is_some_and(|d| d.open) {
             out.stdout
@@ -1847,27 +1871,38 @@ fn validate_note_anchor_on_view(
             format!("part `{part}` does not accept a line passage"),
         ));
     }
+    let rows =
+        |of: fn(&yunta_domain::plan::PlanDocument) -> usize| Some(dec.plan.as_ref().map_or(0, of));
     let line_count: Option<usize> = match part {
-        Part::Decision | Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
-        Part::Task { task } => {
+        Part::Decision
+        | Part::Plan
+        | Part::Claim
+        | Part::Why
+        | Part::Picture
+        | Part::How
+        | Part::Money
+        | Part::Choices
+        | Part::Findings
+        | Part::Shown { .. } => None,
+        Part::Step { step: task } => {
             let exists = dec
                 .plan
                 .as_ref()
-                .is_some_and(|p| p.tasks.iter().any(|t| &t.id == task));
+                .is_some_and(|p| p.steps.iter().any(|t| &t.id == task));
             if !exists {
                 return Err(ProtocolError::invalid(
                     "unknown_part",
-                    format!("task `{}` does not exist on this decision", task.as_str()),
+                    format!("step `{}` does not exist on this decision", task.as_str()),
                 ));
             }
             None
         }
-        Part::Change { task, path } => {
-            let ch = dec
+        Part::Change { step: task, path } => {
+            let file = dec
                 .plan
                 .as_ref()
-                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
-                .and_then(|t| t.changes.iter().find(|c| &c.at == path))
+                .and_then(|p| p.steps.iter().find(|t| &t.id == task))
+                .and_then(|t| t.by_file().into_iter().find(|file| &file.path == path))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
                         "unknown_part",
@@ -1877,8 +1912,7 @@ fn validate_note_anchor_on_view(
                         ),
                     )
                 })?;
-            let code = ch.code.as_deref().unwrap_or(&ch.what);
-            Some(split_lines(code).len())
+            Some(file.lines().count())
         }
         Part::Shape { name } => {
             let sh = dec
@@ -1893,15 +1927,15 @@ fn validate_note_anchor_on_view(
                 })?;
             Some(split_lines(sh.code.as_deref().unwrap_or("")).len())
         }
-        Part::Proof { task } => {
+        Part::Proof { step: task } => {
             let t = dec
                 .plan
                 .as_ref()
-                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
+                .and_then(|p| p.steps.iter().find(|t| &t.id == task))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
                         "unknown_part",
-                        format!("task `{}` does not exist on this decision", task.as_str()),
+                        format!("step `{}` does not exist on this decision", task.as_str()),
                     )
                 })?;
             Some(t.criteria.len())
@@ -1939,8 +1973,12 @@ fn validate_note_anchor_on_view(
             }
             return Ok(());
         }
-        Part::OutOfScope => Some(dec.plan.as_ref().map_or(0, |p| p.out_of_scope.len())),
-        Part::Risks => Some(dec.plan.as_ref().map_or(0, |p| p.risks.len())),
+        Part::LookFirst => rows(|plan| plan.look_first.len()),
+        Part::Outcomes => rows(|plan| plan.outcomes.len()),
+        Part::Risks => rows(|plan| plan.risks.len()),
+        Part::Same => rows(|plan| plan.limits.same.len()),
+        Part::LeftOut => rows(|plan| plan.limits.left_out.len()),
+        Part::Unchecked => rows(|plan| plan.limits.unchecked.len()),
         Part::Choice { id } => {
             let exists = dec
                 .plan
@@ -2088,8 +2126,11 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
         };
         let proto = ProtocolError::refused(
             "remote_web_uses_oidc",
-            format!("Open {target} in your browser and sign in with OIDC."),
-        );
+            "Remote web login requires OIDC in your browser.",
+        )
+        .with_fix(format!(
+            "Open {target} in your browser and sign in with OIDC."
+        ));
         return ctx.render_error(&proto);
     }
     match ctx
@@ -2119,8 +2160,9 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                 let err = ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Unavailable,
                     Some("local_web_unavailable"),
-                    "local daemon did not return a loopback web URL (daemon may be outdated or running without a local web listener); run `yunta daemon restart` and retry `yunta open`",
-                );
+                    "The local daemon did not return a loopback web URL.",
+                )
+                .with_fix("Run `yunta daemon restart` and retry `yunta open`.");
                 return ctx.render_error(&err);
             };
             if ctx.flags.json {
@@ -2138,7 +2180,8 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
             }
             let mut out = CliOutput::ok(format!("{url}\n"));
             if val.get("web_bundle_available").and_then(Value::as_bool) == Some(false) {
-                out.stderr = "yunta: warning: local daemon has no built web bundle; run `cargo xtask web` and rebuild `yunta` (or set `YUNTA_WEB_DIST`)\n".to_string();
+                out.stderr =
+                    "yunta: warning: the web UI bundle is unavailable on this daemon\n".to_string();
             }
             out
         }
@@ -2191,10 +2234,11 @@ pub fn open_in_system_browser(url: &str) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use yunta_domain::document::{Part, Passage, TaskItem, TasksDocument};
+    use yunta_domain::document::{Part, Passage};
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
     use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::plan::PlanDocument;
     use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
     use yunta_protocol::views::StepStanding;
 
@@ -2246,29 +2290,12 @@ mod tests {
             node: NodePath::parse("review").unwrap(),
             open: true,
             question: "Review documents".into(),
+            detail: None,
             menu: vec![],
             recommendation: None,
-            plan: Some(TasksDocument {
-                summary: "beta plan".into(),
-                description: None,
-                design: None,
-                tasks: vec![TaskItem {
-                    id: TaskId::parse("beta").unwrap(),
-                    title: "Beta".into(),
-                    scope: vec!["src/**".into()],
-                    criteria: vec![],
-                    changes: vec![],
-                    uses: vec![],
-                    depends_on: vec![],
-                    invariants: vec![],
-                    notes: None,
-                    unproven: None,
-                }],
-                shapes: vec![],
-                choices: vec![],
-                risks: vec![],
-                out_of_scope: vec![],
-            }),
+            plan: Some(PlanDocument::example()),
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],
@@ -2293,15 +2320,15 @@ mod tests {
     fn cli_preflight_allows_qualified_shown_anchors_for_non_default_slot_and_rejects_invalid_index()
     {
         let view = sample_decision_view();
-        // Qualified slot 1 anchors referencing task `alpha` and `tests/alpha.txt` (absent from
-        // the flattened default `view.plan` / `view.proof_files` which hold `beta`) must pass
-        // CLI preflight so the server's atomic `decision.note` batch validates them per-slot.
+        // Qualified slot 1 anchors referencing step `alpha` and `tests/alpha.txt` (absent from
+        // the flattened default `view.plan` and `view.proof_files`) must pass CLI preflight so
+        // the server's atomic `decision.note` batch validates them per-slot.
         let notes = vec![
             PartNote {
                 part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::ProofFile {
-                        task: TaskId::parse("alpha").unwrap(),
+                        step: TaskId::parse("alpha").unwrap(),
                         path: "tests/alpha.txt".into(),
                     }),
                 },
@@ -2311,8 +2338,8 @@ mod tests {
             PartNote {
                 part: Part::QualifiedShown {
                     index: 1,
-                    inner: Box::new(Part::Task {
-                        task: TaskId::parse("alpha").unwrap(),
+                    inner: Box::new(Part::Step {
+                        step: TaskId::parse("alpha").unwrap(),
                     }),
                 },
                 passage: None,
@@ -2339,8 +2366,8 @@ mod tests {
         let bad_passage = vec![PartNote {
             part: Part::QualifiedShown {
                 index: 1,
-                inner: Box::new(Part::Task {
-                    task: TaskId::parse("alpha").unwrap(),
+                inner: Box::new(Part::Step {
+                    step: TaskId::parse("alpha").unwrap(),
                 }),
             },
             passage: Some(Passage { start: 1, end: 1 }),

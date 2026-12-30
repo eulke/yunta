@@ -69,7 +69,7 @@ Open **Delivery → Initiatives** to define and check initiatives with local or 
 
 Use the same key and request to retry a submission. A request can wait for a project before any run exists. Select only when Yunta offers choices. A project name in the request can suggest one visible choice. You still confirm the target. An explicit project outside your grants stops the request.
 
-To start directly, run `yunta run review "Check totals" --workspace checkout --project shop`. Check the repository, workflow and write scope at preflight. Dynamic scope means that task planning or execution determines additional paths. The run and receipt retain the original target and show observed changes. Local repositories use a stable digest without exposing a machine path.
+To start directly, run `yunta run review "Check totals" --workspace checkout --project shop`. Check the repository, workflow and write scope at preflight. Dynamic scope means that the plan or its steps determine additional paths. The run and receipt retain the original target and show observed changes. Local repositories use a stable digest without exposing a machine path.
 
 For work in multiple repositories, [coordinate an initiative or request another team's help](cluster-and-initiatives.md#request-work-from-another-team).
 

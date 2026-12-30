@@ -27,6 +27,7 @@ use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::meter::Meter;
 use yunta_domain::model::{at_effort, name_of, same_model, ExactModel, Model, ModelFamily};
+use yunta_domain::plan::card::{PlanCard, PlanStepState};
 use yunta_domain::relay::{conversations, Conversation};
 use yunta_domain::spend::{
     tokens_reading, Billing, CostSource, Measure, Spend, SpendLimit, Usd, Used,
@@ -49,6 +50,7 @@ use crate::blocks::{
     table_block, titled_doc,
 };
 use crate::mark::{tone_of, who_answers_a_task};
+use crate::method_views::format_utc_timestamp_ms;
 use crate::method_views::usage::{
     amount_cell, amount_of, amounts_heading, cost_in_words, models_bars, models_table, moment,
     named_meter, prices_are_hidden, source_word, steps_bars, together, window_in_words,
@@ -303,6 +305,7 @@ pub fn what_it_does(run: &RunView) -> String {
                 .unwrap_or_else(|| format!("Waiting for an answer about {}", held.node)),
             None => "Waiting".to_owned(),
         },
+        RunStatus::Held => "Resumes later".to_owned(),
         RunStatus::Stopped => match (&run.limit_reached, &run.stop_reason) {
             (Some(limit), _) => &limit.title,
             (None, Some(StopReason::Person)) => "Stopped by a person",
@@ -398,6 +401,10 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         format!("{} of {all_steps} done", steps.done()),
     );
 
+    if let Some(at) = run.resumes_at {
+        let at = format_utc_timestamp_ms(at.as_millis());
+        doc = doc.with(prose(format!("Resumes {at}")));
+    }
     if let Some(req) = &run.request {
         doc = doc.with(prose(req));
     }
@@ -409,8 +416,9 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         kv_code("head", &run.head_commit),
         kv("revision", run.revision.to_string()),
     ];
-    if !run.tasks.is_empty() {
-        facts.push(kv("tasks", tasks_of(run).done_says(None)));
+    let plan = tasks_of(run);
+    if plan.total() > 0 {
+        facts.push(kv("steps of the plan", plan.done_says(None)));
     }
     if let Some(target) = &run.target {
         append_target_facts(
@@ -487,7 +495,7 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         .collect();
     let amounts = amounts_heading(&run.usage.meter);
     if !conversations.is_empty() {
-        let mut columns = vec![col_left("Task or role"), col_left("Model")];
+        let mut columns = vec![col_left("Step or role"), col_left("Model")];
         if in_full {
             columns.push(col_right(amounts));
         }
@@ -585,10 +593,24 @@ pub fn checks_came_to(passed: usize, failed: usize) -> String {
     }
 }
 
+/// The steps of the run's plans, without the ones a person left out.
 #[must_use]
 pub fn tasks_of(run: &RunView) -> Breakdown {
-    let states = run.tasks.iter().map(|task| task.state);
-    Breakdown::read_by(|state| who_answers_a_task(Some(run), *state), states)
+    count_of(Some(run), run.tasks.iter().map(|task| task.state))
+}
+
+/// How much of a plan is built, for a screen that draws it beside the title of its card. `None`
+/// where the card says something else there: nobody builds the plan yet, all of it is built, or a
+/// person left every step out.
+#[must_use]
+pub fn built_so_far(run: Option<&RunView>, card: &PlanCard) -> Option<Breakdown> {
+    let built = count_of(run, card.steps().map(|line| line.state));
+    (card.standing.is_counted() && built.total() > 0).then_some(built)
+}
+
+fn count_of(run: Option<&RunView>, steps: impl Iterator<Item = PlanStepState>) -> Breakdown {
+    let steps = steps.filter(|state| state.mark() != Mark::NotNeeded);
+    Breakdown::read_by(|state| who_answers_a_task(run, *state), steps)
 }
 
 /// The reports that the reviewers owe on the commit the run is at.
@@ -650,7 +672,7 @@ impl RunGroup {
             (RunStatus::Finished | RunStatus::Closed, _) => Self::Over,
             (_, Some(Answerer::Reader)) | (RunStatus::Waiting, None) => Self::NeedsYou,
             (RunStatus::Waiting, Some(_)) => Self::WaitingForApprover,
-            (RunStatus::Running, _) => Self::Running,
+            (RunStatus::Running | RunStatus::Held, _) => Self::Running,
         }
     }
 
@@ -1827,10 +1849,10 @@ pub fn render_receipt_pr_document(
             })
             .collect();
         doc = doc.with(section(
-            "Task Verification (base -> proof -> head -> delivered)",
+            "Step Verification (base -> proof -> head -> delivered)",
             vec![table_block(
                 vec![
-                    col_left("Task"),
+                    col_left("Step"),
                     col_left("Base"),
                     col_left("Proof"),
                     col_left("Head"),
@@ -2502,7 +2524,7 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                         GatewayStatusState::Configured => (Tone::Success, "configured"),
                         GatewayStatusState::Dynamic => (Tone::Info, "dynamic"),
                         GatewayStatusState::Invalid => (Tone::Danger, "invalid"),
-                        GatewayStatusState::PolicyDenied => (Tone::Danger, "policy_denied"),
+                        GatewayStatusState::PolicyDenied => (Tone::Danger, "policy denied"),
                     };
                     cells.push(cell_toned(
                         gw_tone,
@@ -2527,24 +2549,108 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     table_block(cols, rows)
 }
 
-/// Renders a structured [`ProtocolError`] with its rule and actionable fix. A start refused by
-/// its preflight report renders as that report does.
+/// Allowlisted diagnostic metadata extracted from a [`ProtocolError`] for copyable technical
+/// details. Never carries `ProtocolError::data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TechnicalDetails {
+    pub code: ErrorCode,
+    pub rule: Option<String>,
+    pub fault_id: Option<String>,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl TechnicalDetails {
+    /// Formats the allowlisted technical metadata as stable plain-text lines for clipboard copy
+    /// or `--verbose` output.
+    #[must_use]
+    pub fn copy_text(&self) -> String {
+        let mut lines = vec![format!("code: {}", self.code.as_str())];
+        if let Some(rule) = &self.rule {
+            lines.push(format!("rule: {rule}"));
+        }
+        if let Some(fault_id) = &self.fault_id {
+            lines.push(format!("fault_id: {fault_id}"));
+        }
+        if let Some(retry_after_ms) = self.retry_after_ms {
+            lines.push(format!("retry_after_ms: {retry_after_ms}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Human-facing error presentation produced by [`present_error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedError {
+    pub problem: String,
+    pub fix: Option<String>,
+    pub technical: TechnicalDetails,
+}
+
+impl PresentedError {
+    /// Formats `problem` and optional `fix` on one line without technical prefixes.
+    #[must_use]
+    pub fn inline_text(&self) -> String {
+        match &self.fix {
+            Some(fix) => format!("{} {fix}", self.problem),
+            None => self.problem.clone(),
+        }
+    }
+}
+
+const fn default_problem_for_code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::Invalid => "The request is invalid.",
+        ErrorCode::NotFound => "The requested item was not found.",
+        ErrorCode::Conflict => "The state changed before this action finished.",
+        ErrorCode::Refused => "Yunta refused this action.",
+        ErrorCode::Forbidden => "You do not have permission to do this.",
+        ErrorCode::Unauthenticated => "Authentication is required.",
+        ErrorCode::Incompatible => "This client is incompatible with the daemon.",
+        ErrorCode::Unavailable => "The daemon is unavailable.",
+        ErrorCode::Internal => "An internal daemon error occurred.",
+    }
+}
+
+/// Extracts a clean human headline, optional recovery guidance, and allowlisted technical
+/// metadata from `err`. Unknown `rule` values fall back gracefully by [`ErrorCode`], and
+/// `err.data` never enters [`TechnicalDetails`].
+#[must_use]
+pub fn present_error(err: &ProtocolError) -> PresentedError {
+    let text = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    PresentedError {
+        problem: text(Some(&err.problem))
+            .unwrap_or_else(|| default_problem_for_code(err.code).to_owned()),
+        fix: text(err.fix.as_deref()),
+        technical: TechnicalDetails {
+            code: err.code,
+            rule: text(err.rule.as_deref()),
+            fault_id: text(err.fault_id.as_deref()),
+            retry_after_ms: err.retry_after_ms,
+        },
+    }
+}
+
+/// Renders a structured [`ProtocolError`] with its plain-English headline and optional fix. A
+/// start refused by its preflight report renders as that report does.
 #[must_use]
 pub fn render_error(err: &ProtocolError) -> Document {
     if let Some(report) = PreflightReport::of_refusal(err) {
         return render_preflight(&report);
     }
-    Document::new().with(problem_callout(error_title(err), Some(&err.fix)))
-}
-
-/// `refused [parallel_runs]`: the kind of `err` and its rule, as every surface titles it.
-#[must_use]
-pub(crate) fn error_title(err: &ProtocolError) -> String {
-    let kind = error_code_label(err.code);
-    match &err.rule {
-        Some(rule) => format!("{kind} [{rule}]"),
-        None => kind.to_owned(),
+    let presented = present_error(err);
+    let mut doc = Document::new().with(problem_callout(
+        &presented.problem,
+        presented.fix.as_deref(),
+    ));
+    if let Some(fault_id) = &presented.technical.fault_id {
+        doc = doc.with(note(format!("Fault ID: {fault_id}")));
     }
+    doc
 }
 
 /// How a decision stands, for its reader: `needs you`, `waiting for an approver`, `resolved
@@ -2568,12 +2674,14 @@ pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
-        DecisionKind::Scope => "scope",
+        DecisionKind::OutsidePlan => "outside plan",
         DecisionKind::Contest => "contest",
         DecisionKind::JudgeChange => "judge change",
         DecisionKind::Failure => "failure",
         DecisionKind::Cap => "limit",
         DecisionKind::Reopen => "reopen",
+        DecisionKind::StartStep => "start step",
+        DecisionKind::StepDone => "step done",
     }
 }
 
@@ -2793,6 +2901,7 @@ mod tests {
             workflow: "ship".into(),
             project: None,
             stopped_on: None,
+            resumes_at: None,
             status: RunStatus::Running,
             stop_reason: None,
             limit_reached: None,
@@ -2940,5 +3049,98 @@ mod tests {
         assert!(pr_text.contains("audited changes (observed)"), "{pr_text}");
         assert!(pr_text.contains("delivery conditions"), "{pr_text}");
         assert!(pr_text.contains("protected paths"), "{pr_text}");
+    }
+
+    #[test]
+    fn present_error_formats_cleanly_and_excludes_raw_data() {
+        let with_fix = ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("workflow_save"),
+            "The workflow changed since you loaded it.",
+        )
+        .with_fix("Reload the latest revision before saving.")
+        .with_fault_id("flt_deadbeef")
+        .with_retry_after_ms(2_500)
+        .with_data(serde_json::json!({
+            "secret_workspace": "private-finance",
+            "hidden_project": "top-secret-repo",
+        }));
+
+        let presented = present_error(&with_fix);
+        assert_eq!(
+            presented.problem,
+            "The workflow changed since you loaded it."
+        );
+        assert_eq!(
+            presented.fix.as_deref(),
+            Some("Reload the latest revision before saving.")
+        );
+        assert_eq!(presented.technical.code, ErrorCode::Conflict);
+        assert_eq!(presented.technical.rule.as_deref(), Some("workflow_save"));
+        assert_eq!(
+            presented.technical.fault_id.as_deref(),
+            Some("flt_deadbeef")
+        );
+        assert_eq!(presented.technical.retry_after_ms, Some(2_500));
+
+        let copy = presented.technical.copy_text();
+        assert_eq!(
+            copy,
+            "code: conflict\nrule: workflow_save\nfault_id: flt_deadbeef\nretry_after_ms: 2500"
+        );
+        assert!(!copy.contains("private-finance"));
+        assert!(!copy.contains("top-secret-repo"));
+
+        let without_fix = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("unrecognized_future_rule"),
+            "  Upstream provider rejected the request.  ",
+        )
+        .with_fix("   ");
+        let presented_no_fix = present_error(&without_fix);
+        assert_eq!(
+            presented_no_fix.problem,
+            "Upstream provider rejected the request."
+        );
+        assert_eq!(presented_no_fix.fix, None);
+        assert_eq!(
+            presented_no_fix.technical.copy_text(),
+            "code: unavailable\nrule: unrecognized_future_rule"
+        );
+
+        let empty_problem =
+            ProtocolError::new(ErrorCode::Forbidden, Some("unrecognized_future_rule"), "  ");
+        let fallback = present_error(&empty_problem);
+        assert_eq!(fallback.problem, "You do not have permission to do this.");
+        assert_eq!(fallback.fix, None);
+        assert_eq!(
+            fallback.technical.rule.as_deref(),
+            Some("unrecognized_future_rule")
+        );
+    }
+
+    #[test]
+    fn render_error_never_prefixes_symptom_with_fix_or_rule_in_headline() {
+        let without_fix = ProtocolError::new(
+            ErrorCode::Refused,
+            Some("parallel_runs"),
+            "All parallel run slots are busy.",
+        );
+        let md_no_fix = surco_markdown::page(&render_error(&without_fix));
+        assert!(md_no_fix.contains("All parallel run slots are busy."));
+        assert!(!md_no_fix.contains("parallel_runs"));
+        assert!(!md_no_fix.contains("[parallel_runs]"));
+        assert!(!md_no_fix.contains("refused (parallel_runs):"));
+        assert!(!md_no_fix.contains("fix:"));
+
+        let with_fix = ProtocolError::internal("An internal daemon error occurred.")
+            .with_fix("Retry the operation. If it persists, check daemon logs with this fault ID.")
+            .with_fault_id("flt_9911");
+        let md_with_fix = surco_markdown::page(&render_error(&with_fix));
+        assert!(md_with_fix.contains("An internal daemon error occurred."));
+        assert!(md_with_fix.contains("fix: Retry the operation."));
+        assert!(md_with_fix.contains("Fault ID: flt_9911"));
+        assert!(!md_with_fix.contains("fix: An internal daemon error occurred."));
+        assert!(!md_with_fix.contains("[internal]"));
     }
 }

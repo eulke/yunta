@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+// The runner and the model the workflow inspector shows come from the selected project.
+// Reached by: `web/src/features/models/projectRunners.ts`, `web/src/features/editor/NodeInspector.tsx`.
+
 import {
   createMemoryHistory,
   createRootRoute,
@@ -18,9 +21,9 @@ import { useProjectRunners } from "./RunnerFields";
 const PROJECT: Config = {
   version: 1,
   runners: {
-    builder: { provider: "claude", model: "opus", effort: "high" },
+    builder: { provider: "claude", model: "opus", effort: "high", icon: "fox" },
     fixer: { provider: "claude", model: "claude-opus-5-5", effort: "medium" },
-    reviewer: { provider: "codex", effort: "medium" },
+    reviewer: { provider: "codex", effort: "medium", icon: "owl" },
   },
 } as unknown as Config;
 
@@ -63,6 +66,7 @@ async function inspect(
           edges={[]}
           rootProperties={root}
           runners={runners}
+          ways={null}
           past={null}
           faults={[]}
           readOnly={readOnly}
@@ -104,6 +108,7 @@ describe("the runner of a step in Studio", () => {
   it("says what it runs today in this project, and is chosen among its runners", async () => {
     const { edits, user } = await inspect(step("agent", [["runner", "builder"]]));
     const runner = await control("Runner: builder, Opus 5.6 · High, Claude Code");
+    expect(runner.querySelector('[data-face="fox"]')).toBeTruthy();
     expect(
       screen.getByText(
         "In payments-api it runs Opus 5.6. Another project can use other models without touching this workflow.",
@@ -116,6 +121,9 @@ describe("the runner of a step in Studio", () => {
       "reviewer Codex default · Medium / false",
     ]);
     const picker = within(screen.getByRole("dialog", { name: "Runner" }));
+    const reviewer = picker.getByRole("radio", { name: /^reviewer/ });
+    expect(reviewer.querySelector('[data-face="owl"]')).toBeTruthy();
+    expect(picker.getByRole("radio", { name: /^fixer/ }).querySelector("[data-face]")).toBeNull();
     expect(picker.getByText("Each project sets its models.")).toBeTruthy();
     const settings = picker.getByRole("link", { name: "Open Settings" });
     expect(settings.getAttribute("href")).toBe("/settings/project#runners");
@@ -162,7 +170,7 @@ describe("the runner of a step in Studio", () => {
 
   it("says the name alone while the settings of the project are on their way", async () => {
     await inspect(step("agent", [["runner", "builder"]]), { config: null });
-    expect(await control("Runner: builder")).toBeTruthy();
+    expect((await control("Runner: builder")).querySelector("[data-face]")).toBeNull();
     expect(screen.queryByText(/not in payments-api/)).toBeNull();
   });
 

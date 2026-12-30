@@ -1173,6 +1173,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         external_refs: Vec::new(),
         project: Some("shop".into()),
         stopped_on: None,
+        resumes_at: None,
     };
 
     struct EnterpriseFlowTransport {
@@ -2552,11 +2553,14 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
             s.work_inbox.selected_detail.is_none(),
             "decode failure on incompatible wire shape must clear stale selected_detail"
         );
-        assert!(s
-            .work_inbox
-            .detail_error
-            .as_deref()
-            .is_some_and(|m| m.contains("decode")));
+        assert!(
+            s.work_inbox
+                .detail_error
+                .as_deref()
+                .is_some_and(|m| m.contains("unexpected response") && !m.contains("missing field")),
+            "expected plain-English decode notice, got {:?}",
+            s.work_inbox.detail_error
+        );
     });
 
     // 5. Transient Unavailable error clears stale detail; Forbidden error revokes cached item & review.
@@ -2888,6 +2892,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     external_refs: Vec::new(),
                     project: Some("vault".into()),
                     stopped_on: None,
+                    resumes_at: None,
                 };
 
                 match method {
@@ -2992,12 +2997,14 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 node: NodePath::parse("external-data-gate").unwrap(),
                                 open: true,
                                 question: "Approve external operation data before running?".into(),
+                                detail: None,
                                 menu: vec![DecisionMenuEntry {
                                     option: OptionId::parse("approve").unwrap(),
                                     offered: true,
                                     not_offered_reason: None,
                                     label: "Approve".to_string(),
                                     grant: None,
+                                    leaves_undone: None,
                                     to_node: Some(NodePath::parse("execute").unwrap()),
                                     next_round: None,
                                     max_rounds: None,
@@ -3009,6 +3016,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 }],
                                 recommendation: None,
                                 plan: None,
+                                card: None,
+                                approval: None,
                                 questions: None,
                                 document_deliverers: BTreeMap::new(),
                                 base_criteria: Vec::new(),

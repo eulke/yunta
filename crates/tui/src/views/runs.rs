@@ -314,25 +314,35 @@ fn render_queue(
     head.extend(summary.in_cells(room, theme));
     head.push(Span::styled(format!(" {filter}"), theme.tone(Tone::Accent)));
     lines.push(Line::from(head));
-    if let Some(message) = app
-        .last_error
-        .as_ref()
-        .map(super::error_line)
-        .or_else(|| {
-            app.maintenance_reason()
-                .map(|reason| format!("{reason}  M migrations"))
-        })
-        .or_else(|| app.connection.stale_notice.clone())
-        .or_else(|| {
-            (!app.connection.connected || app.connection.resyncing)
-                .then(|| "Showing last update. Press r to refresh.".to_string())
-        })
-        .or_else(|| app.notice.as_ref().map(|notice| theme.words(notice)))
-    {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&message, w, theme.ellipsis()),
-            theme.tone(Tone::Warning),
-        )));
+    if let Some(error) = super::error_summary_rows(app, w) {
+        for chunk in error {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+    } else if let Some(reason) = app.maintenance_reason() {
+        for chunk in hard_wrap_tokens(&format!("{reason}  M migrations"), w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
+    } else if let Some(stale) = &app.connection.stale_notice {
+        for chunk in hard_wrap_tokens(stale, w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
+    } else if !app.connection.connected || app.connection.resyncing {
+        let msg = match &app.connection.detail {
+            Some(detail) => format!("{detail} Showing last update. Press r to refresh."),
+            None => "Showing last update. Press r to refresh.".to_string(),
+        };
+        let tone = if !app.connection.connected {
+            Tone::Danger
+        } else {
+            Tone::Warning
+        };
+        for chunk in hard_wrap_tokens(&msg, w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(tone))));
+        }
+    } else if let Some(notice) = &app.notice {
+        for chunk in hard_wrap_tokens(&theme.words(notice), w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
     }
     if app.filter_active || !app.run_filter.is_empty() {
         let query = if app.filter_active {
@@ -533,7 +543,7 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
             actions.push(("d", "Review"));
         } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
             actions.push(("u", same_model_button(run)));
-        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
+        } else if run.status.goes_on_by_itself() && app.can(Method::RunStop) {
             actions.push(("x", "Stop"));
         }
         actions
@@ -998,11 +1008,12 @@ fn render_inspector(
             None => "Receipt",
         };
         facts.add(verdict, digest.to_string(), Tone::Default);
-    } else {
-        let active = run.sessions.iter().find(|s| s.active);
-        if let Some(talk) = active.and_then(|it| conversation_of(&run.sessions, &it.id)) {
-            let session = format!("{} / {}", talk.first().node, role_of(&talk));
-            facts.add("Session", session, Tone::Default);
+    } else if let Some(active) = run.sessions.iter().find(|s| s.active) {
+        if let Some(talk) = conversation_of(&run.sessions, &active.id) {
+            let role = role_of(&talk);
+            let who = crate::theme::with_runner(role, Some(role), &active.runner, active.icon);
+            let session = format!("{} / {who}", talk.first().node);
+            facts.add("Session", theme.words(&session), Tone::Default);
             facts.add_models("Model", &talk.figure());
         }
     }

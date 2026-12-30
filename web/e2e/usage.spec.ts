@@ -1,5 +1,4 @@
-// What a run uses and where it stops, against a real daemon whose Claude Code is its protocol
-// double: every session of it says that it used 90,000 tokens, which cost $0.90.
+// What a run uses and where it stops, against a real daemon with a scripted provider.
 
 import { expect, type Page } from "@playwright/test";
 import { newRunOf } from "./newRun";
@@ -24,12 +23,38 @@ test.use({ actionTimeout: 10_000 });
 const CLIS = { uses: 90_000 };
 
 const limit = (page: Page) => page.getByRole("button", { name: /^Limit: / });
-const used = (page: Page) => page.locator(".run-head").getByRole("button", { name: /^Used / });
+const used = (page: Page) => page.locator(".run-foot").getByRole("button", { name: /^Used / });
 const start = (page: Page) => page.getByRole("button", { name: "Start run", exact: true }).click();
 
 async function finished(page: Page) {
   await expect(page.locator(".run-head .run-status")).toHaveText(/^Finished/i, { timeout: 30_000 });
 }
+
+// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/server/src/dispatch.rs`, `web/src/protocol/toldRuns.ts`
+test("the limit shows what the active step costs before the turn ends", async ({ page, yunta }) => {
+  await yunta.start({
+    builds: [
+      {
+        until: "false",
+        turn: [
+          { action: "usage", input: 1_190_000, output: 0, cached: 0 },
+          { action: "wait_for_interrupt" },
+        ],
+      },
+    ],
+  });
+  await newRunOf(page, "build");
+  await limit(page).click();
+  const cost = page.getByRole("textbox", { name: "Cost", exact: true });
+  await cost.fill("25");
+  await cost.press("Enter");
+  await start(page);
+  const current = page.locator(".run-step").getByText(/^\$\d+\.\d+$/);
+  await expect(current).toBeVisible({ timeout: 30_000 });
+  const amount = await current.innerText();
+  await expect(used(page)).toHaveText(`${amount} / $25`);
+  await expect(used(page)).toHaveAccessibleName(/in progress/);
+});
 
 test("stops at the limit a person writes, goes on with what they add, and says what it cost", async ({
   page,
@@ -50,11 +75,14 @@ test("stops at the limit a person writes, goes on with what they add, and says w
     box.getByRole("heading", { name: "The run reached its limit. How should it go on?" }),
   ).toBeVisible({ timeout: 30_000 });
   await expect(box).toContainText("$1.80, over the run's limit of $1.50.");
-  await expect(used(page)).toHaveAccessibleName(/^Used \$1\.80 of \$1\.50/);
+  const budget = box.locator(".run-bar").getByRole("button", { name: /^Used \$1\.80 of \$1\.50/ });
+  await expect(budget).toHaveText("$1.80 / $1.50");
+  await expect(budget.locator("circle[stroke-dasharray]")).toBeVisible();
   await accessible(page);
   await box.getByRole("textbox", { name: "Another amount" }).fill("$2");
   const sign = await asks("Grant this amount");
   await expect(confirmation).toContainText("New limit $3.50, $1.70 left");
+  await expect(budget).toHaveText("$1.80 / $1.50");
   expect(await overflowOf(page)).toBeLessThanOrEqual(1);
   await expect(sign).toHaveText(/^Grant the run \$2 more/);
   await sign.click();
@@ -62,6 +90,7 @@ test("stops at the limit a person writes, goes on with what they add, and says w
   await finished(page);
 
   await expect(used(page)).toHaveAccessibleName(/^Used \$2\.70/);
+  await expect(used(page)).toHaveText("Used $2.70");
   await used(page).click();
   const card = page.getByRole("dialog", { name: "Usage" });
   await expect(card.getByRole("listitem").filter({ hasText: "Opus 5.6" })).toContainText("$2.70");

@@ -2,9 +2,10 @@
 
 use serde_json::json;
 use yunta_domain::organizations::{Organization, Team};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 
-use super::{CliOutput, CommandCtx};
+use super::{unreadable_file_error, CliOutput, CommandCtx};
 use crate::cli::{OrganizationAction, TeamAction};
 
 pub(super) async fn handle_organization(
@@ -25,15 +26,21 @@ pub(super) async fn handle_organization(
                 let raw = match tokio::fs::read(&path).await {
                     Ok(bytes) => bytes,
                     Err(err) => {
-                        return CliOutput::err(
-                            format!("Cannot read {}. {err}\n", path.display()),
-                            1,
-                        );
+                        return ctx.render_error_with_code(&unreadable_file_error(&path, &err), 1);
                     }
                 };
                 match serde_json::from_slice::<Organization>(&raw) {
                     Ok(org) => org,
-                    Err(err) => return CliOutput::err(format!("Invalid organization. {err}\n"), 2),
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), error = %err, "invalid organization JSON");
+                        return ctx.render_error(
+                            &ProtocolError::invalid(
+                                "invalid_organization_json",
+                                format!("Invalid organization JSON in `{}`.", path.display()),
+                            )
+                            .with_fix("Fix the organization JSON and try again."),
+                        );
+                    }
                 }
             } else {
                 Organization {
@@ -79,15 +86,21 @@ pub(super) async fn handle_team(ctx: &CommandCtx<'_>, action: TeamAction) -> Cli
                 let raw = match tokio::fs::read(&path).await {
                     Ok(bytes) => bytes,
                     Err(err) => {
-                        return CliOutput::err(
-                            format!("Cannot read {}. {err}\n", path.display()),
-                            1,
-                        );
+                        return ctx.render_error_with_code(&unreadable_file_error(&path, &err), 1);
                     }
                 };
                 match serde_json::from_slice::<Team>(&raw) {
                     Ok(t) => t,
-                    Err(err) => return CliOutput::err(format!("Invalid team. {err}\n"), 2),
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), error = %err, "invalid team JSON");
+                        return ctx.render_error(
+                            &ProtocolError::invalid(
+                                "invalid_team_json",
+                                format!("Invalid team JSON in `{}`.", path.display()),
+                            )
+                            .with_fix("Fix the team JSON and try again."),
+                        );
+                    }
                 }
             } else {
                 Team {

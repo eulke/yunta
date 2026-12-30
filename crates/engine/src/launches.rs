@@ -196,7 +196,7 @@ pub(crate) fn is_done(state: &RunState, path: &NodePath) -> bool {
     let finished = |path: &NodePath| {
         state.nodes.get(path).is_some_and(|node| {
             node.last_finished_visit == Some(node.visits)
-                && !(node.in_flight || node.owed_by_route || node.last_failed.is_some())
+                && !(node.work.is_open() || node.owed_by_route || node.last_failed.is_some())
         })
     };
     let mut calls = std::iter::successors(path.parent(), NodePath::parent);

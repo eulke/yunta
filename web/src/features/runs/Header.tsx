@@ -1,13 +1,12 @@
 import { Link, useLocation } from "@tanstack/react-router";
 import { ArrowLeft, Ellipsis, MessageCircleQuestion } from "lucide-react";
-import { DropdownMenu } from "radix-ui";
+import { DropdownMenu, Tooltip } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import { RouteRail } from "../../components/RouteRail";
 import { markOf } from "../../lib/marks";
 import { copyText } from "../../lib/ui-helpers";
 import { useRunScreen } from "./runScreen";
-import { type MenuAct, RESUME_FROM_CHECKPOINT, type Standing, standingSays } from "./runWindow";
-import { HeaderMeter } from "./UsageCard";
+import { type MenuAct, RESUME_FROM_CHECKPOINT, type Header as TopOfTheRun } from "./runWindow";
 import { useClock, useWindow } from "./useLiveRun";
 
 /** What the run is doing, whether it needs the reader, and everything that opens from it. */
@@ -19,7 +18,7 @@ export function Header({
   leads: (item: MenuAct) => boolean;
   onPick: (item: MenuAct) => void;
 }) {
-  const { live, open, openChat, goTo } = useRunScreen();
+  const { live, openChat, goTo } = useRunScreen();
   const now = useClock(live);
   const model = useWindow(live);
   const header = model.header(now);
@@ -46,25 +45,29 @@ export function Header({
         {header ? (
           <>
             <div className="run-meta">
-              <Status standing={header.standing} calm={header.calm} />
-              {header.meter ? <HeaderMeter meter={header.meter} now={now} /> : null}
-              <button
-                type="button"
-                className="run-link run-opens-record"
-                onClick={() => open({ kind: "record", section: "events" })}
-              >
-                Record
-              </button>
+              <Status {...header} />
               {model.sideChatIsOpen ? null : (
-                <button
-                  type="button"
-                  id={SIDE_CHAT_BUTTON}
-                  className="run-opens-chat"
-                  onClick={openChat}
-                >
-                  <MessageCircleQuestion aria-hidden />
-                  Side chat
-                </button>
+                <Tooltip.Provider>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger asChild>
+                      <button
+                        type="button"
+                        id={SIDE_CHAT_BUTTON}
+                        className="run-opens-chat"
+                        aria-label="Side chat"
+                        aria-keyshortcuts="a"
+                        onClick={openChat}
+                      >
+                        <MessageCircleQuestion aria-hidden />
+                      </button>
+                    </Tooltip.Trigger>
+                    <Tooltip.Portal>
+                      <Tooltip.Content side="bottom" sideOffset={4} className="run-tip">
+                        Side chat <kbd>A</kbd>
+                      </Tooltip.Content>
+                    </Tooltip.Portal>
+                  </Tooltip.Root>
+                </Tooltip.Provider>
               )}
               <Menu items={header.menu.filter(({ does }) => leads(does))} onPick={onPick} />
             </div>
@@ -102,11 +105,11 @@ export function Header({
 /** The id of the button that opens the side chat, which takes the focus back from it. */
 export const SIDE_CHAT_BUTTON = "run-side-chat-button";
 
-export function Status({ standing, calm }: { standing: Standing; calm: string }) {
+export function Status({ standing, says, calm }: Pick<TopOfTheRun, "standing" | "says" | "calm">) {
   return (
     <>
       <span className="run-status" data-toned data-mark={markOf("Standing", standing)}>
-        {standingSays(standing)}
+        {says}
       </span>
       {calm ? <span className="run-calm">{calm}</span> : null}
     </>
@@ -120,11 +123,14 @@ function Menu({
   items: readonly { readonly does: MenuAct; readonly label: string }[];
   onPick: (item: MenuAct) => void;
 }) {
+  const { open } = useRunScreen();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const showRecord = useRef(false);
   const [isOpen, setIsOpen] = useState(false);
   return (
     <DropdownMenu.Root open={isOpen} onOpenChange={setIsOpen}>
       <DropdownMenu.Trigger asChild>
-        <button type="button" className="run-menu-button" aria-label="More actions">
+        <button ref={trigger} type="button" className="run-menu-button" aria-label="More actions">
           <Ellipsis aria-hidden />
         </button>
       </DropdownMenu.Trigger>
@@ -136,11 +142,25 @@ function Menu({
           className="run-menu"
           // What was picked gives the focus: the confirmation it opened, or the button again.
           onCloseAutoFocus={(event) => {
-            if (document.activeElement && document.activeElement !== document.body) {
+            if (showRecord.current) {
+              event.preventDefault();
+              showRecord.current = false;
+              // Record gives focus back to its opener. The menu item is gone when it closes.
+              trigger.current?.focus({ preventScroll: true });
+              open({ kind: "record", section: "events" });
+            } else if (document.activeElement && document.activeElement !== document.body) {
               event.preventDefault();
             }
           }}
         >
+          <DropdownMenu.Item
+            aria-keyshortcuts="["
+            onSelect={() => {
+              showRecord.current = true;
+            }}
+          >
+            Record
+          </DropdownMenu.Item>
           {items.map(({ does, label }) => {
             const copies = COPIES[does];
             return copies ? (

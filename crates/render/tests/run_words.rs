@@ -14,12 +14,13 @@ use serde_json::{json, Value};
 use yunta_domain::breakdown::Breakdown;
 use yunta_domain::code_folds::{self, LineKind};
 use yunta_domain::config::ReadMode;
-use yunta_domain::document::{Part, Passage};
+use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{NodePath, TaskId, Timestamp};
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::meter::{Meter, Metered};
-use yunta_domain::outline::{BaseStatus, TaskProof};
+use yunta_domain::outline::BaseStatus;
+use yunta_domain::plan::figures::resumes;
 use yunta_domain::spend::{SpendLimit, TokenTotals, Used};
 use yunta_protocol::methods::Role;
 use yunta_protocol::thread::{
@@ -31,12 +32,13 @@ use yunta_protocol::views::{
     SessionAccounting, StepStanding,
 };
 use yunta_render::mark::tone_of;
+use yunta_render::plan::card::sign;
 use yunta_render::relay::step_agents;
-use yunta_render::run_window::evidence::{self, RoundBefore};
+use yunta_render::run_window::evidence::{self, heading, RoundBefore};
 use yunta_render::run_window::record::{self, Fact, FactValue, ReceiptStanding};
 use yunta_render::run_window::{
-    visits_say, Asks, EarlierRow, LineTone, MessageState, NoteStanding, RunWindow, Standing,
-    TonedLine,
+    visits_say, Asks, EarlierRow, LineTone, MessageState, NoteOn, NoteStanding, RunWindow,
+    Standing, TonedLine,
 };
 use yunta_render::usage::{TokenKind, UNCERTAIN};
 use yunta_render::views::{checks_failed, run_mark, run_word, RunGroup};
@@ -56,9 +58,9 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
     let runs = RecordedRun::all().unwrap();
     let words = json!({
         "runs": runs.iter().map(run_says).collect::<Vec<_>>(),
-        "tasks": tasks(),
         "judged": judged(),
         "locations": locations(),
+        "proof_files": proof_files(),
         "rounds": rounds(),
         "usage": usage(),
         "steps": steps(),
@@ -71,7 +73,15 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
         "events": events(),
         "failures": failures(),
         "sentences": sentences(),
+        "headings": headings(),
+        "signs": {
+            "changed": sign::CHANGED,
+            "worse": sign::WORSE,
+            "unprotected": sign::UNPROTECTED,
+            "in_the_box": NoteOn::Held.says(""),
+        },
         "code": code(),
+        "resumes": resumes_when(),
         "marks": Mark::ALL.map(|mark| json!({
             "mark": mark,
             "word": mark.word(),
@@ -98,6 +108,48 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
 
 // What is said of a recorded run.
 
+/// A run that waits for a day, as it reads on a Tuesday at 14:20 in Buenos Aires.
+fn resumes_when() -> Value {
+    let zone = "America/Argentina/Buenos_Aires";
+    let there = jiff::tz::TimeZone::get(zone).unwrap();
+    let millis = |local: &str| {
+        let local: jiff::civil::DateTime = local.parse().unwrap();
+        there.to_timestamp(local).unwrap().as_millisecond()
+    };
+    let now = millis("2026-12-29T14:20");
+    let days = [
+        "2026-12-29T14:19",
+        "2026-12-29T14:20",
+        "2026-12-29T23:59",
+        "2026-12-30T00:00",
+        "2026-12-30T09:05",
+        "2027-01-01T09:30",
+        "2027-01-04T00:00",
+        "2027-01-05T00:00",
+        "2027-01-05T14:20",
+        "2028-02-29T07:00",
+    ];
+    let says = days.map(|day| {
+        let at = millis(day);
+        let says = resumes(
+            Timestamp::from_millis(at),
+            Timestamp::from_millis(now),
+            &there,
+        );
+        json!({ "at": at, "now": now, "zone": zone, "says": says })
+    });
+    // The same moment is another day somewhere else.
+    let at = millis("2026-12-29T23:30");
+    let madrid = jiff::tz::TimeZone::get("Europe/Madrid").unwrap();
+    let far = resumes(
+        Timestamp::from_millis(at),
+        Timestamp::from_millis(now),
+        &madrid,
+    );
+    let far = json!({ "at": at, "now": now, "zone": "Europe/Madrid", "says": far });
+    says.into_iter().chain([far]).collect()
+}
+
 fn run_says(state: &RecordedRun) -> Value {
     let RecordedRun {
         state,
@@ -109,19 +161,6 @@ fn run_says(state: &RecordedRun) -> Value {
     } = state;
     let entries = &thread.entries;
     let bodies = || entries.iter().map(|entry| &entry.body);
-    let plans = bodies().filter_map(|body| match body {
-        ThreadEntryBody::Plan {
-            document, tasks, ..
-        } => Some(json!({
-            "document": document,
-            "prepared_by": evidence::prepared_by(thread, document),
-            "tasks": tasks.iter().map(|task| json!({
-                "task": task.id,
-                "says": evidence::proof_says(task),
-            })).collect::<Vec<_>>(),
-        })),
-        _ => None,
-    });
     let findings = evidence::findings_of(thread).into_iter().map(|finding| {
         let place = evidence::place_in_a_change(entries, finding);
         json!({
@@ -142,7 +181,6 @@ fn run_says(state: &RecordedRun) -> Value {
         .find(|says| !says.is_empty());
     json!({
         "state": state,
-        "plans": plans.collect::<Vec<_>>(),
         "plan": plan.as_ref().map(|plan| plan_says(plan, thread)),
         "findings": findings.collect::<Vec<_>>(),
         "round": round.map(round_says),
@@ -203,7 +241,7 @@ fn plan_says(read: &RunPlan, thread: &RunThread) -> Value {
         .into_iter()
         .filter(|finding| !finding.settled)
         .collect();
-    let tasks = read.plan.tasks.iter().map(|task| {
+    let tasks = read.plan.steps.iter().map(|task| {
         let proves = evidence::proves_of(task, read).into_iter();
         let files = evidence::proof_files_of(task, read).into_iter();
         let about = open
@@ -217,15 +255,10 @@ fn plan_says(read: &RunPlan, thread: &RunThread) -> Value {
                 "before": one.before,
             })).collect::<Vec<_>>(),
             "proof_files": files.map(|(path, _)| path).collect::<Vec<_>>(),
-            "waits_for": evidence::waits_for(task, read),
             "findings": about.map(|finding| &finding.id).collect::<Vec<_>>(),
         })
     });
-    json!({
-        "rest": evidence::rest_says(&read.plan),
-        "proofs": evidence::proofs_say(read),
-        "tasks": tasks.collect::<Vec<_>>(),
-    })
+    json!({ "tasks": tasks.collect::<Vec<_>>() })
 }
 
 fn round_says(round: RoundBefore) -> Value {
@@ -374,29 +407,6 @@ fn recorded(state: &str) -> RecordedRun {
     RecordedRun::in_state(state).unwrap()
 }
 
-fn tasks() -> Value {
-    let built = recorded("ship");
-    let task = built
-        .thread
-        .entries
-        .iter()
-        .find_map(|entry| match &entry.body {
-            ThreadEntryBody::Plan { tasks, .. } => tasks.first(),
-            _ => None,
-        });
-    let task = task.unwrap();
-    let commit = "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a".to_string();
-    let cases = TaskProof::ALL.into_iter().flat_map(|proof| {
-        [Some(commit.clone()), None].map(|commit| {
-            let mut task = task.clone();
-            task.proof = proof;
-            task.commit = commit;
-            json!({ "task": task, "says": evidence::proof_says(&task) })
-        })
-    });
-    cases.collect()
-}
-
 fn judged() -> Value {
     let plan = recorded("ship").plan.unwrap();
     let criterion = plan.base_criteria.first().unwrap();
@@ -413,7 +423,7 @@ fn judged() -> Value {
 
 fn locations() -> Value {
     let plan = recorded("ship").plan.unwrap();
-    let mut task = plan.plan.tasks.into_iter().next().unwrap();
+    let mut task = plan.plan.steps.into_iter().next().unwrap();
     task.id = TaskId::parse("cap").unwrap();
     task.changes.truncate(1);
     task.changes[0].at = "src/retry.rs".to_string();
@@ -422,10 +432,10 @@ fn locations() -> Value {
         "cap",
         "cap:c1",
         "capped",
-        "task:cap",
-        "task:cap:c1",
-        "task:cap/title",
-        "task:capped",
+        "step:cap",
+        "step:cap:c1",
+        "step:cap/title",
+        "step:capped",
         "proof:cap:1",
         "proof_file:cap:tests/retry.sh",
         "change:cap:src/retry.rs",
@@ -447,6 +457,41 @@ fn locations() -> Value {
     json!({ "task": task, "at": at })
 }
 
+/// A plan with a file that no step names. Its first step names one of its own, the next ones name
+/// none, and the last one is for somebody who is no agent.
+fn proof_files() -> Value {
+    let mut read = recorded("ship").plan.unwrap();
+    read.proof_files
+        .insert("tests/of_nobody.sh".to_string(), "exit 0\n".to_string());
+    read.base_criteria.clear();
+    for (at, step) in read.plan.steps.iter_mut().enumerate() {
+        step.criteria.truncate(usize::from(at == 0));
+        for criterion in &mut step.criteria {
+            if let TaskCriterion::Cmd { proof, .. } = criterion {
+                *proof = vec!["tests/caps_at_thirty_seconds.sh".to_string()];
+            }
+        }
+    }
+    let mut last = read.plan.steps[1].clone();
+    last.id = TaskId::parse("by-hand").unwrap();
+    last.who = Some("You".to_string());
+    read.plan.steps.push(last);
+    let steps = read.plan.steps.iter().map(|step| {
+        let files = evidence::proof_files_of(step, &read).into_iter();
+        let files: Vec<&str> = files.map(|(path, _)| path).collect();
+        json!({ "step": step.id, "files": files })
+    });
+    let steps: Vec<Value> = steps.collect();
+    json!({
+        "read": {
+            "plan": read.plan,
+            "base_criteria": read.base_criteria,
+            "proof_files": read.proof_files,
+        },
+        "steps": steps,
+    })
+}
+
 fn rounds() -> Value {
     let RecordedRun {
         thread, decision, ..
@@ -462,7 +507,7 @@ fn rounds() -> Value {
     let round = before.previous_round.as_mut().unwrap();
     round.answer_text = Some("Keep the first waits as they are.".to_string());
     let part = |path: &str| Part::ProofFile {
-        task: TaskId::parse("cap").unwrap(),
+        step: TaskId::parse("cap").unwrap(),
         path: path.to_string(),
     };
     let answer = round.notes[0].answers[0].clone();
@@ -486,10 +531,10 @@ fn rounds() -> Value {
     round.notes[1].answers.clear();
     round.notes[1].passage_status = Some(PartDiffState::Gone);
     round.part_changes = [
-        ("task:cap", PartDiffState::Stands),
-        ("task:docs", PartDiffState::Gone),
-        ("task:overflow", PartDiffState::Changed),
-        ("task:one_nobody_names", PartDiffState::New),
+        ("step:cap", PartDiffState::Stands),
+        ("step:docs", PartDiffState::Gone),
+        ("step:overflow", PartDiffState::Changed),
+        ("step:one_nobody_names", PartDiffState::New),
     ]
     .map(|(part, state)| (part.to_string(), state))
     .into();
@@ -732,7 +777,7 @@ fn sentences() -> Value {
     json!({
         "nothing_before_this_round": evidence::NOTHING_BEFORE_THIS_ROUND,
         "no_findings": evidence::NO_FINDINGS,
-        "no_task": evidence::NO_TASK,
+        "no_step": evidence::NO_STEP,
         "no_plan": evidence::NO_PLAN,
         "no_change": evidence::NO_CHANGE,
         "no_lines": evidence::NO_LINES,
@@ -744,6 +789,32 @@ fn sentences() -> Value {
         "no_receipt": record::NO_RECEIPT,
         "receipt_comes": record::RECEIPT_COMES,
         "no_events": record::NO_EVENTS,
+    })
+}
+
+/// What stands over each thing that opens beside a card, and over each part of a step.
+fn headings() -> Value {
+    json!({
+        "proofs": heading::PROOFS,
+        "touches": heading::TOUCHES,
+        "sources": heading::SOURCES,
+        "findings": heading::FINDINGS,
+        "round": heading::ROUND,
+        "changes": heading::CHANGES,
+        "leaves": heading::LEAVES,
+        "risks": heading::RISKS,
+        "choices": heading::CHOICES,
+        "proof": heading::PROOF,
+        "invariants": heading::INVARIANTS,
+        "scope": heading::SCOPE,
+        "uses": heading::USES,
+        "shapes": heading::SHAPES,
+        "notes": heading::NOTES,
+        "talk": heading::TALK,
+        "outside": heading::OUTSIDE,
+        "read": heading::READ,
+        "missed": heading::MISSED,
+        "planned_by": heading::PLANNED_BY,
     })
 }
 

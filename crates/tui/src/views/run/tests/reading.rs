@@ -288,6 +288,33 @@ fn a_draft_is_there_when_somebody_comes_back() {
     assert_eq!(seen.says(&seen.the_box(), "Mind the overflow"), Ok(()));
 }
 
+/// The letters shown on an error belong to the draft while the person writes.
+/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/run.rs`, `crates/tui/src/views/mod.rs`
+#[test]
+fn error_shortcuts_leave_a_draft_alone() {
+    let mut watched = Watched::open("building", SMALL, &plain());
+    watched.tell(News::Error(ProtocolError::internal("Check failed.")));
+    let reading = watched.at.look();
+    assert_eq!(reading.says(&reading.over_the_keys(), "E details"), Ok(()));
+
+    watched.letter('m');
+    watched.types("EX");
+    let writing = watched.at.look();
+    assert_eq!(writing.says(&writing.the_box(), "EX"), Ok(()));
+    assert_eq!(
+        writing.says(&writing.over_the_keys(), "Check failed."),
+        Ok(())
+    );
+    assert!(
+        !writing.over_the_keys().contains("E details"),
+        "{}",
+        writing.grid()
+    );
+    watched.press(KeyCode::Esc);
+    let reading = watched.at.look();
+    assert_eq!(reading.says(&reading.over_the_keys(), "E details"), Ok(()));
+}
+
 /// A connection that drops says so over the keys, takes nothing the person wrote, and reads the
 /// whole window again when it is back.
 #[test]
@@ -303,11 +330,7 @@ fn a_dropped_connection_says_so_and_loses_nothing() {
     watched.is_silent = true;
     watched.tell(link(false, false));
     let seen = watched.at.look();
-    let offline = watched
-        .screen()
-        .window
-        .header(watched.at.app.now)
-        .expect("the run was read");
+    let offline = watched.screen().header().expect("the run was read");
     let says = &offline.lines.first().expect("the link has a line").text;
     assert_eq!(seen.says(&seen.over_the_keys(), says), Ok(()));
     assert_eq!(seen.says(&seen.the_box(), "Mind the overflow"), Ok(()));

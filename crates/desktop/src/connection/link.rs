@@ -13,7 +13,7 @@ use gpui::Context;
 use tokio::sync::{broadcast, watch};
 
 use super::DaemonConnection;
-use crate::workspace::ConnectionState;
+use crate::workspace::{ConnectionState, DaemonProblem};
 
 /// How long the app waits between two looks for the daemon: soon enough to be there when a person
 /// goes back to the window after starting it. A look costs one failed connect.
@@ -99,8 +99,9 @@ impl DaemonConnection {
             return;
         }
         self.store.update(cx, |s, cx| {
-            s.connection_state =
-                ConnectionState::Disconnected("The daemon closed the connection.".to_string());
+            s.connection_state = ConnectionState::Disconnected(DaemonProblem::offline(
+                "The daemon closed the connection.",
+            ));
             cx.notify();
         });
         self.wait_for_the_daemon(cx);

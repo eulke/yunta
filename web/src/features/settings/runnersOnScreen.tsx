@@ -10,7 +10,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { onScreenOf, settle } from "../../lib/onScreen";
-import type { ConfigEdit } from "../../protocol/generated";
+import { type ConfigEdit, RUNNER_PERSONALITY_MAX_CHARS } from "../../protocol/generated";
 import { CHOOSE_A_MODEL, LOOK_FOR_NEW_MODELS } from "../models/modelPicker";
 import {
   answerCase,
@@ -320,6 +320,59 @@ function shownFallback(row: HTMLElement): ShownFallback {
 /** Every case of the runners, on a screen `width` pixels wide. */
 export function runRunnersOn(width: number) {
   atTheMoment(now);
+  it("keeps a runner's face and working style together when reopening and clearing them", async () => {
+    onScreenOf(width);
+    const place = { runners: { builder: { provider: "claude", model: "opus" } } };
+    answerCase({ name: "identity", rule: "", place: { settings: place }, steps: [] }, {});
+    const edits: ConfigEdit[] = [];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Layer place={place} answers onEdits={(changes) => edits.push(...changes)} />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ delay: null });
+    const edit = screen.getByRole("button", { name: "Edit identity for builder" });
+    await user.click(edit);
+    const owl = screen.getByRole("radio", { name: "Owl" });
+    await user.click(owl);
+    await user.keyboard("{ArrowRight>}");
+    await settle();
+    await user.keyboard("{/ArrowRight}");
+    expect(screen.getByRole("radio", { name: "Fox", checked: true })).toBe(document.activeElement);
+    await user.type(
+      screen.getByRole("textbox", { name: "Personality" }),
+      "Check first.{Enter}Ask why.",
+    );
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(editedRunners(place.runners, edits)).toEqual({
+      builder: { ...place.runners.builder, icon: "fox", personality: "Check first.\nAsk why." },
+    });
+    await user.click(edit);
+    expect(screen.getByRole("radio", { name: "Fox", checked: true })).toBe(document.activeElement);
+    await user.click(screen.getByRole("button", { name: "Use default" }));
+    await user.clear(screen.getByRole("textbox", { name: "Personality" }));
+    await user.keyboard("{Escape}");
+    expect(editedRunners(place.runners, edits).builder).toMatchObject({
+      icon: "fox",
+      personality: "Check first.\nAsk why.",
+    });
+    await user.click(edit);
+    await user.click(screen.getByRole("button", { name: "Use default" }));
+    const text = screen.getByRole("textbox", { name: "Personality" });
+    await user.clear(text);
+    await user.paste(`${"🦉".repeat(RUNNER_PERSONALITY_MAX_CHARS)}x`);
+    expect(screen.getByRole("alert").textContent).toContain("Remove 1 character");
+    const done = screen.getByRole("button", { name: "Done" });
+    expect(done.hasAttribute("disabled")).toBe(true);
+    await user.keyboard("{Backspace}");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(done.hasAttribute("disabled")).toBe(false);
+    await user.clear(text);
+    await user.click(done);
+    expect(editedRunners(place.runners, edits)).toEqual(place.runners);
+    expect(edit).toBe(document.activeElement);
+  });
+
   const settings = cases.flatMap((scriptCase) =>
     "settings" in scriptCase.place
       ? [[scriptCase.name, scriptCase, scriptCase.place.settings] as const]

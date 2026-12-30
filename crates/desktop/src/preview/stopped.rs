@@ -99,6 +99,7 @@ pub(crate) fn question() -> DecisionView {
         recommended: false,
         label: label.to_string(),
         grant: None,
+        leaves_undone: None,
     };
     DecisionView {
         id: question_id(),
@@ -112,9 +113,12 @@ pub(crate) fn question() -> DecisionView {
              no fallback. Wait and retry, or go on with another model.",
             SORT.path, SORT.runner
         ),
+        detail: None,
         menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
+        card: None,
+        approval: None,
         questions: None,
         document_deliverers: BTreeMap::new(),
         base_criteria: Vec::new(),
@@ -143,6 +147,7 @@ fn session(at: Step) -> StoppedSessionView {
         provider: (asks_for.as_ref()).map_or_else(ProviderId::example, |it| it.provider.clone()),
         model: asks_for.as_ref().and_then(models::today),
         runner,
+        icon: asks_for.and_then(|runner| runner.icon),
         role: None,
         refused: Vec::new(),
         distinct: None,
@@ -201,6 +206,7 @@ fn run(id: &str, workflow: &str, request: &str, (at, stands): (Step, StepStandin
         stop_reason: Some(StopReason::Person),
         limit_reached: None,
         stopped_on: Some(session(at)),
+        resumes_at: None,
         outcome: None,
         request: Some(request.to_owned()),
         base_sha: "4a91c8e".to_owned(),

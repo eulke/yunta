@@ -16,8 +16,9 @@
 // wrote and did not send (`written`) and takes it back (`restore`).
 
 import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
-import { formatRunnerChange, partKey, shortRunId } from "../../lib/format";
+import { formatRunnerChange, isLive, partKey, resumes, shortRunId } from "../../lib/format";
 import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
+import { inlineText, presentInline } from "../../lib/presentError";
 import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import {
@@ -44,6 +45,8 @@ import {
   type ExactModel,
   type FindingView,
   type GrantProposalView,
+  type HowFar,
+  type LeewayOption,
   type LimitReachedView,
   type Measure,
   type Meter,
@@ -53,11 +56,13 @@ import {
   type ModelPick,
   type NoteDestination,
   type NoteView,
+  type NotInThePlan,
+  type OutsidePlanChoice,
   type Part,
   type PartNote,
   type Passage,
+  type PlanApproval,
   type PlanFitView,
-  type PlanStanding,
   type ProtocolError,
   type ProviderModelsView,
   type ProviderQuotasParams,
@@ -110,9 +115,12 @@ import {
   isSameModel,
   plainFigure,
   type Relay,
+  type RunnerIdentity,
+  runnerOf,
   type Writer,
 } from "../models/relay";
 import { capital } from "../models/words";
+import { presentStartError } from "../new-run/newRun";
 import { startsAgain } from "./limitWords";
 import { closestLimit, limitToRaise } from "./runView";
 import { about, due, span } from "./timeWords";
@@ -227,9 +235,11 @@ export interface Quoted {
   readonly document: string | null;
   /** The line is one the run took out, numbered as the base has it. */
   readonly removed: boolean;
-  /** What it says: the line, the title of the task, the choice. */
+  /** What it says: the line, the title of the step, the choice. */
   readonly words: string;
 }
+
+type Audience = "agent" | "side_chat";
 
 export type Action =
   /**
@@ -242,9 +252,15 @@ export type Action =
   /** Brings an open decision to the box: its address, its row, `1 of 2 decisions`. */
   | { readonly kind: "go_to"; readonly decision: string }
   | { readonly kind: "write_to"; readonly to: AddresseeKind }
+  | { readonly kind: "address_message"; readonly audience: Audience }
   | { readonly kind: "write"; readonly text: string }
   /** `Quote in note`, or in what the box takes. */
   | { readonly kind: "quote"; readonly place: Quoted }
+  /**
+   * A link of a plan's card leaves `text` on `place`, for the next answer. The same press again
+   * takes it out.
+   */
+  | { readonly kind: "note"; readonly place: Quoted; readonly text: string }
   | { readonly kind: "drop_quote" }
   | { readonly kind: "keep_note" }
   /** Brings a private note back to the box. */
@@ -258,6 +274,8 @@ export type Action =
       readonly answer: string | null;
     }
   | { readonly kind: "set_amount"; readonly amount: string }
+  /** How far the run goes by itself once the plan in the box is approved. */
+  | { readonly kind: "leeway"; readonly act: LeewayAct }
   | { readonly kind: "press"; readonly press: Press }
   | { readonly kind: "pick"; readonly item: MenuAct }
   /** The model a stopped session goes on with. */
@@ -274,14 +292,17 @@ export type Action =
   | { readonly kind: "send_again"; readonly ticket: Ticket }
   /** Puts a message that did not arrive back in the box. */
   | { readonly kind: "take_back"; readonly ticket: Ticket }
-  /** A place of what a decision shows is open in the evidence. */
-  | { readonly kind: "opened"; readonly part: Part }
+  /**
+   * A place of what a decision shows is open in the evidence. `document` is the plan it is of, when
+   * the screen knows it: the same part of another round is another place.
+   */
+  | { readonly kind: "opened"; readonly part: Part; readonly document: string | null }
   /** The row of this session is open: what it says shows. */
   | { readonly kind: "listen_to"; readonly session: string }
   | { readonly kind: "stop_listening"; readonly session: string }
   | { readonly kind: "read_further_back"; readonly session: string }
   | { readonly kind: "chat"; readonly act: ChatAct }
-  /** The card of the header's meter. */
+  /** The card of the run's meter. */
   | { readonly kind: "usage"; readonly act: UsageAct };
 
 export type UsageAct =
@@ -291,6 +312,12 @@ export type UsageAct =
   | "raise_the_limit"
   /** `OPEN_USAGE`. */
   | "open_record";
+
+export type LeewayAct =
+  /** Opens the options, or closes them. */
+  | { readonly kind: "show"; readonly open: boolean }
+  /** Picks one. They stay open: a screen closes them after a pick with the mouse. */
+  | { readonly kind: "pick"; readonly choice: OutsidePlanChoice };
 
 export type ModelAct =
   | { readonly kind: "open" }
@@ -422,26 +449,25 @@ export type LineTone = "plain" | "good" | "caution" | "bad";
 export interface TonedLine {
   readonly tone: LineTone;
   readonly text: string;
+  /** The file whose change its words open. */
+  readonly opens?: string;
 }
 
 /** The run's status as its reader meets it. */
 export type Standing = keyof (typeof SCREEN_MARKS)["Standing"];
 
 /** `Needs you`, `Finished without changes`. */
-export function standingSays(standing: Standing): string {
+function standingSays(standing: Standing): string {
   return capital(wordOf("Standing", standing));
 }
 
 export interface Header {
   readonly title: string;
   readonly standing: Standing;
+  /** The standing in words. One that waits for a day says which: `Resumes Friday at 9:30`. */
+  readonly says: string;
   /** Whether the run needs the reader and when. Empty until the thread arrives. */
   readonly calm: string;
-  /**
-   * What the run used, always in sight. Its card opens with `usage`. `null` when it used nothing
-   * and nothing limits it.
-   */
-  readonly meter: Meter | null;
   readonly menu: readonly MenuItem[];
   /** What is wrong between the reader and the run, one line each. */
   readonly lines: readonly TonedLine[];
@@ -449,7 +475,7 @@ export interface Header {
   readonly offersCheckpoint: boolean;
 }
 
-/** What the card of the header's meter shows, from top to bottom. */
+/** What the card of the run's meter shows, from top to bottom. */
 export interface UsageCard {
   /** With what is left of the limit. */
   readonly meter: Meter;
@@ -478,6 +504,7 @@ export interface WaitingDecision {
   /** What to know before an answer, a line each. */
   readonly detail: string;
   readonly caution: string | null;
+  readonly notInThePlan: NotInThePlan | null;
   /** The reader is who answers it, or one of them. */
   readonly answerable: boolean;
 }
@@ -500,8 +527,8 @@ export type Press =
 export interface Button {
   readonly press: Press;
   readonly label: string;
-  /** The step an option leads to, painted after its label: `→ implement`. */
-  readonly to: string | null;
+  /** Where an option leads and which way it takes the run. */
+  readonly to: { readonly node: string; readonly direction: "forward" | "return" } | null;
   /** The one the box's own key presses. A box has one at most. */
   readonly main: boolean;
   /** Somebody recommends this option. The box says who and why. */
@@ -512,10 +539,25 @@ export interface Button {
   readonly model: ModelPill | null;
 }
 
-export interface Recipient {
+export interface Recipient extends RunnerIdentity {
+  readonly id: string;
   readonly to: AddresseeKind;
   readonly label: string;
   readonly chosen: boolean;
+}
+
+function recipientRunner(run: RunView, to: AddresseeKind): RunnerIdentity {
+  switch (to.kind) {
+    case "session":
+      return runnerOf(run.sessions.find(({ id }) => id === to.session));
+    case "next_agent": {
+      const seats = run.route.nodes.find(({ path }) => path === to.node)?.seats;
+      return runnerOf(seats?.length === 1 ? seats[0] : undefined);
+    }
+    case "decision":
+    case "next_run":
+      return { runner: null, icon: null };
+  }
 }
 
 /** The amount that raises a limit, filled with what the engine proposes. */
@@ -552,7 +594,7 @@ export interface Granted {
 /** The plan a person is about to approve, or the one the run is at, may not fit in its limit. */
 export interface PlanFit {
   readonly title: string;
-  /** `$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.` */
+  /** `$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.` */
   readonly line: string;
   /** What the run used of that limit. */
   readonly meter: Meter;
@@ -563,11 +605,35 @@ export interface PlanFit {
   readonly expected: number;
 }
 
+/** How far the run goes by itself once the plan is approved, under the heading of the box. */
+export interface LeewayField {
+  /** Its `opens` is the control: it opens the options and closes them. */
+  readonly line: HowFar;
+  /** The options, while they are open. */
+  readonly options: {
+    /** `Only for this plan`. */
+    readonly title: string;
+    readonly rows: readonly LeewayRow[];
+  } | null;
+}
+
+/** One way for the run to go on. Exactly one of them is picked. */
+export interface LeewayRow {
+  readonly choice: OutsidePlanChoice;
+  readonly name: string;
+  readonly says: string;
+  readonly picked: boolean;
+  /** Why nobody can pick it here. */
+  readonly blocked: string | null;
+}
+
 export type NoteStanding =
   /** The daemon has it, and it goes with any answer. `by` is `null` for the reader's own. */
   | { readonly kind: "kept"; readonly by: string | null }
   | { readonly kind: "keeping" }
   | { readonly kind: "not_kept"; readonly reason: string }
+  /** Left with a link of the plan's card. It is in this window, and goes with any answer. */
+  | { readonly kind: "marked" }
   /** In this window alone. */
   | { readonly kind: "private" };
 
@@ -578,7 +644,7 @@ export interface KeptNote {
   readonly place: string;
   readonly words: string;
   readonly standing: NoteStanding;
-  /** What the row adds to its place and words. Empty for the reader's own kept note. */
+  /** What the row adds to its place and words. Empty for the reader's own note that goes. */
   readonly says: string;
   /** The reader can open it or take it away: a note of somebody else is theirs. */
   readonly editable: boolean;
@@ -594,8 +660,10 @@ export interface Writing {
   readonly asks: Asks;
   /** What the last act did, and why a start was refused. */
   readonly done: readonly TonedLine[];
-  /** In bold: the question of a decision, `This run is stopped.` */
+  /** In bold: the question of a decision, what the yes to a plan starts, `This run is stopped.` */
   readonly heading: string | null;
+  /** Right under the heading, before the details. */
+  readonly leeway: LeewayField | null;
   readonly details: readonly TonedLine[];
   /** What a published operation was given, under `UNCHECKED_INPUTS`. */
   readonly uncheckedInputs: Readonly<Record<string, string>>;
@@ -611,11 +679,10 @@ export interface Writing {
   readonly placeholder: string;
   /** Everybody it can write to, the chosen one included. */
   readonly recipients: readonly Recipient[];
-  /**
-   * The recipients to show. One alone is a label and no choice, and only an agent needs it: what
-   * the box says over the text already tells whom an answer or another run is for.
-   */
+  /** An answer or another run already says whom it is for unless there is a choice. */
   readonly shownRecipients: readonly Recipient[];
+  /** The person can address an agent's draft to the private side chat, even before writing. */
+  readonly mayAsk: boolean;
   /** What to know before writing: `From this run's branch`. */
   readonly note: string | null;
   /** In the order they stand: `Ask in side chat` first and apart, what goes forward last. */
@@ -883,9 +950,18 @@ export interface Draft {
   readonly label: string;
   readonly addressed: string;
   text: string;
+  /** An explicit choice for this message takes precedence over its punctuation. */
+  audience?: Audience;
   quote: Quoted | null;
+  /** Notes left with the links of the plan's card, one for each place. They go with an answer. */
+  marked: readonly PlaceNote[];
   /** Notes on other places, put aside when the person quoted another one. Nobody else has them. */
-  aside: { readonly place: Quoted; readonly text: string }[];
+  aside: PlaceNote[];
+}
+
+interface PlaceNote {
+  readonly place: Quoted;
+  readonly text: string;
 }
 
 /** What the page keeps of one decision the person did not finish with. */
@@ -895,6 +971,8 @@ interface WrittenAnswer {
   readonly unsent: Unsent | null;
   /** `null` when they left the amount the engine proposes. */
   readonly amount: string | null;
+  /** How far they let the run go by itself for this plan. `null` for what is in force. */
+  readonly picked: OutsidePlanChoice | null;
   readonly keeping: readonly Omit<Keeping, "ticket">[];
   /** The last answer that went, while nobody knows what became of it. */
   readonly went: DecisionResolveParams | null;
@@ -919,6 +997,8 @@ interface WrittenQuestion {
 /** What a page keeps of a window over a reload, which drops every connection it had. */
 export interface Written {
   readonly drafts: Readonly<Record<string, Draft>>;
+  /** Which addressed draft is in the box, even before the first word. */
+  readonly chosen: string | null;
   /** By decision. */
   readonly answers: Readonly<Record<string, WrittenAnswer>>;
   readonly notSent: readonly WrittenMessage[];
@@ -970,6 +1050,11 @@ function caution(text: string): TonedLine {
   return { tone: "caution", text };
 }
 
+/** What the change holds that no plan names. */
+function beside({ says, opens }: NotInThePlan): TonedLine {
+  return { ...caution(says), opens };
+}
+
 /** The model that the run took from what a person gave it: `Goes on with Haiku 5.5`. */
 function goesOnWith(model: ExactModel | null | undefined): string[] {
   return model ? [`Goes on with ${modelWords(model)}`] : [];
@@ -987,6 +1072,9 @@ interface At {
   readonly part: Part;
   readonly passage?: Passage | null | undefined;
 }
+
+/** A place of a plan has the same name in every round, so it counts with the plan it is of. */
+type OfAPlan = At & Pick<Quoted, "document">;
 
 function samePlace(a: At, b: At): boolean {
   return partKey(a.part) === partKey(b.part) && samePassage(a.passage, b.passage);
@@ -1022,8 +1110,8 @@ class Reading {
 // ---- Words.
 
 /** In place of something that could not be read, with what to do about it. */
-function unreadSays(what: string, { fix }: Pick<ProtocolError, "fix">): string {
-  return `Could not read ${what}. ${fix}`;
+function unreadSays(what: string, error: ProtocolError): string {
+  return `Could not read ${what}. ${presentInline(error)}`;
 }
 
 /** How long ago an agent was last heard: `active now`, `active 12 s ago`. */
@@ -1075,21 +1163,6 @@ export function changesSay(files: readonly ChangedFile[]): string {
   const added = files.reduce((sum, file) => sum + file.added, 0);
   const removed = files.reduce((sum, file) => sum + file.removed, 0);
   return `${counted(files.length, "file", "files")} · +${added} −${removed}`;
-}
-
-/** The title of a plan's card and, for a plan another round took the place of, its one line. */
-export function planSays(standing: PlanStanding, round: number): string {
-  // by hand: the title of a card, whose subject is the plan
-  switch (standing) {
-    case "proposed":
-      return "Plan";
-    case "building":
-      return "Building the plan";
-    case "built":
-      return "Plan built";
-    case "replaced":
-      return `Plan, round ${round} · replaced by round ${round + 1}`;
-  }
 }
 
 /** What repeated before a row of the thread and has no row of its own, oldest first. None of these
@@ -1228,7 +1301,7 @@ function inner(part: Part): Part {
   return part.kind === "qualified_shown" ? inner(part.inner) : part;
 }
 
-/** A place as a person reads it: `src/retry.rs:8`, `task cap`, `the plan`, `risks 2`. */
+/** A place as a person reads it: `src/retry.rs:8`, `step cap`, `the plan`, `risks 2`. */
 export function placeLabel(place: At): string {
   const { passage } = place;
   const part = inner(place.part);
@@ -1237,6 +1310,7 @@ export function placeLabel(place: At): string {
     const { start, end } = passage;
     return `${between}${start === end ? start : `${start}-${end}`}`;
   };
+  // by hand: the places of a plan, one of which is called as a state
   switch (part.kind) {
     case "changed_file":
     case "change":
@@ -1246,20 +1320,38 @@ export function placeLabel(place: At): string {
       return `the whole decision${lines(" ")}`;
     case "plan":
       return `the plan${lines(" ")}`;
-    case "task":
-      return `task ${part.task}${lines(" ")}`;
+    case "claim":
+      return `the claim${lines(" ")}`;
+    case "why":
+      return `the reason${lines(" ")}`;
+    case "picture":
+      return `the picture${lines(" ")}`;
+    case "look_first":
+      return `look first${lines(" ")}`;
+    case "outcomes":
+      return `outcomes${lines(" ")}`;
+    case "how":
+      return `how it works${lines(" ")}`;
+    case "money":
+      return `the money${lines(" ")}`;
+    case "step":
+      return `step ${part.step}${lines(" ")}`;
     case "proof":
-      return `proof of ${part.task}${lines(" ")}`;
+      return `proof of ${part.step}${lines(" ")}`;
     case "shape":
       return `shape ${part.name}${lines(" ")}`;
     case "choices":
       return `the choices${lines(" ")}`;
     case "choice":
       return `choice ${part.id}${lines(" ")}`;
-    case "out_of_scope":
-      return `out of scope${lines(" ")}`;
     case "risks":
       return `risks${lines(" ")}`;
+    case "same":
+      return `what stays the same${lines(" ")}`;
+    case "left_out":
+      return `left out${lines(" ")}`;
+    case "unchecked":
+      return `not checked${lines(" ")}`;
     case "findings":
       return `the findings${lines(" ")}`;
     case "finding":
@@ -1271,15 +1363,13 @@ export function placeLabel(place: At): string {
   }
 }
 
-/** What a quoted place reads as inside a text: `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`. */
-function asLine(place: Quoted): string {
+/**
+ * `words` under a line that says what they are about, where `name` says which place it is:
+ * `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`.
+ */
+function under(place: Quoted, words: string, name = placeLabel(place)): string {
   const first = place.words.trim().split("\n")[0]?.trim() ?? "";
-  return `> ${placeLabel(place)}  ${first}`.trimEnd();
-}
-
-/** Words about `place`, under the line that says what they are about. */
-function under(place: Quoted, words: string): string {
-  return `${asLine(place)}\n${words}`;
+  return `${`> ${name}  ${first}`.trimEnd()}\n${words}`;
 }
 
 /** The same place, as a question of the side chat names it. */
@@ -1288,11 +1378,11 @@ function referenceTo(place: Quoted, entries: readonly ThreadEntry[]): RunReferen
     const part = inner(place.part);
     const plan = place.document;
     switch (part.kind) {
-      case "task":
+      case "step":
       case "change":
       case "proof":
       case "proof_file":
-        return plan ? { kind: "task", document: plan, task: part.task } : null;
+        return plan ? { kind: "task", document: plan, task: part.step } : null;
       case "choice":
         return plan ? { kind: "choice", document: plan, choice: part.id } : null;
       case "finding":
@@ -1349,7 +1439,15 @@ function addressed({ to, label }: Addressee): string {
 
 function draftFor(to: Addressee): Draft {
   const { to: kind, label } = to;
-  return { to: kind, label, addressed: addressed(to), text: "", quote: null, aside: [] };
+  return {
+    to: kind,
+    label,
+    addressed: addressed(to),
+    text: "",
+    quote: null,
+    marked: [],
+    aside: [],
+  };
 }
 
 function append(draft: Draft, words: string) {
@@ -1361,22 +1459,40 @@ function append(draft: Draft, words: string) {
  * Everything a draft holds in one text, each note under the place it is about. Empty when the person
  * wrote nothing: a quote alone is not their words.
  */
-function allOf({ text, quote, aside }: Draft): string {
+function allOf({ text, quote, marked, aside }: Draft): string {
   const words = text.trim();
   const inTheBox = quote && words ? under(quote, words) : words;
-  const notes = [inTheBox, ...aside.map((note) => under(note.place, note.text))];
+  const notes = [inTheBox, ...[...marked, ...aside].map(({ place, text }) => under(place, text))];
   return notes.filter(Boolean).join("\n");
 }
 
 function isEmpty(draft: Draft | undefined): boolean {
-  return !draft || (!draft.text.trim() && draft.quote === null);
+  return !draft || (!draft.text.trim() && draft.quote === null && draft.marked.length === 0);
 }
 
-/** Whether `answer` carries what is in the box: the text, or the note on the place it quotes. */
-function wentWith({ text, quote }: Draft, answer: DecisionResolveParams): boolean {
-  const words = text.trim();
-  if (!quote) return answer.text === words;
-  return !!answer.notes?.some((note) => samePlace(note, quote) && note.text === words);
+/** A recipient reserves the box before the first word, but cannot enable Send. */
+function isUnused(draft: Draft | undefined): boolean {
+  return !draft?.audience && isEmpty(draft);
+}
+
+/** What of `draft` did not go with `answer`. What `answer` says of a place can be several notes. */
+function whatStays(draft: Draft, { text, notes = [] }: DecisionResolveParams): Draft {
+  const { quote, marked } = draft;
+  const words = draft.text.trim();
+  const went = (place: At, said: string) =>
+    notes.some((note) => samePlace(note, place) && note.text.includes(said));
+  const inTheBox = quote ? went(quote, words) : text === words;
+  return {
+    ...draft,
+    ...(inTheBox ? { text: "", quote: null } : {}),
+    marked: marked.filter((note) => !went(note.place, note.text)),
+  };
+}
+
+/** Everything the reader says of one place, in the one note an answer has room for. */
+function noteOf({ part, passage }: At, said: readonly (string | null | undefined)[]): PartNote {
+  const text = [...new Set(said.filter(Boolean))].join("\n");
+  return { part, ...(passage ? { passage } : {}), text };
 }
 
 function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Button {
@@ -1400,7 +1516,7 @@ const QUOTES_IN: Readonly<Record<AddresseeKind["kind"], string>> = {
   next_run: "request",
 };
 
-function isAnAgent({ kind }: AddresseeKind): boolean {
+export function isAnAgent({ kind }: AddresseeKind): boolean {
   return kind === "session" || kind === "next_agent";
 }
 
@@ -1768,6 +1884,9 @@ class Desk {
   unsent: Unsent | null = null;
   /** The amount as the person left it. `null` holds what the engine proposes. */
   amount: string | null = null;
+  /** How far the run goes by itself, for the plan it approves. `null` leaves what is in force. */
+  picked: OutsidePlanChoice | null = null;
+  leewayIsOpen = false;
   readonly opened = new Set<string>();
   keeping: Keeping[] = [];
   /** The notes sent to be kept or removed that the daemon did not answer. Each one moves the run. */
@@ -1784,6 +1903,29 @@ class Desk {
     if (said !== undefined) return { words: said, assumed: false };
     const assumed = question.assumes?.trim();
     return assumed ? { words: assumed, assumed: true } : null;
+  }
+
+  /** The option of `approval` they picked, when it is another than the one in force. */
+  pickedOf({ options }: PlanApproval): LeewayOption | null {
+    const picked = options.find(({ choice }) => choice === this.picked);
+    return picked && !picked.in_force && !picked.blocked ? picked : null;
+  }
+
+  leeway(approval: PlanApproval): LeewayField {
+    const picked = this.pickedOf(approval);
+    const { only_here: onlyHere, ...line } = (picked ?? approval).how_far;
+    if (!this.leewayIsOpen) {
+      return { line: onlyHere ? { ...line, only_here: onlyHere } : line, options: null };
+    }
+    const rows = approval.options.map((option) => ({
+      choice: option.choice,
+      name: option.name,
+      says: option.says,
+      picked: picked ? option === picked : !!option.in_force,
+      blocked: option.blocked ?? null,
+    }));
+    // The title over the options says already that it is for this plan alone.
+    return { line, options: { title: approval.title, rows } };
   }
 
   /** The questions that must be answered and are not. */
@@ -1849,12 +1991,12 @@ class Desk {
     if (!view) return [];
     const plan = view.plan;
     const places: [string, string][] = [["overview", "The change"]];
-    for (const task of plan?.tasks ?? []) places.push([`task:${task.id}`, task.title]);
+    for (const step of plan?.steps ?? []) places.push([`step:${step.id}`, step.title]);
     for (const path of Object.keys(view.diff_files ?? {}).sort()) {
       places.push([`file:${path}`, path]);
     }
     if (plan?.choices?.length) places.push(["choices", "Choices made for you"]);
-    if (plan?.out_of_scope?.length) places.push(["out_of_scope", "Out of scope"]);
+    if (plan?.limits.left_out?.length) places.push(["left_out", "Left out"]);
     if (plan?.risks?.length) places.push(["risks", "Risks"]);
     if (view.findings?.length) places.push(["findings", "Findings"]);
     if (this.questions.length > 0) places.push(["questions", "Questions"]);
@@ -1890,19 +2032,20 @@ class Desk {
 /** The name of the place `part` is in. */
 function placeOf(part: Part): string {
   const at = inner(part);
+  // by hand: the places of a plan, one of which is called as a state
   switch (at.kind) {
-    case "task":
+    case "step":
     case "change":
     case "proof":
     case "proof_file":
-      return `task:${at.task}`;
+      return `step:${at.step}`;
     case "changed_file":
       return `file:${at.path}`;
     case "choices":
     case "choice":
       return "choices";
-    case "out_of_scope":
-      return "out_of_scope";
+    case "left_out":
+      return "left_out";
     case "risks":
       return "risks";
     case "findings":
@@ -1959,6 +2102,8 @@ function noteSays(standing: NoteStanding): string {
   switch (standing.kind) {
     case "kept":
       return standing.by === null ? "" : writtenBy(standing.by);
+    case "marked":
+      return "";
     case "keeping":
       return "Keeping it…";
     case "not_kept":
@@ -2276,7 +2421,21 @@ function offerOf(view: DecisionView | null | undefined, option: string): string 
   const entry = view?.menu.find((held) => held.option === option);
   if (!view || !entry) return null;
   const grant = entry.grant && { ...entry.grant, written: null };
-  return JSON.stringify([{ ...entry, note_routing: null, grant }, view.config_drift ?? null]);
+  return JSON.stringify([
+    { ...entry, note_routing: null, grant },
+    view.config_drift ?? null,
+    approvedBy(view, option),
+  ]);
+}
+
+/** What `view` says of a yes, when `option` is one. */
+function approvedBy({ approval }: DecisionView, option: string): PlanApproval | null {
+  return approval?.yes.includes(option) ? approval : null;
+}
+
+/** The whole line. */
+export function howFarSays({ before, opens, after, only_here }: HowFar): string {
+  return `${before}${opens}${after}${only_here ?? ""}`;
 }
 
 /** What `retry` does: the step again, or the checks that failed before it started. */
@@ -2296,9 +2455,20 @@ function repeatsItsStep(view: DecisionView, entry: DecisionMenuEntry): boolean {
 }
 
 /** The step `entry` leads to, for the arrow of its button. */
-function leadsTo(view: DecisionView, entry: DecisionMenuEntry): string | null {
-  if (entry.to_node != null) return entry.to_node;
-  return repeatsItsStep(view, entry) ? null : (entry.next_nodes?.[0] ?? null);
+function leadsTo(view: DecisionView, entry: DecisionMenuEntry): Button["to"] {
+  if (entry.to_node != null) {
+    return { node: entry.to_node, direction: view.kind === "questions" ? "forward" : "return" };
+  }
+  const node = entry.next_nodes?.[0];
+  if (!node || repeatsItsStep(view, entry)) return null;
+  return { node, direction: "forward" };
+}
+
+/** A plan with several ways back needs each option's own name. */
+function returnWithNote(view: DecisionView): string | null {
+  return view.approval && view.menu.filter((entry) => entry.to_node != null).length === 1
+    ? "Request changes"
+    : null;
 }
 
 /** How many more times an option sends work back, when its workflow limits it. */
@@ -2333,9 +2503,9 @@ function whatFollows(
   } else if (failure && entry.option === "rebind") {
     lines.push(plain(`Repeats ${view.node} with what the configuration says when you sign.`));
     lines.push(...driftLines(view.config_drift));
-  } else if (view.kind === "scope" || view.kind === "contest") {
+  } else if (view.kind === "outside_plan" || view.kind === "contest") {
     lines.push(plain(view.question));
-    lines.push(plain("The agent receives your answer when the task resumes."));
+    lines.push(plain("The agent receives your answer when the step resumes."));
   }
   if (entry.grant && adds !== null) {
     const { cap, node } = entry.grant;
@@ -2345,9 +2515,10 @@ function whatFollows(
     lines.push(plain(`Goes back to ${entry.to_node}.${whatIsLeft(entry)}`));
   } else if (entry.next_nodes?.length && !(failure && repeatsItsStep(view, entry))) {
     const count = entry.next_task_count;
-    const tasks = count == null ? "" : ` (${counted(count, "task", "tasks")})`;
-    lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${tasks}.`));
+    const steps = count == null ? "" : ` (${counted(count, "step", "steps")})`;
+    lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${steps}.`));
   }
+  if (entry.leaves_undone != null) lines.push(plain(entry.leaves_undone));
   const settled = Object.entries(entry.settles_findings ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
   if (settled.length > 0) {
     lines.push(
@@ -2396,7 +2567,7 @@ function notesGoing(
 function noteGoing(to: NoteDestination, by: string | null, words: string): NoteGoing {
   const nobody =
     to.target_name == null || to.target_kind === "no_session" || to.target_kind === "none";
-  const step = `${to.target_kind === "task" ? "task " : ""}${to.target_name}`;
+  const step = `${to.target_kind === "task" ? "step " : ""}${to.target_name}`;
   const whose = by === null ? "" : `${writtenBy(by)}. `;
   return {
     place: placeLabel(to),
@@ -2521,7 +2692,6 @@ export class RunWindow {
   private nextModels: readonly { askedAt: string; readonly next: NextModel }[] = [];
   private tickets = 0;
 
-  /** The card of the header's meter is open. */
   private usageOpen = false;
   /** What is left of the plans. `null` until the daemon says it. */
   private quotas: ProviderQuotasView | null = null;
@@ -2577,6 +2747,14 @@ export class RunWindow {
         return this.theBoxShows();
       case "write_to":
         return this.writeTo(action.to);
+      case "address_message": {
+        const current = this.addressee();
+        if (!current || !isAnAgent(current.to) || this.confirming) return NOTHING;
+        if (action.audience === "side_chat" && !this.may("side_chat.ask")) return NOTHING;
+        const draft = this.draftInTheBox();
+        if (draft) draft.audience = action.audience;
+        return focus("text");
+      }
       case "write": {
         const draft = this.confirming ? null : this.draftInTheBox();
         if (draft) draft.text = action.text;
@@ -2584,6 +2762,8 @@ export class RunWindow {
       }
       case "quote":
         return this.quote(action.place);
+      case "note":
+        return this.leaveNote(action.place, action.text);
       case "drop_quote": {
         const draft = this.confirming ? null : this.draftInTheBox();
         if (draft) draft.quote = null;
@@ -2599,6 +2779,8 @@ export class RunWindow {
         return this.answerQuestion(action.decision, action.question, action.answer);
       case "set_amount":
         return this.setAmount(action.amount);
+      case "leeway":
+        return this.leewayAct(action.act);
       case "press":
         return this.press(action.press, now);
       case "pick":
@@ -2624,7 +2806,8 @@ export class RunWindow {
         return this.takeBack(action.ticket);
       case "opened": {
         const place = placeOf(action.part);
-        return all(...this.answerable().map((decision) => this.markOpened(decision, place)));
+        const shows = this.answerable().filter((one) => this.isAbout(one, action.document));
+        return all(...shows.map((decision) => this.markOpened(decision, place)));
       }
       case "listen_to": {
         const listening = this.listening.get(action.session) ?? new Listening();
@@ -2781,8 +2964,8 @@ export class RunWindow {
     return {
       title: (run.request ?? "").trim().split("\n")[0] || run.workflow,
       standing,
+      says: this.says(standing, now),
       calm: this.calm(standing, now),
-      meter: run.usage.meter ?? null,
       menu: this.menu(),
       lines,
       offersCheckpoint: this.allows({ kind: "resume_from_checkpoint" }),
@@ -2812,7 +2995,10 @@ export class RunWindow {
         return run.outcome === "no_changes" ? "finished_without_changes" : "delivered";
       case "running":
       case "waiting":
+      case "held":
         if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "needs_you";
+        // by hand: a standing of the window, whose word is in its table
+        if (status === "held") return "resumes_later";
         return status === "waiting" && !this.isAheadOfItsThread(run)
           ? "waiting_for_approver"
           : "running";
@@ -2827,9 +3013,16 @@ export class RunWindow {
     return this.thread_ !== null && this.thread_.revision < run.revision;
   }
 
+  private says(standing: Standing, now: number): string {
+    const at = this.thread_?.outlook.at;
+    return standing === "resumes_later" && at != null ? resumes(at, now) : standingSays(standing);
+  }
+
   private calm(standing: Standing, now: number): string {
     const outlook = this.thread_?.outlook;
     if (!outlook) return "";
+    // The standing says when.
+    if (standing === "resumes_later" && outlook.at != null) return "";
     if (outlook.at != null) return `${outlook.text} ${due(outlook.at, now)}`;
     return outlook.text === standingSays(standing) ? "" : outlook.text;
   }
@@ -2910,7 +3103,7 @@ export class RunWindow {
     return limited && this.link.kind === "online" && this.allows({ kind: "raise_limit" });
   }
 
-  /** The card of the header's meter. `null` while it is closed. */
+  /** The card of the run's meter. `null` while it is closed. */
   usageCard(now: number): UsageCard | null {
     const run = this.usageOpen ? this.held : null;
     const meter = run?.usage.meter;
@@ -2964,7 +3157,9 @@ export class RunWindow {
       if (body.kind !== "decision" || body.state.kind !== "open") return [];
       const { decision, question, detail, caution = null } = body;
       if (decision === inTheBox) return [];
-      return { decision, question, detail, caution, answerable: answerable.includes(decision) };
+      const notInThePlan = body.not_in_the_plan ?? null;
+      const mayAnswer = answerable.includes(decision);
+      return { decision, question, detail, caution, notInThePlan, answerable: mayAnswer };
     });
   }
 
@@ -3076,6 +3271,11 @@ export class RunWindow {
     return this.thread_?.entries ?? [];
   }
 
+  /** Each round of the plan the thread has, in its order. */
+  private get plans() {
+    return this.entries.flatMap(({ body }) => (body.kind === "plan" ? [body] : []));
+  }
+
   private get addressees(): readonly Addressee[] {
     return this.thread_?.addressees ?? [];
   }
@@ -3148,7 +3348,7 @@ export class RunWindow {
     if (!isAhead && run.decisions.some((decision) => decision.open)) {
       return "You can read this run. An approver answers it.";
     }
-    const goesOn = isAhead || run.status === "running" || run.status === "waiting";
+    const goesOn = isAhead || isLive(run.status);
     return goesOn && this.may("session.steer") ? NOBODY_WORKS : "You can read this run.";
   }
 
@@ -3157,24 +3357,34 @@ export class RunWindow {
     const off = this.linkLine();
     const buttons = this.buttons(run, to);
     const decision = to.to.kind === "decision" ? to.to.decision : null;
+    const desk = decision ? this.desks.get(decision) : null;
+    const approval = desk?.view?.approval;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
     const recipients = this.addressees.map((listed) => ({
+      id: keyOf(listed.to),
       to: listed.to,
       label: listed.label,
       chosen: keyOf(listed.to) === keyOf(to.to),
+      ...recipientRunner(run, listed.to),
     }));
     return {
       kind: "writing",
       to: to.to,
       asks: decision ? this.asksOf(decision) : "nothing",
       done: this.done,
-      heading: decision ? this.questionOf(decision) : stopped ? "This run is stopped." : null,
+      heading: decision
+        ? (approval?.starts ?? this.questionOf(decision))
+        : stopped
+          ? "This run is stopped."
+          : null,
+      leeway: (approval && desk?.leeway(approval)) ?? null,
       details: [
+        ...(approval?.added ? [plain(approval.added)] : []),
         ...(decision ? this.decisionDetails(decision, now) : []),
         ...(stopped ? this.stoppedDetails(run, now) : []),
         ...(this.waitsForModels() ? [plain(READING_OPTIONS)] : []),
       ],
-      uncheckedInputs: (decision && this.desks.get(decision)?.view?.operation_inputs) || {},
+      uncheckedInputs: desk?.view?.operation_inputs ?? {},
       which: decision ? this.whichDecision(decision) : null,
       mayNotFit: this.planFit(decision),
       amount: decision ? this.amountField(decision) : null,
@@ -3185,6 +3395,7 @@ export class RunWindow {
       placeholder: to.prompt,
       recipients,
       shownRecipients: recipients.length > 1 || isAnAgent(to.to) ? recipients : [],
+      mayAsk: isAnAgent(to.to) && this.may("side_chat.ask"),
       // Of an agent that has not started, it is why nothing can be sent, and the button has it.
       note: to.to.kind === "next_agent" ? null : (to.note ?? null),
       buttons: off
@@ -3252,6 +3463,10 @@ export class RunWindow {
       return NOTHING;
     }
     this.chosen = at;
+    if (isAnAgent(to)) {
+      const draft = this.draftInTheBox();
+      if (draft && isUnused(draft)) draft.audience = "agent";
+    }
     return all(focus("text"), this.theBoxShows());
   }
 
@@ -3268,8 +3483,8 @@ export class RunWindow {
     const held = new Set(before.addressees.map(({ to }) => keyOf(to)));
     const opened = this.addressees.some(({ to }) => to.kind === "decision" && !held.has(keyOf(to)));
     const to = this.addressee();
-    const empty = !to || isEmpty(this.drafts.get(keyOf(to.to)));
-    if (opened && this.agentInTheBox() !== null && empty) this.chosen = null;
+    const unused = !to || isUnused(this.drafts.get(keyOf(to.to)));
+    if (opened && this.agentInTheBox() !== null && unused) this.chosen = null;
   }
 
   /**
@@ -3287,31 +3502,33 @@ export class RunWindow {
   }
 
   /**
-   * Quotes a place. A confirmation that was open goes back to the box, since what it was about to
-   * sign changes.
-   */
-  /**
    * What the button that takes `place` to the box reads: `Quote in note`, and `Quoted in note` once
    * the box holds it. `null` where nothing can be quoted. A box that confirms takes a quote too, and
    * goes back to its words.
    */
-  quoteWords(place: At): string | null {
+  quoteWords(place: OfAPlan): string | null {
     const to = this.addressee();
     if (!to || to.external) return null;
     const held = this.drafts.get(keyOf(to.to))?.quote;
-    const does = held && placeLabel(held) === placeLabel(place) ? "Quoted" : "Quote";
+    const decision = this.decisionInTheBox();
+    const isIt = held && placeLabel(held) === placeLabel(place);
+    const does = isIt && decision && this.isAbout(decision, place.document) ? "Quoted" : "Quote";
     return `${does} in ${QUOTES_IN[to.to.kind]}`;
   }
 
+  /**
+   * Quotes a place. A confirmation that was open goes back to the box, since what it was about to
+   * sign changes.
+   */
   private quote(place: Quoted): Reaction {
     if (this.addressee()?.external || !this.backToTheBox()) return NOTHING;
-    const decision = this.decisionInTheBox();
-    const gate = decision !== null && this.kindOf(decision) === "gate";
+    const asNote = this.boxTakesANoteOn(place);
     const draft = this.draftInTheBox();
     if (!draft) return NOTHING;
-    // A line that is no longer in the file has no number a note could name.
-    if (!gate || place.removed) {
-      draft.text = under(place, draft.text);
+    if (!asNote) {
+      const round = this.roundReplaced(place);
+      const name = placeLabel(place);
+      draft.text = under(place, draft.text, round === null ? name : `round ${round}, ${name}`);
       return focus("text");
     }
     if (draft.quote && !samePlace(draft.quote, place)) {
@@ -3327,6 +3544,92 @@ export class RunWindow {
     return focus("text");
   }
 
+  /**
+   * Whether what is in the box is a gate, the one kind of decision whose notes have a place, and
+   * `place` is one of what it shows. A line that is no longer in the file has no number there.
+   */
+  private boxTakesANoteOn({ document, removed }: Quoted): boolean {
+    const decision = this.decisionInTheBox();
+    if (decision === null || removed) return false;
+    return this.kindOf(decision) === "gate" && this.isAbout(decision, document);
+  }
+
+  /**
+   * Whether a place of the plan `document` is one `decision` shows. A place of no plan, as a changed
+   * file or a finding, is of every decision that has its name.
+   */
+  private isAbout(decision: string, document: string | null): boolean {
+    return document === null || this.planOf(decision) === document;
+  }
+
+  /**
+   * The plan `decision` is about: the one whose gate it is or, for any other decision, the last one
+   * the run has.
+   */
+  planOf(decision: string): string | null {
+    const its = this.plans.findLast((plan) => plan.decision === decision) ?? this.plans.at(-1);
+    return its?.document ?? null;
+  }
+
+  /** The round of the plan `place` is of, when another one replaced it. */
+  private roundReplaced({ document }: Quoted): number | null {
+    const its = this.plans.findLast((plan) => plan.document === document);
+    return its?.card.standing === "replaced" ? its.round : null;
+  }
+
+  /**
+   * Whether the box holds the note `text` on `place`, for the link of a plan's card that leaves it
+   * there. `null` where nobody takes a note on that plan.
+   */
+  noteOn(place: OfAPlan, text: string): "offered" | "held" | null {
+    const decision = this.decisionOn(place.document);
+    if (!decision) return null;
+    const holds = this.isWrittenOn(decision, place, text) || this.rowWith(decision, place, text);
+    return holds ? "held" : "offered";
+  }
+
+  private leaveNote(place: Quoted, text: string): Reaction {
+    const decision = this.decisionOn(place.document);
+    if (!decision || !this.backToTheBox()) return NOTHING;
+    this.chosen = keyOf({ kind: "decision", decision });
+    const draft = this.draftInTheBox();
+    if (!draft) return NOTHING;
+    const shows = this.theBoxShows();
+    const row = this.rowWith(decision, place, text);
+    if (this.isWrittenOn(decision, place, text)) {
+      draft.text = draft.text
+        .split("\n")
+        .filter((line) => line !== text)
+        .join("\n");
+      if (!draft.text.trim()) draft.quote = null;
+      return shows;
+    }
+    if (row) return all(shows, this.removeNote(row));
+    const others = draft.marked.filter((note) => !samePlace(note.place, place));
+    draft.marked = [...others, { place, text }];
+    return shows;
+  }
+
+  /** The decision that takes notes on the plan `document`, while the reader can answer it. */
+  private decisionOn(document: string | null): string | null {
+    const at = this.plans.findLast((plan) => plan.document === document)?.decision ?? null;
+    const to = this.addressees.find(({ to }) => to.kind === "decision" && to.decision === at);
+    return at && to && !to.external && this.kindOf(at) === "gate" ? at : null;
+  }
+
+  /** The note the person writes in the box is on `place`, and has `text` on a line of its own. */
+  private isWrittenOn(decision: string, place: At, text: string): boolean {
+    const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
+    return !!draft?.quote && samePlace(draft.quote, place) && draft.text.split("\n").includes(text);
+  }
+
+  /** The row above the text with the reader's own note `text` on `place`. */
+  private rowWith(decision: string, place: At, text: string): KeptNote | undefined {
+    return this.keptNotes(decision).find(
+      (note) => note.editable && samePlace(note, place) && note.words === text,
+    );
+  }
+
   private asksOf(decision: string): Asks {
     const kind = this.decisionEntry(decision)?.decision_kind;
     return kind === "questions" || kind === "failure" ? kind : "decision";
@@ -3336,18 +3639,36 @@ export class RunWindow {
     return this.held?.decisions.find((held) => held.id === decision)?.kind ?? null;
   }
 
-  /** The words an answer to `decision` takes with it: a text, or a note on the quoted place. */
+  /**
+   * The words an answer to `decision` takes with it: a text or a note on the quoted place, and what
+   * the links of the plan's card left. A note takes the place of the one the daemon has there, so
+   * one the person did not write anew carries that one's words too.
+   */
   private wordsFor(
     decision: string,
     entry: DecisionMenuEntry,
   ): { text: string | null; notes: PartNote[] } {
     const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
     const text = draft?.text.trim() || null;
-    if (!draft?.quote) return { text, notes: [] };
+    if (!draft) return { text, notes: [] };
+    const { quote, marked } = draft;
+    const isQuoted = (place: At) => quote !== null && samePlace(quote, place);
+    const kept = this.notesOn(decision).filter(({ mine }) => mine);
+    const notes = marked.map(({ place, text: left }) => {
+      const before = kept.find((note) => samePlace(note, place))?.text;
+      return noteOf(place, isQuoted(place) ? [left, text] : [before, left]);
+    });
+    if (!quote) return { text, notes };
     const words = text ?? (entry.to_node == null ? null : SEE_THE_PLACE);
-    const { part, passage } = draft.quote;
-    const note = words && { part, ...(passage ? { passage } : {}), text: words };
-    return { text: null, notes: note ? [note] : [] };
+    const isMarked = marked.some(({ place }) => isQuoted(place));
+    if (words && !isMarked) notes.push(noteOf(quote, [words]));
+    return { text: null, notes };
+  }
+
+  private asksInChat(draft: Draft | undefined): boolean {
+    if (!draft) return false;
+    if (draft.audience) return draft.audience === "side_chat";
+    return isAQuestion(draft.text) && this.may("side_chat.ask") && !this.chat?.unavailable;
   }
 
   private buttons(run: RunView, { to, note }: Addressee): Button[] {
@@ -3355,13 +3676,18 @@ export class RunWindow {
     const text = draft?.text.trim() ?? "";
     const written = !isEmpty(draft);
     const mayAsk = this.may("side_chat.ask");
-    const asks = isAQuestion(text) && mayAsk && !this.chat?.unavailable;
+    const asks = this.asksInChat(draft);
     const offWithoutWords = (why: string) => ({ off: written ? null : why });
     const buttons: Button[] = [];
     if (asks || (text !== "" && !this.chatOpen && mayAsk)) {
-      buttons.push(buttonOf({ kind: "ask_in_side_chat" }, "Ask in side chat", { main: asks }));
+      buttons.push(
+        buttonOf({ kind: "ask_in_side_chat" }, "Ask in side chat", {
+          main: asks,
+          off: !mayAsk ? this.chatOff() : text ? null : "Write a question first.",
+        }),
+      );
     }
-    if (this.waitsForModels()) return buttons;
+    if ((asks && isAnAgent(to)) || this.waitsForModels()) return buttons;
     switch (to.kind) {
       case "session":
         if (this.allows({ kind: "interrupt", session: to.session })) {
@@ -3369,7 +3695,7 @@ export class RunWindow {
         }
         buttons.push(
           buttonOf({ kind: "send" }, "Send", {
-            main: !asks,
+            main: true,
             ...offWithoutWords("Write a message first."),
           }),
         );
@@ -3377,7 +3703,7 @@ export class RunWindow {
       case "next_agent":
         buttons.push(
           buttonOf({ kind: "send" }, "Send", {
-            main: !asks,
+            main: true,
             off: note ?? "It has not started yet",
           }),
         );
@@ -3462,6 +3788,7 @@ export class RunWindow {
     const draft = this.draftInTheBox();
     if (!message || !draft) return NOTHING;
     draft.text = "";
+    delete draft.audience;
     this.done = [];
     this.outgoing_.push(message);
     return all(this.steer(message), focus("text"));
@@ -3498,7 +3825,7 @@ export class RunWindow {
 
   /** The daemon did not take it. Its words stay, with why. */
   messageRefused(ticket: Ticket, error: ProtocolError): Reaction {
-    this.messageIs(ticket, { kind: "not_sent", reason: error.fix });
+    this.messageIs(ticket, { kind: "not_sent", reason: presentInline(error) });
     return NOTHING;
   }
 
@@ -3582,6 +3909,9 @@ export class RunWindow {
       const key = keyOf(agent.to);
       if (this.chosen === at) this.chosen = key;
       const goesOn = this.drafts.get(key) ?? draftFor(agent);
+      if (draft.audience && (isUnused(goesOn) || draft.audience === "side_chat")) {
+        goesOn.audience = draft.audience;
+      }
       if (!isEmpty(draft)) append(goesOn, draft.text);
       this.drafts.set(key, goesOn);
     }
@@ -3742,8 +4072,7 @@ export class RunWindow {
     const draft = this.drafts.get(at);
     this.drafts.delete(at);
     if (draft) {
-      const left = answer && wentWith(draft, answer) ? { ...draft, text: "", quote: null } : draft;
-      this.staysUnsent(at, left, reason);
+      this.staysUnsent(at, answer ? whatStays(draft, answer) : draft, reason);
     }
     this.theDeskCloses(decision, answer, reason);
   }
@@ -3803,7 +4132,7 @@ export class RunWindow {
   decisionUnread(ticket: Ticket, error: ProtocolError): Reaction {
     if (this.askedAgain?.ticket === ticket) {
       this.askedAgain = null;
-      this.done = [bad(error.fix)];
+      this.done = [bad(presentInline(error))];
       return NOTHING;
     }
     if (this.confirming?.waitsFor === ticket) {
@@ -3837,6 +4166,7 @@ export class RunWindow {
     const lines = [
       ...(entry?.detail ? [plain(entry.detail)] : []),
       ...(entry?.caution ? [caution(entry.caution)] : []),
+      ...(entry?.not_in_the_plan ? [beside(entry.not_in_the_plan)] : []),
     ];
     const desk = this.desks.get(decision);
     if (!desk) return lines;
@@ -3860,19 +4190,18 @@ export class RunWindow {
     const view = this.desks.get(decision)?.view;
     if (!view) return [];
     const main = asks ? null : mainOption(view.menu, written);
+    const withNote = returnWithNote(view);
     return view.menu.toReversed().flatMap((entry) => {
-      const words = this.nameOf(decision, entry);
-      const carries = written && entry.to_node != null;
-      const option = buttonOf(
-        { kind: "option", option: entry.option },
-        carries ? `${words} with this note` : words,
-        {
-          to: leadsTo(view, entry),
-          main: main === entry.option,
-          recommended: entry.recommended,
-          off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
-        },
-      );
+      let label = this.nameOf(decision, entry);
+      if (written && entry.to_node != null) {
+        label = withNote ?? `${label} with this note`;
+      }
+      const option = buttonOf({ kind: "option", option: entry.option }, label, {
+        to: leadsTo(view, entry),
+        main: main === entry.option,
+        recommended: entry.recommended,
+        off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
+      });
       return entry.option === RETRY ? this.waysOn(option) : [option];
     });
   }
@@ -3976,24 +4305,24 @@ export class RunWindow {
 
   // Notes.
 
-  /** The notes on what the decision in the box shows, for the evidence to put each on its place. */
-  notes(): readonly KeptNote[] {
+  /**
+   * The notes on what the decision in the box shows, for the evidence to put each on its place.
+   * Evidence of a plan that decision is not about has none.
+   */
+  notes(document: string | null): readonly KeptNote[] {
     const decision = this.decisionInTheBox();
-    return decision ? this.keptNotes(decision) : [];
+    return decision && this.isAbout(decision, document) ? this.keptNotes(decision) : [];
   }
 
   /**
-   * The notes above the text: the kept ones, then those on their way or refused, then the private
-   * ones.
+   * The notes above the text: the kept ones, then those on their way or refused, then what the links
+   * of the plan's card left, then the private ones.
    */
   private keptNotes(decision: string): KeptNote[] {
     const desk = this.desks.get(decision);
     if (!desk) return [];
-    const kept = (desk.view?.notes ?? []).filter(
-      ({ state }) => state === "pending" || state === "waiting_for_task",
-    );
     return [
-      ...kept.map((note) => {
+      ...this.notesOn(decision).map((note) => {
         const by = note.mine ? null : note.author;
         return noteRow(note, note.text, { kind: "kept", by });
       }),
@@ -4004,8 +4333,21 @@ export class RunWindow {
           refused === null ? { kind: "keeping" } : { kind: "not_kept", reason: refused },
         ),
       ),
+      ...this.marked(decision).map(({ place, text }) => noteRow(place, text, { kind: "marked" })),
       ...this.aside(decision).map(({ place, text }) => noteRow(place, text, { kind: "private" })),
     ];
+  }
+
+  /** The notes the daemon keeps for the next answer to `decision`. */
+  private notesOn(decision: string): readonly NoteView[] {
+    return (this.desks.get(decision)?.view?.notes ?? []).filter(
+      ({ state }) => state === "pending" || state === "waiting_for_task",
+    );
+  }
+
+  /** What the links of the plan's card left for the answer to `decision`. */
+  private marked(decision: string): Draft["marked"] {
+    return this.drafts.get(keyOf({ kind: "decision", decision }))?.marked ?? [];
   }
 
   /** The notes of `decision` only this window has. */
@@ -4061,10 +4403,11 @@ export class RunWindow {
   noteRefused(ticket: Ticket, error: ProtocolError): Reaction {
     const notes = [...this.desks.values()].flatMap((desk) => desk.keeping);
     const note = notes.find((held) => held.ticket === ticket);
-    if (note) note.refused = error.fix;
+    const inline = presentInline(error);
+    if (note) note.refused = inline;
     else if (this.outgoing_.some((message) => message.ticket === ticket)) {
       return this.messageRefused(ticket, error);
-    } else this.done = [bad(`The note is still there. ${error.fix}`)];
+    } else this.done = [bad(`The note is still there. ${inline}`)];
     return this.noteAnswered(ticket);
   }
 
@@ -4095,6 +4438,12 @@ export class RunWindow {
         const held = this.aside(decision).find(({ place }) => samePlace(place, note));
         // Quoting its place brings its words back.
         return held ? this.quote(held.place) : NOTHING;
+      }
+      case "marked": {
+        const held = this.marked(decision).find(({ place }) => samePlace(place, note));
+        if (!held) return NOTHING;
+        this.unmark(decision, held.place);
+        return this.writeOn(held.place, held.text);
       }
       case "not_kept": {
         const refused = desk.keeping.find((held) => isRowOf(note, held));
@@ -4137,6 +4486,9 @@ export class RunWindow {
         desk.keeping = desk.keeping.filter((held) => !isRowOf(note, held));
         return NOTHING;
       }
+      case "marked":
+        this.unmark(decision, note);
+        return NOTHING;
       case "private": {
         const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
         if (draft) draft.aside = draft.aside.filter((held) => !samePlace(held.place, note));
@@ -4145,6 +4497,11 @@ export class RunWindow {
       default:
         return NOTHING;
     }
+  }
+
+  private unmark(decision: string, place: At) {
+    const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
+    if (draft) draft.marked = draft.marked.filter((note) => !samePlace(note.place, place));
   }
 
   // A person goes on from a stopped run, or from the question about a step that failed. Both have
@@ -4574,13 +4931,14 @@ export class RunWindow {
    */
   private theLinkDropped() {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
+    const dropped: ProtocolError = { code: "unavailable", problem: DROPPED };
     const { confirming } = this;
     if (confirming) {
       const { signed, asks, waitsFor, limit } = confirming;
       if (asks.kind === "act" && waitsFor !== null) {
-        confirming.limit = { ...limit, unread: unreadSays("the limit", { fix: DROPPED }) };
+        confirming.limit = { ...limit, unread: unreadSays("the limit", dropped) };
       } else if (asks.kind === "answer" && isUnread(confirming)) {
-        confirming.outdated ??= unreadSays("the decision", { fix: DROPPED });
+        confirming.outdated ??= unreadSays("the decision", dropped);
       }
       confirming.waitsFor = null;
       if (signed) {
@@ -4670,6 +5028,25 @@ export class RunWindow {
     return NOTHING;
   }
 
+  private leewayAct(act: LeewayAct): Reaction {
+    const decision = this.confirming ? null : this.decisionInTheBox();
+    const desk = decision ? this.desks.get(decision) : null;
+    const approval = desk?.view?.approval;
+    if (!desk || !approval) return NOTHING;
+    if (act.kind === "show") {
+      desk.leewayIsOpen = act.open;
+    } else if (approval.options.some(({ choice, blocked }) => choice === act.choice && !blocked)) {
+      desk.picked = act.choice;
+    }
+    return NOTHING;
+  }
+
+  /** What they picked for the plan that `option` of `view` approves. */
+  private pickedWith(view: DecisionView, option: string): LeewayOption | null {
+    const approval = approvedBy(view, option);
+    return (approval && this.desks.get(view.id)?.pickedOf(approval)) ?? null;
+  }
+
   private confirm(now: number): Reaction {
     const { confirming } = this;
     const confirmation = this.confirmation(now);
@@ -4702,6 +5079,7 @@ export class RunWindow {
       if (!chosen || !desk) return null;
       const { text, notes } = this.whatGoes(asks.decision, chosen.entry);
       const answers = desk.answersToSend();
+      const picked = this.pickedWith(chosen.view, asks.option);
       return this.sendAnswer({
         run_id,
         decision_id: asks.decision,
@@ -4709,6 +5087,7 @@ export class RunWindow {
         ...(text !== null ? { text } : {}),
         ...(Object.keys(answers).length > 0 ? { answers } : {}),
         ...(notes.length > 0 ? { notes } : {}),
+        ...(picked ? { outside_plan: picked.value } : {}),
         ...model,
         expected_revision: revisionOf(confirming),
         supports_criterion_scopes: true,
@@ -4803,7 +5182,7 @@ export class RunWindow {
       this.desk(decision).went = null;
       return this.refused(error);
     }
-    const reason = error.code === "conflict" ? ANSWERED_BEFORE : error.fix;
+    const reason = error.code === "conflict" ? ANSWERED_BEFORE : presentInline(error);
     this.theDecisionIsOver(decision, null, reason);
     this.done = [...this.done, caution(ALREADY_ANSWERED)];
     return NOTHING;
@@ -4886,14 +5265,16 @@ export class RunWindow {
       const behind = error.code === "conflict";
       confirming.signed = null;
       confirming.outdated = behind ? MOVED : null;
-      confirming.refused = error.fix;
+      confirming.refused = presentInline(error);
       const { asks } = confirming;
       if (asks.kind === "act" && asks.act.kind === "start_over") this.followUpRefused = true;
       return behind ? this.readRun() : NOTHING;
     }
-    if (this.startsAFollowUp) this.followUpRefused = true;
+    const followUp = this.startsAFollowUp;
+    this.followUpRefused ||= followUp;
     this.startsAFollowUp = false;
-    this.done = [bad(error.fix)];
+    const line = followUp ? inlineText(presentStartError(error)) : presentInline(error);
+    this.done = [bad(line)];
     return NOTHING;
   }
 
@@ -4964,11 +5345,16 @@ export class RunWindow {
     const { decision, entry, view } = chosen;
     const { text, notes } = this.whatGoes(decision, entry);
     const amount = this.writtenAmount();
-    const label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
+    let label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
+    if (entry.to_node != null && (text !== null || notes.length > 0)) {
+      label = returnWithNote(view) ?? label;
+    }
     const granted = this.grantedBy(entry, text);
     // Who may not see prices is not told the amount. The name of the answer says its share.
     const adds = amount?.kind === "refused" || granted ? null : (text ?? entry.grant?.amount);
     const lines = whatFollows(view, entry, run, adds || null);
+    const picked = this.pickedWith(view, entry.option);
+    if (picked) lines.push(plain(howFarSays(picked.how_far)));
     if (open.with) lines.push(reaches(open.with));
     const others = this.openDecisions().length - 1;
     if (others > 0) {
@@ -5367,6 +5753,7 @@ export class RunWindow {
     if (!draft) return NOTHING;
     const question = draft.text.trim();
     draft.text = "";
+    delete draft.audience;
     this.chatOpen = true;
     const reaction = this.ask(question, false);
     if (reaction.send.length > 0) return reaction;
@@ -5423,6 +5810,13 @@ export class RunWindow {
         else this.giveTheQuestionBack();
       }
       this.chatProblem = null;
+      if (chat.unavailable && !this.chat?.unavailable) {
+        for (const draft of this.drafts.values()) {
+          if (isAnAgent(draft.to) && this.asksInChat(draft)) {
+            draft.audience = "side_chat";
+          }
+        }
+      }
       this.chat = chat;
     }
     return this.chatWakes();
@@ -5581,7 +5975,7 @@ export class RunWindow {
       text: this.chatText,
       placeholder: "Ask about this run…",
       suggestions: off === null ? suggestions.slice(0, SUGGESTIONS_SHOWN) : [],
-      off: off ?? this.chatProblem?.fix ?? null,
+      off: off ?? (this.chatProblem ? presentInline(this.chatProblem) : null),
       canAsk: off === null && (this.chatText.trim() !== "" || this.chatAbout !== null),
       cost: this.chat && chatCostOf(this.chat),
     };
@@ -5596,17 +5990,18 @@ export class RunWindow {
   written(): Written | null {
     const words = this.confirming?.signed?.words;
     const drafts = [...this.drafts].filter(
-      ([at, draft]) => at !== words?.to && (!isEmpty(draft) || draft.aside.length > 0),
+      ([at, draft]) => at !== words?.to && (!isUnused(draft) || draft.aside.length > 0),
     );
     const answers = [...this.desks].flatMap(([decision, desk]) => {
-      const { answers, unsent, amount, went } = desk;
+      const { answers, unsent, amount, picked, went } = desk;
       const keeping = desk.keeping.map(({ ticket: _, ...note }) => ({
         ...note,
         refused: note.refused ?? DROPPED,
       }));
-      const holds = answers.size > 0 || amount !== null || keeping.length > 0 || went;
+      const wrote = answers.size > 0 || amount !== null || picked !== null;
+      const holds = wrote || keeping.length > 0 || went;
       const said = Object.fromEntries(answers);
-      const kept = { answers: said, unsent, amount, keeping, went: went?.params ?? null };
+      const kept = { answers: said, unsent, amount, picked, keeping, went: went?.params ?? null };
       return holds ? [[decision, kept] as const] : [];
     });
     const outgoing = [...this.outgoing_, ...(words ? [words] : [])];
@@ -5618,8 +6013,10 @@ export class RunWindow {
     const question = text.trim() || about || asked ? { text, about, asked } : null;
     const nothing = !drafts.length && !answers.length && !notSent.length && !start && !question;
     if (nothing) return null;
+    const kept = Object.fromEntries(drafts);
     return {
-      drafts: Object.fromEntries(drafts),
+      drafts: kept,
+      chosen: this.chosen && kept[this.chosen]?.audience ? this.chosen : null,
       answers: Object.fromEntries(answers),
       notSent,
       start,
@@ -5628,17 +6025,22 @@ export class RunWindow {
   }
 
   /** Starts a new window from what `written` gave before the page reloaded. */
-  restore({ drafts, answers, notSent, start, question }: Written) {
+  restore({ drafts, chosen, answers, notSent, start, question }: Written) {
+    this.chosen = chosen ?? null;
     for (const { reason, ...message } of notSent) {
       const state = { kind: "not_sent" as const, reason };
       this.outgoing_.push({ ...message, ticket: this.ticket(), state });
     }
-    for (const [at, draft] of Object.entries(drafts)) this.drafts.set(at, draft);
+    for (const [at, draft] of Object.entries(drafts)) {
+      // A tab that was open over an update can hold a draft from before the card had links.
+      this.drafts.set(at, { ...draft, marked: draft.marked ?? [] });
+    }
     for (const [decision, written] of Object.entries(answers)) {
       const desk = this.desk(decision);
       for (const [asked, words] of Object.entries(written.answers)) desk.answers.set(asked, words);
       desk.unsent = written.unsent;
       desk.amount = written.amount;
+      desk.picked = written.picked ?? null;
       desk.keeping = written.keeping.map((note) => ({ ...note, ticket: this.ticket() }));
       desk.went = written.went && { params: written.went, ticket: null };
     }

@@ -5,6 +5,7 @@ import { Words } from "../../components/Words";
 import { ModelList, ModelsFooter } from "../models/ModelList";
 import { providerName, spokenModel } from "../models/model";
 import { ProviderMark } from "../models/ProviderMark";
+import { RunnerName } from "../models/RunnerName";
 import type { Draft } from "./draft";
 import {
   BACK_TO_DEFAULTS,
@@ -29,12 +30,12 @@ export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models })
   if (picker.kind === "steps") {
     return <Steps steps={picker} left={left.current} act={act} />;
   }
-  const { title, goesBack, byStep, models } = picker;
+  const { title, runner, goesBack, byStep, models } = picker;
   left.current = title;
   return (
     <>
-      {goesBack || byStep ? (
-        <div className="picker-back">
+      {goesBack || byStep || runner ? (
+        <div className="picker-back step-target">
           {goesBack ? (
             <button
               type="button"
@@ -45,7 +46,12 @@ export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models })
               <ChevronLeft aria-hidden />
             </button>
           ) : null}
-          <h2>{title}</h2>
+          {goesBack && <h2>{title}</h2>}
+          {runner && (
+            <small>
+              <RunnerName name={runner.name} icon={runner.icon} />
+            </small>
+          )}
           {byStep ? (
             <button
               type="button"
@@ -134,7 +140,7 @@ function Steps({
 
 /** Some steps and their model, which opens to change it. */
 function Step({
-  row: { label, model, reads, changed, stop },
+  row: { label, runner, model, reads, changed, stop },
   onEnter,
 }: {
   row: StepRow;
@@ -142,7 +148,7 @@ function Step({
 }) {
   const provider = model && providerName(model.model.provider, model.cli);
   const runs = model && provider ? spokenModel(model, provider) : reads;
-  const spoken = [runs, changed ? "changed" : null, stop];
+  const spoken = [runs, changed ? "changed" : null, stop, runner && `runner ${runner.name}`];
   return (
     <button
       type="button"
@@ -154,6 +160,11 @@ function Step({
       onClick={onEnter}
     >
       <span>{label}</span>
+      {runner && (
+        <small>
+          <RunnerName name={runner.name} icon={runner.icon} />
+        </small>
+      )}
       <b>
         {model ? <ProviderMark cli={model.cli} /> : null}
         {reads}

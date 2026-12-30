@@ -286,3 +286,49 @@ fn saving_says_what_a_new_runner_lacks() {
     let rows = driver.look().table.rows;
     assert!(rows.iter().all(|row| row.name != "docs"));
 }
+
+/// The identity of a new runner survives a model pick and goes to the checked save with it.
+/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/state/settings/identity.rs`, `crates/tui/src/state/settings/runners.rs`
+#[test]
+fn new_runner_identity_is_saved_with_its_model() {
+    let (script, theme) = (load(), TuiTheme::plain_ascii());
+    let mut driver = on(&script, "adding_a_runner", &theme);
+    driver.press(KeyCode::Char('+'));
+    driver.write("docs");
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Esc);
+    driver.press(KeyCode::Char('f'));
+    driver.press(KeyCode::End);
+    driver.press(KeyCode::Tab);
+    driver.write("Check the wording.");
+    driver.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    driver.app.handle_paste("Show examples.");
+    let open = crate::views::render_app_to_text(&mut driver.app, 60, 24, &theme);
+    for words in [
+        "Edit identity for new runner",
+        "[Astronaut]",
+        "Show examples.",
+    ] {
+        assert!(open.contains(words), "{open}");
+    }
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Home);
+    driver.press(KeyCode::Enter);
+    let effects = driver.key(KeyEvent::plain(KeyCode::Char('w')));
+    let sent = effects.iter().find_map(|effect| match effect {
+        Effect::CheckConfig { source, .. } => Some(source),
+        _ => None,
+    });
+    let draft = form(
+        sent.expect("w checks the new runner"),
+        ConfigScope::Project,
+        &[],
+        None,
+    )
+    .unwrap();
+    let saved = &draft.values["runners"]["docs"];
+    assert!(saved["provider"].is_string(), "{saved}");
+    assert_eq!(saved["icon"], "astronaut");
+    assert_eq!(saved["personality"], "Check the wording.\nShow examples.");
+}

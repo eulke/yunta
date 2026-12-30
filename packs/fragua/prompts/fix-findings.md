@@ -10,6 +10,7 @@ Resolve the open review findings that routed execution to this repair node, keep
    - Add or update regression tests proving the defect is fixed.
    - Keep edits strictly focused on the findings; do not perform unrelated refactors.
    - Never add compiler/linter silencers or weaken existing tests/guards.
+   - A test that expects what the approved plan changes is another case: change it with the behavior and say so with `go_outside_plan` as `{ path, expected, expects }`, what it expected and what it expects now. Never change what a test expects so that a check passes.
 4. For every finding you addressed — or if a finding does not apply and you can prove why — call `answer_finding` with the finding `id` and a clear, specific explanation of what you changed or verified.
 5. Call `check` to confirm all project guards, criteria, and tree audits pass cleanly before ending your turn.
 

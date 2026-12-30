@@ -14,6 +14,7 @@ use tempfile::TempDir;
 use tokio::sync::{mpsc, Barrier};
 use yunta_domain::event::{Actor, CapKind, EventBody, Failure, RunStatus, StopReason, Surface};
 use yunta_domain::id::{NodePath, OptionId, RunId, Timestamp};
+use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::prices::PriceList;
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::spend::{
@@ -27,7 +28,7 @@ use yunta_protocol::methods::{
     DecisionResolveParams, GrantAmount, Refresh, RunGrantParams, RunGrantPreviewParams, RunRequest,
     RunResumeParams,
 };
-use yunta_protocol::thread::{RunThread, TaskState, ThreadEntryBody};
+use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_protocol::usage::{
     amount_alone, LimitOrigin, LimitReachedView, LimitRoom, ProviderPricesView, UsageView,
 };
@@ -39,6 +40,7 @@ use yunta_providers::port::{
 };
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_testkit::counting::{self, Asked, Does};
+use yunta_testkit::plans;
 use yunta_testkit::usage::request_of;
 use yunta_workspace::git::HermeticGit;
 
@@ -237,16 +239,16 @@ fn agents_of_a_plan(engine: &Engine, plays: impl Fn(&Asked<'_>) -> Does + Send +
         }
     }
 
-    let task = |name: &str| {
+    let step = |name: &str| {
         serde_json::json!({
             "id": name, "title": "Keep it", "scope": [format!("{name}.rs")],
             "unproven": "the double changes nothing",
             "criteria": [{ "cmd": "true", "proves": "it stays", "proof": [], "guard": true }],
         })
     };
-    let plan = serde_json::json!({
-        "summary": "Three apart", "tasks": [task("a"), task("b"), task("c")]
-    });
+    let plan = plans::filled(serde_json::json!({
+        "claim": "Three apart", "steps": [step("a"), step("b"), step("c")]
+    }));
     let plans = ProtocolTestMode::AutoFulfillWithPlan {
         plan: Box::new(serde_json::from_value(plan).unwrap()),
     };
@@ -391,6 +393,7 @@ async fn answers(project: &Project, run: &RunView, option: &str, text: Option<&s
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
+        outside_plan: None,
         expected_revision: None,
     };
     within(project.engine.resolve_decision(&reply, alice()))
@@ -767,7 +770,7 @@ async fn tasks_run_together_under_a_limit_of_the_run_alone() {
     let passed = run
         .tasks
         .iter()
-        .filter(|task| task.state == TaskState::Done);
+        .filter(|task| task.state == PlanStepState::Done);
     assert_eq!(passed.count(), 3, "{:?}", run.tasks);
 }
 
@@ -788,8 +791,8 @@ async fn a_task_goes_on_with_a_grant_that_leaves_what_the_run_keeps() {
         Does::Ends(turn(vec![by(HAIKU, MILLION, Some(usd("$4.10")))]))
     });
     let run = project.start(WrittenLimit::default()).await;
-    let says = "The run reached its limit: $8.20 used of the run's $12, which keeps $4 for the \
-                steps after the tasks, and the next session sets aside $5";
+    let says = "The run reached its limit: $8.20 used of the run's $12, which keeps $4 for after \
+                the plan, and the next session sets aside $5";
     asks_to_raise(&project, &run, says);
     let decision = run.decisions.iter().find(|it| it.open).unwrap();
     let asked = project.engine.get_decision(&run.id, &decision.id).unwrap();
@@ -799,9 +802,9 @@ async fn a_task_goes_on_with_a_grant_that_leaves_what_the_run_keeps() {
     assert_eq!(
         lines,
         [
-            "New limit $18, $5.80 left for the tasks",
-            "New limit $22, $9.80 left for the tasks",
-            "New limit $37, $24.80 left for the tasks",
+            "New limit $18, $5.80 left for the plan",
+            "New limit $22, $9.80 left for the plan",
+            "New limit $37, $24.80 left for the plan",
         ]
     );
     let run = answers(&project, &run, "grant", None).await;

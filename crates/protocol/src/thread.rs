@@ -16,13 +16,15 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::document::{PlanChoice, TasksDocument};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::mark::Mark;
+use yunta_domain::plan::card::{PlanCard, PlanPanes};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::visits::ordinal;
 
 pub use yunta_domain::outline::{Outlook, TaskProof};
+pub use yunta_domain::plan::card::NotInThePlan;
 pub use yunta_domain::visits::{LogPoint, VisitPart, VisitTarget, VisitsSign};
 
 use crate::views::{BaseCriterionView, DeliveryView, FindingView, PullRequestView};
@@ -236,23 +238,22 @@ pub enum ThreadEntryBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
-    /// A plan and the state of its tasks.
+    /// A plan an agent wrote, and how building it goes.
     Plan {
         /// The step that wrote it, or the one that builds it once it does.
         node: NodePath,
         /// What `run.plan` opens.
         document: Digest,
         round: u32,
-        standing: PlanStanding,
         /// The gate that shows it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<DecisionId>,
-        /// `3 tasks · 2 choices`, `2 of 3 tasks done, 1 failed`, `round 2 · 1 task changed`. A
-        /// screen with signs counts `tasks` instead.
-        headline: String,
-        summary: String,
-        tasks: Vec<ThreadTask>,
-        choices: Vec<PlanChoice>,
+        /// The agents that worked on each step, the first one first. The row of a step goes from
+        /// the thread once it is done, and what its agent said is still there to read.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sessions: BTreeMap<TaskId, Vec<SessionId>>,
+        /// The plan as a person reads it, worded for who reads this thread.
+        card: PlanCard,
     },
     /// The run's own checks over one commit: its invariants and the plan's proofs, run again from
     /// a clean copy.
@@ -282,11 +283,15 @@ pub enum ThreadEntryBody {
         decision_kind: DecisionKind,
         node: NodePath,
         question: String,
-        /// `3 tasks, and 2 choices it made for you.`
+        /// `3 steps, and 2 choices it made for you.`
         detail: String,
-        /// What deserves a look before an answer: `1 task has no proof.` Absent when nothing does.
+        /// What deserves a look before an answer: `1 step has no proof.` Absent when nothing does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caution: Option<String>,
+        /// What the change it asks about holds that no plan names. Absent when it asks about
+        /// something else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_in_the_plan: Option<NotInThePlan>,
         state: DecisionState,
     },
     /// What the run changed against its base.
@@ -359,17 +364,6 @@ pub enum VisitState {
     Asked,
 }
 
-/// Where a plan stands in the life of its run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStanding {
-    Proposed,
-    Building,
-    Built,
-    /// A later round took its place before it was built.
-    Replaced,
-}
-
 /// How the run's own checks over a commit go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -403,7 +397,7 @@ pub enum DecisionState {
         deadline: Option<DecisionDeadline>,
     },
     Answered {
-        /// The option taken, as a person reads it: `Approve plan`.
+        /// What was answered, as a person reads it: `Approve plan`, `Allowed docs/limits.md`.
         answer: String,
         /// Who answered: `you signed`, `triage recommended it`, `given at the start`.
         by: String,
@@ -431,47 +425,9 @@ pub struct DecisionDeadline {
 /// [`NoteView`](crate::views::NoteView), which follows the note to the agent that owes it a reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadNote {
-    /// What the note is about: `src/retry.rs:8`, `task cap`, `the plan`.
+    /// What the note is about: `src/retry.rs:8`, `step cap`, `the plan`.
     pub place: String,
     pub text: String,
-}
-
-/// One task of a plan, with how it goes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ThreadTask {
-    pub id: TaskId,
-    pub title: String,
-    pub paths: Vec<String>,
-    pub state: TaskState,
-    pub proof: TaskProof,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    /// What this round did to it: `changed`, `covers your note`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<String>,
-    pub sessions: Vec<SessionId>,
-}
-
-/// How one task of a plan goes, in the thread and in [`TaskView`](crate::views::TaskView).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskState {
-    /// Nobody builds its plan yet.
-    Proposed,
-    /// Its step builds the plan, and nobody works on it in this visit.
-    Pending,
-    Running,
-    /// A person must answer its agent, or say how to go on after its failure.
-    Waiting {
-        on: DecisionKind,
-    },
-    /// The run stopped halfway through it.
-    Stopped,
-    Done,
-    /// It failed and nobody is asked.
-    Failed,
 }
 
 /// Who can take the reader's words.
@@ -517,7 +473,11 @@ pub enum AddresseeKind {
 /// A plan a step of the run wrote, with what its proofs said before the work began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunPlan {
-    pub plan: TasksDocument,
+    pub plan: PlanDocument,
+    /// The plan as a person reads it, the same as in the thread of its run.
+    pub card: PlanCard,
+    /// What opens beside the card.
+    pub panes: PlanPanes,
     pub base_criteria: Vec<BaseCriterionView>,
     /// The files that prove the plan, by path.
     pub proof_files: BTreeMap<String, String>,
@@ -594,7 +554,7 @@ mod tests {
         let step = |visit: u32, inside: serde_json::Value| {
             serde_json::json!({
                 "kind": "step", "node": "plan", "visit": visit, "does": "agent", "label": "plan",
-                "state": { "kind": "done" }, "summary": "3 tasks", "sessions": [], "cost": "$2.33",
+                "state": { "kind": "done" }, "summary": "3 steps", "sessions": [], "cost": "$2.33",
                 "findings": [], "inside": inside,
             })
         };

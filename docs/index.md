@@ -53,8 +53,7 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 - [Configure a repository](guides/configure.md) — Install Yunta, connect a provider CLI, wire your real test suite, and ship a pull request.
 - [See what a run costs and limit it](guides/costs-and-limits.md) — Read the cost of a run, set your prices, and limit dollars, tokens, or both.
 - [Workflow gallery and recipes](gallery.md) — Compare starter workflows, explore Fragua's three depths, and reuse proven patterns.
-- [Build a workflow from an example](guides/writing-workflows.md#build-a-workflow-from-an-example) with `yunta/workflow-builder`. Describe the task, answer questions, and review the draft before you save it.
-- [Write and test a workflow](guides/writing-workflows.md) — Author a multi-phase YAML workflow, trace each node, and run local verification.
+- [Write and test a workflow](guides/writing-workflows.md) — Start with `yunta/workflow-builder` or write the YAML yourself. Trace each step and check the workflow in your project.
 - [Share workflow packs](guides/writing-packs.md) — Bundle workflows, prompts, and skills with capability manifests and lockfile audits.
 - [Organize projects in a workspace](guides/workspace-and-knowledge.md) — Grant team access, confirm requests and preview Git names.
 

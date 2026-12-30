@@ -6,12 +6,17 @@
 //! every tool output in [`BlobStore`] before returning, returns structured
 //! [`ToolRefusal`] results (including [`RuleId::ToolNotOffered`], never transport
 //! errors) on rule violations, and supports `read` with bounded 1-based line slicing.
+//!
+//! On `notifications/cancelled`, rmcp cancels the request token and keeps polling the handler.
+//! Select on the token here so cancellation drops even a call queued behind another submission.
+
+mod gate;
+pub use gate::{SessionGate, ToolCall};
 
 pub mod schemas;
 pub mod session_handler;
 pub mod validate;
 
-#[cfg(unix)]
 use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -20,7 +25,6 @@ use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
@@ -37,12 +41,14 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 #[cfg(unix)]
 use serde_json::json;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 pub use yunta_contract::tools::RunTool;
-#[cfg(unix)]
 use yunta_domain::id::Digest;
 #[cfg(unix)]
-use yunta_exec::distill::{slice_text, DEFAULT_TOOL_OUTPUT_INLINE_BYTES};
+use yunta_exec::distill::slice_text;
+use yunta_exec::distill::DEFAULT_TOOL_OUTPUT_INLINE_BYTES;
 use yunta_store::traits::BlobStore;
 
 use crate::knowledge::KnowledgeRegistry;
@@ -57,9 +63,12 @@ const DEFAULT_READ_MAX_LINES: usize = 120;
 #[cfg(unix)]
 const TRUNCATED_PREVIEW_LINES: usize = 80;
 
+/// A tool can borrow the call and the session until its reply is ready.
+pub type ToolFuture<'a> = futures_util::future::BoxFuture<'a, Result<Value, ToolRefusal>>;
+
 /// Callback trait handled by the engine for stateful run-tool invocations.
 pub trait RunToolHandler: Send + Sync {
-    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal>;
+    fn handle<'a>(&'a self, call: &'a ToolCall, tool: RunTool, arguments: Value) -> ToolFuture<'a>;
 }
 
 /// Built-in [`RunToolHandler`] serving RBAC-enforced `search_knowledge` and
@@ -83,10 +92,8 @@ impl KnowledgeRunToolHandler {
             actor_groups,
         }
     }
-}
 
-impl RunToolHandler for KnowledgeRunToolHandler {
-    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
+    pub(crate) fn lookup(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
         match tool {
             RunTool::SearchKnowledge => {
                 let query = arguments
@@ -116,7 +123,7 @@ impl RunToolHandler for KnowledgeRunToolHandler {
                     )
                     .map_err(|e| ToolRefusal {
                         rule: RuleId::Shape,
-                        why: e.fix,
+                        why: e.into_inner().problem,
                         remedy: "check source_id and query arguments".to_string(),
                     })?;
                 serde_json::to_value(res).map_err(|e| ToolRefusal {
@@ -159,7 +166,7 @@ impl RunToolHandler for KnowledgeRunToolHandler {
                     )
                     .map_err(|e| ToolRefusal {
                         rule: RuleId::Shape,
-                        why: e.fix,
+                        why: e.into_inner().problem,
                         remedy: "pass a valid authorized source_id and relative document path"
                             .to_string(),
                     })?;
@@ -180,22 +187,14 @@ impl RunToolHandler for KnowledgeRunToolHandler {
     }
 }
 
-/// Whether the CLI of a session still gets what it asks for. Whoever answers it holds the same
-/// gate, so its files, its commands and Yunta's own tools close at one moment, and for good.
-#[derive(Debug, Clone, Default)]
-pub struct SessionGate(Arc<AtomicBool>);
-
-impl SessionGate {
-    /// Why anything is refused once the gate closed.
-    pub const CLOSED: &str = "This session is over: its model does not go on with the work.";
-
-    pub fn close(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+impl RunToolHandler for KnowledgeRunToolHandler {
+    fn handle<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+        tool: RunTool,
+        arguments: Value,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move { yunta_blocking::run(|| self.lookup(tool, arguments)) })
     }
 }
 
@@ -253,83 +252,59 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
-        let tools_dispatch = Arc::clone(&self.allowed_tools);
-        let handler_dispatch = Arc::clone(&self.handler);
-        let blobs_dispatch = Arc::clone(&self.blobs);
-        let allowed_digests = Arc::clone(&self.allowed_digests);
-        let is_run_blob = self.is_run_blob.clone();
-        let max_object_bytes = self.max_object_bytes;
-        let inline_limit_bytes = self.inline_limit_bytes;
-        let is_closed = self.gate.is_closed();
-        let name_owned = request.name.into_owned();
-        let arguments = Value::Object(request.arguments.unwrap_or_default());
-
+        let admitted = self.gate.enter(context.ct);
         async move {
-            // Run handler on blocking thread pool so synchronous command/git checks never block Tokio workers.
-            let payload = tokio::task::spawn_blocking(move || {
-                if is_closed {
-                    return session_over();
-                }
-                dispatch_tool_call(
-                    &name_owned,
-                    arguments,
-                    &tools_dispatch,
-                    &handler_dispatch,
-                    blobs_dispatch.as_ref(),
-                    &allowed_digests,
-                    is_run_blob.as_ref(),
-                    max_object_bytes,
-                    inline_limit_bytes,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| {
-                serde_json::to_string(&json!({
-                    "refused": refusal(RuleId::Shape, Some(&e.to_string()))
-                }))
-                .unwrap_or_default()
-            });
-            let structured: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-            let is_error = structured.get("refused").is_some();
-            let mut result = if is_error {
-                CallToolResult::error(vec![ContentBlock::text(payload)])
-            } else {
-                CallToolResult::success(vec![ContentBlock::text(payload)])
+            let Some(call) = admitted else {
+                return Ok(payload_to_response(session_over()));
             };
-            result.structured_content = Some(structured);
-            result.is_error = Some(is_error);
-            Ok(CallToolResponse::Complete(result))
+            let payload = tokio::select! {
+                biased;
+                () = call.cancelled() => session_over(),
+                answer = dispatch_tool_call(
+                    &call,
+                    &request.name,
+                    Value::Object(request.arguments.unwrap_or_default()),
+                    &self.allowed_tools,
+                    &self.handler,
+                    self.blobs.as_ref(),
+                    &self.allowed_digests,
+                    self.is_run_blob.as_ref(),
+                    self.max_object_bytes,
+                    self.inline_limit_bytes,
+                ) => answer,
+            };
+            Ok(payload_to_response(payload))
         }
     }
+}
+
+#[cfg(unix)]
+fn payload_to_response(payload: String) -> CallToolResponse {
+    let structured: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+    let is_error = structured.get("refused").is_some();
+    let mut result = if is_error {
+        CallToolResult::error(vec![ContentBlock::text(payload)])
+    } else {
+        CallToolResult::success(vec![ContentBlock::text(payload)])
+    };
+    result.structured_content = Some(structured);
+    result.is_error = Some(is_error);
+    CallToolResponse::Complete(result)
 }
 
 /// Running per-session Unix-socket MCP server for one live agent session.
 pub struct RunToolServer {
     socket_path: PathBuf,
-    #[cfg(unix)]
-    shutdown: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
     gate: SessionGate,
-}
-
-#[cfg(unix)]
-async fn wait_tool_server_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
-        }
-    }
 }
 
 impl RunToolServer {
     /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` with the default
     /// inline response ceiling.
-    #[cfg(unix)]
     pub async fn bind<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
         allowed_tools: Vec<RunTool>,
@@ -351,7 +326,6 @@ impl RunToolServer {
     /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` with a configured
     /// `inline_limit_bytes` ceiling (`limits.tool_output_inline`), scoping `read` strictly to
     /// blobs created or returned during this server's session.
-    #[cfg(unix)]
     pub async fn bind_with_inline_limit<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
         allowed_tools: Vec<RunTool>,
@@ -377,7 +351,6 @@ impl RunToolServer {
     /// `RunTool::Read` strictly to `initial_run_digests`, blobs persisted directly by this
     /// server, and digests authorized by `is_run_blob` (never arbitrary digests echoed in
     /// untrusted JSON strings).
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
@@ -389,6 +362,34 @@ impl RunToolServer {
         max_object_bytes: u64,
         inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
+        Self::bind_scoped_with_gate(
+            socket_path,
+            allowed_tools,
+            handler,
+            blobs,
+            initial_run_digests,
+            is_run_blob,
+            max_object_bytes,
+            inline_limit_bytes,
+            SessionGate::standalone(),
+        )
+        .await
+    }
+
+    /// A session driven by the execution loop only accepts calls during an active turn.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_scoped_with_gate<B: BlobStore + Send + Sync + 'static>(
+        socket_path: &Path,
+        allowed_tools: Vec<RunTool>,
+        handler: Arc<dyn RunToolHandler>,
+        blobs: Arc<B>,
+        initial_run_digests: BTreeSet<Digest>,
+        is_run_blob: Option<RunBlobScopeFn>,
+        max_object_bytes: u64,
+        inline_limit_bytes: usize,
+        gate: SessionGate,
+    ) -> Result<Self, std::io::Error> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -399,7 +400,6 @@ impl RunToolServer {
         let listener = bind_unix_socket_atomic_0600(socket_path).await?;
 
         let tool_defs: Vec<Tool> = allowed_tools.iter().copied().map(rmcp_tool).collect();
-        let gate = SessionGate::default();
         let service = RunToolMcpService {
             allowed_tools: Arc::new(allowed_tools),
             tool_defs: Arc::new(tool_defs),
@@ -412,101 +412,67 @@ impl RunToolServer {
             gate: gate.clone(),
         };
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let mut accept_rx = shutdown_rx.clone();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
         let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = wait_tool_server_shutdown(&mut accept_rx) => break,
+                    biased;
+                    () = stop.cancelled() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {}
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            break;
-                        };
-                        let conn_service = service.clone();
-                        let mut conn_rx = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let running = tokio::select! {
-                                res = conn_service.serve(stream) => match res {
-                                    Ok(r) => r,
-                                    Err(_) => return,
-                                },
-                                _ = wait_tool_server_shutdown(&mut conn_rx) => return,
-                            };
-                            let ct = running.cancellation_token();
-                            let cancel_watcher = tokio::spawn(async move {
-                                wait_tool_server_shutdown(&mut conn_rx).await;
-                                ct.cancel();
-                            });
-                            // best-effort: wait for per-connection MCP session to finish or cancel.
-                            let _ = running.waiting().await;
-                            cancel_watcher.abort();
+                        let Ok((stream, _)) = accepted else { break };
+                        let connection = service.clone();
+                        let token = stop.child_token();
+                        connections.spawn(async move {
+                            if let Ok(running) = connection.serve_with_ct(stream, token).await {
+                                // best-effort: a disconnected client has nobody to report to.
+                                let _ = running.waiting().await;
+                            }
                         });
                     }
                 }
             }
+            stop.cancel();
+            while connections.join_next().await.is_some() {}
         });
 
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
-            shutdown: shutdown_tx,
-            task: Some(task),
+            shutdown,
+            task,
             gate,
         })
     }
 
     /// Fallback on platforms without Unix domain sockets.
     #[cfg(not(unix))]
-    pub async fn bind<B: BlobStore + Send + Sync + 'static>(
-        socket_path: &Path,
-        allowed_tools: Vec<RunTool>,
-        handler: Arc<dyn RunToolHandler>,
-        blobs: Arc<B>,
-        max_object_bytes: u64,
-    ) -> Result<Self, std::io::Error> {
-        Self::bind_with_inline_limit(
-            socket_path,
-            allowed_tools,
-            handler,
-            blobs,
-            max_object_bytes,
-            0,
-        )
-        .await
-    }
-
-    /// Fallback on platforms without Unix domain sockets.
-    #[cfg(not(unix))]
-    pub async fn bind_with_inline_limit<B: BlobStore + Send + Sync + 'static>(
-        _socket_path: &Path,
-        _allowed_tools: Vec<RunTool>,
-        _handler: Arc<dyn RunToolHandler>,
-        _blobs: Arc<B>,
-        _max_object_bytes: u64,
-        _inline_limit_bytes: usize,
-    ) -> Result<Self, std::io::Error> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unix domain sockets are required for session tool servers",
-        ))
-    }
-
-    /// Fallback on platforms without Unix domain sockets.
-    #[cfg(not(unix))]
     #[allow(clippy::too_many_arguments)]
-    pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
+    pub(crate) async fn bind_scoped_with_gate<B: BlobStore + Send + Sync + 'static>(
         _socket_path: &Path,
         _allowed_tools: Vec<RunTool>,
         _handler: Arc<dyn RunToolHandler>,
         _blobs: Arc<B>,
-        _initial_run_digests: std::collections::BTreeSet<yunta_domain::id::Digest>,
+        _initial_run_digests: BTreeSet<Digest>,
         _is_run_blob: Option<RunBlobScopeFn>,
         _max_object_bytes: u64,
         _inline_limit_bytes: usize,
+        _gate: SessionGate,
     ) -> Result<Self, std::io::Error> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Unix domain sockets are required for session tool servers",
         ))
+    }
+
+    /// Stop accepting calls and wait for the commands and connections to release the session.
+    pub async fn close(mut self) {
+        self.gate.close();
+        self.shutdown.cancel();
+        self.gate.drain().await;
+        // best-effort: a failed connection cannot prevent socket removal.
+        let _ = (&mut self.task).await;
     }
 
     /// What refuses every call once it closes, because the session ended before its CLI hears of
@@ -525,14 +491,9 @@ impl RunToolServer {
 
 impl Drop for RunToolServer {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            // best-effort: cancel all active MCP connections when the session ends.
-            let _ = self.shutdown.send(true);
-        }
-        if let Some(h) = self.task.take() {
-            h.abort();
-        }
+        self.gate.close();
+        self.shutdown.cancel();
+        self.task.abort();
         // best-effort: remove temporary tool socket file on drop.
         let _ = std::fs::remove_file(&self.socket_path);
     }
@@ -542,7 +503,7 @@ impl Drop for RunToolServer {
 async fn bind_unix_socket_atomic_0600(
     socket_path: &Path,
 ) -> Result<tokio::net::UnixListener, std::io::Error> {
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::UnixListener;
 
     /// Conservative Unix domain socket path byte cap below macOS `sun_path` limit (104 bytes).
@@ -601,17 +562,13 @@ async fn bind_unix_socket_atomic_0600(
 /// The answer to any call of a session that is over.
 #[cfg(unix)]
 fn session_over() -> String {
-    let refused = ToolRefusal {
-        rule: RuleId::SessionOver,
-        why: SessionGate::CLOSED.to_string(),
-        remedy: "Stop here. Nothing more of this session is taken.".to_string(),
-    };
-    serde_json::to_string(&json!({ "refused": refused })).unwrap_or_default()
+    serde_json::to_string(&json!({ "refused": gate::session_over() })).unwrap_or_default()
 }
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn dispatch_tool_call<B: BlobStore>(
+async fn dispatch_tool_call<B: BlobStore>(
+    call: &ToolCall,
     name: &str,
     arguments: Value,
     allowed: &[RunTool],
@@ -636,27 +593,38 @@ fn dispatch_tool_call<B: BlobStore>(
     };
 
     if tool == RunTool::Read {
-        return handle_read_tool(
-            &arguments,
-            blobs,
-            allowed_digests,
-            is_run_blob,
-            inline_limit,
-        );
+        return yunta_blocking::run(|| {
+            handle_read_tool(
+                &arguments,
+                blobs,
+                allowed_digests,
+                is_run_blob,
+                inline_limit,
+            )
+        });
     }
 
-    match handler.handle(tool, arguments) {
+    match handler.handle(call, tool, arguments).await {
         Ok(val) => {
             let serialized = serde_json::to_string(&val).unwrap_or_default();
             // Store every tool result before answering so `read` can re-read it by digest.
             // Never scan free-text strings inside `val`: only digests directly written here
             // or authorized by the engine's run-scoped `object_refs` callback may be read.
-            let stored_digest = blobs.put(serialized.as_bytes(), max_object_bytes).ok();
-            if let Some(ref d) = stored_digest {
-                if let Ok(mut guard) = allowed_digests.lock() {
-                    guard.insert(d.clone());
+            let stored_digest = match call.commit(|| {
+                let d =
+                    yunta_blocking::run(|| blobs.put(serialized.as_bytes(), max_object_bytes)).ok();
+                if let Some(ref digest) = d {
+                    if let Ok(mut guard) = allowed_digests.lock() {
+                        guard.insert(digest.clone());
+                    }
                 }
-            }
+                Ok(d)
+            }) {
+                Ok(d) => d,
+                Err(r) => {
+                    return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default()
+                }
+            };
             let digest = stored_digest.map(|d| d.to_string());
             if serialized.len() <= inline_limit {
                 serde_json::to_string(&json!({
@@ -759,9 +727,16 @@ mod tests {
         struct CountingHandler(Arc<AtomicUsize>);
 
         impl RunToolHandler for CountingHandler {
-            fn handle(&self, _tool: RunTool, _arguments: Value) -> Result<Value, ToolRefusal> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "ok": true }))
+            fn handle<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _tool: RunTool,
+                _arguments: Value,
+            ) -> ToolFuture<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "ok": true }))
+                })
             }
         }
 
@@ -843,8 +818,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn read_tool_refuses_foreign_digest_echoed_in_untrusted_tool_output() {
+    #[tokio::test]
+    async fn read_tool_refuses_foreign_digest_echoed_in_untrusted_tool_output() {
         use yunta_store::blobs::LocalBlobStore;
 
         use super::*;
@@ -854,12 +829,20 @@ mod tests {
         }
 
         impl RunToolHandler for EchoDigestHandler {
-            fn handle(&self, _tool: RunTool, _arguments: Value) -> Result<Value, ToolRefusal> {
-                Ok(json!({
-                    "findings": [
-                        { "title": self.foreign_digest, "detail": self.foreign_digest }
-                    ]
-                }))
+            fn handle<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _tool: RunTool,
+                _arguments: Value,
+            ) -> ToolFuture<'a> {
+                let foreign = self.foreign_digest.clone();
+                Box::pin(async move {
+                    Ok(json!({
+                        "findings": [
+                            { "title": foreign, "detail": foreign }
+                        ]
+                    }))
+                })
             }
         }
 
@@ -876,9 +859,11 @@ mod tests {
         let allowed_digests = Mutex::new(BTreeSet::new());
         let expected_scoped = run_scoped_digest.clone();
         let scope_cb: RunBlobScopeFn = Arc::new(move |d| d == &expected_scoped);
+        let call = ToolCall::open();
 
         // Agent echoes foreign digest inside a tool result payload (e.g. `findings` title).
         let findings_resp_raw = dispatch_tool_call(
+            &call,
             "findings",
             json!({}),
             &allowed,
@@ -888,7 +873,8 @@ mod tests {
             Some(&scope_cb),
             1024 * 1024,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
-        );
+        )
+        .await;
         let findings_resp: Value = serde_json::from_str(&findings_resp_raw).unwrap();
         assert_eq!(findings_resp.get("ok").and_then(Value::as_bool), Some(true));
         let own_result_digest = findings_resp
@@ -898,6 +884,7 @@ mod tests {
 
         // Foreign digest echoed in untrusted JSON MUST NOT be authorized for `read`.
         let foreign_read_raw = dispatch_tool_call(
+            &call,
             "read",
             json!({ "digest": foreign_digest.as_str() }),
             &allowed,
@@ -907,7 +894,8 @@ mod tests {
             Some(&scope_cb),
             1024 * 1024,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
-        );
+        )
+        .await;
         let foreign_read: Value = serde_json::from_str(&foreign_read_raw).unwrap();
         assert!(
             foreign_read.get("refused").is_some(),
@@ -920,6 +908,7 @@ mod tests {
 
         // Own tool-result digest and engine-authorized run digest MUST succeed.
         let own_read_raw = dispatch_tool_call(
+            &call,
             "read",
             json!({ "digest": own_result_digest }),
             &allowed,
@@ -929,10 +918,12 @@ mod tests {
             Some(&scope_cb),
             1024 * 1024,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
-        );
+        )
+        .await;
         assert!(own_read_raw.contains("\"ok\":true"), "{own_read_raw}");
 
         let scoped_read_raw = dispatch_tool_call(
+            &call,
             "read",
             json!({ "digest": run_scoped_digest.as_str() }),
             &allowed,
@@ -942,7 +933,8 @@ mod tests {
             Some(&scope_cb),
             1024 * 1024,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
-        );
+        )
+        .await;
         assert!(
             scoped_read_raw.contains("ALLOWED_RUN_BLOB_CONTENT"),
             "{scoped_read_raw}"

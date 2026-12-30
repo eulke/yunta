@@ -1,4 +1,4 @@
-//! `schemars`-derived JSON Schema definitions and descriptions for all 17 Yunta session run tools.
+//! `schemars`-derived JSON Schema definitions and descriptions for the run tools of a session.
 
 use std::sync::Arc;
 
@@ -34,8 +34,10 @@ pub struct CheckToolParams {
 pub struct SubmitToolParams {
     /// Declared output name on this node (or `tasks` when `plan: self`).
     pub output: String,
-    /// Typed JSON document or scalar value matching the declared output schema.
-    pub value: Value,
+    /// The document, in the shape your contract shows for this output, or the plain value.
+    /// Omit this field only when the last reply for `output` includes `running`.
+    #[serde(default)]
+    pub value: Option<Value>,
 }
 
 /// Parameters for `patch_submission`.
@@ -48,24 +50,47 @@ pub struct PatchSubmissionToolParams {
     /// Optional output name; defaults to the last submitted output.
     #[serde(default)]
     pub output: Option<String>,
-    /// JSON Pointer path inside the previous submission (for example `/tasks/0/criteria/0`).
+    /// Where in the previous submission, as a JSON Pointer: `/steps/0/criteria/0`. One that ends in
+    /// `-`, as `/steps/0/criteria/-`, adds at the end of the list.
     #[serde(default)]
     pub path: Option<String>,
-    /// Task id inside a `tasks` submission to replace or update.
+    /// Id of the step of a plan to replace.
     #[serde(default)]
-    pub task_id: Option<String>,
-    /// Replacement JSON value for the targeted field or task.
+    pub step_id: Option<String>,
+    /// What goes there. `null` takes out the field, the item or the step.
     pub value: Value,
 }
 
-/// Parameters for `request_scope`.
+/// Parameters for `go_outside_plan`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RequestScopeToolParams {
-    /// Relative repository paths or globs needed for this change.
-    pub paths: Vec<String>,
-    /// Why edits to these paths are necessary.
-    pub reason: String,
+pub struct GoOutsidePlanToolParams {
+    /// The files, by their names from the root of the repository. Name all of them in one call. A
+    /// name that ends in `/` is a folder with everything in it.
+    pub files: Vec<OutsideFileParam>,
+    /// Why the work needs them, in a sentence a person reads.
+    pub why: String,
+}
+
+/// One file of `go_outside_plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OutsideFileParam {
+    Path(String),
+    Test(ExistingTestParam),
+}
+
+/// A test that was there before the run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingTestParam {
+    pub path: String,
+    /// What the test checked, in a sentence. Needed for a test that was there before the run.
+    #[serde(default)]
+    pub expected: Option<String>,
+    /// What it checks once you change it. Leave it out only when you remove the test.
+    #[serde(default)]
+    pub expects: Option<String>,
 }
 
 /// Parameters for `contest`.
@@ -163,6 +188,44 @@ pub struct AnswerNoteToolParams {
     pub answer: String,
 }
 
+/// What is wrong with a test that did not have to change.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TestFindingParam {
+    /// The id of a finding you already posted about it.
+    Posted(FindingId),
+    New(NewTestFinding),
+}
+
+/// A finding about a test, posted with the answer. The test is where it points.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewTestFinding {
+    pub title: String,
+    pub detail: String,
+    pub severity: FindingSeverity,
+    #[serde(default)]
+    pub line: Option<u32>,
+    /// Optional criterion that must fail on the current commit.
+    #[serde(default)]
+    pub proposed_criterion: Option<TaskCriterion>,
+}
+
+/// Parameters for `answer_test`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerTestToolParams {
+    /// The test, by its path in the list of your visit.
+    pub path: String,
+    /// Whether the plan asks for this change, so the test had to change with it.
+    pub agrees: bool,
+    /// Why, in one sentence a person reads.
+    pub says: String,
+    /// What is wrong, when you do not agree. Leave it out when you do.
+    #[serde(default)]
+    pub finding: Option<TestFindingParam>,
+}
+
 /// Parameters for `read`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -237,24 +300,24 @@ fn tool_descriptor_object(tool: RunTool) -> (&'static str, JsonObject) {
             schema_object::<TaskToolParams>(),
         ),
         RunTool::Check => (
-            "Run closing judgment now (tree audit, scope, silencers, criteria, and guards) and return distilled verdicts.",
+            "Run closing checks now. If the reply says `incomplete`, check one `criterion` or end the turn for full judgment.",
             schema_object::<CheckToolParams>(),
         ),
         RunTool::Submit => (
-            "Submit a typed node output or document (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`, or scalar).",
+            "Submit a typed output. If the reply includes `running`, call `submit` again with only the same `output`.",
             schema_object::<SubmitToolParams>(),
         ),
         RunTool::PatchSubmission => (
-            "Patch a single rejected field, task, or JSON Pointer path on the previous `submit` payload and re-validate.",
+            "Edit one field or step of the last submission. If the reply includes `running`, call `submit` with only the same `output`.",
             schema_object::<PatchSubmissionToolParams>(),
         ),
         RunTool::Ask => (
             "Ask a person structured questions; parks the session until resolved and returns `{ waiting: <decision_id> }`.",
             schema_object::<QuestionsDocument>(),
         ),
-        RunTool::RequestScope => (
-            "Request permission to edit paths outside your declared writable scope.",
-            schema_object::<RequestScopeToolParams>(),
+        RunTool::GoOutsidePlan => (
+            "Take files that your plan does not name, and say why. For a test that was there before the run, say what it expected and what it expects now.",
+            schema_object::<GoOutsidePlanToolParams>(),
         ),
         RunTool::Contest => (
             "Contest an unreachable criterion or declare a necessary deviation from the plan.",
@@ -288,6 +351,10 @@ fn tool_descriptor_object(tool: RunTool) -> (&'static str, JsonObject) {
             "Answer a numbered person note carried by this session before closing.",
             schema_object::<AnswerNoteToolParams>(),
         ),
+        RunTool::AnswerTest => (
+            "Say of a test from before the run whether it had to change. When it did not, give the finding too: a new one, or the id of one you posted about it.",
+            schema_object::<AnswerTestToolParams>(),
+        ),
         RunTool::Read => (
             "Read a stored object or command output by sha256 digest with bounded 1-based line slicing.",
             schema_object::<ReadToolParams>(),
@@ -315,7 +382,7 @@ mod tests {
             RunTool::Submit,
             RunTool::PatchSubmission,
             RunTool::Ask,
-            RunTool::RequestScope,
+            RunTool::GoOutsidePlan,
             RunTool::Contest,
             RunTool::RequestReopen,
             RunTool::PostFinding,
@@ -356,6 +423,13 @@ mod tests {
                 tool.as_str()
             );
         }
+    }
+
+    #[test]
+    fn a_submit_poll_requires_only_the_output_name() {
+        let (_, schema) = tool_descriptor(RunTool::Submit);
+        assert_eq!(schema["required"], json!(["output"]));
+        assert!(schema["properties"].get("value").is_some());
     }
 
     #[test]

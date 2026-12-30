@@ -577,9 +577,7 @@ impl ClusterRuntimeHandle {
                 cancel.child_token(),
             )
             .await
-            .map_err(|err| {
-                ProtocolError::new(ErrorCode::Internal, Some("pubsub"), err.to_string())
-            })?;
+            .map_err(yunta_engine::engine::store_error_to_protocol)?;
 
             for (mut rx, voice) in [
                 (pubsub.subscribe(), false),
@@ -843,6 +841,7 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 }
                 let disp_blocking = Arc::clone(disp);
                 let run_id = note.run_id;
+                disp.engine().wake_run(&run_id);
                 if let Ok(Ok(run)) =
                     tokio::task::spawn_blocking(move || disp_blocking.engine().get_run(&run_id))
                         .await

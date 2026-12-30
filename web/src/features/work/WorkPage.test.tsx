@@ -224,7 +224,7 @@ describe("Work decisions", () => {
     const says = within(group).getByText("Step failed").parentElement as HTMLElement;
     expect(says.textContent).toBe("Step failed · sort 4 · Exit 7 · Needs you");
     within(says).getByRole("button", { name: "Visited 4 times: failed every time" });
-    within(group).getByRole("button", { name: "1/2 tasks done, 1 failed" });
+    within(group).getByRole("button", { name: "1/2 steps done, 1 failed" });
   });
 
   it("says that checks failed before a step that never started, and gives it no visits", async () => {
@@ -257,6 +257,19 @@ describe("the menu of a stopped run on the work page", () => {
 
   it("says nothing of models when no session of the run stopped", async () => {
     expect(await itemsOf(STOPPED_RUN)).toBeNull();
+  });
+});
+
+describe("a run that waits for a day on the work page", () => {
+  it("stands with the ones that go on, says so, and can be stopped", async () => {
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [{ ...STOPPED_RUN, status: "held" }]);
+    expect(await screen.findByText("Resumes later")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: /^Running/ })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: /^Waiting for review/ })).toBeNull();
+    fireEvent.contextMenu(screen.getByText(STOPPED_RUN.workflow, { selector: "li span" }));
+    expect(await screen.findByRole("menuitem", { name: "Stop" })).toBeTruthy();
   });
 });
 
@@ -442,7 +455,7 @@ describe("raising a limit from the work page", () => {
   it("shows a refused grant in the dialog and keeps it open", async () => {
     const words = "zq the run went on by itself; stop it first";
     renderWork(() => {
-      throw new YuntaRpcError({ code: "invalid", rule: "grant_amount", fix: words });
+      throw new YuntaRpcError({ code: "invalid", rule: "grant_amount", problem: words });
     });
     const dialog = await openRaise();
     fireEvent.click(await raise(dialog, "Raise it by $10"));

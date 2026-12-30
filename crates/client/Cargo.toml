@@ -59,5 +59,8 @@ tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

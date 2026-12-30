@@ -10,6 +10,7 @@
 //! Its parts, one per thing a person deals with:
 //! - `writing`: the one box, whom it writes to, and the text each addressee keeps.
 //! - `deciding`: what a decision shows above its options, its places, its notes and questions.
+//! - `approving`: how far the run goes by itself after the yes to a plan, picked for that plan.
 //! - `confirming`: the one way to sign anything, a decision or an act on the run.
 //! - `going_on`: the model a run goes on with after a session of it stopped.
 //! - `listening`: what the agents say, kept rows and live frames as one conversation.
@@ -39,6 +40,7 @@
 //! `yunta_testkit::run_window` is the script every screen runs, both models included: a rule all
 //! of them share is a case there.
 
+mod approving;
 mod asking;
 mod confirming;
 mod deciding;
@@ -55,12 +57,14 @@ mod writing;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use jiff::tz::TimeZone;
 use yunta_domain::breakdown::counted;
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
+use yunta_domain::plan::figures::resumes;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
@@ -69,7 +73,7 @@ use yunta_protocol::methods::{
     SessionMessageParams, SideChatAskParams, SideChatGetParams,
 };
 use yunta_protocol::thread::{
-    Addressee, AddresseeKind, DecisionState, RunThread, ThreadEntry, ThreadEntryBody,
+    Addressee, AddresseeKind, DecisionState, NotInThePlan, RunThread, ThreadEntry, ThreadEntryBody,
 };
 use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionView, RunView};
@@ -83,6 +87,8 @@ use going_on::Stop;
 use listening::Listening;
 use writing::{Drafts, Outgoing, SentStart};
 
+pub(crate) use approving::approved_by;
+pub use approving::{LeewayAct, LeewayField, LeewayOptions, LeewayRow};
 pub(crate) use asking::written_by;
 pub use asking::{
     side_chat_cost, ChatAct, ChatBox, ChatCost, ChatRow, ExchangeView, SIDE_CHAT_INTRO,
@@ -98,14 +104,14 @@ pub use going_on::ModelAct;
 pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS, TOOLS};
 pub use rows_kept::{held_open, opens_by_itself, rows_kept};
 pub use saying::{
-    changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
-    lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
+    changes_say, checks_say, decision_says, due, failure_says, files_say, followed_says,
+    follows_say, lines_changed, message_says, moved_says, opened_says, outcome_rows, reading_says,
     span, unread_says,
 };
 pub use spending::{StepAmount, UsageAct, UsageCard, OPEN_USAGE, RAISE_THE_LIMIT};
 pub use writing::{
-    AmountChoice, AmountField, Asks, Button, Granted, MessageState, OutgoingMessage, PlanFit,
-    Press, Quoted, Quoting, Recipient, Writing, WritingBox,
+    AmountChoice, AmountField, Asks, Audience, Button, Destination, Granted, MessageState, NoteOn,
+    OutgoingMessage, PlanFit, Press, Quoted, Quoting, Recipient, Writing, WritingBox,
 };
 
 /// The button of the row of an open decision that is not in the box.
@@ -156,12 +162,20 @@ pub enum Action {
     /// Brings an open decision to the box: its address, its row, `1 of 2 decisions`.
     GoTo(DecisionId),
     WriteTo(AddresseeKind),
+    /// Change who receives the current message without changing its draft.
+    AddressMessage(Audience),
     Write(String),
     /// `Quote in note`, or in what the box takes.
     Quote(Quoted),
     DropQuote,
     KeepNote,
-    /// Brings a private note back to the box.
+    /// What a link of a plan's card does: leaves the note `text` on `place` for the answer to its
+    /// gate, and takes it out when it is there.
+    Note {
+        place: Quoted,
+        text: String,
+    },
+    /// Brings a note of the reader back to the box.
     OpenNote(KeptNote),
     RemoveNote(KeptNote),
     /// Answers a question of a decision, or takes the answer back.
@@ -171,6 +185,8 @@ pub enum Action {
         answer: Option<String>,
     },
     SetAmount(String),
+    /// How far the run goes by itself once the plan in the box is approved.
+    Leeway(LeewayAct),
     Press(Press),
     Pick(MenuAct),
     /// The model a stopped session goes on with.
@@ -191,7 +207,12 @@ pub enum Action {
     /// Puts a message that did not arrive back in the box.
     TakeBack(Ticket),
     /// A place of what a decision shows is open in the evidence.
-    Opened(Part),
+    Opened {
+        part: Part,
+        /// The plan it is of, when the screen knows it. The same part of another round is another
+        /// place.
+        document: Option<Digest>,
+    },
     /// The row of this session is open: what it says shows.
     ListenTo(SessionId),
     StopListening(SessionId),
@@ -366,6 +387,8 @@ pub enum LineTone {
 pub struct TonedLine {
     pub tone: LineTone,
     pub text: String,
+    /// The file whose change its words open.
+    pub opens: Option<String>,
 }
 
 impl TonedLine {
@@ -385,10 +408,20 @@ impl TonedLine {
         Self::toned(LineTone::Bad, text)
     }
 
-    fn toned(tone: LineTone, text: impl Into<String>) -> Self {
+    /// Words in this tone, which open nothing.
+    #[must_use]
+    pub fn toned(tone: LineTone, text: impl Into<String>) -> Self {
         Self {
             tone,
             text: text.into(),
+            opens: None,
+        }
+    }
+
+    fn beside(files: &NotInThePlan) -> Self {
+        Self {
+            opens: Some(files.opens.clone()),
+            ..Self::caution(&files.says)
         }
     }
 }
@@ -404,6 +437,8 @@ pub enum Standing {
     Running,
     NeedsYou,
     WaitingForApprover,
+    /// Nobody is asked and nothing works until a day comes.
+    ResumesLater,
     Stopped,
     Delivered,
     FinishedWithoutChanges,
@@ -422,6 +457,8 @@ impl Standing {
 pub struct Header {
     pub title: String,
     pub standing: Standing,
+    /// The standing in words. One that waits for a day says which: `Resumes Friday at 9:30`.
+    pub says: String,
     /// Whether the run needs the reader and when. Empty until the thread arrives.
     pub calm: String,
     /// What the run used, always in sight. Its card opens with [`UsageAct::Open`]. Absent when it
@@ -442,6 +479,7 @@ pub struct WaitingDecision {
     /// What to know before an answer, a line each.
     pub detail: String,
     pub caution: Option<String>,
+    pub not_in_the_plan: Option<NotInThePlan>,
     /// The reader is who answers it, or one of them.
     pub answerable: bool,
 }
@@ -590,10 +628,12 @@ impl RunWindow {
             }
             Action::GoTo(decision) => self.go_to(&decision),
             Action::WriteTo(to) => self.write_to(&to),
+            Action::AddressMessage(audience) => self.address_message(audience),
             Action::Write(text) => self.write(text),
             Action::Quote(quoted) => self.quote(quoted),
             Action::DropQuote => self.drop_quote(),
             Action::KeepNote => self.keep_note(),
+            Action::Note { place, text } => self.leave_note(place, text),
             Action::OpenNote(note) => self.open_note(&note),
             Action::RemoveNote(note) => self.remove_note(&note),
             Action::AnswerQuestion {
@@ -602,6 +642,7 @@ impl RunWindow {
                 answer,
             } => self.answer_question(&decision, question, answer),
             Action::SetAmount(amount) => self.set_amount(amount),
+            Action::Leeway(act) => self.leeway_act(act),
             Action::Press(press) => self.press(press, now),
             Action::Pick(item) => self.pick(item, now),
             Action::Model(act) => self.model_act(act),
@@ -624,7 +665,7 @@ impl RunWindow {
             Action::ReadAgain => self.read_again(now),
             Action::SendAgain(ticket) => self.send_again(ticket),
             Action::TakeBack(ticket) => self.take_back(ticket),
-            Action::Opened(part) => self.opened(&part),
+            Action::Opened { part, document } => self.opened(&part, document.as_ref()),
             Action::ListenTo(session) => self.listen_to(session, now),
             Action::StopListening(session) => {
                 if let Some(listening) = self.listening.get_mut(&session) {
@@ -771,9 +812,9 @@ impl RunWindow {
         self.unread.line().filter(|_| tells_nothing)
     }
 
-    /// The top of the window at `now`, or `None` until the run arrives.
+    /// The top of the window at `now`, or `None` until the run arrives. `zone` is the reader's.
     #[must_use]
-    pub fn header(&self, now: Timestamp) -> Option<Header> {
+    pub fn header(&self, now: Timestamp, zone: &TimeZone) -> Option<Header> {
         let run = self.run.as_ref()?;
         let asked = run.request.as_deref().unwrap_or_default().trim();
         let title = asked.lines().next().unwrap_or(&run.workflow);
@@ -792,6 +833,7 @@ impl RunWindow {
         Some(Header {
             title: title.to_string(),
             standing,
+            says: self.says(standing, now, zone),
             calm: self.calm(standing, now),
             meter: run.usage.meter.clone(),
             menu: self.menu(),
@@ -806,13 +848,15 @@ impl RunWindow {
             (RunStatus::Closed, _) => Standing::Closed,
             (RunStatus::Finished, Some(RunOutcome::NoChanges)) => Standing::FinishedWithoutChanges,
             (RunStatus::Finished, _) => Standing::Delivered,
-            (RunStatus::Running | RunStatus::Waiting, _) => {
+            (RunStatus::Running | RunStatus::Waiting | RunStatus::Held, _) => {
                 let mut open = run.decisions.iter().filter(|decision| decision.open);
                 let waits = run.status == RunStatus::Waiting && !self.is_ahead_of_its_thread(run);
                 if open.any(|decision| self.may_answer(&decision.id)) {
                     Standing::NeedsYou
                 } else if waits {
                     Standing::WaitingForApprover
+                } else if run.status == RunStatus::Held {
+                    Standing::ResumesLater
                 } else {
                     Standing::Running
                 }
@@ -828,11 +872,21 @@ impl RunWindow {
             .is_some_and(|thread| thread.revision < run.revision)
     }
 
+    fn says(&self, standing: Standing, now: Timestamp, zone: &TimeZone) -> String {
+        let outlook = self.thread.as_ref().map(|thread| &thread.outlook);
+        match (standing, outlook.and_then(|outlook| outlook.at)) {
+            (Standing::ResumesLater, Some(at)) => resumes(at, now, zone),
+            _ => standing.words().to_owned(),
+        }
+    }
+
     fn calm(&self, standing: Standing, now: Timestamp) -> String {
         let Some(outlook) = self.thread.as_ref().map(|thread| &thread.outlook) else {
             return String::new();
         };
         match outlook.at {
+            // The standing says when.
+            Some(_) if standing == Standing::ResumesLater => String::new(),
             Some(at) => format!("{} {}", outlook.text, saying::due(at, now)),
             None if outlook.text == standing.words() => String::new(),
             None => outlook.text.clone(),
@@ -897,6 +951,7 @@ impl RunWindow {
                 question,
                 detail,
                 caution,
+                not_in_the_plan,
                 state: DecisionState::Open { .. },
                 ..
             } if Some(decision) != in_the_box => Some(WaitingDecision {
@@ -904,6 +959,7 @@ impl RunWindow {
                 question: question.clone(),
                 detail: detail.clone(),
                 caution: caution.clone(),
+                not_in_the_plan: not_in_the_plan.clone(),
                 answerable: answerable.contains(&decision),
             }),
             _ => None,

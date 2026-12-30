@@ -82,6 +82,22 @@ impl Mark {
     pub const fn asks(self) -> bool {
         matches!(self, Self::FailedNeedsYou | Self::NeedsYou)
     }
+
+    /// Whether what it marks came to its end, or goes on only if a person says how. What has a
+    /// number is called by it until then, and its sign takes that place.
+    #[must_use]
+    pub const fn has_ended(self) -> bool {
+        match self {
+            Self::NeedsYou | Self::Running | Self::NotStarted => false,
+            Self::FailedNeedsYou
+            | Self::Failed
+            | Self::Stopped
+            | Self::NotNeeded
+            | Self::Done
+            | Self::SentBack
+            | Self::Asked => true,
+        }
+    }
 }
 
 /// Who must answer what waits, for whoever reads that it does. It changes the word of a [`Mark`] and
@@ -245,8 +261,10 @@ macro_rules! marks {
 }
 
 marks! {
+    // A run held for a day waits for nobody: it goes on by itself when the day comes.
     crate::event::RunStatus {
         Running => Running,
+        Held => Running as "resumes later",
         Waiting => NeedsYou,
         Stopped => Stopped,
         Finished => Done as "finished",
@@ -262,7 +280,9 @@ marks! {
         Failure => FailedNeedsYou,
         Gate => NeedsYou,
         Questions => NeedsYou,
-        Scope => NeedsYou,
+        OutsidePlan => NeedsYou,
+        StartStep => NeedsYou,
+        StepDone => NeedsYou,
         Contest => NeedsYou,
         JudgeChange => NeedsYou,
         Cap => NeedsYou,
@@ -294,6 +314,32 @@ marks! {
         Failed => Failed,
         Stopped => Stopped,
         LeftOut => NotNeeded,
+    }
+    // Nobody builds a plan that is only proposed. The gate that shows it is what asks.
+    crate::plan::card::PlanStanding {
+        Proposed => NotStarted as "proposed",
+        Building => Running,
+        Stopped => Stopped,
+        Built => Done as "built",
+        Replaced => NotNeeded as "replaced",
+    }
+    // A result with no verdict says beside it who will tell.
+    crate::plan::card::OutcomeStands {
+        Open => NotStarted as "not checked yet",
+        Holds => Done as "holds",
+        Fails => Failed,
+        Dropped => NotNeeded as "did not happen",
+    }
+    // A step of a plan can be anything a person would do, a booking or a letter, and `running` is
+    // said of a program.
+    crate::plan::card::PlanStepState, asks in Waiting {
+        Proposed => NotStarted,
+        Pending => NotStarted,
+        Running => Running as "working now",
+        Stopped => Stopped,
+        Done => Done,
+        Failed => Failed,
+        LeftOut => NotNeeded as "left out",
     }
     crate::outline::SessionStanding {
         Running => Running,

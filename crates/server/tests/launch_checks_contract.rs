@@ -18,7 +18,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -144,14 +144,7 @@ nodes:
     )
     .unwrap();
     std::fs::write(repo.join(".yunta/workflows/launch.yaml"), LAUNCH_WORKFLOW).unwrap();
-    let git = yunta_workspace::git::HermeticGit::new(
-        tmp.path().join("git"),
-        &yunta_testkit::host::path_var(),
-    )
-    .unwrap();
-    git.run(&repo, &["init", "-b", "main"]).unwrap();
-    git.run(&repo, &["add", "."]).unwrap();
-    git.run(&repo, &["commit", "-m", "initial"]).unwrap();
+    commits_all(&tmp, &repo);
     if let Some(claude_keys) = claude_keys {
         let missing: PathBuf = tmp.path().join("opt/claude");
         std::fs::write(
@@ -171,6 +164,17 @@ nodes:
             TestProviderTrace::new(),
         ));
     fx
+}
+
+/// Makes a repository of `folder`, with one commit of all it has.
+fn commits_all(tmp: &TempDir, folder: &Path) {
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(folder, &["init", "-b", "main"]).unwrap();
+    git.commit_all(folder, "initial").unwrap();
 }
 
 /// A daemon over the repository, the person layer and the data in `tmp`, whose sessions run the
@@ -301,6 +305,69 @@ secrets: { BUILD_KEY: { env: PRIVATE_SOURCE } }
     )
     .await
     .is_err());
+}
+
+/// The strictest of a person and a project wins, so whoever edits their own settings while they look
+/// at a project reads that it is stricter. With no project to look at there is nothing to say.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`,
+/// `crates/domain/src/settings/leeway.rs`
+#[tokio::test]
+async fn a_person_reads_that_the_project_they_look_at_is_stricter() {
+    let fx = launchable_fixture();
+    let own = "version: 1\npermissions: { outside_plan: go_on }\n";
+    let other = fx.tmp.path().join("other");
+    std::fs::create_dir_all(other.join(".yunta")).unwrap();
+    let asks = "version: 1\npermissions: { outside_plan: ask }\n";
+    std::fs::write(other.join(".yunta/config.yaml"), asks).unwrap();
+    commits_all(&fx.tmp, &other);
+    let added = json!({ "name": "other", "path": other });
+    call_rpc(&fx.disp, "project.add", added).await;
+
+    let note = async |project: Option<&str>| {
+        let params = json!({ "scope": "person", "source": own, "project": project });
+        let form = call_rpc(&fx.disp, "config.edit", params).await;
+        let mut fields = form["fields"].as_array().unwrap().iter();
+        let field = fields.find(|field| field["path"] == json!(["permissions", "outside_plan"]));
+        field.unwrap()["leeway"]["note"].clone()
+    };
+    let stricter = "This project is stricter, and the strictest wins.";
+    assert_eq!(note(Some("other")).await, stricter);
+    assert_eq!(note(None).await, Value::Null);
+    // Their settings are theirs: they stay readable once the folder of that project is gone.
+    std::fs::remove_dir_all(&other).unwrap();
+    assert_eq!(note(Some("other")).await, Value::Null);
+}
+
+/// The strictest wins whatever a layer that does not read would say, so what the organization holds
+/// is told and kept over it. Nothing else from above is claimed then.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/settings.rs`
+#[tokio::test]
+async fn what_the_organization_holds_stands_while_the_settings_of_the_person_do_not_read() {
+    let fx = launchable_fixture();
+    let never = "version: 1\npermissions: { outside_plan: never }\n";
+    write(&fx, "data/org-config.yaml", never);
+    write(
+        &fx,
+        "person/config.yaml",
+        "permissions: { outside_plan: nonsense }\n",
+    );
+    let project = |edits: Value| json!({ "scope": "project", "source": "", "edits": edits });
+
+    let form = call_rpc(&fx.disp, "config.edit", project(json!([]))).await;
+    let fields = form["fields"].as_array().unwrap();
+    assert!(fields.iter().all(|field| field["effective"].is_null()));
+    let mut fields = fields.iter();
+    let field = fields.find(|field| field["path"] == json!(["permissions", "outside_plan"]));
+    let leeway = &field.unwrap()["leeway"];
+    assert_eq!(leeway["status"], "From your organization");
+    let stricter =
+        "Your organization picked “Stay inside the plan”. Here you can only be stricter.";
+    assert_eq!(leeway["note"], stricter);
+
+    let looser =
+        json!([{ "op": "set", "path": ["permissions", "outside_plan"], "value": "go_on" }]);
+    let refused = rpc(&fx.disp, "config.edit", project(looser)).await;
+    assert_eq!(refused.unwrap_err().problem, stricter);
 }
 
 /// Even when a provider cannot start, the person can see both calls and change only one.
@@ -616,6 +683,7 @@ async fn launch_refusal(engine: &Engine) -> Vec<Said> {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             actor(),
         )
@@ -1045,6 +1113,7 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
                 text: None,
                 checked_revision: None,
                 how: DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         })
         .unwrap();
@@ -1527,7 +1596,11 @@ async fn every_gateway_rule_the_start_refuses_with_is_in_the_launch_report() {
             matches!(kind, PreflightIssueKind::ConfigInvalid { .. })
         })
         .await;
-        assert!(alone.fix.contains(read_as), "{alone:?}");
+        assert!(
+            alone.problem.contains(read_as)
+                || alone.fix.as_deref().is_some_and(|f| f.contains(read_as)),
+            "{alone:?}"
+        );
     }
 }
 
@@ -1906,7 +1979,11 @@ async fn a_start_the_policy_refuses_is_audited_under_the_policy_rule() {
         refused_start_audited_under(&fx).await.as_deref(),
         Some("policy_provider_denied")
     );
-    assert_eq!(err.fix, report.issues[1].fix, "{err:?}");
+    assert_eq!(
+        err.fix.as_deref(),
+        Some(report.issues[1].fix.as_str()),
+        "{err:?}"
+    );
 }
 
 /// The rule the audit records the last `run.start` under, after checking that it records it
@@ -1994,7 +2071,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
         assert!(kinds(&report).into_iter().any(is_policy), "{report:#?}");
         let leading = report.leading_issue().unwrap();
         assert!(is_policy(&leading.kind), "{report:#?}");
-        assert_eq!(err.fix, leading.fix, "{err:?}");
+        assert_eq!(err.fix.as_deref(), Some(leading.fix.as_str()), "{err:?}");
         assert_eq!(
             refused_start_audited_under(fx).await.as_deref(),
             Some("policy_remote_only")

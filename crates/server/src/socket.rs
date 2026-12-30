@@ -473,8 +473,9 @@ impl LocalDaemon {
                                                     RpcId::Null,
                                                     ProtocolError::invalid(
                                                         "frame_too_large",
-                                                        "reduce JSON-RPC payload below 16 MiB",
-                                                    ),
+                                                        "JSON-RPC payload exceeds 16 MiB",
+                                                    )
+                                                    .with_fix("Reduce the JSON-RPC payload below 16 MiB."),
                                                 );
                                                 // best-effort: report oversized frame error before closing.
                                                 let _ = write_json_line(&mut write_half, &err_resp).await;

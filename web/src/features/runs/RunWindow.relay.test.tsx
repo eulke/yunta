@@ -4,22 +4,30 @@
 // the way to who takes over the next time and back.
 //
 // Reached by: `web/src/features/models/relay.ts`, `web/src/features/runs/runWindow.ts`,
-// `crates/protocol/src/thread.rs`.
+// `crates/protocol/src/thread.rs`, `crates/protocol/src/views.rs`.
 
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Role, RunThread, StandInView, VoiceMessage } from "../../protocol/generated";
+import type {
+  Role,
+  RunThread,
+  SessionView,
+  StandInView,
+  VoiceMessage,
+} from "../../protocol/generated";
 import {
   Layout,
   offScreen,
   onScreen,
+  paneIsRead,
   ROW,
   RUN_ADDRESS,
   RunDaemon,
   renderRunApp,
   settle,
 } from "./runWindowApp";
+import { withCards } from "./runWindowPlan";
 import { named, SCRIPT } from "./runWindowScript";
 
 /** The session that caps the delay, the one that goes on with its work, and the entry of the step. */
@@ -56,19 +64,10 @@ class CapDaemon extends RunDaemon {
     for (const { id, body } of told.entries) {
       if (body.kind === "step") Object.assign(body, this.steps[id]);
     }
-    const plan = structuredClone(named(SCRIPT.entries, "plan_building"));
-    if (plan.body.kind !== "plan") throw new Error("the plan of the script is no plan");
-    plan.body.tasks = [
-      {
-        id: "cap",
-        title: "Cap the delay at one minute",
-        paths: ["src/retry.rs"],
-        proof: "with a proof",
-        state: { kind: "running" },
-        sessions: [CAP],
-      },
-    ];
-    return { ...told, entries: [plan, ...told.entries] };
+    return {
+      ...told,
+      entries: withCards([named(SCRIPT.entries, "plan_building"), ...told.entries]),
+    };
   }
 
   /** The agent that caps the delay says `text`, by the model `standIn` when there is one. */
@@ -90,7 +89,7 @@ class CapDaemon extends RunDaemon {
     await this.sends({ ...callOf(seq, command), kind: "tool_incomplete" });
   }
 
-  private async sends(said: Pick<VoiceMessage, "seq" | "kind" | "text"> & Partial<VoiceMessage>) {
+  async sends(said: Pick<VoiceMessage, "seq" | "kind" | "text"> & Partial<VoiceMessage>) {
     const run_id = SCRIPT.run.id;
     const message = { run_id, session_id: CAP, turn: 1, first_seq: said.seq, at: SCRIPT.now };
     await act(async () => {
@@ -171,6 +170,37 @@ it("names the other model after its words, and nobody after the ones of the pers
   expect(other?.lastElementChild?.textContent).toBe("Opus 4.8");
 });
 
+it("keeps each runner with its own words when a fallback uses the same model", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new CapDaemon("capping_on_sol");
+  const { run } = daemon.at;
+  run.sessions = run.sessions
+    .map<SessionView>((session) => {
+      if (session.id === CAP) return { ...session, icon: "fox" };
+      if (session.id !== SOL) return session;
+      return {
+        ...session,
+        icon: "owl",
+        provider: "claude",
+        cli: "claude",
+        model: "claude-opus-5-6",
+        model_name: "Opus 5.6",
+      };
+    })
+    .reverse();
+  renderRunApp(daemon, RUN_ADDRESS);
+  await settle();
+  await daemon.tells(1, "I started here.");
+  await daemon.sends({ session_id: SOL, seq: 1, kind: "voice", text: "I finished here." });
+  const first = within(row()).getByRole("article", { name: "builder" });
+  const next = within(row()).getByRole("article", { name: "second" });
+  expect(within(first).getByText("I started here.")).toBeTruthy();
+  expect(within(next).getByText("I finished here.")).toBeTruthy();
+  expect(first.querySelector('[data-face="fox"]')).toBeTruthy();
+  expect(next.querySelector('[data-face="owl"]')).toBeTruthy();
+});
+
 it("says why with the keyboard, and says it nowhere before", async () => {
   const { daemon, user } = await opened("building", "admin");
   await daemon.tells(1, "The limit lives in one place.", FLAGGED);
@@ -197,12 +227,13 @@ it("says why with the keyboard, and says it nowhere before", async () => {
   expect(isOpen(button)).toBe(false);
 });
 
-it("opens in the evidence of a task and in the thread apart", async () => {
+it("opens in the evidence of a step and in the thread apart", async () => {
   const { daemon, user } = await opened(
     "capping_on_opus_4_8",
     "approver",
-    `${RUN_ADDRESS}?place=task:cap`,
+    `${RUN_ADDRESS}?place=step:cap`,
   );
+  await paneIsRead();
   await daemon.tells(1, "The limit lives in one place.", FLAGGED);
   const pane = screen.getByRole("complementary");
   await user.click(relay(pane));

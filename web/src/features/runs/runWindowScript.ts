@@ -20,6 +20,7 @@ import type {
   ModelPick,
   NoteDestination,
   Outlook,
+  OutsidePlan,
   Part,
   PartNote,
   Passage,
@@ -36,6 +37,7 @@ import type {
 } from "../../protocol/generated";
 import type { Along } from "../models/relay";
 import type { Asks, Focus, Link } from "./runWindow";
+import { withCards } from "./runWindowPlan";
 
 export interface ScriptPlace {
   part: Part;
@@ -53,6 +55,7 @@ export interface SentAnswer {
   notes?: PartNote[];
   answers?: Record<string, unknown>;
   model?: ModelPick;
+  outside_plan?: OutsidePlan;
   revision: number;
 }
 
@@ -143,6 +146,15 @@ interface WordsGo {
   amount?: WrittenAmount;
 }
 
+/** One way for the run to go on after the yes to a plan. */
+export interface ShownLeeway {
+  name: string;
+  says: string;
+  picked?: boolean;
+  /** Why nobody can pick it. */
+  blocked?: string;
+}
+
 export interface ShownNote {
   place: string;
   words: string;
@@ -157,6 +169,10 @@ export interface ShownBox {
   recipients?: string[];
   done?: string[];
   heading?: string;
+  /** How far the run goes by itself after the yes, the whole line. */
+  leeway?: string;
+  /** The ways it can go, while they show. */
+  leeway_options?: ShownLeeway[];
   details?: string[];
   unchecked_inputs?: Record<string, string>;
   which?: string;
@@ -313,6 +329,8 @@ export type Step =
   | { step: "remove_note"; place: string; words: string }
   | { step: "answer_question"; decision: string; question: string; answer?: string | null }
   | { step: "set_amount"; amount: string }
+  | { step: "show_leeway"; open: boolean }
+  | { step: "pick_leeway"; option: string }
   /** Taps the amount that reads `amount`. */
   | { step: "tap_amount"; amount: string }
   | { step: "press"; button: string }
@@ -321,7 +339,7 @@ export type Step =
   | { step: "pick_model"; provider: string; model: string }
   | { step: "close_models" }
   | { step: "resume_from_checkpoint" }
-  /** Opens the card of the header's meter. */
+  /** Opens the run's usage card. */
   | { step: "open_usage" }
   | { step: "close_usage" }
   | { step: "raise_the_limit" }
@@ -566,7 +584,7 @@ export function momentCalled(name: string): Moment {
       revision: run.revision,
       outlook: moment.outlook,
       moment: moment.says,
-      entries: moment.entries.map((entry) => named(SCRIPT.entries, entry)),
+      entries: withCards(moment.entries.map((entry) => named(SCRIPT.entries, entry))),
       visits: (moment.visits ?? []).map((visited) => named(SCRIPT.visits, visited)),
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },

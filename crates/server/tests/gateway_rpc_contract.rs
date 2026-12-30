@@ -1164,6 +1164,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         },
         EventBody::RunFinished {
             outcome: yunta_domain::event::RunOutcome::NoChanges,

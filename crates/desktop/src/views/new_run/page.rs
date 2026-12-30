@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, AnyElement, Context, Div, Focusable, FontWeight, HighlightStyle, Hsla,
-    MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
+    canvas, div, prelude::*, AnyElement, ClipboardItem, Context, Div, Focusable, FontWeight,
+    HighlightStyle, Hsla, MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
 };
 use yunta_domain::id::Timestamp;
 use yunta_protocol::views::{RemediationAction, RunOutline, RunTargetView};
@@ -19,14 +19,15 @@ use super::pickers::{Choosing, Value};
 use super::{control_of, way_out_id, NewRunView, Picker};
 use crate::new_run::StartAccess;
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::{agent_mark, Icon};
-use crate::views::picker::{focus_ring, pill_outline, text_link, Select};
+use crate::views::components::{agent_mark, tip, Icon};
+use crate::views::picker::{beside, focus_ring, pill_outline, text_link, PanelRow, Select};
 use crate::views::project_setup;
 use crate::views::route_rail::route_rail;
 use crate::views::writing_box::{
-    send_button, side_button, writing_box, SendFace, COLUMN_WIDTH, LETTER, LINE,
+    delivery_bar, send_button, side_button, writing_area, writing_box, writing_column, SendFace,
+    LETTER, LINE,
 };
-use crate::workspace::DesktopStore;
+use crate::workspace::{DaemonProblem, DesktopStore, StatusNotice};
 
 /// The labels of the fields line up, and a name of twenty letters fits in one row.
 const LABEL_WIDTH: f32 = 148.;
@@ -69,31 +70,26 @@ pub(super) fn words(id: impl Into<SharedString>, lead: &str, text: &str) -> Stat
 }
 
 impl NewRunView {
-    pub(super) fn page(&mut self, t: &DesktopTheme, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn page(
+        &mut self,
+        narrow: bool,
+        t: &DesktopTheme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let store = self.store.clone();
         let store = store.read(cx);
-        let column = div()
-            .w_full()
-            .max_w(t.scaled(COLUMN_WIDTH))
-            .flex()
-            .flex_col();
         let Some(run) = store.new_run() else {
-            return column;
+            return div();
         };
-        let access = store.start_access();
-        let column = column
+        let column = div()
             .child(self.title(store, run, t, cx))
-            .child(self.writing(store, run, &access, t, window, cx))
+            .child(self.writing(store, run, narrow, t, window, cx))
             .children(self.outline(run, store.clock.now(), t, cx))
             .children(self.recent_runs(run, t, cx));
-        div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(t.scaled(24.))
+        writing_column(column, narrow, t)
             .pt(t.scaled(38.))
             .pb(t.scaled(18.))
-            .child(column)
     }
 
     // The title.
@@ -238,7 +234,7 @@ impl NewRunView {
             .child(div().min_w_0().truncate().child(shown))
             .child(Icon::Down.draw(t, 16., t.ink_muted()))
             .on_click(cx.listener(move |view, _, window, cx| view.toggle(picker, window, cx)));
-        self.with_picker(control, picker, cx)
+        self.with_picker(beside(control), picker, cx)
     }
 
     // The box.
@@ -247,16 +243,17 @@ impl NewRunView {
         &mut self,
         store: &DesktopStore,
         run: &NewRun,
-        access: &StartAccess,
+        narrow: bool,
         t: &DesktopTheme,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let writing = self
-            .text_of(&Field::Text)
-            .is_some_and(|text| text.read(cx).focus_handle(cx).is_focused(window));
         let notice = store.new_run_notice();
         let fields = run.fields();
+        let writing = self
+            .texts
+            .iter()
+            .any(|text| text.input.focus_handle(cx).is_focused(window));
         let mut stopped: Vec<(String, String)> = (fields.iter())
             .filter_map(|field| Some((field.input.clone(), field.words.clone()?)))
             .collect();
@@ -273,16 +270,13 @@ impl NewRunView {
                 .text_color(t.tone_danger_fg())
         });
         let said: Vec<_> = said.collect();
-        let body = div()
-            .px(t.scaled(16.))
-            .pt(t.scaled(14.))
-            .pb(t.scaled(2.))
-            .min_h(t.scaled(98.))
+        let body = writing_area(t)
             .flex()
             .flex_col()
             .when(!fields.is_empty(), |body| {
                 let rows = self.field_rows(run, &fields, t, window, cx);
-                body.child(div().mt(t.scaled(-8.)).children(rows))
+                body.pb(t.scaled(8.))
+                    .child(div().mt(t.scaled(-8.)).children(rows))
             })
             .children(run.needs_nothing().map(|calm| {
                 div()
@@ -292,11 +286,11 @@ impl NewRunView {
                     .child(Text::new("new-run-calm".into(), calm.into()))
             }))
             .child(self.text_of_run(run, &fields, t, cx));
-        let writing_box = writing_box("new-run-box", run.title().lead, writing, t)
+        let writing_box = writing_box("new-run-box", run.title().lead, writing, narrow, t)
             .child(body)
             .children(said)
             .children(notice.map(|notice| self.notice(store, &notice, t, cx)))
-            .child(self.foot(store, run, access, t, cx));
+            .child(self.foot(store, run, narrow, t, cx));
         self.kept.writing_box.note(writing_box)
     }
 
@@ -340,6 +334,7 @@ impl NewRunView {
                     .child(
                         div()
                             .w(t.scaled(LABEL_WIDTH))
+                            .max_w(gpui::relative(0.25))
                             .flex_shrink_0()
                             .truncate()
                             .text_size(t.scaled(13.))
@@ -511,6 +506,98 @@ impl NewRunView {
                     }))
             });
         let setup_preview = sets_up.then(|| project_setup::preview(store, t)).flatten();
+        let problem = store.start_access_problem();
+        let mut extra_actions: Vec<AnyElement> = Vec::new();
+        if let Some(problem) = problem {
+            match problem {
+                DaemonProblem::Unauthenticated(_) => {
+                    let id = SharedString::from("new-run-access-signin");
+                    let handle = self.handle(&id, cx);
+                    let is_remote = store.active_daemon.is_remote;
+                    let label = if is_remote { "Sign in" } else { "Reconnect" };
+                    extra_actions.push(
+                        side_button(id.clone(), label, false, t)
+                            .debug_selector(move || id.to_string())
+                            .track_focus(&handle)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.connection.update(cx, |c, cx| {
+                                    if is_remote {
+                                        c.switch_to_unconfigured(cx);
+                                    } else {
+                                        c.refresh_all(cx);
+                                    }
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                DaemonProblem::Forbidden(_) => {
+                    if store.available_daemons.len() > 1 || store.active_daemon.is_remote {
+                        let id = SharedString::from("new-run-access-switch");
+                        let handle = self.handle(&id, cx);
+                        extra_actions.push(
+                            side_button(id.clone(), "Switch server", false, t)
+                                .debug_selector(move || id.to_string())
+                                .track_focus(&handle)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.store.update(cx, |s, cx| {
+                                        s.daemon_popover_open = true;
+                                        cx.notify();
+                                    });
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                DaemonProblem::Incompatible(_) => {
+                    let id = SharedString::from("new-run-access-switch");
+                    let handle = self.handle(&id, cx);
+                    extra_actions.push(
+                        side_button(id.clone(), "Switch daemon", false, t)
+                            .debug_selector(move || id.to_string())
+                            .track_focus(&handle)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.store.update(cx, |s, cx| {
+                                    s.daemon_popover_open = true;
+                                    cx.notify();
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                DaemonProblem::Offline(_)
+                | DaemonProblem::Maintenance(_)
+                | DaemonProblem::RequestFailed(_) => {}
+            }
+        }
+        let technical_copy = problem
+            .and_then(|p| p.info().technical_copy_text())
+            .or_else(|| {
+                store
+                    .new_run()
+                    .and_then(NewRun::failed_error)
+                    .map(|e| e.technical.copy_text())
+            });
+        if let Some(copy_text) = technical_copy {
+            let id = SharedString::from("new-run-copy-details");
+            let handle = self.handle(&id, cx);
+            extra_actions.push(
+                side_button(id.clone(), "Copy details", false, t)
+                    .debug_selector(move || id.to_string())
+                    .track_focus(&handle)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        view.store.update(cx, |s, cx| {
+                            s.status_notice = Some(StatusNotice {
+                                message: "Copied technical details.".to_string(),
+                                is_error: false,
+                            });
+                            cx.notify();
+                        });
+                    }))
+                    .into_any_element(),
+            );
+        }
         div()
             .id("new-run-notice")
             .debug_selector(|| "new-run-notice".to_string())
@@ -537,17 +624,21 @@ impl NewRunView {
                     "Ask a project Admin to initialize `.yunta/config.yaml`.",
                 ))
             })
-            .when(!buttons.is_empty() || look.is_some(), |notice| {
-                notice.child(
-                    div()
-                        .mt(t.scaled(4.))
-                        .flex()
-                        .flex_wrap()
-                        .gap(t.scaled(6.))
-                        .children(buttons)
-                        .children(look),
-                )
-            })
+            .when(
+                !buttons.is_empty() || look.is_some() || !extra_actions.is_empty(),
+                |notice| {
+                    notice.child(
+                        div()
+                            .mt(t.scaled(4.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(t.scaled(6.))
+                            .children(buttons)
+                            .children(look)
+                            .children(extra_actions),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -557,18 +648,15 @@ impl NewRunView {
         &mut self,
         store: &DesktopStore,
         run: &NewRun,
-        access: &StartAccess,
+        narrow: bool,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Div {
-        let pills: Vec<AnyElement> = run
-            .pills()
-            .iter()
-            .map(|pill| self.pill(pill, t, cx))
-            .collect();
-        let coming = if *access == StartAccess::Connecting {
+        let access = store.start_access();
+        let mut pills = run.pills();
+        let coming = if access == StartAccess::Connecting {
             Some("Connecting to daemon and checking role permissions...")
-        } else if pills.is_empty() && *access == StartAccess::Granted && !store.knows_workflows() {
+        } else if pills.is_empty() && access == StartAccess::Granted && !store.knows_workflows() {
             Some("Loading workflows…")
         } else {
             None
@@ -580,13 +668,16 @@ impl NewRunView {
                 connection.update(cx, |connection, cx| connection.press_new_run(false, cx));
             });
         };
-        div()
-            .flex()
-            .items_end()
-            .gap(t.scaled(8.))
-            .px(t.scaled(10.))
-            .pt(t.scaled(6.))
-            .pb(t.scaled(10.))
+        let limit = pills.pop_if(|pill| pill.kind == PillKind::Limit);
+        let row = PanelRow::default();
+        let place = Rc::clone(&row);
+        let measure = canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| {});
+        let choices = pills.iter().map(|pill| self.pill(pill, &row, t, cx));
+        delivery_bar(narrow, t)
+            .relative()
+            .gap_y(t.scaled(2.))
+            // Measure before the first picker. Its panel must clear Start even on a later line.
+            .child(measure.absolute().size_full())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -602,49 +693,52 @@ impl NewRunView {
                 MouseButton::Left,
                 cx.listener(move |view, _, window, cx| release(view, window, cx)),
             )
+            .children(choices)
+            .children(coming.map(|coming| {
+                div()
+                    .px(t.scaled(6.))
+                    .line_height(t.scaled(21.))
+                    .text_size(t.scaled(13.))
+                    .text_color(t.ink_muted())
+                    .child(Text::new("new-run-coming".into(), coming.into()))
+            }))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_wrap()
+                    .flex_grow_1()
+                    .min_w_0()
+                    .max_w_full()
+                    .justify_end()
                     .items_center()
-                    .gap(t.scaled(6.))
-                    .children(pills)
-                    .children(coming.map(|coming| {
-                        div()
-                            .px(t.scaled(6.))
-                            .line_height(t.scaled(34.))
-                            .text_size(t.scaled(13.))
-                            .text_color(t.ink_muted())
-                            .child(Text::new("new-run-coming".into(), coming.into()))
-                    })),
+                    .gap(t.scaled(if narrow { 3. } else { 7. }))
+                    .children(limit.map(|pill| self.pill(&pill, &row, t, cx)))
+                    .child(self.start_button(run, &access, t, cx)),
             )
-            .child(self.start_button(run, access, t, cx))
     }
 
-    fn pill(&mut self, pill: &Pill, t: &DesktopTheme, cx: &Context<Self>) -> AnyElement {
+    fn pill(
+        &mut self,
+        pill: &Pill,
+        row: &PanelRow,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let picker = Picker::Pill(pill.kind);
         let open = self.is_open(picker);
         let id = SharedString::from(picker.control());
-        let (ink, sign, fill, border): (Hsla, Hsla, Hsla, Hsla) = match pill.state {
-            PillState::Default => (
-                t.ink_body(),
-                t.ink_muted(),
+        let workflow = pill.kind == PillKind::Workflow;
+        let (ink, sign, fill): (Hsla, Hsla, Hsla) = match pill.state {
+            PillState::Default if workflow => (
+                t.ink_primary(),
+                t.tone_accent_fg(),
                 gpui::transparent_black(),
-                t.border_subtle(),
             ),
-            PillState::Changed => (
-                t.tone_accent_fg(),
-                t.tone_accent_fg(),
-                t.tone_accent_bg(),
-                t.tone_accent_border(),
-            ),
+            PillState::Default => (t.ink_body(), t.ink_muted(), gpui::transparent_black()),
+            PillState::Changed => (t.tone_accent_fg(), t.tone_accent_fg(), t.tone_accent_bg()),
             PillState::Problem => (
                 t.tone_warning_fg(),
                 t.tone_warning_fg(),
                 t.tone_warning_bg(),
-                t.tone_warning_border(),
             ),
         };
         let icon = match (pill.state, pill.kind) {
@@ -663,7 +757,23 @@ impl NewRunView {
                 .child(agent_mark(Some(*cli), t, 16., mark))
         });
         let reads = SharedString::from(format!("{id}-reads"));
+        let theme = *t;
         let control = pill_outline(picker.control(), t)
+            .min_w_0()
+            .h(t.scaled(40.))
+            .gap(t.scaled(4.))
+            .px(t.scaled(6.))
+            .rounded(t.scaled(10.))
+            .border_0()
+            .when(workflow, |control| {
+                control
+                    .text_size(t.scaled(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!open, |control| {
+                let label = SharedString::from(pill.spoken.clone());
+                control.tooltip(move |_, cx| tip(label.clone(), theme, cx))
+            })
             .aria_label(pill.spoken.clone())
             .when(!plain, |control| {
                 control.aria_description(match pill.state {
@@ -671,15 +781,14 @@ impl NewRunView {
                     _ => "Changed",
                 })
             })
-            .border_color(border)
             .bg(fill)
             .text_color(ink)
-            .children(icon.map(|icon| icon.draw(t, 16., sign)))
+            .children(icon.map(|icon| icon.draw(t, if workflow { 19. } else { 16. }, sign)))
             .children((!pill.marks.is_empty()).then(|| {
                 div()
                     .flex_shrink_0()
                     .flex()
-                    .gap(t.scaled(5.))
+                    .gap(t.scaled(3.))
                     .children(marks)
             }))
             .child(
@@ -697,16 +806,16 @@ impl NewRunView {
             .aria_expanded(open)
             .track_focus(&handle)
             .cursor_pointer()
-            .when(plain, |pill| {
-                pill.hover(|pill| pill.bg(t.control_active()).border_color(t.border_default()))
-            })
-            .when(open && plain, |pill| {
-                pill.bg(t.control_active()).border_color(t.border_default())
-            })
+            .hover(|pill| pill.bg(t.control_highlight()))
+            .when(open, |pill| pill.bg(t.control_active()))
             .focus_visible(|pill| pill.shadow(focus_ring(t)))
-            .child(div().ml(t.scaled(-2.)).child(Icon::Down.draw(t, 14., sign)))
+            .child(
+                div()
+                    .ml(t.scaled(-2.))
+                    .child(if open { Icon::Up } else { Icon::Down }.draw(t, 14., t.ink_muted())),
+            )
             .on_click(cx.listener(move |view, _, window, cx| view.toggle(picker, window, cx)));
-        self.with_picker(control, picker, cx)
+        self.with_picker(beside(control).in_row(row), picker, cx)
     }
 
     fn start_button(

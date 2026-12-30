@@ -430,7 +430,7 @@ impl PostgresStore {
                     .query_one(
                         "SELECT
                             COUNT(*)::BIGINT,
-                            COALESCE(SUM(CASE WHEN r.status = 'running' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.status IN ('running', 'held') THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -460,7 +460,7 @@ impl PostgresStore {
                     .query_one(
                         "SELECT
                             COUNT(*)::BIGINT,
-                            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN status IN ('running', 'held') THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,

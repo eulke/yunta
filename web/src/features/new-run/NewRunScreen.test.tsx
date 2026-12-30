@@ -336,7 +336,8 @@ describe("a start that does not say whose it is", () => {
   const whose = new YuntaRpcError({
     code: "invalid",
     rule: "workspace_required",
-    fix: "Several workspaces fit this request: `payments`, `shop`. Say which one it is for.",
+    problem: "Several workspaces fit this request: `payments`, `shop`.",
+    fix: "Say which one it is for.",
     data: { workspaces: ["payments", "shop"] },
   });
 
@@ -469,6 +470,7 @@ describe("the setup of a project", () => {
       throw new YuntaRpcError({
         code: "invalid",
         rule: "config_invalid",
+        problem: "Configuration is invalid.",
         fix: "fix line 3 of .yunta/config.yaml",
         data: null,
       });
@@ -563,6 +565,32 @@ describe("under a hand and a keyboard", () => {
     expect(document.activeElement).toBe(pill);
   });
 
+  it("keeps the runner of a step on a model override, and leaves a shared pick unnamed", async () => {
+    const { daemon } = await open("/new", {}, null);
+    const asked = daemon.sentTo("run.preflight").at(-1);
+    if (!asked) throw new Error("no check to answer");
+    const report = reportOf(asked.params, "readiness", {});
+    const builder = report.execution?.runners.find(({ name }) => name === "builder");
+    if (!builder) throw new Error("the workflow needs a builder");
+    builder.icon = "fox";
+    asked.resolve(report);
+    await settle();
+    await openModels();
+    const row = () => screen.getByRole("button", { name: /^implement: / });
+    expect(within(row()).getByText("builder")).toBeTruthy();
+    expect(row().querySelector('[data-face="fox"]')).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /^All steps:/ }).querySelector("[data-face]"),
+    ).toBeNull();
+    await user.click(row());
+    const picker = within(screen.getByRole("dialog", { name: "Model" }));
+    expect(picker.getByText("builder")).toBeTruthy();
+    await user.click(picker.getByRole("radio", { name: /^Opus 5.6/ }));
+    await user.click(picker.getByRole("button", { name: "Back to every step" }));
+    expect(row().textContent).toContain("Opus 5.6");
+    expect(row().querySelector('[data-face="fox"]')).toBeTruthy();
+  });
+
   // The mark of a CLI is a drawing, so a screen reader hears the provider in words.
   it("tells a screen reader the provider in words", async () => {
     await open("/new?workflow=tidy");
@@ -574,6 +602,16 @@ describe("under a hand and a keyboard", () => {
     await user.click(screen.getByRole("radio", { name: /^GPT 6.2 Sol/ }));
     expect(pill.getAttribute("aria-label")).toBe("Model: GPT 6.2 Sol, High effort, Codex");
     expect(pill.dataset.pill).toBe("changed");
+  });
+
+  it("names the start keys and starts from the request with Control and Enter", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    const button = screen.getByRole("button", { name: "Start run" });
+    expect(button.getAttribute("aria-keyshortcuts")).toBe("Control+Enter Meta+Enter");
+    await write("Round refunds");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await settle();
+    expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 
   it("starts from inside a picker with the start keys", async () => {

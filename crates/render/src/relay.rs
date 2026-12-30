@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::{provider_name, KnownCli};
+use yunta_domain::config::{provider_name, KnownCli, RunnerIcon};
 use yunta_domain::id::{ProviderId, SessionId};
 use yunta_domain::relay::{conversations, label_of_session, Conversation, Figure, Turn};
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
@@ -83,6 +83,9 @@ pub enum ThreadLine {
 pub struct Relay {
     /// The session where it answers.
     pub session: SessionId,
+    /// The runner answering now. Its fallback list can belong to another runner.
+    pub runner: Option<String>,
+    pub icon: Option<RunnerIcon>,
     /// How many relays that session had before it. With the session it says which one this is,
     /// while more comes in.
     pub nth: usize,
@@ -195,6 +198,9 @@ impl Shown {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Author {
+    /// A CLI can replace the model while the session keeps its runner.
+    pub runner: Option<String>,
+    pub icon: Option<RunnerIcon>,
     /// `Opus 4.8`.
     pub name: String,
     pub cli: Option<KnownCli>,
@@ -397,12 +403,23 @@ where
     matches!(after.next(), Some(Some(Writer::OwnModel)))
 }
 
+/// The runner as the session opened, even after a rebind.
+pub(crate) fn runner_of(session: &SessionView) -> (Option<String>, Option<RunnerIcon>) {
+    if session.runner.is_empty() {
+        return (None, None);
+    }
+    (Some(session.runner.clone()), session.icon)
+}
+
 fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
     let (name, is_pick) = match writer {
         Writer::OwnModel => (&turn.session.model_name, turn.is_pick),
         Writer::StandIn(stand_in) => (&stand_in.model_name, false),
     };
+    let (runner, icon) = runner_of(turn.session);
     Author {
+        runner,
+        icon,
         name: name.clone(),
         cli: turn.session.cli,
         is_pick,
@@ -426,15 +443,18 @@ fn leads<'a>(
         .runner
 }
 
-/// The CLI of `session`, which `runner` leads, went on with `stand_in`.
-fn swap(session: &SessionView, runner: &str, stand_in: &StandInView, is_back: bool) -> Relay {
+/// The CLI of `session`, which `leader` leads, went on with `stand_in`.
+fn swap(session: &SessionView, leader: &str, stand_in: &StandInView, is_back: bool) -> Relay {
     let is_flagged = stand_in.because == Some(RelayCause::Flagged);
+    let (runner, icon) = runner_of(session);
     Relay {
         session: session.id.clone(),
+        runner,
+        icon,
         nth: 0,
         figure: Figure::of_stand_in(stand_in, session.cli),
         sentence: stand_in.sentence(&cli_name(session), is_back),
-        list_of: (is_flagged && session.distinct.is_none()).then(|| runner.to_owned()),
+        list_of: (is_flagged && session.distinct.is_none()).then(|| leader.to_owned()),
     }
 }
 
@@ -463,12 +483,21 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
         (None, None) => "A person changed the model.".to_owned(),
     };
     let label = label_of_session(took_over, from);
+    let (runner, icon) = runner_of(next);
+    let handoff = match runner.as_deref() {
+        Some(name) if name != role && name != before.runner => {
+            format!("{name} takes over as {role}")
+        }
+        _ => format!("{role} goes on"),
+    };
     Relay {
         session: next.id.clone(),
+        runner,
+        icon,
         nth: 0,
         figure: Figure::relay((from, before.cli), (to, next.cli), label),
         sentence: format!(
-            "{why} {role} goes on with {to}{on}, which gets the files as they are and a summary."
+            "{why} {handoff} with {to}{on}, which gets the files as they are and a summary."
         ),
         list_of: None,
     }
@@ -508,6 +537,9 @@ pub fn conversation_of<'a>(
 pub struct StepAgent {
     /// Which reviewer it is, or which task it is at. Absent where the whole step reads the same.
     pub role: Option<String>,
+    /// Who actually works, or the configured runner until the first session opens.
+    pub runner: Option<String>,
+    pub icon: Option<RunnerIcon>,
     pub figure: Figure,
 }
 
@@ -523,40 +555,56 @@ pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAg
     let mut ran = conversations(sessions);
     ran.retain(|it| it.last().node == node.path);
     let is_of_this_visit = |it: &Conversation<'_, SessionView>| it.last().visit == node.visits;
-    let agent = |role: Option<&str>, figure| StepAgent {
-        role: role.map(str::to_owned),
-        figure,
+    let starts = |seat: &SeatView| StepAgent {
+        role: None,
+        runner: Some(seat.runner.to_string()),
+        icon: seat.icon,
+        figure: Figure::model(&seat.model, seat.cli),
     };
-    let starts = |seat: &SeatView| Figure::model(&seat.model, seat.cli);
+    let worked = |it: &Conversation<'_, SessionView>| {
+        let (runner, icon) = runner_of(it.last());
+        StepAgent {
+            role: None,
+            runner,
+            icon,
+            figure: it.figure(),
+        }
+    };
     if node.seats.len() > 1 {
         let agents = node.seats.iter().map(|seat| {
-            let review = node.review_roles.get(seat.role.as_str());
-            let opens_no_more =
-                node.standing == StepStanding::Done || review.is_some_and(Option::is_some);
-            // One that had to start again works in the last of its conversations.
-            let own = ran.iter().rfind(|it| {
-                role_of(it) == seat.role.as_str() && (opens_no_more || is_of_this_visit(it))
+            let review = node
+                .review_roles
+                .get(seat.role.as_str())
+                .and_then(Option::as_ref);
+            let own = ran.iter().rfind(|it| match review {
+                Some(session) => &it.last().id == session,
+                None => {
+                    role_of(it) == seat.role.as_str()
+                        && (node.standing == StepStanding::Done || is_of_this_visit(it))
+                }
             });
-            let figure = own.map_or_else(|| starts(seat), Conversation::figure);
-            agent(Some(seat.role.as_str()), figure)
+            StepAgent {
+                role: Some(seat.role.to_string()),
+                ..own.map_or_else(|| starts(seat), worked)
+            }
         });
         return agents.collect();
     }
     ran.retain(is_of_this_visit);
-    let mut figures = ran.iter().map(Conversation::figure);
-    let Some(first) = figures.next() else {
-        let seats = node.seats.iter();
-        return seats.map(|seat| agent(None, starts(seat))).collect();
+    let mut agents: Vec<_> = ran.iter().map(worked).collect();
+    let Some(first) = agents.first() else {
+        return node.seats.iter().map(starts).collect();
     };
-    if figures.all(|figure| figure == first) {
-        return vec![agent(None, first)];
+    if agents.iter().all(|agent| agent == first) {
+        agents.truncate(1);
+        return agents;
     }
-    let each = ran.iter().map(|it| {
+    for (agent, it) in agents.iter_mut().zip(&ran) {
         let accounting = it.first().accounting.as_ref();
         let task = accounting.and_then(|it| it.task.as_deref());
-        agent(Some(task.unwrap_or(role_of(it))), it.figure())
-    });
-    each.collect()
+        agent.role = Some(task.unwrap_or(role_of(it)).to_owned());
+    }
+    agents
 }
 
 #[cfg(test)]
@@ -696,6 +744,7 @@ mod tests {
             },
         });
         for key in [
+            "icon",
             "effort",
             "distinct",
             "took_over",
@@ -707,6 +756,44 @@ mod tests {
             }
         }
         serde_json::from_value(session).expect("a session")
+    }
+
+    /// Reached by: `crates/domain/src/relay.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn each_answer_keeps_its_runner_through_a_fallback_a_cli_swap_and_a_rebind() {
+        let stand_in = json!({"model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged"});
+        let sessions = [
+            session(&json!({"id": 1, "runner": "builder", "icon": "cat"})),
+            session(&json!({
+                "id": 2, "goes_on_from": 1, "runner": "reserve", "icon": "owl",
+                "took_over": {"from": "Opus 5.6", "because": "down"}, "stand_in": stand_in
+            })),
+            session(&json!({"id": 3, "goes_on_from": 2, "runner": "reserve", "icon": "fox"})),
+        ];
+        let heard: Vec<Heard> = serde_json::from_value(json!([
+            {"session": 3, "seq": 1}, {"session": 1, "seq": 1},
+            {"session": 2, "seq": 1, "stand_in": stand_in}
+        ]))
+        .expect("entries from all three sessions");
+        let ids = heard.iter().map(|it| id(it.session)).collect::<Vec<_>>();
+        let conversation = conversation_of(&sessions, &id(2)).expect("one conversation");
+        let thread = Thread::of(&conversation, &entries_of(&heard, &ids));
+        let lines = thread.lines.iter().map(|line| match line {
+            ThreadLine::Relay(relay) => ("relay", relay.runner.as_deref(), relay.icon),
+            ThreadLine::Said(Said { author, .. }) => {
+                (author.name.as_str(), author.runner.as_deref(), author.icon)
+            }
+        });
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            [
+                ("Opus 5.6", Some("builder"), Some(RunnerIcon::Cat)),
+                ("relay", Some("reserve"), Some(RunnerIcon::Owl)),
+                ("relay", Some("reserve"), Some(RunnerIcon::Owl)),
+                ("Opus 4.8", Some("reserve"), Some(RunnerIcon::Owl)),
+                ("Opus 5.6", Some("reserve"), Some(RunnerIcon::Fox)),
+            ]
+        );
     }
 
     fn parts(figure: &Figure) -> Vec<String> {
@@ -843,8 +930,12 @@ mod tests {
     fn a_step_says_who_runs_each_of_its_seats() {
         for of in cases().steps {
             let seats = of.seats.into_iter().map(|mut seat| {
-                seat["runner"] = seat["role"].clone();
-                seat["picked"] = json!(false);
+                if seat["runner"].is_null() {
+                    seat["runner"] = seat["role"].clone();
+                }
+                if seat["picked"].is_null() {
+                    seat["picked"] = json!(false);
+                }
                 seat
             });
             let reviews = of.review_roles.into_iter();
@@ -861,11 +952,15 @@ mod tests {
             let node: NodeRouteView = serde_json::from_value(node).expect("a step");
             let sessions: Vec<_> = of.sessions.iter().map(session).collect();
             let agents = step_agents(&sessions, &node).into_iter().map(|agent| {
-                let figure = agent.figure.to_string();
-                match agent.role {
-                    Some(role) => json!({ "role": role, "figure": figure }),
-                    None => json!({ "figure": figure }),
+                let mut shown =
+                    json!({ "runner": agent.runner, "figure": agent.figure.to_string() });
+                if let Some(role) = agent.role {
+                    shown["role"] = role.into();
                 }
+                if let Some(icon) = agent.icon {
+                    shown["icon"] = json!(icon);
+                }
+                shown
             });
             assert_eq!(agents.collect::<Vec<_>>(), of.agents, "{}", of.case);
         }

@@ -888,6 +888,7 @@ nodes:
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
+                outside_plan: None,
             },
             Actor::person("approver", Surface::Cli),
         )
@@ -1163,6 +1164,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
                     model: None,
                     expected_revision: None,
                     notes: Vec::new(),
+                    outside_plan: None,
                 },
                 Actor::person("reviewer", Surface::Cli),
             )
@@ -1209,6 +1211,9 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
     }
 }
 
+/// Provider status carries the runner's icon and keeps its instructions private.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
 async fn config_save_rbac_remote_viewer_provider_models_and_lossless_config_migration_contract() {
     let tmp = TempDir::new().unwrap();
@@ -1223,7 +1228,7 @@ version: 1
 providers:
   local: { acp: [/private/path/to/agent, private-argument], hosts: [api.example.com, "https://secret@private.invalid"] }
 runners:
-  specialist: { provider: local, model: custom-fixed }
+  specialist: { provider: local, model: custom-fixed, icon: fox, personality: Check edge cases. }
   builder:
     # Starter pin to remove
     provider: claude
@@ -1429,10 +1434,10 @@ runners:
             .iter()
             .find(|p| p["id"] == "local")
             .unwrap();
-        assert_eq!(
-            custom["runner_models"]["specialist"]["rule"]["id"],
-            "custom-fixed"
-        );
+        let specialist = &custom["runner_models"]["specialist"];
+        assert_eq!(specialist["rule"]["id"], "custom-fixed");
+        assert_eq!(specialist["icon"], "fox");
+        assert!(!report.to_string().contains("Check edge cases."));
         assert_eq!(custom["binary"], "agent");
         assert!(!report.to_string().contains("private-argument"));
     }
@@ -1525,6 +1530,8 @@ runners:
     assert!(updated.contains("claude-custom-pinned-9"));
     assert!(updated.contains("effort: high"));
     assert!(updated.contains("fallback: [builder]"));
+    assert!(updated.contains("icon: fox"));
+    assert!(updated.contains("personality: Check edge cases."));
     assert!(updated.contains("cmd: cargo test"));
 }
 

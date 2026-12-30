@@ -1,6 +1,6 @@
 //! What a person has to have seen, and where they have to be, before a key signs for them.
 
-use yunta_protocol::thread::ThreadEntryBody;
+use yunta_protocol::thread::{AddresseeKind, ThreadEntryBody};
 use yunta_render::run_window::{Call, Press};
 
 use super::recorded::Watched;
@@ -8,6 +8,7 @@ use super::*;
 use yunta_testkit::run_thread::RecordedRun;
 
 use crate::run_calls::RunCall;
+use crate::state::run::evidence::About;
 
 fn plain() -> TuiTheme {
     TuiTheme::plain_unicode()
@@ -136,7 +137,7 @@ fn a_place_opened_on_another_screen_is_open_here() {
 /// A terminal made narrower breaks the lines in more rows, and the ones nobody saw are read.
 #[test]
 fn rows_nobody_saw_are_read_after_the_terminal_shrinks() {
-    let mut watched = about_to_sign((WIDE.0, 60));
+    let mut watched = signs_from(Watched::open("plan_gate_round_2", (WIDE.0, 60), &plain()));
     assert_eq!(reads_on(&mut watched), 0);
     watched.at.size = SMALL;
     watched.at.app.on_resize(SMALL.0, SMALL.1);
@@ -177,6 +178,45 @@ fn a_question_left_out_is_one_key_away() {
     assert!(is_there, "the keys are on {on:?}");
 }
 
+/// The words that warn of what is not in the plan lead to the first of those files, from the box
+/// and from the row of a question that is not in it.
+///
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/engine/src/thread/beside.rs`,
+/// `crates/testkit/data/run_thread.json`
+#[test]
+fn what_a_question_warns_of_opens_the_first_file() {
+    const WARNS: &str = "Six files were not in the plan.";
+    for may_answer in [true, false] {
+        let mut run = RecordedRun::in_state("beside_to_ship").expect("the run is recorded");
+        run.thread
+            .addressees
+            .retain(|to| may_answer || !matches!(to.to, AddresseeKind::Decision { .. }));
+        let mut watched = Watched::open_run(run, WIDE, &plain());
+        watched.walk("the warning", &|stop| matches!(stop, Stop::Warning(_)));
+        let seen = watched.at.look();
+        assert!(seen.lit.contains(WARNS), "{}", seen.lit);
+        let (says, not) = match may_answer {
+            true => (seen.the_box(), seen.thread()),
+            false => (seen.thread(), seen.the_box()),
+        };
+        assert_eq!(seen.says(&says, WARNS), Ok(()));
+        assert!(seen.says(&not, WARNS).is_err(), "{not}");
+        let painted = watched.at.paint();
+        let cells = painted.backend().buffer().content().iter();
+        let links =
+            cells.filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+        let links: String = links.map(ratatui::buffer::Cell::symbol).collect();
+        assert!(links.contains(WARNS), "{links}");
+        watched.press(KeyCode::Enter);
+        let open = watched.screen().evidence.as_ref();
+        let about = open.map(|open| &open.about);
+        assert!(
+            matches!(about, Some(About::File { path }) if path == "tests/doubling.sh"),
+            "{about:?}"
+        );
+    }
+}
+
 /// A question answered from a list shows the answer in force, the agent's before anybody chooses
 /// and the person's after, and taking it back leaves the agent's again.
 ///
@@ -210,13 +250,12 @@ fn a_choice_shows_the_answer_in_force() {
     stands(&mut watched, "▸(●) Yes ( ) No", "Assumed");
 }
 
-/// On a terminal where a task lies over the thread, who signs with it open sees the thread again:
+/// On a terminal where a step lies over the thread, who signs with it open sees the thread again:
 /// what comes of their answer is there.
 #[test]
 fn who_signs_sees_the_thread() {
     let mut watched = Watched::open("plan_gate", SMALL, &plain());
-    let task = |stop: &Stop| matches!(stop, Stop::Task { .. });
-    watched.walk("a task", &task);
+    watched.walk("a step", &is_a_step);
     watched.press(KeyCode::Enter);
     let covered = |watched: &mut Watched| watched.at.look().grid().contains("Esc Close");
     assert!(covered(&mut watched));

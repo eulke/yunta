@@ -3,8 +3,9 @@ import { isShown, isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import type { Evidence } from "./evidence/evidence";
+import { closeLeeway } from "./Leeway";
 import type { LiveRun } from "./liveRun";
-import { nextUnopened, placeBeside, placesOf } from "./places";
+import { nextUnopened, placeBeside, placesOf, unreadPart } from "./places";
 import type { RunScreen } from "./runScreen";
 import { QUESTION_FIELD } from "./SideChat";
 
@@ -69,6 +70,7 @@ function goBack(at: Element | null, { live, evidence, closeEvidence, closeChat }
   const { sideChatIsOpen } = live.model;
   if (at?.closest(".run-chat") && sideChatIsOpen) closeChat();
   else if (document.getElementById(CONFIRMATION)?.contains(at)) live.act({ kind: "back" });
+  else if (!at?.closest(".run-side") && closeLeeway(live)) return true;
   else if (evidence) closeEvidence();
   else if (document.getElementById(CONFIRMATION)) live.act({ kind: "back" });
   else if (sideChatIsOpen) closeChat();
@@ -92,9 +94,13 @@ function letter(key: string, { live, screen, evidence, closeEvidence }: Keyed): 
     case "k":
       open(placeBeside(placesOf(model), evidence, -1));
       return true;
-    case "n":
-      open(nextUnopened(placesOf(model), evidence));
+    case "n": {
+      const next = nextUnopened(placesOf(model), evidence);
+      const part = next ? null : unreadPart(model);
+      if (part) screen.goToPart(part.entry, part.block, null);
+      else open(next);
       return true;
+    }
     case "c":
       screen.goToTheBox();
       return true;

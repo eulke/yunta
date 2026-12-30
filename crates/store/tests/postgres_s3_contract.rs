@@ -33,6 +33,9 @@ use yunta_store::s3::{S3BlobStore, S3Config};
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 
+#[path = "postgres_s3_contract/waiting_steps.rs"]
+mod waiting_steps;
+
 fn require_or_skip_env(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(v) if !v.trim().is_empty() => Some(v),
@@ -1040,7 +1043,7 @@ fn check_one_work_asked_for_at_once(store: &ControlStore) {
             assert_eq!(started.first(), Some(&active_run_id));
         }
     }
-    assert_eq!(store.count_running_runs().unwrap(), 1);
+    assert_eq!(store.count_places_taken().unwrap(), 1);
 }
 
 #[test]
@@ -1422,7 +1425,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
         ),
         "the first item reserves the last slot but duplicates still count"
     );
-    assert_eq!(store.count_running_runs().unwrap(), 1);
+    assert_eq!(store.count_places_taken().unwrap(), 1);
     let first = RunId::from_parts(1_700_000_310_000, 1);
     store
         .append_next_batch(
@@ -1502,7 +1505,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
         (&resumed, &started),
         (Ok(Some(_)), Err(StoreError::ParallelRuns)) | (Err(StoreError::ParallelRuns), Ok(Some(_)))
     ));
-    assert_eq!(store.count_running_runs().unwrap(), 1);
+    assert_eq!(store.count_places_taken().unwrap(), 1);
     assert_eq!(
         store.events_for_run(&second).unwrap().len(),
         if resumed.is_ok() { 4 } else { 2 }
@@ -1545,6 +1548,7 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
         parked_session: None,
         discarded_auto: None,
         allowed_approvers: None,
+        about: None,
     };
     let answered = || EventBody::DecisionResolved {
         decision: DecisionId::example(),
@@ -1552,6 +1556,7 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
         text: None,
         how: yunta_domain::event::DecisionResolutionHow::Expiry,
         checked_revision: None,
+        outside_plan: None,
     };
     let stopped = EventBody::RunStopped {
         reason: yunta_domain::event::StopReason::Person,
@@ -1819,7 +1824,8 @@ fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
             })
             .await
             .expect("the resume comes to its row");
-            let stops_it = "UPDATE runs SET status = 'stopped' WHERE run_id = $1";
+            let stops_it =
+                "UPDATE runs SET status = 'stopped', holds_place = FALSE WHERE run_id = $1";
             let there = others.execute(stops_it, &[&stops.as_str()]).await;
             assert_eq!(there.unwrap(), 1);
             row.rollback().await.unwrap();
@@ -2484,6 +2490,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
                 text: None,
                 checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         })
         .unwrap();
@@ -2904,6 +2911,7 @@ fn repeat_visits_follow_the_log(store: &ControlStore) {
         parked_session: None,
         discarded_auto: None,
         allowed_approvers: None,
+        about: None,
     };
     let answers = EventBody::DecisionResolved {
         decision,
@@ -2911,6 +2919,7 @@ fn repeat_visits_follow_the_log(store: &ControlStore) {
         text: None,
         how: DecisionResolutionHow::Person,
         checked_revision: None,
+        outside_plan: None,
     };
     let sends_back = EventBody::NodeRouted {
         from: node("review"),

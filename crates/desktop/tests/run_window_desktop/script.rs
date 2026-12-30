@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use yunta_desktop::run_window::{Evidence, Pointed};
 use yunta_desktop::workspace::{ConnectionState, FactorySection, TabKind};
 use yunta_desktop::workspaces_model::format_operation_inputs_for_display;
+use yunta_desktop::DaemonProblem;
 use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
@@ -32,24 +33,51 @@ use yunta_render::run_window::{
 use yunta_testkit::run_window::{
     RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAlong, ShownAsks,
     ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
-    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownMeter, ShownNewLimit, ShownNote,
-    ShownOpens, ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, Step,
+    ShownGoing, ShownHeader, ShownLeeway, ShownLimit, ShownMessage, ShownMeter, ShownNewLimit,
+    ShownNote, ShownOpens, ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, Step,
 };
 
 use crate::daemon::{refusal, ScriptDaemon, Sent};
 use crate::desk::{primary, Desk, Outcome, Painted, SHORT, TALL, WIDE};
 
+/// The options of how far the run goes by itself, before the name of each.
+const A_WAY: &str = "run-way-";
+
+/// Every case of the script holds on the window. Four tests share the cases out: one after another
+/// they take minutes, and tests run at once.
+///
 /// Reached by: `crates/render/src/run_window.rs`, `crates/render/src/run_window/**`,
 /// `crates/testkit/data/run_window_script.json`, `crates/testkit/src/run_window.rs`,
 /// `crates/protocol/src/thread.rs`, `crates/protocol/src/side_chat.rs`
 #[test]
-fn the_window_runs_the_whole_script() {
+fn the_window_runs_the_whole_script_1_of_4() {
+    runs_one_case_in_four(0);
+}
+
+#[test]
+fn the_window_runs_the_whole_script_2_of_4() {
+    runs_one_case_in_four(1);
+}
+
+#[test]
+fn the_window_runs_the_whole_script_3_of_4() {
+    runs_one_case_in_four(2);
+}
+
+#[test]
+fn the_window_runs_the_whole_script_4_of_4() {
+    runs_one_case_in_four(3);
+}
+
+fn runs_one_case_in_four(from: usize) {
     let script = RunWindowScript::load().expect("the script of a run's window parses");
     // One case at a time: `RUN_WINDOW_CASE=name cargo test …`.
     let only = std::env::var("RUN_WINDOW_CASE").ok();
     let cases = script.cases.iter();
     let cases: Vec<_> = cases
         .filter(|case| only.as_ref().is_none_or(|only| case.name.contains(only)))
+        .skip(from)
+        .step_by(4)
         .collect();
     let failed: Vec<String> = cases
         .iter()
@@ -194,11 +222,19 @@ fn is_of_the_bar(at: &Painted) -> bool {
 }
 
 fn shown_button(at: &Painted) -> ShownButton {
-    let (label, recommended) = match at.label.strip_suffix(", recommended") {
-        Some(label) => (label, true),
-        None => (at.label.as_str(), false),
+    let name = if at.id == "run-send" && at.label.starts_with("Send to ") {
+        "Send"
+    } else {
+        at.label.as_str()
     };
-    let (label, to) = match label.split_once(", goes to ") {
+    let (label, recommended) = match name.strip_suffix(", recommended") {
+        Some(label) => (label, true),
+        None => (name, false),
+    };
+    let destination = label
+        .split_once(", goes to ")
+        .or_else(|| label.split_once(", returns to "));
+    let (label, to) = match destination {
         Some((label, to)) => (label, Some(to.to_string())),
         None => (label, None),
     };
@@ -243,8 +279,15 @@ struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     fn new(script: &'a RunWindowScript, case: &ScriptCase) -> Outcome<Self> {
-        let starts = |step: &Step| matches!(step, Step::ThreadStartsAt { .. });
-        let height = if case.steps.iter().any(starts) {
+        // What shows of a card is read, so a place nobody opened is out of sight.
+        let needs_a_long_thread = |step: &Step| match step {
+            Step::ThreadStartsAt { .. } => true,
+            Step::ConfirmationShows(shown) => {
+                (shown.unopened.as_ref()).is_some_and(|places| !places.is_empty())
+            }
+            _ => false,
+        };
+        let height = if case.steps.iter().any(needs_a_long_thread) {
             SHORT
         } else {
             TALL
@@ -345,34 +388,34 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    /// What the row of `part` has to press, once the thread went down to it.
     fn row_of(&mut self, part: &Part) -> Outcome<String> {
         let name = match part {
-            Part::Task { task } => format!("/task:{task}"),
-            Part::Choice { id } => format!("/choice:{id}"),
+            Part::Step { step } => format!("/step:{step}#open"),
+            Part::Choice { .. } => format!("/place:{part}#acts"),
             other => return Err(format!("the driver opens no {other:?}")),
         };
-        let row = self
-            .desk
-            .find(|at| at.id.ends_with(&name) && at.is_under("run-thread"));
-        row.map(|row| row.id)
-            .ok_or_else(|| format!("no plan has {name}"))
+        self.desk
+            .goes_down_to("run-thread", |at| at.id.ends_with(&name))
+            .map(|row| row.id)
+            .map_err(|why| format!("no plan has {name}: {why}"))
     }
 
     /// Opens the evidence of `place`, or what the thread shows of it.
     fn opens_place(&mut self, place: &ScriptPlace) -> Outcome {
         match &place.part {
-            Part::Task { .. } => {
+            Part::Step { .. } => {
                 self.uncovers()?;
                 let row = self.row_of(&place.part)?;
-                self.desk.click(&row)
+                self.desk.click_in("run-thread", &row)
             }
+            // The card of the plan shows it whole, and what to do with it once somebody points
+            // at it.
             Part::Choice { .. } => {
                 self.uncovers()?;
-                let row = self.row_of(&place.part)?;
-                if self.desk.at(&row)?.open {
-                    return Ok(());
-                }
-                self.desk.click(&row)
+                let acts = self.row_of(&place.part)?;
+                let row = acts.trim_end_matches("#acts");
+                self.desk.points_at(&format!("row:{row}"))
             }
             Part::ChangedFile { path } => {
                 let evidence = Evidence::File { path: path.clone() };
@@ -405,7 +448,7 @@ impl<'a> Driver<'a> {
     fn act_on_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome<Option<Painted>> {
         self.opens_place(place)?;
         let holds = match &place.part {
-            Part::Choice { id } => format!("choice:{id}/acts/"),
+            Part::Choice { .. } => format!("/place:{}#", place.part),
             _ => "acts/".to_string(),
         };
         let in_the_thread = matches!(place.part, Part::Choice { .. });
@@ -552,6 +595,15 @@ impl<'a> Driver<'a> {
                 self.answers(decision, question, answer.as_deref())
             }
             Step::SetAmount { amount } => self.desk.write("run-amount", amount),
+            Step::ShowLeeway { open } => self.shows_the_ways(*open),
+            Step::PickLeeway { option } => {
+                self.shows_the_ways(true)?;
+                let is = |way: &Painted| way.id.starts_with(A_WAY) && way.label == *option;
+                let way = self.desk.find(is).ok_or("the box offers no such way")?;
+                self.desk.click(&way.id)?;
+                // The mouse closes them with the pick, and the step looks at them still.
+                self.shows_the_ways(true)
+            }
             Step::TapAmount { amount } => {
                 let amounts = self.numbered("run-amount-");
                 let tapped = amounts.iter().find(|tap| tap.label == *amount);
@@ -568,6 +620,9 @@ impl<'a> Driver<'a> {
             }
             Step::RaiseTheLimit {} => self.desk.click("run-raise-the-limit"),
             Step::OpenUsageInTheRecord {} => self.desk.click("run-open-usage"),
+            Step::Press { button } if button == "Interrupt turn…" => {
+                self.desk.pick("run-recipient", button)
+            }
             Step::Press { button } => {
                 let is = |at: &Painted| is_of_the_bar(at) && shown_button(at).label == *button;
                 let found = self.desk.find(is).ok_or("the box has no such button")?;
@@ -828,7 +883,7 @@ impl<'a> Driver<'a> {
         }
         let reaches = match state {
             ScriptLink::Offline => {
-                ConnectionState::Disconnected("The connection dropped.".to_string())
+                ConnectionState::Disconnected(DaemonProblem::offline("The connection dropped."))
             }
             ScriptLink::Online | ScriptLink::Maintenance | ScriptLink::Resyncing => {
                 ConnectionState::Connected
@@ -939,6 +994,8 @@ impl<'a> Driver<'a> {
                     notes: notes(&params["notes"])?,
                     answers,
                     model: model_of(&params)?,
+                    outside_plan: serde_json::from_value(params["outside_plan"].clone())
+                        .map_err(read)?,
                     revision: params["expected_revision"].as_u64().unwrap_or_default(),
                 };
                 same(&sent, answer)
@@ -1189,7 +1246,9 @@ impl<'a> Driver<'a> {
         let lines = labels(self.numbered("run-line-"));
         stated("lines", lines, header.lines.as_ref())?;
         if let Some(menu) = &header.menu {
-            same(&self.desk.reads_offers("run-menu")?, menu)?;
+            let mut expected = vec!["Record".to_string()];
+            expected.extend_from_slice(menu);
+            same(&self.desk.reads_offers("run-menu")?, &expected)?;
         }
         Ok(())
     }
@@ -1367,17 +1426,43 @@ impl<'a> Driver<'a> {
         if !(to.is_empty() && it.to.as_ref().is_some_and(says_it_above)) {
             stated("to", to.clone(), it.to.as_ref())?;
         }
-        if let Some(recipients) = &it.recipients {
-            let listed = if is_a_choice {
+        let buttons = it.buttons.as_deref().unwrap_or_default();
+        let sending = buttons.iter().any(|button| button.label == "Send");
+        if it.recipients.is_some() || sending {
+            let mut listed = if is_a_choice {
                 self.desk.reads_offers("run-recipient")?
             } else {
-                Some(to).filter(|to| !to.is_empty()).into_iter().collect()
+                Some(to.clone())
+                    .filter(|to| !to.is_empty())
+                    .into_iter()
+                    .collect()
             };
-            stated("recipients", listed, Some(recipients))?;
+            if sending {
+                let asks = buttons
+                    .iter()
+                    .find(|button| button.label == "Ask in side chat");
+                let private = asks.is_some_and(|button| button.main);
+                same(&(to == "Side chat"), &private)?;
+                if asks.is_some() {
+                    same(&listed.iter().any(|word| word == "Side chat"), &true)?;
+                }
+                let interrupts = buttons
+                    .iter()
+                    .any(|button| button.label == "Interrupt turn…");
+                same(
+                    &listed.iter().any(|word| word == "Interrupt turn…"),
+                    &(interrupts && !private),
+                )?;
+            }
+            listed.retain(|label| !matches!(label.as_str(), "Side chat" | "Interrupt turn…"));
+            stated("recipients", listed, it.recipients.as_ref())?;
         }
         let done = labels(self.numbered("run-done-"));
         stated("done", done, it.done.as_deref().map(heard).as_ref())?;
         stated("heading", heading, it.heading.as_ref())?;
+        let leeway = self.desk.label("run-leeway");
+        stated("leeway", leeway, it.leeway.as_ref())?;
+        stated("leeway_options", self.ways(), it.leeway_options.as_ref())?;
         stated("asks", self.asks(), it.asks.as_ref())?;
         let details = labels(self.numbered("run-asks-more-"));
         stated(
@@ -1411,11 +1496,44 @@ impl<'a> Driver<'a> {
         if let Some(off) = &it.off {
             self.box_is_off(off, &bar)?;
         }
-        stated("buttons", bar, it.buttons.as_ref())?;
+        let expected = it.buttons.as_ref().map(|buttons| {
+            buttons
+                .iter()
+                .filter(|button| !sending || button.main)
+                .cloned()
+                .collect()
+        });
+        stated("buttons", bar, expected.as_ref())?;
         let mut why = labels(self.numbered("run-why-"));
         // The reason that holds the whole box stands in the same place.
         why.retain(|why| Some(why) != it.off.as_ref());
         stated("why off", why, it.why_off.as_deref().map(heard).as_ref())
+    }
+
+    /// Presses the words of the box that open the ways the run can go, unless they are so already.
+    fn shows_the_ways(&mut self, open: bool) -> Outcome {
+        const WORDS: &str = "run-leeway-opens";
+        if self.desk.at(WORDS)?.open != open {
+            self.desk.click(WORDS)?;
+        }
+        same(&self.desk.at(WORDS)?.open, &open)
+    }
+
+    /// The ways the run can go, while they are open. What an option says and why it is blocked are
+    /// heard one after the other.
+    fn ways(&mut self) -> Vec<ShownLeeway> {
+        let ways = self.desk.painted().into_iter();
+        let ways = ways.filter(|at| at.id.starts_with(A_WAY));
+        let shown = |way: Painted| {
+            let mut heard = way.description.lines().map(str::to_string);
+            ShownLeeway {
+                name: way.label,
+                says: heard.next().unwrap_or_default(),
+                picked: way.on,
+                blocked: heard.next(),
+            }
+        };
+        ways.map(shown).collect()
     }
 
     /// The sign beside what the box asks, or nothing while it asks nothing.
@@ -1594,18 +1712,17 @@ impl<'a> Driver<'a> {
             .filter(|at| at.is_under("run-thread"))
             .find(|at| is_of_it(&at.id));
         let first = first.ok_or("the entry is not in sight")?;
-        let row = first.id.trim_end_matches("#0").to_string();
+        // What is painted in a row has the name of the row, and its own after it.
+        let row_of = |at: &Painted| format!("row:{}", at.id.split('#').next().unwrap_or_default());
         let row = self
             .desk
-            .bounds(&format!("row:{row}"))
+            .bounds(&row_of(&first))
             .ok_or("its first row has no place")?;
         let under = f32::from(row.top() - thread.top());
         // Nothing comes after the end: what fits whole over it stands where it can.
         let rows = self.desk.painted().into_iter();
         let rows = rows.filter(|at| at.is_under("run-thread"));
-        let rows: Vec<String> = rows
-            .map(|at| format!("row:{}", at.id.trim_end_matches("#0")))
-            .collect();
+        let rows: Vec<String> = rows.map(|at| row_of(&at)).collect();
         let ends = rows
             .iter()
             .filter_map(|row| self.desk.bounds(row))

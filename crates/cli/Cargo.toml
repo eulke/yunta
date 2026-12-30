@@ -18,7 +18,7 @@ const-hex.workspace = true
 directories.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 open.workspace = true
 serde.workspace = true
 # `preserve_order`: `--json` and `--tsv` print the fields of an answer in the order the daemon wrote them. Without
@@ -34,6 +34,7 @@ surco-tty.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
@@ -46,7 +47,6 @@ yunta-tui.workspace = true
 plist.workspace = true
 service-manager.workspace = true
 surco-markdown.workspace = true
-tracing.workspace = true
 yunta-client = { workspace = true, features = ["socket"] }
 yunta-engine.workspace = true
 yunta-forge.workspace = true

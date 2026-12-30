@@ -214,6 +214,7 @@ function ConfigurationEditor({
 }: {
   scope: "person" | "project";
   effectiveConfig: Config | null;
+  /** The project of the settings, or the one a person looks at, whose choice can be stricter. */
   project: string | null;
   title: string;
   description: string;
@@ -265,7 +266,7 @@ function ConfigurationEditor({
   const { form, values, pending, issue, incomplete, reject, resolve, change, reset } =
     useSettingsForm(
       scope,
-      effectiveProject,
+      project,
       draft,
       setDraft,
       Boolean(initializedFor && !advanced && workspaceReady),
@@ -621,8 +622,8 @@ function ConfigurationEditor({
                 <ul className="list-disc pl-4 space-y-0.5">
                   {mutations.checkConfig.data.diagnostics.map((d) => (
                     <li key={`${d.rule}:${d.message}`}>
-                      <span className="font-mono">[{d.rule}]</span> {d.message}
-                      {d.fix ? ` — ${d.fix}` : ""}
+                      <span>{d.message}</span>
+                      {d.fix ? <span className="text-ink-muted"> {d.fix}</span> : null}
                     </li>
                   ))}
                 </ul>
@@ -651,7 +652,17 @@ function ConfigurationEditor({
               </Button>
             ) : null}
             {issue && !incomplete.length && (!issueField || !issue.rule) ? (
-              <p className="max-h-20 overflow-y-auto text-caption">{issue.message}</p>
+              <div className="max-h-24 overflow-y-auto text-caption space-y-1">
+                <p>{issue.message.replace(/^\[[^\]]+\]\s*/, "")}</p>
+                {issue.rule || issue.location ? (
+                  <details className="text-ink-muted">
+                    <summary className="cursor-pointer">Technical details</summary>
+                    <p className="font-mono">
+                      {[issue.rule, issue.location].filter(Boolean).join(" ")}
+                    </p>
+                  </details>
+                ) : null}
+              </div>
             ) : null}
             <Button
               size="sm"
@@ -1047,7 +1058,7 @@ function WorkspaceNamingPreviewSection({
   const [sampleKey, setSampleKey] = useState("PAY-142");
   const [sampleTitle, setSampleTitle] = useState("Idempotent payment retries");
   const [resolved, setResolved] = useState<ResolvedWorkspaceNames | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<unknown>(null);
   const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: wasmRetryNonce intentionally re-triggers preview evaluation
@@ -1079,7 +1090,7 @@ function WorkspaceNamingPreviewSection({
       .catch((wasmErr: unknown) => {
         if (cancelled) return;
         if (!workspaceReady) {
-          setPreviewError(wasmErr instanceof Error ? wasmErr.message : "Preview unavailable.");
+          setPreviewError(wasmErr);
           return;
         }
         // Fall back to daemon `workspace.preview` when WASM fails to load.
@@ -1097,9 +1108,7 @@ function WorkspaceNamingPreviewSection({
             },
             onError: (rpcErr) => {
               if (!cancelled) {
-                setPreviewError(
-                  rpcErr instanceof Error ? rpcErr.message : "Unable to preview workspace names.",
-                );
+                setPreviewError(rpcErr);
               }
             },
           },
@@ -1158,17 +1167,7 @@ function WorkspaceNamingPreviewSection({
       </div>
 
       {previewError ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-tone-danger-fg">
-          <span>{previewError}</span>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setWasmRetryNonce((prev) => prev + 1)}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Retry</span>
-          </Button>
-        </div>
+        <ErrorBanner error={previewError} onRetry={() => setWasmRetryNonce((prev) => prev + 1)} />
       ) : resolved ? (
         <dl className="grid grid-cols-1 gap-3 border-t border-border-subtle pt-3 text-body sm:grid-cols-2">
           <div>
@@ -1658,10 +1657,10 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
               <MaintenanceNotice reason={maintenanceReason} />
             ) : (
               <ConfigurationEditor
-                key="person"
+                key={`person:${activeProject ?? "default"}`}
                 effectiveConfig={null}
                 scope="person"
-                project={null}
+                project={activeProject}
                 title="Personal configuration"
                 description="Overrides stored in ~/.yunta/config.yaml for your local machine."
                 canEdit={canEditConfig}

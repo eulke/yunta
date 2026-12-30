@@ -13,8 +13,8 @@ use yunta::cli::{BridgeAction, DaemonAction, DaemonStartArgs};
 use yunta::cli::{Cli, Command};
 use yunta::commands::{
     completions_script, determine_auto_open_tui, execute_parsed, prescan_color_when,
-    prescan_json_flag, render_clap_error_output, render_error_output, AutoOpenTarget, GlobalFlags,
-    StreamContext,
+    prescan_json_flag, render_clap_error_output, render_error_output,
+    render_error_output_with_code, AutoOpenTarget, GlobalFlags, StreamContext,
 };
 #[cfg(unix)]
 use yunta::commands::{
@@ -95,7 +95,7 @@ async fn run_command() -> ExitCode {
         Some(Command::Daemon {
             action: DaemonAction::Start(opts),
         }) => {
-            return run_daemon_start(&flags, opts.as_ref().clone()).await;
+            return run_daemon_start(&flags, stream, opts.as_ref().clone()).await;
         }
         #[cfg(unix)]
         Some(Command::Daemon {
@@ -111,7 +111,7 @@ async fn run_command() -> ExitCode {
         }
         #[cfg(unix)]
         Some(Command::Restore { source }) => {
-            return run_restore_cmd(&flags, source.clone());
+            return run_restore_cmd(&flags, stream, source.clone());
         }
         Some(Command::Migrate {
             check,
@@ -158,7 +158,7 @@ async fn run_command() -> ExitCode {
             let installed = Installed::in_data(&default_data_dir());
             return emit_cli_output(&run_bridge(&installed, line, &flags));
         }
-        Some(Command::Mcp) => return run_mcp_stdio(&flags).await,
+        Some(Command::Mcp) => return run_mcp_stdio(&flags, stream).await,
         Some(Command::Tui) => return run_tui_target(&flags, AutoOpenTarget::Inbox, stream).await,
         Some(Command::Login {
             issuer,
@@ -189,8 +189,8 @@ async fn run_command() -> ExitCode {
                     exit_code: 0,
                 }),
                 Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(2)
+                    let pe = yunta_protocol::error::ProtocolError::invalid("completions", err);
+                    emit_cli_output(&render_error_output_with_code(&pe, 2, &flags, stream))
                 }
             };
         }
@@ -250,14 +250,8 @@ async fn run_login_cmd(
     scope: Option<String>,
 ) -> ExitCode {
     let emit_login_err = |err: yunta_protocol::error::ProtocolError, code: u8| -> ExitCode {
-        if flags.json {
-            let mut out = render_error_output(&err, flags, stream);
-            out.exit_code = code;
-            emit_cli_output(&out)
-        } else {
-            eprintln!("yunta login: {err}");
-            ExitCode::from(code)
-        }
+        let out = render_error_output_with_code(&err, code, flags, stream);
+        emit_cli_output(&out)
     };
 
     let Some(server) = flags
@@ -274,7 +268,10 @@ async fn run_login_cmd(
     else {
         let err = yunta_protocol::error::ProtocolError::invalid(
             "missing_server",
-            "specify `--server <url>` (or set `YUNTA_SERVER`) to authenticate with a remote server",
+            "No remote server was specified.",
+        )
+        .with_fix(
+            "Specify `--server <url>` or set `YUNTA_SERVER` to authenticate with a remote server.",
         );
         return emit_login_err(err, 2);
     };
@@ -324,12 +321,7 @@ async fn run_login_cmd(
         updated_at_ms: current_epoch_ms(),
     };
     if let Err(err) = yunta_client::credentials::save_credential(&creds_path, &login.server, cred) {
-        return emit_login_err(
-            yunta_protocol::error::ProtocolError::internal(format!(
-                "failed saving credentials: {err}"
-            )),
-            1,
-        );
+        return emit_login_err(err, 1);
     }
 
     if flags.json {
@@ -355,14 +347,8 @@ async fn run_login_cmd(
 
 fn run_logout_cmd(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
     let emit_logout_err = |err: yunta_protocol::error::ProtocolError, code: u8| -> ExitCode {
-        if flags.json {
-            let mut out = render_error_output(&err, flags, stream);
-            out.exit_code = code;
-            emit_cli_output(&out)
-        } else {
-            eprintln!("yunta logout: {err}");
-            ExitCode::from(code)
-        }
+        let out = render_error_output_with_code(&err, code, flags, stream);
+        emit_cli_output(&out)
     };
 
     let Some(server) = flags
@@ -379,8 +365,9 @@ fn run_logout_cmd(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
     else {
         let err = yunta_protocol::error::ProtocolError::invalid(
             "missing_server",
-            "specify `--server <url>` (or set `YUNTA_SERVER`) to clear stored credentials",
-        );
+            "No remote server was specified.",
+        )
+        .with_fix("Specify `--server <url>` or set `YUNTA_SERVER` to clear stored credentials.");
         return emit_logout_err(err, 2);
     };
 
@@ -468,11 +455,16 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
 
     #[cfg(not(unix))]
     {
-        drop((socket, cli, stream));
-        eprintln!(
-            "yunta: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` (or set `YUNTA_TOKEN`) to connect from Windows"
+        drop((socket, cli));
+        let err = yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("local_daemon_unsupported"),
+            "A local daemon is not supported on Windows.",
+        )
+        .with_fix(
+            "Specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` (or set `YUNTA_TOKEN`).",
         );
-        ExitCode::from(1)
+        emit_cli_output(&render_error_output_with_code(&err, 1, &flags, stream))
     }
 }
 
@@ -496,15 +488,20 @@ fn emit_cli_output(out: &yunta::commands::CliOutput) -> ExitCode {
     ExitCode::from(out.exit_code)
 }
 
-async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
+async fn run_mcp_stdio(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
     if let Some((endpoint, token)) = resolve_remote_target(flags) {
         let transport = HttpRpcTransport::new(endpoint, token, yunta_domain::event::Surface::Mcp);
         let server = yunta_mcp::McpServer::new(transport);
         return match server.serve_stdio().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("yunta mcp: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "MCP stdio server failed");
+                let pe = yunta_protocol::error::ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    Some("mcp_stdio_failed"),
+                    format!("MCP stdio server failed: {err}"),
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
         };
     }
@@ -525,8 +522,13 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
         match server.serve_stdio().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("yunta mcp: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "MCP stdio server failed");
+                let pe = yunta_protocol::error::ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    Some("mcp_stdio_failed"),
+                    format!("MCP stdio server failed: {err}"),
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
         }
     }
@@ -534,10 +536,15 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
     #[cfg(not(unix))]
     {
         drop(socket);
-        eprintln!(
-            "yunta mcp: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows"
+        let pe = yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("local_daemon_unsupported"),
+            "A local daemon is not supported on Windows.",
+        )
+        .with_fix(
+            "Specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows.",
         );
-        ExitCode::from(1)
+        emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
     }
 }
 
@@ -565,16 +572,17 @@ async fn resolve_initial_tui_view<T: yunta_tui::TuiTransport>(
                         yunta_tui::InitialView::Run(view.id)
                     }),
                     Err(err) => {
-                        eprintln!("yunta: invalid run payload: {err}");
-                        Err(ExitCode::from(1))
+                        tracing::warn!(error = %err, "invalid run payload for TUI");
+                        let pe = yunta_protocol::error::ProtocolError::internal(
+                            "The daemon returned an unreadable run payload.",
+                        );
+                        let out = render_error_output_with_code(&pe, 1, flags, stream);
+                        Err(emit_cli_output(&out))
                     }
                 },
                 Err(err) => {
                     let out = render_error_output(&err, flags, stream);
-                    if !out.stderr.is_empty() {
-                        eprint!("{}", out.stderr);
-                    }
-                    Err(ExitCode::from(out.exit_code))
+                    Err(emit_cli_output(&out))
                 }
             }
         }
@@ -608,12 +616,20 @@ async fn run_tui_target(
             Ok(Ok(yunta_tui::TuiExit::Normal)) => ExitCode::SUCCESS,
             Ok(Ok(yunta_tui::TuiExit::Interrupted)) => ExitCode::from(130),
             Ok(Err(err)) => {
-                eprintln!("yunta tui: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "TUI exited with error");
+                let pe = yunta_protocol::error::ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    Some("tui_failed"),
+                    format!("The terminal UI failed: {err}"),
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
             Err(err) => {
-                eprintln!("yunta tui: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "TUI task failed");
+                let pe = yunta_protocol::error::ProtocolError::internal(
+                    "The terminal UI task failed unexpectedly.",
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
         };
     }
@@ -647,23 +663,36 @@ async fn run_tui_target(
             Ok(Ok(yunta_tui::TuiExit::Normal)) => ExitCode::SUCCESS,
             Ok(Ok(yunta_tui::TuiExit::Interrupted)) => ExitCode::from(130),
             Ok(Err(err)) => {
-                eprintln!("yunta tui: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "TUI exited with error");
+                let pe = yunta_protocol::error::ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    Some("tui_failed"),
+                    format!("The terminal UI failed: {err}"),
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
             Err(err) => {
-                eprintln!("yunta tui: {err}");
-                ExitCode::from(1)
+                tracing::error!(error = %err, "TUI task failed");
+                let pe = yunta_protocol::error::ProtocolError::internal(
+                    "The terminal UI task failed unexpectedly.",
+                );
+                emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
             }
         }
     }
 
     #[cfg(not(unix))]
     {
-        drop((socket, flags, target, stream));
-        eprintln!(
-            "yunta tui: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows"
+        drop((socket, target));
+        let pe = yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("local_daemon_unsupported"),
+            "A local daemon is not supported on Windows.",
+        )
+        .with_fix(
+            "Specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows.",
         );
-        ExitCode::from(1)
+        emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
     }
 }
 
@@ -676,8 +705,13 @@ fn env_non_empty(key: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
+fn run_restore_cmd(flags: &GlobalFlags, stream: StreamContext, source: PathBuf) -> ExitCode {
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
     use yunta_server::socket::{DaemonBindError, DaemonLock, DaemonLockMetadata};
+
+    let emit_restore_err = |err: ProtocolError| -> ExitCode {
+        emit_cli_output(&render_error_output_with_code(&err, 1, flags, stream))
+    };
 
     let source = if source.is_relative() {
         std::env::current_dir()
@@ -694,11 +728,16 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
         .unwrap_or_else(default_socket_path);
 
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-        eprintln!(
-            "yunta restore: refused while daemon socket `{}` is active; stop the daemon first",
-            socket.display()
+        return emit_restore_err(
+            ProtocolError::refused(
+                "daemon_running",
+                format!(
+                    "Cannot restore while daemon socket `{}` is active.",
+                    socket.display()
+                ),
+            )
+            .with_fix("Stop the daemon first, then retry `yunta restore`."),
         );
-        return ExitCode::from(1);
     }
     let lock_meta =
         DaemonLockMetadata::current(Some(yunta::CLIENT_BUILD_ID.to_string()), None, None);
@@ -706,15 +745,27 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
     let _restore_lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
         Ok(lock) => lock,
         Err(DaemonBindError::AlreadyRunning(_)) => {
-            eprintln!(
-                "yunta restore: refused while daemon socket `{}` is active; stop the daemon first",
-                socket.display()
+            return emit_restore_err(
+                ProtocolError::refused(
+                    "daemon_running",
+                    format!(
+                        "Cannot restore while daemon socket `{}` is active.",
+                        socket.display()
+                    ),
+                )
+                .with_fix("Stop the daemon first, then retry `yunta restore`."),
             );
-            return ExitCode::from(1);
         }
         Err(DaemonBindError::Io(err)) => {
-            eprintln!("yunta restore: cannot acquire daemon lock: {err}");
-            return ExitCode::from(1);
+            tracing::warn!(socket = %socket.display(), error = %err, "cannot acquire daemon lock");
+            return emit_restore_err(
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("daemon_lock_failed"),
+                    format!("Cannot acquire daemon lock for `{}`.", socket.display()),
+                )
+                .with_fix("Check directory permissions and try again."),
+            );
         }
     };
     let data_dir = default_data_dir();
@@ -724,22 +775,41 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
     let _db_lock = match yunta_store::lock::DatabaseFileLock::try_acquire(&db_path) {
         Ok(lock) => lock,
         Err(err) if err.is_locked() => {
-            eprintln!(
-                "yunta restore: refused while database lock `{}` is held by another daemon; stop all daemons using this data directory first",
-                yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+            return emit_restore_err(
+                ProtocolError::refused(
+                    "store_locked",
+                    format!(
+                        "Cannot restore while database lock `{}` is held by another daemon.",
+                        yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+                    ),
+                )
+                .with_fix("Stop all daemons using this data directory first."),
             );
-            return ExitCode::from(1);
         }
         Err(err) => {
-            eprintln!("yunta restore: cannot acquire database lock: {err}");
-            return ExitCode::from(1);
+            tracing::warn!(db = %db_path.display(), error = %err, "cannot acquire database lock");
+            return emit_restore_err(
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("store_lock_failed"),
+                    format!("Cannot acquire database lock for `{}`.", db_path.display()),
+                )
+                .with_fix("Check directory permissions and try again."),
+            );
         }
     };
     if let Err(err) = yunta_engine::backup::restore_backup(&source, &data_dir) {
-        eprintln!("yunta restore: {err}");
-        return ExitCode::from(1);
+        return emit_restore_err(err);
     }
-    println!("restored backup into {}", data_dir.display());
+    if flags.json {
+        let out = serde_json::json!({
+            "ok": true,
+            "data_dir": data_dir.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("restored backup into {}", data_dir.display());
+    }
     ExitCode::SUCCESS
 }
 
@@ -755,10 +825,7 @@ async fn run_migrate_cmd(
     postgres_url: Option<String>,
     postgres_schema: Option<String>,
 ) -> ExitCode {
-    use serde_json::json;
     use yunta_domain::event::Surface;
-    use yunta_protocol::error::ErrorCode;
-    use yunta_protocol::methods::Method;
 
     let remote_target = resolve_remote_target(flags);
     let pg_dsn = postgres_url.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -773,12 +840,18 @@ async fn run_migrate_cmd(
 
     if let Some((server, token)) = remote_target {
         if offline {
-            eprintln!("yunta migrate: `--offline` cannot be used with `--server`");
-            return ExitCode::from(2);
+            let pe = yunta_protocol::error::ProtocolError::invalid(
+                "invalid_migrate_flags",
+                "`--offline` cannot be used with `--server`.",
+            );
+            return emit_cli_output(&render_error_output_with_code(&pe, 2, flags, stream));
         }
         if pg_dsn.is_some() {
-            eprintln!("yunta migrate: `--postgres-url` cannot be combined with `--server`");
-            return ExitCode::from(2);
+            let pe = yunta_protocol::error::ProtocolError::invalid(
+                "invalid_migrate_flags",
+                "`--postgres-url` cannot be combined with `--server`.",
+            );
+            return emit_cli_output(&render_error_output_with_code(&pe, 2, flags, stream));
         }
         let transport = HttpRpcTransport::new(server, token, Surface::Cli);
         return invoke_migrate_over_transport(
@@ -795,8 +868,11 @@ async fn run_migrate_cmd(
 
     if let Some(dsn) = pg_dsn {
         if offline {
-            eprintln!("yunta migrate: `--offline` applies only to local SQLite databases, not `--postgres-url`");
-            return ExitCode::from(2);
+            let pe = yunta_protocol::error::ProtocolError::invalid(
+                "invalid_migrate_flags",
+                "`--offline` applies only to local SQLite databases, not `--postgres-url`.",
+            );
+            return emit_cli_output(&render_error_output_with_code(&pe, 2, flags, stream));
         }
         #[cfg(unix)]
         {
@@ -813,16 +889,21 @@ async fn run_migrate_cmd(
         #[cfg(not(unix))]
         {
             drop((check, apply, include_advisory, ids, dsn, postgres_schema));
-            eprintln!(
-                "yunta migrate: direct PostgreSQL migrations are only supported on Unix hosts"
+            let pe = yunta_protocol::error::ProtocolError::invalid(
+                "postgres_migrate_unsupported",
+                "Direct PostgreSQL migrations are only supported on Unix hosts.",
             );
-            return ExitCode::from(2);
+            return emit_cli_output(&render_error_output_with_code(&pe, 2, flags, stream));
         }
     }
 
     #[cfg(unix)]
     {
         if !offline {
+            use serde_json::json;
+            use yunta_protocol::error::ErrorCode;
+            use yunta_protocol::methods::Method;
+
             let socket = flags
                 .socket
                 .as_deref()
@@ -870,12 +951,12 @@ async fn run_migrate_cmd(
                             return emit_cli_output(&out);
                         }
                         Err(err) if is_pre_migration_daemon_error(&err) => {
-                            let msg = "running daemon predates migration support; run `yunta daemon restart` and retry `yunta migrate`";
                             let pre_err = yunta_protocol::error::ProtocolError::new(
                                 ErrorCode::Incompatible,
                                 Some("daemon_predates_migration"),
-                                msg,
-                            );
+                                "The running daemon predates migration support.",
+                            )
+                            .with_fix("Run `yunta daemon restart` and retry `yunta migrate`.");
                             let out = render_error_output(&pre_err, flags, stream);
                             return emit_cli_output(&out);
                         }
@@ -899,17 +980,22 @@ async fn run_migrate_cmd(
     }
     #[cfg(not(unix))]
     {
-        drop((flags, stream, check, apply, include_advisory, ids, offline));
-        eprintln!("yunta migrate: specify `--server <url>` on non-Unix hosts");
-        ExitCode::from(2)
+        drop((check, apply, include_advisory, ids, offline));
+        let pe = yunta_protocol::error::ProtocolError::invalid(
+            "local_daemon_unsupported",
+            "Specify `--server <url>` on non-Unix hosts.",
+        );
+        emit_cli_output(&render_error_output_with_code(&pe, 2, flags, stream))
     }
 }
 
 fn is_pre_migration_daemon_error(err: &yunta_protocol::error::ProtocolError) -> bool {
-    err.rule.as_deref() == Some("unknown_method")
-        || err.rule.as_deref() == Some("method_not_found")
-        || (err.code == yunta_protocol::error::ErrorCode::Invalid
-            && err.fix.contains("not supported"))
+    use yunta_protocol::error::{rule, ErrorCode};
+
+    err.rule.as_deref() == Some(rule::UNKNOWN_METHOD)
+        || err.rule.as_deref() == Some(rule::METHOD_NOT_FOUND)
+        || (err.code == ErrorCode::Incompatible
+            && err.rule.as_deref() == Some(rule::DAEMON_PREDATES_MIGRATION))
 }
 
 async fn invoke_migrate_over_transport<T: yunta::commands::CliTransport>(
@@ -956,8 +1042,9 @@ async fn invoke_migrate_over_transport<T: yunta::commands::CliTransport>(
             let pre_err = ProtocolError::new(
                 ErrorCode::Incompatible,
                 Some("daemon_predates_migration"),
-                "running daemon predates migration support; run `yunta daemon restart` and retry `yunta migrate`",
-            );
+                "The running daemon predates migration support.",
+            )
+            .with_fix("Run `yunta daemon restart` and retry `yunta migrate`.");
             let out = render_error_output(&pre_err, flags, stream);
             emit_cli_output(&out)
         }
@@ -1021,10 +1108,11 @@ async fn run_migrate_postgres(
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
             Err(err) => {
+                tracing::error!(error = %err, "postgres migration inspect task failed");
                 let pe = ProtocolError::new(
                     ErrorCode::Internal,
                     Some("migrate_join"),
-                    format!("migration task failed: {err}"),
+                    "The migration inspection task failed unexpectedly.",
                 );
                 return emit_cli_output(&render_error_output(&pe, flags, stream));
             }
@@ -1128,10 +1216,11 @@ async fn run_migrate_postgres(
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
         Err(err) => {
+            tracing::error!(error = %err, "postgres migration apply task failed");
             let pe = ProtocolError::new(
                 ErrorCode::Internal,
                 Some("migrate_join"),
-                format!("migration task failed: {err}"),
+                "The migration task failed unexpectedly.",
             );
             return emit_cli_output(&render_error_output(&pe, flags, stream));
         }
@@ -1252,10 +1341,11 @@ async fn run_migrate_sqlite_offline(
             Ok(Ok(p)) => p,
             Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
             Err(err) => {
+                tracing::error!(error = %err, "offline SQLite inspect task failed");
                 let pe = ProtocolError::new(
                     ErrorCode::Internal,
                     Some("migrate_join"),
-                    format!("offline inspect task failed: {err}"),
+                    "The offline inspection task failed unexpectedly.",
                 );
                 return emit_cli_output(&render_error_output(&pe, flags, stream));
             }
@@ -1270,123 +1360,131 @@ async fn run_migrate_sqlite_offline(
         return emit_cli_output(&out);
     }
 
-    let res = tokio::task::spawn_blocking(move || -> Result<MigrationApplyResult, ProtocolError> {
-        let _db_lock = DatabaseFileLock::try_acquire(&db_path).map_err(|err| {
-            if err.is_locked() {
-                ProtocolError::new(
-                    ErrorCode::Conflict,
-                    Some("store_locked"),
-                    format!(
-                        "cannot run offline migration while another daemon holds `{}`; stop all daemons using this data directory first",
-                        DatabaseFileLock::lock_path_for(&db_path).display()
-                    ),
-                )
-            } else {
-                store_error_to_protocol(err)
-            }
-        })?;
-
-        let insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
-        let kp = PolicyManager::load_existing_keypair(&data_dir)?;
-        let plan = build_sqlite_migration_plan(&db_path, &data_dir, false, &insp, kp.as_ref())?;
-
-        let selected = if ids.is_empty() {
-            plan.items
-                .iter()
-                .filter(|item| {
-                    item.severity == MigrationSeverity::Blocking || include_advisory
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            let mut chosen = Vec::new();
-            for req_id in &ids {
-                let Some(found) = plan.items.iter().find(|item| item.id == *req_id) else {
-                    return Err(ProtocolError::invalid(
-                        "unknown_migration_id",
-                        format!("unknown pending migration id `{req_id}`"),
-                    ));
-                };
-                chosen.push(found.clone());
-            }
-            chosen
-        };
-
-        let mut req = SqliteMaintenanceRequest::default();
-        for item in &selected {
-            match item.domain {
-                MigrationDomain::StoreSchema => req.repair_or_upgrade_schema = true,
-                MigrationDomain::StoreProjections => req.rebuild_projections = true,
-                MigrationDomain::PolicyState => req.clear_policy_state = true,
-                MigrationDomain::ConfigYaml
-                | MigrationDomain::WorkflowYaml
-                | MigrationDomain::PacksLock => {}
-            }
-        }
-
-        let outcome =
-            apply_sqlite_maintenance_steps(&db_path, req.clone()).map_err(store_error_to_protocol)?;
-        if req.clear_policy_state {
-            if let Err(mut err) = PolicyManager::load_or_create(&data_dir) {
-                if let Some(ref backup) = outcome.backup_path {
-                    if let Err(rb_err) =
-                        yunta_store::migrations::rollback_sqlite_from_backup(&db_path, backup)
-                    {
-                        err.fix = format!(
-                            "{}; rollback from `{}` also failed: {rb_err}",
-                            err.fix,
-                            backup.display()
-                        );
-                    }
+    let res =
+        tokio::task::spawn_blocking(move || -> Result<MigrationApplyResult, ProtocolError> {
+            let _db_lock = DatabaseFileLock::try_acquire(&db_path).map_err(|err| {
+                if err.is_locked() {
+                    ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("store_locked"),
+                        format!(
+                            "Cannot run offline migration while another daemon holds `{}`.",
+                            DatabaseFileLock::lock_path_for(&db_path).display()
+                        ),
+                    )
+                    .with_fix("Stop all daemons using this data directory first.")
+                } else {
+                    store_error_to_protocol(err)
                 }
-                return Err(err);
-            }
-        }
+            })?;
 
-        let backup_str = outcome
-            .backup_path
-            .as_ref()
-            .map(|p| p.display().to_string());
-        let applied: Vec<AppliedMigrationView> = selected
-            .iter()
-            .map(|item| {
-                let detail = match item.domain {
-                    MigrationDomain::StoreSchema => {
-                        format!("Repaired and verified SQLite schema at version {SCHEMA_VERSION}")
-                    }
-                    MigrationDomain::StoreProjections => format!(
-                        "Rebuilt derived projections ({}) at version {PROJECTION_VERSION}",
-                        counted(outcome.rebuilt_events.unwrap_or(0), "event", "events")
-                    ),
-                    MigrationDomain::PolicyState => {
-                        "Cleared orphaned policy_state and ensured local signing.key".to_string()
-                    }
+            let insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
+            let kp = PolicyManager::load_existing_keypair(&data_dir)?;
+            let plan = build_sqlite_migration_plan(&db_path, &data_dir, false, &insp, kp.as_ref())?;
+
+            let selected = if ids.is_empty() {
+                plan.items
+                    .iter()
+                    .filter(|item| item.severity == MigrationSeverity::Blocking || include_advisory)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                let mut chosen = Vec::new();
+                for req_id in &ids {
+                    let Some(found) = plan.items.iter().find(|item| item.id == *req_id) else {
+                        return Err(ProtocolError::invalid(
+                            "unknown_migration_id",
+                            format!("unknown pending migration id `{req_id}`"),
+                        ));
+                    };
+                    chosen.push(found.clone());
+                }
+                chosen
+            };
+
+            let mut req = SqliteMaintenanceRequest::default();
+            for item in &selected {
+                match item.domain {
+                    MigrationDomain::StoreSchema => req.repair_or_upgrade_schema = true,
+                    MigrationDomain::StoreProjections => req.rebuild_projections = true,
+                    MigrationDomain::PolicyState => req.clear_policy_state = true,
                     MigrationDomain::ConfigYaml
                     | MigrationDomain::WorkflowYaml
-                    | MigrationDomain::PacksLock => "Applied".to_string(),
-                };
-                AppliedMigrationView {
-                    id: item.id.clone(),
-                    domain: item.domain,
-                    backup_path: backup_str.clone(),
-                    detail,
+                    | MigrationDomain::PacksLock => {}
                 }
+            }
+
+            let outcome = apply_sqlite_maintenance_steps(&db_path, req.clone())
+                .map_err(store_error_to_protocol)?;
+            if req.clear_policy_state {
+                if let Err(mut err) = PolicyManager::load_or_create(&data_dir) {
+                    if let Some(ref backup) = outcome.backup_path {
+                        if let Err(rb_err) =
+                            yunta_store::migrations::rollback_sqlite_from_backup(&db_path, backup)
+                        {
+                            err.problem = format!(
+                                "{}; rollback from `{}` also failed: {rb_err}",
+                                err.problem,
+                                backup.display()
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+
+            let backup_str = outcome
+                .backup_path
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let applied: Vec<AppliedMigrationView> = selected
+                .iter()
+                .map(|item| {
+                    let detail = match item.domain {
+                        MigrationDomain::StoreSchema => {
+                            format!(
+                                "Repaired and verified SQLite schema at version {SCHEMA_VERSION}"
+                            )
+                        }
+                        MigrationDomain::StoreProjections => format!(
+                            "Rebuilt derived projections ({}) at version {PROJECTION_VERSION}",
+                            counted(outcome.rebuilt_events.unwrap_or(0), "event", "events")
+                        ),
+                        MigrationDomain::PolicyState => {
+                            "Cleared orphaned policy_state and ensured local signing.key"
+                                .to_string()
+                        }
+                        MigrationDomain::ConfigYaml
+                        | MigrationDomain::WorkflowYaml
+                        | MigrationDomain::PacksLock => "Applied".to_string(),
+                    };
+                    AppliedMigrationView {
+                        id: item.id.clone(),
+                        domain: item.domain,
+                        backup_path: backup_str.clone(),
+                        detail,
+                    }
+                })
+                .collect();
+
+            let post_insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
+            let post_kp = PolicyManager::load_existing_keypair(&data_dir)?;
+            let post_plan = build_sqlite_migration_plan(
+                &db_path,
+                &data_dir,
+                false,
+                &post_insp,
+                post_kp.as_ref(),
+            )?;
+
+            Ok(MigrationApplyResult {
+                ok: true,
+                applied,
+                remaining: post_plan.items,
+                maintenance_cleared: false,
             })
-            .collect();
-
-        let post_insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
-        let post_kp = PolicyManager::load_existing_keypair(&data_dir)?;
-        let post_plan =
-            build_sqlite_migration_plan(&db_path, &data_dir, false, &post_insp, post_kp.as_ref())?;
-
-        Ok(MigrationApplyResult {
-            ok: true,
-            applied,
-            remaining: post_plan.items,
-            maintenance_cleared: false,
         })
-    })
-    .await;
+        .await;
 
     match res {
         Ok(Ok(result)) => {
@@ -1402,10 +1500,11 @@ async fn run_migrate_sqlite_offline(
         }
         Ok(Err(err)) => emit_cli_output(&render_error_output(&err, flags, stream)),
         Err(err) => {
+            tracing::error!(error = %err, "offline SQLite apply task failed");
             let pe = ProtocolError::new(
                 ErrorCode::Internal,
                 Some("migrate_join"),
-                format!("offline apply task failed: {err}"),
+                "The offline migration task failed unexpectedly.",
             );
             emit_cli_output(&render_error_output(&pe, flags, stream))
         }
@@ -1665,24 +1764,31 @@ async fn run_daemon_install(
                 }
             }
             Err(err) if err.rule.as_deref() == Some("daemon_busy") => {
-                return emit_err(ProtocolError::new(
-                    ErrorCode::Conflict,
-                    Some("daemon_busy"),
-                    format!(
-                        "an active local daemon on `{}` has live runs, other connected clients, or an open local web session; finish active work or run `yunta daemon stop` before `yunta daemon install --apply`",
-                        socket.display()
-                    ),
-                ));
+                return emit_err(
+                    ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("daemon_busy"),
+                        format!(
+                            "An active local daemon on `{}` has live runs, other connected clients, or an open local web session.",
+                            socket.display()
+                        ),
+                    )
+                    .with_fix("Finish active work or run `yunta daemon stop` before `yunta daemon install --apply`."),
+                );
             }
             Err(err) => {
-                return emit_err(ProtocolError::new(
-                    ErrorCode::Conflict,
-                    Some("daemon_stop_failed"),
-                    format!(
-                        "failed to stop running local daemon on `{}` before installing user service: {err}",
-                        socket.display()
-                    ),
-                ));
+                return emit_err(
+                    ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("daemon_stop_failed"),
+                        format!(
+                            "Failed to stop running local daemon on `{}` before installing user service: {}",
+                            socket.display(),
+                            err.problem
+                        ),
+                    )
+                    .with_fix("Stop the running daemon manually and retry `yunta daemon install --apply`."),
+                );
             }
         }
     } else if !yunta_client::socket::is_local_daemon_lock_held(&socket) {
@@ -1692,14 +1798,17 @@ async fn run_daemon_install(
     }
 
     if yunta_client::socket::is_local_daemon_lock_held(&socket) {
-        return emit_err(ProtocolError::new(
-            ErrorCode::Conflict,
-            Some("daemon_already_running"),
-            format!(
-                "another process still holds `{}` lock; stop it before running `yunta daemon install --apply`",
-                socket.display()
-            ),
-        ));
+        return emit_err(
+            ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("daemon_already_running"),
+                format!(
+                    "Another process still holds the `{}` lock.",
+                    socket.display()
+                ),
+            )
+            .with_fix("Stop it before running `yunta daemon install --apply`."),
+        );
     }
 
     let ctx = service_manager::ServiceInstallCtx {
@@ -1797,22 +1906,32 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
         if yunta_client::socket::wait_for_local_daemon_stop(&socket, previous_pid, || false).await
             == yunta_client::socket::DaemonStopWait::TimedOut
         {
-            eprintln!(
-                "yunta daemon restart: timed out waiting for previous daemon on `{}` to stop",
-                socket.display()
-            );
-            return ExitCode::from(1);
+            let err = yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("daemon_stop_timeout"),
+                format!(
+                    "Timed out waiting for the previous daemon on `{}` to stop.",
+                    socket.display()
+                ),
+            )
+            .with_fix("Stop the daemon process manually or run `yunta doctor`.");
+            return emit_cli_output(&render_error_output_with_code(&err, 1, flags, stream));
         }
     } else if yunta_client::socket::is_local_daemon_lock_held(&socket) {
         let previous_pid = yunta_client::socket::read_local_daemon_lock_pid(&socket);
         if yunta_client::socket::wait_for_local_daemon_stop(&socket, previous_pid, || false).await
             == yunta_client::socket::DaemonStopWait::TimedOut
         {
-            eprintln!(
-                "yunta daemon restart: timed out waiting for locked daemon on `{}` to release its lock",
-                socket.display()
-            );
-            return ExitCode::from(1);
+            let err = yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("daemon_stop_timeout"),
+                format!(
+                    "Timed out waiting for the locked daemon on `{}` to release its lock.",
+                    socket.display()
+                ),
+            )
+            .with_fix("Stop the daemon process manually or run `yunta doctor`.");
+            return emit_cli_output(&render_error_output_with_code(&err, 1, flags, stream));
         }
     }
 
@@ -1831,8 +1950,7 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
     {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("yunta daemon restart: failed to start daemon: {err}");
-            return ExitCode::from(1);
+            return emit_cli_output(&render_error_output_with_code(&err, 1, flags, stream));
         }
     };
 
@@ -1848,9 +1966,14 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
 
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCode {
+async fn run_daemon_start(
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    opts: DaemonStartArgs,
+) -> ExitCode {
     use std::sync::Arc;
     use yunta_domain::id::Timestamp;
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
     use yunta_server::gateway::GatewayConfig;
     use yunta_server::http::{RemoteServer, TlsServerConfig};
     use yunta_server::maintenance::{
@@ -1865,6 +1988,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     };
     use yunta_store::traits::StoreError;
 
+    let emit_start_err = |err: ProtocolError, code: u8| -> ExitCode {
+        emit_cli_output(&render_error_output_with_code(&err, code, flags, stream))
+    };
+
     let socket = flags
         .socket
         .as_deref()
@@ -1875,8 +2002,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         Some(raw) => match yunta::parse_idle_exit_duration(raw) {
             Ok(d) => d,
             Err(msg) => {
-                eprintln!("yunta daemon start: {msg}");
-                return ExitCode::from(2);
+                return emit_start_err(ProtocolError::invalid("invalid_idle_exit", msg), 2);
             }
         },
         None => None,
@@ -1892,8 +2018,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         match addr_str.parse::<std::net::SocketAddr>() {
             Ok(addr) => Some(addr),
             Err(err) => {
-                eprintln!("yunta daemon start: invalid `--listen` address `{addr_str}`: {err}");
-                return ExitCode::from(2);
+                return emit_start_err(
+                    ProtocolError::invalid(
+                        "invalid_listen_addr",
+                        format!("Invalid `--listen` address `{addr_str}`: {err}"),
+                    ),
+                    2,
+                );
             }
         }
     } else {
@@ -1954,8 +2085,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             match yunta_server::oidc::parse_role_map(raw_map) {
                 Ok(parsed) => cfg.role_map = parsed,
                 Err(err) => {
-                    eprintln!("yunta daemon start: invalid `--oidc-role-map`: {err}");
-                    return ExitCode::from(2);
+                    return emit_start_err(
+                        ProtocolError::invalid(
+                            "invalid_oidc_role_map",
+                            format!("Invalid `--oidc-role-map`: {err}"),
+                        ),
+                        2,
+                    );
                 }
             }
         }
@@ -1965,8 +2101,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 match yunta_server::oidc::parse_role_name(trimmed) {
                     Ok(role) => cfg.default_role = role,
                     Err(err) => {
-                        eprintln!("yunta daemon start: invalid `YUNTA_OIDC_DEFAULT_ROLE`: {err}");
-                        return ExitCode::from(2);
+                        return emit_start_err(
+                            ProtocolError::invalid(
+                                "invalid_oidc_default_role",
+                                format!("Invalid `YUNTA_OIDC_DEFAULT_ROLE`: {err}"),
+                            ),
+                            2,
+                        );
                     }
                 }
             }
@@ -1976,21 +2117,32 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         match yunta_server::oidc::OidcConfig::from_env() {
             Ok(cfg) => cfg,
             Err(err) => {
-                eprintln!("yunta daemon start: invalid OIDC environment configuration: {err}");
-                return ExitCode::from(2);
+                return emit_start_err(
+                    ProtocolError::invalid(
+                        "invalid_oidc_config",
+                        format!("Invalid OIDC environment configuration: {err}"),
+                    ),
+                    2,
+                );
             }
         }
     };
     let oidc_verifier = if let Some(cfg) = oidc_cfg {
-        let bundle = match start_time_bundle(&ca_bundle, "OIDC") {
+        let bundle = match start_time_bundle(&ca_bundle, "OIDC", flags, stream) {
             Ok(bundle) => bundle,
             Err(code) => return code,
         };
         match yunta_server::oidc::OidcVerifier::new(cfg, bundle) {
             Ok(verifier) => Some(Arc::new(verifier)),
             Err(err) => {
-                eprintln!("yunta daemon start: failed to initialize OIDC verifier: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("oidc_init_failed"),
+                        format!("Failed to initialize OIDC verifier: {err}"),
+                    ),
+                    1,
+                );
             }
         }
     } else {
@@ -2002,10 +2154,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             match std::env::var(env_name) {
                 Ok(val) if !val.is_empty() => val,
                 _ => {
-                    eprintln!(
-                        "yunta daemon start: `--gateway-api-key-env {env_name}` is unset or empty"
+                    return emit_start_err(
+                        ProtocolError::invalid(
+                            "missing_gateway_api_key",
+                            format!("`--gateway-api-key-env {env_name}` is unset or empty."),
+                        ),
+                        2,
                     );
-                    return ExitCode::from(2);
                 }
             }
         } else {
@@ -2030,8 +2185,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         None
     };
     if let Some(Err(err)) = gateway_cfg.as_ref().map(GatewayConfig::validate) {
-        eprintln!("yunta daemon start: invalid gateway configuration: {err}");
-        return ExitCode::from(2);
+        return emit_start_err(
+            ProtocolError::invalid(
+                "invalid_gateway_config",
+                format!("Invalid gateway configuration: {err}"),
+            ),
+            2,
+        );
     }
 
     let allow_private_webhooks = matches!(
@@ -2079,29 +2239,41 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
         Ok(lock) => lock,
         Err(DaemonBindError::AlreadyRunning(holder)) => {
-            if let Some(meta) = holder {
-                eprintln!(
-                    "yunta daemon start: daemon already running on `{}` (pid {})",
+            let problem = if let Some(meta) = holder {
+                format!(
+                    "Daemon already running on `{}` (pid {}).",
                     socket.display(),
                     meta.pid
-                );
+                )
             } else {
-                eprintln!(
-                    "yunta daemon start: daemon already running on `{}`",
-                    socket.display()
-                );
-            }
+                format!("Daemon already running on `{}`.", socket.display())
+            };
             if requires_exclusive_server {
-                eprintln!(
-                    "yunta daemon start: refusing silent success because `--listen`, `--postgres-url`, `--s3-bucket`, or a service supervisor requested an exclusive daemon; pass a dedicated `--socket` or stop the running daemon first"
+                return emit_start_err(
+                    ProtocolError::refused(
+                        "daemon_already_running",
+                        format!(
+                            "{problem} Refusing silent success because `--listen`, `--postgres-url`, `--s3-bucket`, or a service supervisor requested an exclusive daemon."
+                        ),
+                    )
+                    .with_fix("Pass a dedicated `--socket` or stop the running daemon first."),
+                    1,
                 );
-                return ExitCode::from(1);
             }
+            eprintln!("yunta daemon start: {problem}");
             return ExitCode::SUCCESS;
         }
         Err(DaemonBindError::Io(err)) => {
-            eprintln!("yunta daemon start: cannot acquire daemon lock: {err}");
-            return ExitCode::from(1);
+            tracing::warn!(socket = %socket.display(), error = %err, "cannot acquire daemon lock");
+            return emit_start_err(
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("daemon_lock_failed"),
+                    format!("Cannot acquire daemon lock for `{}`.", socket.display()),
+                )
+                .with_fix("Check directory permissions and try again."),
+                1,
+            );
         }
     };
 
@@ -2111,8 +2283,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
 
     // Enforce "No box, no run": probe real OS confinement unless machine layer declared `sandbox: external`.
     if let Err(err) = yunta_sandbox::probe::probe_sandbox(external_sandbox) {
-        eprintln!("yunta daemon start: {err}");
-        return ExitCode::from(1);
+        return emit_start_err(
+            ProtocolError::refused("sandbox_unavailable", err.to_string()),
+            1,
+        );
     }
 
     let _log_guard = yunta_server::logging::init_daemon_logging(&data_dir).ok();
@@ -2218,16 +2392,31 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     // Pre-build S3 configuration (or validate flags) before opening storage.
     let s3_blob_backend = if let Some(bucket) = s3_bucket {
         let Some(endpoint) = s3_endpoint else {
-            eprintln!("yunta daemon start: `--s3-endpoint` (or `YUNTA_S3_ENDPOINT`) is required when `--s3-bucket` is set");
-            return ExitCode::from(2);
+            return emit_start_err(
+                ProtocolError::invalid(
+                    "missing_s3_endpoint",
+                    "`--s3-endpoint` (or `YUNTA_S3_ENDPOINT`) is required when `--s3-bucket` is set.",
+                ),
+                2,
+            );
         };
         let Some(access_key) = s3_access_key else {
-            eprintln!("yunta daemon start: `--s3-access-key` (or `YUNTA_S3_ACCESS_KEY`) is required when `--s3-bucket` is set");
-            return ExitCode::from(2);
+            return emit_start_err(
+                ProtocolError::invalid(
+                    "missing_s3_access_key",
+                    "`--s3-access-key` (or `YUNTA_S3_ACCESS_KEY`) is required when `--s3-bucket` is set.",
+                ),
+                2,
+            );
         };
         let Some(secret_key) = s3_secret_key else {
-            eprintln!("yunta daemon start: `--s3-secret-key` (or `YUNTA_S3_SECRET_KEY`) is required when `--s3-bucket` is set");
-            return ExitCode::from(2);
+            return emit_start_err(
+                ProtocolError::invalid(
+                    "missing_s3_secret_key",
+                    "`--s3-secret-key` (or `YUNTA_S3_SECRET_KEY`) is required when `--s3-bucket` is set.",
+                ),
+                2,
+            );
         };
         storage_secrets.push(secret_key.clone());
         let s3_cfg = yunta_store::s3::S3Config {
@@ -2239,7 +2428,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             session_token: env_non_empty("YUNTA_S3_SESSION_TOKEN"),
             force_path_style: s3_path_style,
         };
-        let bundle = match start_time_bundle(&ca_bundle, "the S3 blob store") {
+        let bundle = match start_time_bundle(&ca_bundle, "the S3 blob store", flags, stream) {
             Ok(bundle) => bundle,
             Err(code) => return code,
         };
@@ -2249,8 +2438,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         match s3 {
             Ok(s3) => Some(yunta_store::backend::BlobBackend::S3(s3)),
             Err(err) => {
-                eprintln!("yunta daemon start: invalid S3 blob store configuration: {err}");
-                return ExitCode::from(2);
+                return emit_start_err(
+                    ProtocolError::invalid(
+                        "invalid_s3_config",
+                        format!("Invalid S3 blob store configuration: {err}"),
+                    ),
+                    2,
+                );
             }
         }
     } else {
@@ -2264,10 +2458,11 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     )> = None;
 
     if let Some(ref dsn) = postgres_url {
-        let bundle = match start_time_bundle(&ca_bundle, "the PostgreSQL control store") {
-            Ok(bundle) => bundle,
-            Err(code) => return code,
-        };
+        let bundle =
+            match start_time_bundle(&ca_bundle, "the PostgreSQL control store", flags, stream) {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
         let pg_cfg = yunta_store::postgres::PostgresConfig {
             dsn: dsn.clone(),
             schema: postgres_schema.clone(),
@@ -2281,16 +2476,12 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         }
         let policy_manager = match PolicyManager::load_or_create(&data_dir) {
             Ok(pm) => Arc::new(pm),
-            Err(err) => {
-                eprintln!("yunta daemon start: failed to load signing key: {err}");
-                return ExitCode::from(1);
-            }
+            Err(err) => return emit_start_err(err, 1),
         };
         let store = match yunta_store::backend::ControlStore::connect_postgres(pg_cfg) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("yunta daemon start: failed to connect PostgreSQL control store: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(yunta_engine::engine::store_error_to_protocol(err), 1);
             }
         };
         ready_store_and_policy = Some((store, policy_manager));
@@ -2308,19 +2499,27 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         match lock_res {
             Ok(Ok(held)) => db_lock = Some(held),
             Ok(Err(err)) if err.is_locked() => {
-                eprintln!(
-                    "yunta daemon start: database lock `{}` is already held by another daemon; stop the other daemon first",
-                    yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+                return emit_start_err(
+                    ProtocolError::refused(
+                        "store_locked",
+                        format!(
+                            "Database lock `{}` is already held by another daemon.",
+                            yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+                        ),
+                    )
+                    .with_fix("Stop the other daemon first."),
+                    1,
                 );
-                return ExitCode::from(1);
             }
             Ok(Err(err)) => {
-                eprintln!("yunta daemon start: cannot acquire database lock: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(yunta_engine::engine::store_error_to_protocol(err), 1);
             }
             Err(err) => {
-                eprintln!("yunta daemon start: database lock task failed: {err}");
-                return ExitCode::from(1);
+                tracing::error!(error = %err, "database lock task failed");
+                return emit_start_err(
+                    ProtocolError::internal("Failed while acquiring the database lock."),
+                    1,
+                );
             }
         }
 
@@ -2339,16 +2538,15 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 //    prematurely writes a new key file on disk before entering Maintenance Mode.
                 let existing_kp = match PolicyManager::load_existing_keypair(&data_dir) {
                     Ok(kp) => kp,
-                    Err(err) => {
-                        eprintln!("yunta daemon start: failed to read signing key: {err}");
-                        return ExitCode::from(1);
-                    }
+                    Err(err) => return emit_start_err(err, 1),
                 };
                 let persisted_policy = match store.load_policy_bundle_json() {
                     Ok(raw) => raw,
                     Err(err) => {
-                        eprintln!("yunta daemon start: failed to read policy state: {err}");
-                        return ExitCode::from(1);
+                        return emit_start_err(
+                            yunta_engine::engine::store_error_to_protocol(err),
+                            1,
+                        );
                     }
                 };
                 match inspect_persisted_policy_bundle(
@@ -2366,12 +2564,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                                 };
                                 match pm_res {
                                     Ok(pm) => Arc::new(pm),
-                                    Err(err) => {
-                                        eprintln!(
-                                            "yunta daemon start: failed to create signing key: {err}"
-                                        );
-                                        return ExitCode::from(1);
-                                    }
+                                    Err(err) => return emit_start_err(err, 1),
                                 }
                             }
                         };
@@ -2411,24 +2604,20 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                         };
                         match plan_res {
                             Ok(Ok(plan)) => maintenance_boot = Some((reason, plan)),
-                            Ok(Err(err)) => {
-                                eprintln!(
-                                    "yunta daemon start: failed to inspect database for maintenance: {err}"
-                                );
-                                return ExitCode::from(1);
-                            }
+                            Ok(Err(err)) => return emit_start_err(err, 1),
                             Err(err) => {
-                                eprintln!(
-                                    "yunta daemon start: maintenance inspect task failed: {err}"
+                                tracing::error!(error = %err, "maintenance inspect task failed");
+                                return emit_start_err(
+                                    ProtocolError::internal(
+                                        "Failed while inspecting the database for maintenance.",
+                                    ),
+                                    1,
                                 );
-                                return ExitCode::from(1);
                             }
                         }
                     }
                     Err(other) => {
-                        let pe = other.into_protocol_error();
-                        eprintln!("yunta daemon start: {pe}");
-                        return ExitCode::from(1);
+                        return emit_start_err(other.into_protocol_error(), 1);
                     }
                 }
             }
@@ -2449,27 +2638,27 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 };
                 match plan_res {
                     Ok(Ok(plan)) => maintenance_boot = Some((reason, plan)),
-                    Ok(Err(pe)) => {
-                        eprintln!(
-                            "yunta daemon start: failed to inspect database for maintenance: {pe}"
-                        );
-                        return ExitCode::from(1);
-                    }
+                    Ok(Err(pe)) => return emit_start_err(pe, 1),
                     Err(join_err) => {
-                        eprintln!(
-                            "yunta daemon start: maintenance inspect task failed: {join_err}"
+                        tracing::error!(error = %join_err, "maintenance inspect task failed");
+                        return emit_start_err(
+                            ProtocolError::internal(
+                                "Failed while inspecting the database for maintenance.",
+                            ),
+                            1,
                         );
-                        return ExitCode::from(1);
                     }
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("yunta daemon start: failed to open SQLite control store: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(yunta_engine::engine::store_error_to_protocol(err), 1);
             }
             Err(err) => {
-                eprintln!("yunta daemon start: SQLite open task failed: {err}");
-                return ExitCode::from(1);
+                tracing::error!(error = %err, "SQLite open task failed");
+                return emit_start_err(
+                    ProtocolError::internal("Failed while opening the SQLite control store."),
+                    1,
+                );
             }
         }
     }
@@ -2529,8 +2718,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             Ok(d) => d,
             Err(err) => {
                 service.request_shutdown();
-                eprintln!("yunta daemon start: cannot bind socket: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("socket_bind_failed"),
+                        format!("Cannot bind daemon socket: {err}"),
+                    ),
+                    1,
+                );
             }
         };
 
@@ -2573,8 +2768,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     }
 
     let Some((store, policy_manager)) = ready_store_and_policy else {
-        eprintln!("yunta daemon start: internal startup state missing control store");
-        return ExitCode::from(1);
+        return emit_start_err(
+            ProtocolError::internal("Internal startup state is missing the control store."),
+            1,
+        );
     };
 
     let blobs = if let Some(s3) = s3_blob_backend {
@@ -2584,8 +2781,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         match yunta_store::blobs::LocalBlobStore::open(&objects_dir) {
             Ok(local) => yunta_store::backend::BlobBackend::Local(local),
             Err(err) => {
-                eprintln!("yunta daemon start: cannot open local blob store: {err}");
-                return ExitCode::from(1);
+                return emit_start_err(yunta_engine::engine::store_error_to_protocol(err), 1);
             }
         }
     };
@@ -2602,10 +2798,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         host_paths,
     ) {
         Ok(e) => Arc::new(e),
-        Err(err) => {
-            eprintln!("yunta daemon start: failed to open engine: {err}");
-            return ExitCode::from(1);
-        }
+        Err(err) => return emit_start_err(err, 1),
     };
     engine.set_forge_factory(Arc::clone(&forge_factory));
 
@@ -2616,14 +2809,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         policy_manager,
     ) {
         Ok(d) => Arc::new(d),
-        Err(err) => {
-            eprintln!("yunta daemon start: failed to initialize dispatcher: {err}");
-            return ExitCode::from(1);
-        }
+        Err(err) => return emit_start_err(err, 1),
     };
     if let Err(err) = configure_dispatcher(&engine, &dispatcher, &runtime_cfg) {
-        eprintln!("yunta daemon start: failed to configure dispatcher: {err}");
-        return ExitCode::from(1);
+        return emit_start_err(err, 1);
     }
 
     // Reap orphaned Compose stacks left behind by a prior crashed daemon for this data_dir
@@ -2659,8 +2848,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         Ok(d) => d,
         Err(err) => {
             service.request_shutdown();
-            eprintln!("yunta daemon start: cannot bind socket: {err}");
-            return ExitCode::from(1);
+            return emit_start_err(
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("socket_bind_failed"),
+                    format!("Cannot bind daemon socket: {err}"),
+                ),
+                1,
+            );
         }
     };
 
@@ -2688,10 +2883,16 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 Some(srv)
             }
             Err(err) => {
-                eprintln!("yunta daemon start: cannot bind remote listener `{addr}`: {err}");
                 service.request_shutdown();
                 stop_for_good(daemon).await;
-                return ExitCode::from(1);
+                return emit_start_err(
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("remote_bind_failed"),
+                        format!("Cannot bind remote listener `{addr}`: {err}"),
+                    ),
+                    1,
+                );
             }
         }
     } else {
@@ -2740,13 +2941,12 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         {
             Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!("yunta daemon start: failed to start cluster runtime: {err}");
                 service.request_shutdown();
                 if let Some(srv) = remote {
                     srv.stop().await;
                 }
                 stop_for_good(daemon).await;
-                return ExitCode::from(1);
+                return emit_start_err(err, 1);
             }
         }
     } else {
@@ -2760,7 +2960,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     ) {
         Ok(handles) => handles,
         Err(err) => {
-            eprintln!("yunta daemon start: failed to start background workers: {err}");
             service.request_shutdown();
             if let Some(srv) = remote {
                 srv.stop().await;
@@ -2769,7 +2968,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             if let Some(cluster) = cluster_runtime {
                 cluster.shutdown().await;
             }
-            return ExitCode::from(1);
+            return emit_start_err(
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("background_workers_failed"),
+                    format!("Failed to start background workers: {err}"),
+                ),
+                1,
+            );
         }
     };
 
@@ -2846,10 +3052,16 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
 fn start_time_bundle<'a>(
     ca_bundle: &'a yunta_engine::trust::DaemonCaBundle,
     component: &str,
+    flags: &GlobalFlags,
+    stream: StreamContext,
 ) -> Result<&'a yunta_sandbox::ca_bundle::CaBundle, ExitCode> {
     ca_bundle.bundle().map_err(|_| {
-        eprintln!("yunta daemon start: {component} cannot start without the daemon's trust store");
-        ExitCode::from(1)
+        let pe = yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Refused,
+            Some("network_ca_bundle_invalid"),
+            format!("{component} cannot start without the daemon's trust store."),
+        );
+        emit_cli_output(&render_error_output_with_code(&pe, 1, flags, stream))
     })
 }
 
@@ -3002,7 +3214,11 @@ fn build_production_forge_for_project(
     };
     let ca_bundle = match ca_bundle.bundle() {
         Ok(bundle) => bundle,
-        Err(refusal) => return Arc::new(UnconfiguredForge::new(refusal.fix)),
+        Err(refusal) => {
+            return Arc::new(UnconfiguredForge::new(
+                yunta_render::views::present_error(&refusal).inline_text(),
+            ));
+        }
     };
     let forge = yunta_engine::trust::http_client_builder(ca_bundle)
         .map_err(|err| {
@@ -3292,5 +3508,35 @@ mod tests {
             err.contains("org-config.yaml") && err.contains("yunta daemon restart"),
             "a forge the daemon cannot build a client for must name the configuration, got: {err}"
         );
+    }
+
+    #[test]
+    fn is_pre_migration_daemon_error_matches_only_known_rules() {
+        use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
+
+        assert!(is_pre_migration_daemon_error(&ProtocolError::new(
+            ErrorCode::Invalid,
+            Some(rule::UNKNOWN_METHOD),
+            "unknown method",
+        )));
+        assert!(is_pre_migration_daemon_error(&ProtocolError::new(
+            ErrorCode::NotFound,
+            Some(rule::METHOD_NOT_FOUND),
+            "method not found",
+        )));
+        assert!(is_pre_migration_daemon_error(&ProtocolError::new(
+            ErrorCode::Incompatible,
+            Some(rule::DAEMON_PREDATES_MIGRATION),
+            "running daemon predates migration support",
+        )));
+        assert!(!is_pre_migration_daemon_error(
+            &ProtocolError::invalid(rule::INVALID_PARAMS, "this action is not supported")
+                .with_fix("use a supported option; this is not supported")
+        ));
+        assert!(!is_pre_migration_daemon_error(&ProtocolError::new(
+            ErrorCode::Refused,
+            Some(rule::DAEMON_PREDATES_MIGRATION),
+            "wrong error code",
+        )));
     }
 }

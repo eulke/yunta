@@ -27,9 +27,8 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  width: min(696px, 100%);
-  margin-inline: auto;
-  padding: 38px 24px 18px;
+  container-type: inline-size;
+  padding-block: 38px 18px;
 }
 
 /* The title, a sentence whose project and branch open. */
@@ -96,8 +95,12 @@
 
 /* The box. */
 .box-body {
-  min-height: 98px;
-  padding: 14px 16px 2px;
+  padding: 16px 19px 8px;
+}
+/* The main text owns its padding and gives up height to the controls over the keyboard. */
+.box-body:has(.run-text),
+.box-text[data-alone="true"] {
+  display: contents;
 }
 .box-field {
   display: flex;
@@ -203,12 +206,6 @@
 .box-unread {
   margin: 4px 10px 6px;
 }
-.box-foot {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  padding: 6px 10px 10px;
-}
 
 /* What stops the start. */
 .start-notice {
@@ -303,16 +300,55 @@
 }
 
 /* The pills and the start. */
-.pills {
-  display: flex;
-  flex: 1;
+.box-foot {
+  flex: none;
   flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
+}
+.pills,
+.box-launch {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  gap: inherit;
+}
+.pills {
+  flex-wrap: wrap;
+}
+.box-launch {
+  margin-left: auto;
+}
+.box-foot .pill {
+  min-height: 44px;
+  height: auto;
+  padding-inline: 6px;
+  border: none;
+  border-radius: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.box-foot .pill[data-kind="workflow"] {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.box-foot .pill[data-kind="workflow"] > svg:first-child {
+  width: 19px;
+  height: 19px;
+  color: var(--s-tone-accent-fg);
+}
+.box-foot .pill[aria-expanded="true"] > svg:last-child {
+  transform: rotate(180deg);
+}
+.box-foot .pill[data-pill="changed"]:not(:hover, [data-state="open"]) {
+  background: none;
+}
+.box-launch .pill {
+  font-variant-numeric: tabular-nums;
 }
 .pills-coming {
   font-size: 13px;
-  line-height: 34px;
+  line-height: 44px;
   padding-left: 6px;
   color: var(--s-ink-muted);
 }
@@ -321,24 +357,26 @@
   flex: none;
   align-items: center;
   gap: 8px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: var(--s-radius-md);
+  height: 44px;
+  padding: 0 15px;
+  border: 3px solid transparent;
+  border-radius: 22px;
   background: var(--s-ctrl-primary-bg);
+  background-clip: padding-box;
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   color: var(--s-ctrl-primary-ink);
 }
 .start:hover {
-  background: var(--s-ctrl-primary-highlight);
+  background-color: var(--s-ctrl-primary-highlight);
 }
 .start:active {
-  background: var(--s-ctrl-primary-active);
+  background-color: var(--s-ctrl-primary-active);
 }
 .start[aria-disabled="true"]:not(:has(svg)) {
-  background: var(--s-ctrl-disabled-bg);
-  color: var(--s-ink-disabled);
+  background-color: var(--s-surface-subtle);
+  color: var(--s-ink-muted);
   cursor: not-allowed;
 }
 .start svg {
@@ -495,6 +533,24 @@
 }
 
 /* The rows of the model picker of a run with several steps. */
+.picker .step-target {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0 8px;
+}
+.step-target > .picker-icon {
+  grid-area: 1 / 1 / 3;
+}
+.step-target > h2 {
+  grid-area: 1 / 2;
+}
+.step-target > small {
+  grid-area: 2 / 2;
+  font-size: 12px;
+}
+.step-target > .picker-link {
+  grid-area: 1 / 3 / 3;
+}
 .picker .step-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto 14px;
@@ -517,6 +573,14 @@
 .step-row > span {
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+.step-row > small {
+  grid-area: 2 / 1;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.step-row:has(> small) > :is(b, svg) {
+  grid-row: 1 / 3;
 }
 .step-row > b {
   display: inline-flex;
@@ -580,7 +644,7 @@
   }
   /* The box rests at the bottom, on the on-screen keyboard while there is one. */
   .new-run {
-    padding: 14px 16px 0;
+    padding-block: 14px 0;
   }
   .screen-title {
     margin-bottom: 6px;
@@ -594,11 +658,15 @@
   }
   .new-run > .writing-box {
     position: sticky;
-    bottom: calc(8px + max(var(--keyboard-inset, 0px), env(safe-area-inset-bottom)));
+    bottom: max(var(--keyboard-inset, 0px) + 10px, env(safe-area-inset-bottom));
     z-index: 1;
     order: 9;
-    margin: auto -8px 8px;
-    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+    /* Leave the header and the gaps above and below the box in view. Tall forms scroll. */
+    max-height: max(128px, 100dvh - var(--keyboard-inset, 0px) - 76px);
+    overflow-y: auto;
+    margin-block: auto max(10px, env(safe-area-inset-bottom));
   }
   .new-run .run-outline {
     padding: 0 0 16px;
@@ -608,40 +676,15 @@
   .roomy {
     display: none;
   }
-  .box-body {
-    min-height: 76px;
-    padding-top: 12px;
-  }
-  .box-body .growing-text {
-    min-height: 48px;
-  }
   .box-field > label {
     width: 118px;
   }
   .box-field > :is(input, .select-of) {
     height: 44px;
   }
-  .box-foot {
-    align-items: center;
-    padding: 4px 8px 8px 0;
-  }
-  .pills {
-    flex-wrap: nowrap;
-    padding: 2px 22px 2px 10px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    mask-image: linear-gradient(90deg, transparent, #000 10px, #000 calc(100% - 24px), transparent);
-  }
-  .pill {
-    flex: none;
-  }
-  .start,
   .box-offer,
   .ways-out button {
     height: 44px;
-  }
-  .pills-coming {
-    line-height: 44px;
   }
   /* Under a thumb they reach further than they look. */
   .screen-title h1 button {
@@ -658,5 +701,14 @@
     content: "";
     position: absolute;
     inset: -14px -10px;
+  }
+}
+
+@media (width < 520px) {
+  .new-run {
+    padding-inline: 16px;
+  }
+  .new-run > .writing-box {
+    margin-inline: -6px;
   }
 }

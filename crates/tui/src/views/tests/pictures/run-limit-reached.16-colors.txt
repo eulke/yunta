@@ -6,7 +6,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 
@@ -32,7 +32,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 
@@ -58,7 +58,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 
@@ -84,7 +84,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                 ^[[0;90m1.41M tokens^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                 ^[[0;90m1.41M tokens^[[0m   ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 
@@ -110,7 +110,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                 ^[[0;90m1.41M tokens^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                 ^[[0;90m1.41M tokens^[[0m   ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 
@@ -136,7 +136,7 @@
  ^[[0;94m› Cap the retry delay at one minute^[[0m
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
- ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                                ^[[0;90m▾^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 steps, 1 without a proof^[[0m                                                                ^[[0;90m▾^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
 

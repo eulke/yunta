@@ -325,7 +325,7 @@ fn unresolved(err: &ProtocolError, remote: bool) -> Vec<ProviderModelsView> {
     let note = if remote {
         "The configuration of this server does not load, so no model can be listed.".to_owned()
     } else {
-        err.fix.clone()
+        err.problem.clone()
     };
     let none = HostConfig::default();
     let views = provider_bindings(&none).map(|binding| ProviderModelsView {

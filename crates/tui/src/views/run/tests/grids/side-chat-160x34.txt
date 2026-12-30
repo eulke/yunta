@@ -2,33 +2,33 @@
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow                                │ Side chat                            Esc Close
       Needs you  Nothing is written until you answer                                    $0.06   r Record       │────────────────────────────────────────────────
       ✓ plan ── ✓ spec ── ? approve-plan ── implement ── review ── tests ── ◆ ship ── pr                       │ Ask what it's doing, why, or what comes next.
-───────────────────────────────────────────────────────────────────────────────────────────────────────────────│ This chat reads the run and can't change it.
-      › Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow                              │ Only you see it.
+─────────────────────────────────────────────────────────────────────────────────────────────── 5 more above ──│ This chat reads the run and can't change it.
+      Plan                                                                                                     │ Only you see it.
+      What changes  How  Steps  Choices  Risks  Limits                                                         │
+                                                                                                               │ › Why 30 seconds and not 60?
+      Every wait goes through one capped function, and attempt 64 stops overflowing.                           │ The request says so. Nothing in the repository
+      Somebody asked for it                                                                                    │ asks for another limit, and the provider gives
+      The request                                                                                              │ up after a minute.
+                                                                                                               │ [src/retry.rs]
+      Time                     Cost                     Touches                  Undo                          │ [Add to my note]  Copy
+      about 10 min             not known yet            3 files                  All of it                     │
+      estimated                too few past runs        and their tests          until you ship                │
                                                                                                                │
-      ✓ plan 3 tasks, each with a proof                                                    $0.03  23 s ▾       │ › Why 30 seconds and not 60?
-      ✓ spec Proofs for 3 tasks                                                            $0.03  10 s ▾       │ The request says so. Nothing in the repository
-                                                                                                               │ asks for another limit, and the provider gives
-      Plan 3 tasks · 2 choices                                                                                 │ up after a minute.
-      Every wait goes through one capped function, and attempt 64 stops overflowing.                           │ [src/retry.rs]
-      1  Cap the delay at 30 seconds                                                                           │ [Add to my note]  Copy
-         src/retry.rs · with a proof                                                                           │
-      2  Stop attempt 64 from overflowing                                                                      │
-         src/attempt.rs · with a proof                                                                         │
-      3  State the cap in the webhook guide                                                                    │
-         docs/webhooks.md · with a proof                                                                       │
+      How it works                                                                                             │
+      Retries double their wait without a limit. Past attempt 5 a customer waits minutes, and attempt 64       │
+      overflows the shift. retry_delay_ms multiplies with saturation and takes the smaller of the result       │
+      and MAX_RETRY_DELAY_MS. Attempt::factor shifts with a check.                                             │
                                                                                                                │
-      Choices made for you                                                                                     │
-         Where does the cap live?                                                                              │
-         One constant in src/retry.rs                                                                  ▾       │
-         What happens from attempt 64 on?                                                                      │
-         It keeps waiting 30 seconds                                                                   ▾       │
-                                                                                                               │
-         How it works · 1 risk · 1 left out                                                                    │
-                                                                                                               │
-                                                                                                               │ · What did it decide on its own?
-     ┌ ? Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐      │ · What should I look at first?
-     │   3 tasks, and 2 choices it made for you.                                                        │      │┌──────────────────────────────────────────────┐
+      Steps                                                                                                    │
+      █ when it happens   ◆ needs you                                                                          │
+                                                                        0            5            10 min       │
+      1  Cap the delay at 30 seconds                                    █████████████                          │
+      31 more below · G goes to the end                                                                        │
+     ┌ ? Changes 3 files on a branch. ──────────────────────────────────────────────────────────────────┐      │
+     │   It asks you before it goes outside the plan ▾, before it ships, and if it gets stuck.          │      │ · What did it decide on its own?
+     │   Approve the plan and its proofs before anyone writes code?                                     │      │ · What should I look at first?
+     │   3 steps, and 2 choices it made for you.                                                        │      │┌──────────────────────────────────────────────┐
      │ What should change in the plan?                                                                  │      ││ Ask about this run…                          │
-     │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │      │└──────────────────────────────────────────────┘
+     │                                         2 [Ask for changes ↩ plan]  1 [Approve plan → implement] │      │└──────────────────────────────────────────────┘
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘      │ haiku · $0.01
   ↑ Suggestions  Tab To the run  Esc Back to the run

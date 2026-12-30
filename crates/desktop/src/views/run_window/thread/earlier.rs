@@ -9,6 +9,7 @@ use yunta_render::run_window::{visits_say, EarlierRow};
 use super::talk::Talks;
 use super::{checks, step};
 use crate::run_window::VISITS;
+use crate::views::components::RunnerMark;
 use crate::views::run_window::paint::ORDINAL;
 use crate::views::run_window::piece::{EarlierLine, Piece, Telling};
 
@@ -42,7 +43,14 @@ fn one(tell: &mut Telling, talks: &mut Talks, row: &ThreadEntry, holder: &Thread
     };
     let open = opens.then(|| tell.screen.is_held_row_open(row));
     let EarlierRow { nth, says, came } = EarlierRow::of(&row.body, &holder.body);
+    let runner = match &row.body {
+        ThreadEntryBody::Step { sessions, .. } => sessions
+            .last()
+            .and_then(|id| RunnerMark::of_session(tell.screen.window.run(), id)),
+        _ => None,
+    };
     let line = Piece::Earlier(EarlierLine {
+        runner,
         nth: nth.into(),
         says: says.into(),
         came: came_of(&row.body, came, open == Some(true)).into(),

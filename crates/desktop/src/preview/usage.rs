@@ -563,12 +563,12 @@ fn may_not_fit(held: &mut RecordedRun, _: i64) {
     let meter = held.run.usage.meter.clone();
     if let Some((view, meter)) = held.decision.as_mut().zip(meter) {
         view.may_not_fit = Some(PlanFitView {
-            line: "$9.40 left. At the average so far, the 3 tasks that did not start may use \
+            line: "$9.40 left. At the average so far, the 3 steps that did not start may use \
                    about $11.20."
                 .to_owned(),
             meter,
             expected: 11_200_000,
-            tasks: 3,
+            steps: 3,
         });
     }
 }

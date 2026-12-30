@@ -1,5 +1,4 @@
-//! What a person opens to read a run: what its agents said, a plan with its proofs, and the
-//! files it changed.
+//! What a person opens to read a run: what its agents said and the files it changed.
 
 use std::collections::BTreeMap;
 
@@ -10,13 +9,12 @@ use yunta_domain::id::SessionId;
 use yunta_domain::mark::Marked;
 use yunta_domain::relay::{conversations, Figure};
 use yunta_domain::session_model::StandInView;
-use yunta_protocol::thread::{ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan};
+use yunta_protocol::thread::{ChangedLine, ChangedLineKind, FileChange, RunChanges};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
 
 use crate::blocks::{
     cell_plain, cell_toned, col_left, col_right, note, prose, section, table_block, titled_doc,
 };
-use crate::plan::{append_plan_places, BesidePlan};
 use crate::relay::{role_of, Entry, Shown};
 use crate::voice::{self, CallStatus};
 
@@ -186,12 +184,6 @@ fn tool_line(tool: &ToolCallView, status: CallStatus) -> String {
         line.push_str(&format!(", {}", voice::duration(took)));
     }
     line
-}
-
-/// Renders a plan of a run the way the gate that shows it does, without what only a gate has.
-#[must_use]
-pub fn render_run_plan(plan: &RunPlan) -> Document {
-    append_plan_places(titled_doc("Plan"), &BesidePlan::of_plan(plan), &plan.plan)
 }
 
 /// Renders the files a run changed, with the lines of the one the reader asked for.

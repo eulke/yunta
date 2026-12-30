@@ -18,11 +18,11 @@ use crate::theme::TuiTheme;
 use crate::views::amount_lines::{self, Amount};
 use crate::views::popup::flow;
 use crate::views::text_box::wrapped;
-use crate::views::{cell_at, render_cockpit_header, render_status_bar, runners, usage};
+use crate::views::{cell_at, leeway, render_cockpit_header, render_status_bar, runners, usage};
 use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::Prices;
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
-use yunta_render::runner_settings::{RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
+use yunta_render::runner_settings::{RunnerRef, RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
 use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
@@ -342,10 +342,12 @@ pub(crate) fn render_settings(
             Edit::Name("runners") => "Enter choose its model  Esc cancel",
             _ => "Enter keep · Esc cancel · Ctrl+U clear",
         }
-    } else if structured && is_admin && cfg.fields.selected().and_then(runner_line).is_some() {
-        "Enter open  ←→ model, fallbacks  + add  x remove  w save  ? keys"
     } else if structured && is_admin {
-        "Enter edit  x reset  w save  Tab scope  ? keys"
+        match cfg.fields.selected().and_then(runner_line) {
+            Some(RunnerLine::Runner(_)) => "Enter open  f identity  w save  ? keys",
+            Some(RunnerLine::Add) => "Enter add runner  w save  Tab scope  ? keys",
+            None => "Enter edit  x reset  w save  Tab scope  ? keys",
+        }
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
         "y fields  e $EDITOR  w save  Tab scope  ? keys"
     } else if app.editing_settings {
@@ -371,6 +373,7 @@ pub(crate) fn render_settings(
         // The border of the list and the sign of the cursor go before a line.
         let anchor = cell_at(body_area, 3, row + 1);
         runners::paint_open(frame, app, anchor, area, theme);
+        leeway::paint_open(frame, app, anchor, area, theme);
     }
 }
 
@@ -550,11 +553,16 @@ fn render_fields(
         };
         runner_rows.iter().find(|row| row.runner == runner)
     };
+    let outside_plan = fields.leeway();
+    let on_outside_plan = outside_plan.as_ref().filter(|_| field.leeway.is_some());
     let mut bottom = vec![Line::default()];
-    let detail = match (row_of(field), &field.effective) {
-        (Some(row), _) => runners::about(row, fields.runners.part_of(&row.runner)),
-        (None, None) => field.path.join("."),
-        (None, Some(v)) => format!(
+    let detail = match (row_of(field), on_outside_plan, &field.effective) {
+        (Some(row), ..) => runners::about(row, fields.runners.part_of(&row.runner)),
+        (None, Some(view), _) if !view.setting.status.is_empty() => {
+            format!("{} · {}", view.path(), view.setting.status)
+        }
+        (None, _, None) | (None, Some(_), _) => field.path.join("."),
+        (None, None, Some(v)) => format!(
             "{} · Effective: {}",
             field.path.join("."),
             readable(field, v)
@@ -566,7 +574,13 @@ fn render_fields(
     {
         bottom.push(Line::styled(line, theme.primary()));
     }
-    if field.rules.is_some() {
+    if let Some(note) = on_outside_plan.and_then(|view| view.setting.note.as_ref()) {
+        for row in wrapped(&theme.words(note), width) {
+            bottom.push(Line::styled(row, theme.tone(Tone::Warning)));
+        }
+    }
+    // The control of what a step does outside its plan says itself what it closes.
+    if field.rules.is_some() && on_outside_plan.is_none() {
         let hints = rule_hints(field);
         if !hints.is_empty() {
             for line in hard_wrap_tokens(&theme.words(&hints.join(" · ")), width)
@@ -577,7 +591,8 @@ fn render_fields(
             }
         }
     }
-    if let Some(edit) = &app.editing_field {
+    let edits = app.editing_field.as_ref();
+    if let Some(edit) = edits.filter(|edit| !matches!(edit, Edit::Leeway(_) | Edit::Identity(_))) {
         let accent = theme.tone(Tone::Accent);
         if let Edit::Order {
             items,
@@ -730,6 +745,13 @@ fn render_fields(
         }
     } else {
         if runner_line(field).is_some() {
+            if let Some(row) = row_of(field).filter(|_| app.is_admin()) {
+                let hint = match row.runner {
+                    RunnerRef::New => "←→ name or model   f icon and personality",
+                    RunnerRef::Named(_) => "←→ model or fallbacks   f icon and personality",
+                };
+                bottom.push(Line::styled(with_keys(hint, theme), theme.muted()));
+            }
             if row_of(field).is_some_and(|row| row.inherited) {
                 bottom.push(Line::styled(FROM_OTHER_LAYERS, theme.muted()));
             }
@@ -755,10 +777,15 @@ fn render_fields(
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
         if app.is_admin() {
-            let keys = if app.settings_scope == SettingsScope::Person {
-                "/ find   + runner   c command   p price   a field   y YAML"
-            } else {
-                "/ find   + runner   c command   a field   y YAML"
+            let keys = match row_of(field) {
+                Some(row) if row.runner == RunnerRef::New => {
+                    "/ find   x cancel runner   Tab scope   y YAML"
+                }
+                Some(row) if !row.inherited => "/ find   + runner   x remove   Tab scope   y YAML",
+                _ if app.settings_scope == SettingsScope::Person => {
+                    "/ find   + runner   c command   p price   a field   y YAML"
+                }
+                _ => "/ find   + runner   c command   a field   y YAML",
             };
             bottom.push(Line::styled(
                 truncate_to_width(keys, width, theme.ellipsis()),
@@ -821,6 +848,15 @@ fn render_fields(
             rows.extend(lines);
             continue;
         }
+        let left = (width / 2).min(31);
+        if let Some(view) = outside_plan.as_ref().filter(|_| item.leeway.is_some()) {
+            let painted = leeway::lines(view, active, left, width, theme);
+            if active {
+                selected = rows.len()..rows.len() + painted.len();
+            }
+            rows.extend(painted);
+            continue;
+        }
         if active {
             selected = rows.len()..rows.len() + 1;
         }
@@ -861,7 +897,6 @@ fn render_fields(
                 ),
             },
         };
-        let left = (width / 2).min(31);
         let prefix = if active { theme.cursor_glyph() } else { " " };
         let label = truncate_to_width(
             &format!("{prefix} {}", item.label),

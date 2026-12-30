@@ -9,14 +9,16 @@ use serde_json::json;
 use yunta_desktop::run_window::Evidence;
 use yunta_desktop::workspace::StatusNotice;
 use yunta_desktop::WindowOrigin;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerIcon};
 use yunta_domain::document::Receipt;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::launch::SessionLaunch;
 use yunta_domain::outline::{RouteStop, RouteStopKind, StepStanding};
 use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
+use yunta_protocol::thread::{
+    AddresseeKind, DecisionState, NotInThePlan, ThreadEntry, ThreadEntryBody, VisitState,
+};
 use yunta_protocol::views::{
     NodeRouteView, Page, RunView, SessionAccounting, SessionView, VoiceMessage,
 };
@@ -85,15 +87,19 @@ impl Seen {
 
     /// The run moved, and its thread says one thing more at the end.
     fn something_happens(&mut self, id: &str) -> Outcome {
+        self.goes_on(|daemon| {
+            let entry = line(id, "Something happened");
+            daemon.served().at.thread.entries.push(entry);
+        })
+    }
+
+    /// The run moved, and the daemon has what `changes` leaves it with.
+    pub fn goes_on(&mut self, changes: impl FnOnce(&ScriptDaemon)) -> Outcome {
+        changes(&self.desk.daemon);
         let run = {
             let mut served = self.desk.daemon.served();
             served.at.run.revision += 1;
             served.at.thread.revision += 1;
-            served
-                .at
-                .thread
-                .entries
-                .push(line(id, "Something happened"));
             served.at.run.clone()
         };
         self.desk.daemon.push_run(&run)?;
@@ -101,7 +107,7 @@ impl Seen {
     }
 
     /// Where the row of `entry` starts, and how tall it is.
-    fn row(&mut self, entry: &str) -> Option<(f32, f32)> {
+    pub fn row(&mut self, entry: &str) -> Option<(f32, f32)> {
         let row = self.desk.bounds(&format!("row:{entry}"))?;
         Some((f32::from(row.top()), f32::from(row.size.height)))
     }
@@ -115,18 +121,18 @@ impl Seen {
         top + tall > f32::from(thread.top()) && top + tall <= f32::from(thread.bottom()) + 1.
     }
 
-    fn text(&mut self) -> Painted {
+    pub fn text(&mut self) -> Painted {
         self.desk
             .find(|at| at.role == "MultilineTextInput" && at.is_under("run-box"))
             .expect("the box has a text")
     }
 
-    fn sent(&self) -> Vec<Sent> {
+    pub fn sent(&self) -> Vec<Sent> {
         self.desk.daemon.served().sent.drain(..).collect()
     }
 }
 
-fn line(id: &str, text: &str) -> ThreadEntry {
+pub fn line(id: &str, text: &str) -> ThreadEntry {
     serde_json::from_value(json!({
         "id": id,
         "at": 1_766_569_500_000_i64,
@@ -329,6 +335,214 @@ fn a_step_that_ends_folds_once_nobody_reads_it() -> Outcome {
     Ok(())
 }
 
+/// Choosing the recipient keeps the words, even when they end in a question mark.
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`, `crates/desktop/src/run_window.rs`, `crates/desktop/src/windows/main_window.rs`
+#[test]
+fn a_question_can_go_to_the_agent_by_choice() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    let recipient = seen.desk.at("run-recipient")?.value;
+    let question = "Does this cover retries?";
+    seen.desk.write("run-text", question)?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    assert!(!seen.desk.shows("run-send"));
+    seen.desk.press(&primary("."))?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    assert!(seen.sent().is_empty());
+    seen.desk.pick("run-recipient", &recipient)?;
+    assert_eq!(seen.text().value, question);
+    assert_eq!(seen.desk.label("run-send"), "Send to plan · builder");
+    assert!(!seen.desk.shows("run-ask-in-side-chat"));
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SessionSteer);
+    assert_eq!(sent[0].params["message"], question);
+    Ok(())
+}
+
+/// An explicit private recipient applies to one message, including words without a question mark.
+/// Reached by: `crates/render/src/run_window/asking.rs`, `crates/desktop/src/views/run_window/writing.rs`
+#[test]
+fn a_private_message_never_steers_the_agent() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    let recipient = seen.desk.at("run-recipient")?.value;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    assert_eq!(seen.text().placeholder, "Ask in side chat…");
+    let words = "Explain how the limit works.";
+    seen.desk.write("run-text", words)?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    assert!(!seen.desk.shows("run-send"));
+    seen.desk.click("run-ask-in-side-chat")?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    assert_eq!(sent[0].params["question"], words);
+    assert_eq!(seen.desk.at("run-recipient")?.value, recipient);
+    Ok(())
+}
+
+/// Clearing and replacing all the words keeps the recipient the writer chose.
+/// Reached by: `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_draft_stays_private_while_the_writer_replaces_every_word() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    seen.desk.write("run-text", "Explain the change.")?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.write("run-text", "")?;
+    let words = "Describe the risk.";
+    seen.desk.write("run-text", words)?;
+    assert!(seen.sent().is_empty());
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    assert_eq!(sent[0].params["question"], words);
+    Ok(())
+}
+
+/// Choosing the current agent makes the next question a message to that agent.
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`
+#[test]
+fn a_question_goes_to_the_agent_chosen_before_writing() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    let recipient = seen.desk.at("run-recipient")?.value;
+    seen.desk.pick("run-recipient", &recipient)?;
+    let words = "Can you add a test?";
+    seen.desk.write("run-text", words)?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SessionSteer);
+    assert_eq!(sent[0].params["message"], words);
+    seen.desk.write("run-text", "What changed?")?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    Ok(())
+}
+
+/// A decision waits outside a box addressed to the side chat before the agent starts.
+/// Reached by: `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_recipient_stays_when_a_decision_opens_before_the_first_word() -> Outcome {
+    let mut seen = Seen::at("before_building", SHORT)?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.daemon.goes_to("scope_asked")?;
+    let run = seen.desk.daemon.served().at.run.clone();
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    seen.desk.write("run-text", "Explain the risk.")?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    Ok(())
+}
+
+/// Two agents on one model keep their session runners in the thread and the recipient list.
+/// A private question names neither runner.
+///
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`,
+/// `crates/desktop/src/views/run_window/thread/step.rs`
+#[test]
+fn the_recipient_and_its_step_name_the_same_runner() -> Outcome {
+    let mut seen = Seen::after("building", TALL, |daemon| {
+        let mut served = daemon.served();
+        let sessions = &mut served.at.run.sessions;
+        sessions.reverse();
+        for session in sessions {
+            if session.id.as_str() == "01J000000000000000000S0VER" {
+                session.runner = "reviewer".into();
+                session.icon = Some(RunnerIcon::Owl);
+            } else {
+                session.icon = Some(RunnerIcon::Helmet);
+            }
+        }
+    })?;
+    let desk = &mut seen.desk;
+    let reviewer = |desk: &mut Desk, id: &str| -> Outcome {
+        let face = desk.bounds(id).ok_or("the reviewer has a face")?;
+        assert_eq!(desk.label(id), "Runner: reviewer");
+        desk.cx
+            .simulate_mouse_move(face.center(), None, gpui::Modifiers::none());
+        desk.passes(600)?;
+        assert_eq!(desk.label("tip"), "Runner: reviewer");
+        Ok(())
+    };
+    assert_eq!(desk.label("step:build:cap/runner"), "Runner: builder");
+    reviewer(desk, "step:build:overflow/runner")?;
+    let recipient = "run-recipient";
+    assert_eq!(desk.at(recipient)?.description, "Runner: builder");
+    desk.click(recipient)?;
+    reviewer(desk, "run-recipient-value-1/runner")?;
+    desk.pick(recipient, "To overflow · builder")?;
+    assert_eq!(desk.at(recipient)?.description, "Runner: reviewer");
+    desk.pick(recipient, "Side chat")?;
+    let private = desk.at(recipient)?;
+    assert_eq!(private.value, "Side chat");
+    assert_eq!(private.description, "Only you can see this question.");
+    Ok(())
+}
+
+/// Switching agents addresses the new message and leaves the other draft private.
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`
+#[test]
+fn a_question_goes_to_another_agent_without_redirecting_the_first_draft() -> Outcome {
+    let mut seen = Seen::at("building", SHORT)?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.write("run-text", "Explain the change.")?;
+    seen.desk.pick("run-recipient", "To overflow · builder")?;
+    seen.desk.write("run-text", "Can you add a test?")?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SessionSteer);
+    assert_eq!(sent[0].params["session_id"], "01J000000000000000000S0VER");
+    seen.desk.pick("run-recipient", "To cap · builder")?;
+    assert_eq!(seen.text().value, "Explain the change.");
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    Ok(())
+}
+
+/// The agent starting its step cannot take over a draft addressed to the side chat.
+/// Reached by: `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_draft_stays_private_when_the_agent_starts() -> Outcome {
+    let mut seen = Seen::at("before_building", SHORT)?;
+    let words = "Explain what this check covers.";
+    seen.desk.write("run-text", words)?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.daemon.goes_to("building")?;
+    let run = seen.desk.daemon.served().at.run.clone();
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    assert_eq!(seen.text().value, words);
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    assert_eq!(sent[0].params["question"], words);
+    Ok(())
+}
+
+/// A question already addressed to the side chat waits there when it loses its runner.
+/// Reached by: `crates/render/src/run_window/asking.rs`, `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_question_waits_when_the_chat_becomes_unavailable() -> Outcome {
+    let mut seen = Seen::at("building", TALL)?;
+    let question = "What did it cost?";
+    seen.desk.write("run-text", question)?;
+    seen.desk.click("run-side-chat")?;
+    assert!(seen.desk.daemon.chat_is("unavailable")?);
+    seen.desk.settle()?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    seen.desk.click("run-text")?;
+    seen.desk.press(&primary("enter"))?;
+    assert!(seen.sent().is_empty());
+    assert_eq!(seen.desk.focused()?.value, question);
+    Ok(())
+}
+
 /// What a person sends shows at the end of the thread, with what comes of it, so they go there also
 /// from what they were reading above it.
 #[test]
@@ -452,9 +666,33 @@ fn a_run_nobody_can_tell_says_why() -> Outcome {
     let line = under(&mut seen.desk, "run-line-0")?;
     assert!(line.top() > status.bottom(), "it is under the header");
     assert!(!seen.desk.shows("run-box"));
-    for stays in ["run-title", "run-record", "run-menu"] {
-        assert!(seen.desk.shows(stays), "`{stays}` is there");
-    }
+    assert!(seen.desk.shows("run-title"));
+    let offers = seen.desk.offers("run-menu")?;
+    assert_eq!(offers[0].label, "Record");
+    assert_eq!(offers[0].shortcut, "[");
+    Ok(())
+}
+
+/// When reading a run's thread fails, the window shows a Retry button that reloads the thread
+/// cleanly once the daemon responds.
+/// Reached by: `crates/desktop/src/views/run_window/header.rs`
+#[test]
+fn a_failed_thread_read_offers_a_retry_button_that_recovers() -> Outcome {
+    let mut seen = Seen::after("building", TALL, |daemon| daemon.served().holds = true)?;
+    seen.desk.daemon.fail_reads("Its workflow is gone.");
+    seen.desk.settle()?;
+    assert!(
+        seen.desk.shows("run-thread-retry"),
+        "thread load failure must render a Retry button"
+    );
+    seen.desk.daemon.served().holds = false;
+    seen.desk.click("run-thread-retry")?;
+    seen.desk.settle()?;
+    assert!(
+        !seen.desk.shows("run-thread-retry"),
+        "Retry button clears once the thread recovers"
+    );
+    assert!(seen.desk.shows("run-box"), "composer returns on recovery");
     Ok(())
 }
 
@@ -464,7 +702,7 @@ fn a_run_nobody_can_tell_says_why() -> Outcome {
 fn a_tab_of_the_record_shows_its_section() -> Outcome {
     let sections = ["events", "receipt", "usage", "steps", "details"];
     let mut seen = Seen::at("plan_gate", TALL)?;
-    seen.desk.click("run-record")?;
+    seen.desk.pick("run-menu", "Record")?;
     let on_show = |desk: &mut Desk| -> Vec<&str> {
         let shows = |section: &&str| {
             let tab = desk.find_id(&format!("run-record-{section}"));
@@ -499,7 +737,7 @@ fn a_tab_of_the_record_shows_its_section() -> Outcome {
     }
     seen.desk.press("escape")?;
     assert!(!seen.desk.shows("run-record-steps"));
-    assert_eq!(seen.desk.focused()?.id, "run-record");
+    assert_eq!(seen.desk.focused()?.id, "run-menu");
     Ok(())
 }
 
@@ -542,27 +780,27 @@ fn the_space_bar_presses_or_scrolls_and_never_both() -> Outcome {
 #[test]
 fn evidence_lies_beside_the_thread_or_over_it() -> Outcome {
     let mut seen = Seen::at("plan_gate", TALL)?;
-    let task = seen
+    let step = seen
         .desk
-        .find(|at| at.id.ends_with("/task:cap") && at.is_under("run-thread"))
-        .expect("the plan has its tasks")
+        .find(|at| at.id.ends_with("/step:cap#open") && at.is_under("run-thread"))
+        .expect("the plan has its steps")
         .id;
-    seen.desk.click(&task)?;
+    seen.desk.click(&step)?;
     let thread = seen.desk.bounds("run-thread").expect("the thread stays");
-    let evidence = seen.desk.bounds("run-evidence").expect("the task shows");
+    let evidence = seen.desk.bounds("run-evidence").expect("the step shows");
     assert!(thread.right() <= evidence.left(), "one beside the other");
     seen.desk.press("escape")?;
     assert!(!seen.desk.shows("run-evidence"));
-    assert_eq!(seen.desk.focused()?.id, task);
+    assert_eq!(seen.desk.focused()?.id, step);
 
     seen.desk.is_this_big(850., TALL)?;
-    seen.desk.click(&task)?;
+    seen.desk.click(&step)?;
     assert!(seen.desk.shows("run-evidence"));
     assert!(!seen.desk.shows("run-thread"), "the evidence covers it");
     assert!(seen.desk.shows("run-box"), "the answer stays at hand");
     seen.desk.click("run-close-evidence")?;
     assert!(seen.desk.shows("run-thread"));
-    assert_eq!(seen.desk.focused()?.id, task);
+    assert_eq!(seen.desk.focused()?.id, step);
     Ok(())
 }
 
@@ -570,7 +808,7 @@ fn evidence_lies_beside_the_thread_or_over_it() -> Outcome {
 /// and what the run asks stays whole, buttons included.
 #[test]
 fn the_smallest_window_shows_whole_what_it_shows() -> Outcome {
-    /// Nine lines: enough to read a task and choose a line of it.
+    /// Nine lines: enough to read a step and choose a line of it.
     const READS: f32 = 190.;
     let mut seen = Seen::at("plan_gate", SMALLEST.1)?;
     seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
@@ -652,6 +890,25 @@ fn a_key_held_down_signs_nothing() -> Outcome {
     let sent = seen.sent();
     let methods: Vec<Method> = sent.iter().map(|sent| sent.method).collect();
     assert_eq!(methods, [Method::DecisionResolve]);
+    Ok(())
+}
+
+/// The chat icon tells the reader what it opens and which key opens it.
+///
+/// Reached by: `crates/desktop/src/views/components.rs`, `crates/render/src/run_window/asking.rs`
+#[test]
+fn the_chat_icon_names_its_shortcut() -> Outcome {
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    let chat = seen.desk.at("run-side-chat")?;
+    assert_eq!(chat.label, "Side chat");
+    assert_eq!(chat.shortcut, "a");
+    seen.desk.points_at("run-side-chat")?;
+    seen.desk.passes(600)?;
+    let tip = seen.desk.find(|at| at.role == "Tooltip");
+    assert_eq!(tip.map(|at| at.label).as_deref(), Some("Side chat (A)"));
+    seen.desk.click("run-side-chat")?;
+    assert!(!seen.desk.shows("run-side-chat"));
+    assert!(seen.desk.shows("run-side-chat-pane"));
     Ok(())
 }
 
@@ -922,22 +1179,25 @@ fn the_keys_reach_everything() -> Outcome {
     assert!(nameless.is_empty(), "from `{first}`: {nameless:#?}");
     let reached = |id: &str| stops.iter().any(|stop| stop.id == id);
     let ids: Vec<&str> = stops.iter().map(|stop| stop.id.as_str()).collect();
-    for id in [
-        "run-record",
-        "run-side-chat",
-        "run-menu",
-        "run-option-approve",
-    ] {
+    for id in ["run-side-chat", "run-menu", "run-option-approve"] {
         assert!(reached(id), "Tab never stops at `{id}`: {ids:?}");
     }
+    assert!(!stops.iter().any(|stop| stop.label == "Record"));
     assert!(
-        stops.iter().any(|stop| stop.id.ends_with("/task:cap")),
-        "Tab never stops at a task: {ids:?}"
+        stops.iter().any(|stop| stop.id.ends_with("/step:cap#open")),
+        "Tab never stops at a step: {ids:?}"
     );
     assert!(
         stops.iter().any(Painted::is_text),
         "nor at the text: {ids:?}"
     );
+    seen.desk.tabs_to("run-menu")?;
+    seen.desk.press("down")?;
+    seen.desk.press("enter")?;
+    assert!(seen.desk.at("run-record-events")?.on);
+    seen.desk.press("[")?;
+    assert!(!seen.desk.shows("run-record-events"));
+    assert_eq!(seen.desk.focused()?.id, "run-menu");
     Ok(())
 }
 
@@ -1015,6 +1275,36 @@ fn the_picker_of_models_keeps_its_letters() -> Outcome {
     Ok(())
 }
 
+/// Changing the model leaves the runner that receives the retry beside the pick.
+///
+/// Reached by: `crates/render/src/next_model.rs`, `crates/desktop/src/views/run_window/going_on.rs`
+#[test]
+fn choosing_another_model_keeps_the_stopped_runner() -> Outcome {
+    let mut seen = Seen::after("stopped", SMALLEST.1, |daemon| {
+        let mut served = daemon.served();
+        let stopped = served
+            .at
+            .run
+            .stopped_on
+            .as_mut()
+            .expect("the stopped session");
+        stopped.icon = Some(RunnerIcon::Cat);
+    })?;
+    let desk = &mut seen.desk;
+    desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let model = desk.label(PILL);
+    let runner = "run-model-pill/runner";
+    assert_eq!(desk.label(runner), "Runner: builder");
+    desk.click(PILL)?;
+    desk.press("down escape")?;
+    assert_ne!(desk.label(PILL), model);
+    assert_eq!(desk.label(runner), "Runner: builder");
+    assert!(
+        desk.bounds(runner).ok_or("runner")?.right() < desk.bounds(PILL).ok_or("model")?.left()
+    );
+    Ok(())
+}
+
 /// In the smallest window the model and its button stand whole, and so does the picker.
 #[test]
 fn the_smallest_window_shows_the_way_on() -> Outcome {
@@ -1086,11 +1376,12 @@ fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
 /// Record › Steps says the models of each step: the ones it starts with, then the one its agents
 /// run, after the one it took over from.
 ///
-/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
+/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`,
+/// `crates/desktop/src/views/run_window/record/steps.rs`
 #[test]
 fn the_record_says_the_models_of_the_steps() -> Outcome {
     let seats = json!([
-        {"role": "reviewer", "runner": "reviewer", "cli": "claude",
+        {"role": "reviewer", "runner": "reviewer", "icon": "owl", "cli": "claude",
             "model": "Opus 5.6 · High", "picked": false},
         {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
             "model": "Antigravity default", "picked": true},
@@ -1106,11 +1397,12 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         });
         nodes.push(serde_json::from_value(review).expect("a step reads"));
     })?;
-    seen.desk.click("run-record")?;
+    seen.desk.press("[")?;
     seen.desk.click("run-record-steps")?;
     let models = |desk: &mut Desk| {
         let painted = desk.painted().into_iter();
-        let models = painted.filter(|at| at.id.contains("step:review/model/"));
+        let models =
+            painted.filter(|at| at.role == "Label" && at.id.contains("step:review/model/"));
         models.map(|at| at.label).collect::<Vec<_>>()
     };
     let starts = [
@@ -1118,6 +1410,9 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         "reviewer-alt: Antigravity default",
     ];
     assert_eq!(models(&mut seen.desk), starts);
+    let mark = "page/step:review/model/0/runner";
+    assert_eq!(seen.desk.label(mark), "Runner: reviewer");
+    assert!(!seen.desk.shows("page/step:review/model/1/runner"));
 
     let run = {
         let mut served = seen.desk.daemon.served();
@@ -1130,6 +1425,8 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         let goes_on = SessionView {
             id: SessionId::from_parts(7, 2),
             goes_on_from: Some(stopped.id.clone()),
+            runner: "backup".to_owned(),
+            icon: Some(RunnerIcon::Fox),
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
             model_name: "GPT 6.2 Sol".to_string(),
@@ -1152,6 +1449,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     seen.desk.settle()?;
     let runs = "Opus 5.6 then GPT 6.2 Sol, out of quota";
     assert_eq!(models(&mut seen.desk), [runs]);
+    assert_eq!(seen.desk.label(mark), "Runner: backup");
     Ok(())
 }
 
@@ -1197,7 +1495,7 @@ fn the_record_says_who_answered() -> Outcome {
         let models = painted.filter(|at| at.role == role && at.id.contains(of));
         models.map(|at| at.label).collect::<Vec<_>>()
     };
-    seen.desk.click("run-record")?;
+    seen.desk.press("[")?;
     seen.desk.click("run-record-usage")?;
     let sessions = [
         "build · Opus 5.6 · High · visit 1",
@@ -1276,6 +1574,48 @@ fn a_long_notice_wraps_in_the_status_row() -> Outcome {
     let (most, _, tallest) = heights("Claude Code does not list this model. ".repeat(40))?;
     assert_eq!(most, line * 3.);
     assert!(tallest < row * 3.);
+    Ok(())
+}
+
+/// The words that warn of what is not in the plan lead to the first of those files, from the box
+/// and from the row of a question that is not in it.
+///
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/protocol/src/thread.rs`
+#[test]
+fn what_a_question_warns_of_opens_the_first_file() -> Outcome {
+    const WARNS: &str = "Two files were not in the plan. One is an existing test.";
+    const FIRST: &str = "tests/waits.sh";
+    for may_answer in [true, false] {
+        let mut seen = Seen::after("ship_gate", TALL, |daemon| {
+            let mut served = daemon.served();
+            let thread = &mut served.at.thread;
+            thread
+                .addressees
+                .retain(|to| may_answer || !matches!(to.to, AddresseeKind::Decision { .. }));
+            for entry in &mut thread.entries {
+                if let ThreadEntryBody::Decision {
+                    state: DecisionState::Open { .. },
+                    not_in_the_plan,
+                    ..
+                } = &mut entry.body
+                {
+                    *not_in_the_plan = Some(NotInThePlan {
+                        says: WARNS.into(),
+                        opens: FIRST.into(),
+                    });
+                }
+            }
+        })?;
+        let warns = |at: &Painted| at.label == WARNS && at.role == "Link";
+        let warning = seen.desk.find(warns).ok_or("nothing warns")?;
+        assert_eq!(warning.is_under("run-box"), may_answer, "{warning:?}");
+        seen.desk.click(&warning.id)?;
+        let run = seen.run.clone();
+        let open = seen.desk.store.read_with(&seen.desk.cx, |s, _| {
+            s.run_screen(&run).and_then(|it| it.evidence().cloned())
+        });
+        assert_eq!(open, Some(Evidence::File { path: FIRST.into() }));
+    }
     Ok(())
 }
 

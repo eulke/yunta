@@ -19,7 +19,7 @@ pub enum RunTool {
     Submit,
     PatchSubmission,
     Ask,
-    RequestScope,
+    GoOutsidePlan,
     Contest,
     RequestReopen,
     PostFinding,
@@ -28,6 +28,7 @@ pub enum RunTool {
     Findings,
     AnswerFinding,
     AnswerNote,
+    AnswerTest,
     Read,
     SearchKnowledge,
     ReadKnowledge,
@@ -42,7 +43,7 @@ impl RunTool {
             Self::Submit => "submit",
             Self::PatchSubmission => "patch_submission",
             Self::Ask => "ask",
-            Self::RequestScope => "request_scope",
+            Self::GoOutsidePlan => "go_outside_plan",
             Self::Contest => "contest",
             Self::RequestReopen => "request_reopen",
             Self::PostFinding => "post_finding",
@@ -51,6 +52,7 @@ impl RunTool {
             Self::Findings => "findings",
             Self::AnswerFinding => "answer_finding",
             Self::AnswerNote => "answer_note",
+            Self::AnswerTest => "answer_test",
             Self::Read => "read",
             Self::SearchKnowledge => "search_knowledge",
             Self::ReadKnowledge => "read_knowledge",
@@ -74,8 +76,12 @@ pub struct SessionToolContext {
     pub plan_self: bool,
     pub has_criteria: bool,
     pub carries_notes: bool,
+    /// It reviews a change to tests that were there before the run.
+    pub owes_tests: bool,
     pub has_on_demand_knowledge: bool,
     pub is_planner: bool,
+    /// One agent builds the whole plan it writes, with no stop in the middle.
+    pub plans_for_one_agent: bool,
     pub is_spec_writer: bool,
     pub is_recommender: bool,
 }
@@ -111,18 +117,21 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
     if writes {
         add(
             RunTool::Check,
-            "Run closing checks and return audit results. If a check reports no_result, end the turn for infrastructure review.",
+            "Run closing checks. For `incomplete`, check one criterion or end the turn. For `no_result`, end the turn for infrastructure review.",
         );
         add(
-            RunTool::RequestScope,
-            "Request permission to edit paths outside the declared scope.",
+            RunTool::GoOutsidePlan,
+            "Take files your plan does not name, and say why.",
         );
     }
     if ctx.has_outputs || (ctx.node_kind == SessionNodeKind::Tasks && ctx.plan_self) {
-        add(RunTool::Submit, "Submit a typed node output or document.");
+        add(
+            RunTool::Submit,
+            "Submit a typed output. If `submit` or `patch_submission` returns `running`, call `submit` again with only the same `output`.",
+        );
         add(
             RunTool::PatchSubmission,
-            "Patch a task, criterion, or field of the prior submission and validate the full document.",
+            "Patch a step, criterion, or field of the prior submission and validate the full document.",
         );
     }
     if ctx.node_kind == SessionNodeKind::Agent {
@@ -161,6 +170,12 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
         add(
             RunTool::AnswerNote,
             "Answer a numbered person note carried by this session.",
+        );
+    }
+    if ctx.owes_tests {
+        add(
+            RunTool::AnswerTest,
+            "Say whether a test from before the run had to change.",
         );
     }
     add(

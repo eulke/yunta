@@ -320,14 +320,26 @@ impl WorkerRunner {
         if !resp.status().is_success() {
             let status = resp.status();
             let detail = resp.text().await.unwrap_or_default();
+            if let Ok(proto) = serde_json::from_str::<ProtocolError>(&detail) {
+                let mut err = ProtocolError::new(
+                    proto.code,
+                    Some("blob_upload"),
+                    format!(
+                        "presigned PUT returned HTTP {}: {}",
+                        status.as_u16(),
+                        proto.problem
+                    ),
+                );
+                if let Some(fix) = proto.into_inner().fix {
+                    err = err.with_fix(fix);
+                }
+                return Err(err);
+            }
+            tracing::warn!(status = status.as_u16(), detail = %detail, "presigned PUT upload failed");
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 Some("blob_upload"),
-                format!(
-                    "presigned PUT returned HTTP {}: {}",
-                    status.as_u16(),
-                    detail
-                ),
+                format!("presigned PUT returned HTTP {}", status.as_u16()),
             ));
         }
         Ok(())
@@ -353,14 +365,26 @@ impl WorkerRunner {
         if !resp.status().is_success() {
             let status = resp.status();
             let detail = resp.text().await.unwrap_or_default();
+            if let Ok(proto) = serde_json::from_str::<ProtocolError>(&detail) {
+                let mut err = ProtocolError::new(
+                    proto.code,
+                    Some("blob_download"),
+                    format!(
+                        "presigned GET returned HTTP {}: {}",
+                        status.as_u16(),
+                        proto.problem
+                    ),
+                );
+                if let Some(fix) = proto.into_inner().fix {
+                    err = err.with_fix(fix);
+                }
+                return Err(err);
+            }
+            tracing::warn!(status = status.as_u16(), detail = %detail, "presigned GET download failed");
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 Some("blob_download"),
-                format!(
-                    "presigned GET returned HTTP {}: {}",
-                    status.as_u16(),
-                    detail
-                ),
+                format!("presigned GET returned HTTP {}", status.as_u16()),
             ));
         }
         read_bounded_blob_response(&mut resp, digest, max_bytes).await

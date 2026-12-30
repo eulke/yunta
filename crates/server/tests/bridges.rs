@@ -117,7 +117,7 @@ impl Server {
         params: Value,
     ) -> (ProtocolError, String) {
         let refused = self.call(auth, method, params).await.unwrap_err();
-        let rule = refused.rule.clone().unwrap_or_default();
+        let rule = refused.rule.as_deref().unwrap_or_default().to_owned();
         (refused, rule)
     }
 
@@ -268,7 +268,7 @@ async fn a_token_of_a_bridge_has_a_name_that_a_bridge_can_have() {
         let asked = token(name, "bridge_relay");
         let (refused, rule) = server.refuses(&admin, "token.create", asked).await;
         assert_eq!(refused.code, ErrorCode::Invalid, "{name}");
-        assert_eq!(rule, "bridge_name", "{name}: {}", refused.fix);
+        assert_eq!(rule, "bridge_name", "{name}: {}", refused.problem);
     }
     server
         .admin("token.create", token("acme-tracker", "bridge_relay"))

@@ -5,7 +5,7 @@
 // `crates/testkit/data/run_words.json` holds what that one says of every recorded state of a run,
 // and `runWords.test.ts` proves that this one says the same.
 
-import { type Breakdown, breakdownOf, type Noun, TASKS, totalOf } from "../../lib/breakdown";
+import { type Breakdown, breakdownOf, type Noun, STEPS, totalOf } from "../../lib/breakdown";
 import { microsOf, shortCommit } from "../../lib/format";
 import { answererOf, markedAs, markWord, type SCREEN_MARKS } from "../../lib/marks";
 import { grouped } from "../../lib/words";
@@ -25,7 +25,7 @@ import type {
 } from "../../protocol/generated";
 import { alone, figureOf, plainFigure } from "../models/relay";
 import { capital } from "../models/words";
-import { stepStands, taskStands } from "./runView";
+import { stepStands, taskStands, tasksOf } from "./runView";
 import type { TonedLine } from "./runWindow";
 import { partsOf, TOKEN_KINDS, type TokenKind, UNCERTAIN, usedBy, usedSays } from "./usageWords";
 
@@ -72,7 +72,7 @@ export const SESSIONS_SHOWN = 5;
 
 export interface SessionUse {
   readonly session: SessionView;
-  /** The task it was at, the reviewer it was, or its step. */
+  /** The step of the plan it was at, the reviewer it was, or its step of the workflow. */
   readonly about: string;
   /** What tells it from the others: `reviewed`, `uncertain`. */
   readonly marks: readonly string[];
@@ -170,17 +170,17 @@ function inALine(named: readonly (readonly [string, string])[]): string {
 
 // ---- Steps.
 
-/** How far the run is: its tasks, and the reports that the reviewers owe on the commit it is at. */
+/** Over the steps of the run's plans, before how many of them are done. The record has the steps of
+ *  the workflow under `Steps`. */
+export const PLAN_STEPS = "Steps of the plan";
+
+/** How far the run is, over its steps: the steps of its plans that are done, and the reports that
+ *  the reviewers owe on the commit it is at. */
 export function stepsFacts(run: RunView): readonly RecordFact[] {
   return [
-    ...filledFact("Tasks", tasksOf(run), TASKS),
+    ...filledFact(PLAN_STEPS, tasksOf(run), STEPS),
     ...filledFact("Review reports", reviewReportsOf(run), ["review report", "review reports"]),
   ];
-}
-
-/** The tasks of the run, by how each stands. */
-export function tasksOf(run: RunView): Breakdown {
-  return breakdownOf(run.tasks.map(({ state }) => taskStands(run, state)));
 }
 
 function reviewReportsOf({ route }: RunView): Breakdown {
@@ -235,8 +235,8 @@ export function decidedAt(decision: string, events: readonly Event[]): string {
 }
 
 /**
- * What a decision of a step came to, by the name of the option as the thread says it, or what one
- * that is open asks. A thread that is not read yet, or is older than the run, can tell neither.
+ * What a decision of a step came to, as the thread says it, or what one that is open asks. One that
+ * the thread does not have, not read yet or older than the run, can tell neither.
  */
 export function decisionCame(
   { id, open, can_resolve }: DecisionSummaryView,
@@ -258,7 +258,7 @@ export function decisionCame(
   }
 }
 
-/** A task under its title: `overflow · done · 8b3e2f2`. */
+/** A step of a plan under its title: `overflow · done · 8b3e2f2`. */
 export function taskSays(run: RunView, { id, state, commit }: TaskView): string {
   const { word } = taskStands(run, state);
   return [id, word, ...(commit ? [shortCommit(commit)] : [])].join(" · ");

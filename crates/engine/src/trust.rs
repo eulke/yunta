@@ -131,11 +131,15 @@ impl DaemonCaBundle {
     pub fn bundle(&self) -> Result<&CaBundle, ProtocolError> {
         self.roots.as_ref().map_err(|none| {
             let mut refusal = none.refusal(self.serves_remote);
-            refusal.fix = format!(
-                "the daemon has no trust store for its own HTTP clients: {}; repair it, then run `yunta daemon restart`",
-                refusal.fix
+            let problem = format!(
+                "the daemon has no trust store for its own HTTP clients: {}",
+                refusal.problem
             );
-            refusal
+            let fix = refusal.fix.take().map_or_else(
+                || "repair the trust store, then run `yunta daemon restart`".to_string(),
+                |fix| format!("{fix}, then run `yunta daemon restart`"),
+            );
+            refusal.with_problem(problem).with_fix(fix)
         })
     }
 

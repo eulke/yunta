@@ -1,0 +1,107 @@
+== 80 columns, its lines in the list
+^[[0;1m|^[[0;1;7m> When a step needs something outside the plan^[[0m                                ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                               ^[[0;1;7mAsk first in some cases^[[0m                        ^[[0;1m|^[[0m
+
+== 80 columns, the lines of what another layer says
+^[[0;1m|^[[0;1;7m> When a step needs something outside the plan^[[0m                                ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                               ^[[0;1;7mAlways ask first^[[0m ^[[0;2m- From your organization^[[0m      ^[[0;1m|^[[0m
+
+== 80 columns, nothing set here
+^[[0;1m+ When a step needs something outside the plan ------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mFor the runs you start. Whatever you pick, the plan's proofs and your^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mproject's judges stay locked, and a person decides anything that can't be^[[0m  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mundone.^[[0m                                                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                                                            ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;1m> ^[[0m*  ^[[0;1;7mGo on and say so^[[0;2m  Default^[[0m  ^[[0;2mYou see it on the step, and again before^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit ships. Changes to existing tests come^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst.^[[0m                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mAsk first in some cases    ^[[0;2mIt goes on in the rest.^[[0m                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mAlways ask first           ^[[0;2mThe step waits. Steps that don't depend on^[[0m ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit go on.^[[0m                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mStay inside the plan       ^[[0;2mThe step does without it and says so.^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m -------------------------------------------------------------------------- ^[[0;1m|^[[0m
+^[[0;1m|^[[0m Not set here                                      ^[[0;2mpermissions.outside_plan^[[0m ^[[0;1m|^[[0m
+^[[0;1m+----------------------------------------------------------------------------+^[[0m
+
+== 80 columns, in some cases, on a place
+^[[0;1m+ When a step needs something outside the plan ------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mFor the runs you start. Whatever you pick, the plan's proofs and your^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mproject's judges stay locked, and a person decides anything that can't be^[[0m  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mundone.^[[0m                                                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                                                            ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mGo on and say so^[[0;2m  Default^[[0m  ^[[0;2mYou see it on the step, and again before^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit ships. Changes to existing tests come^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst.^[[0m                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   *  ^[[0;1mAsk first in some cases^[[0m    ^[[0;2mIt goes on in the rest.^[[0m                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;2mIn these places^[[0m                                                       ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;1m> ^[[0;1;7mmigrations/**^[[0m                                                       ^[[0;1m|^[[0m
+^[[0;1m|^[[0m        Add a place                                                         ^[[0;1m|^[[0m
+^[[0;1m|^[[0m        Or past ^[[0;2m[ ^[[0m4^[[0;2m ]^[[0m files in one step                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mAlways ask first           ^[[0;2mThe step waits. Steps that don't depend on^[[0m ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit go on.^[[0m                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mStay inside the plan       ^[[0;2mThe step does without it and says so.^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m -------------------------------------------------------------------------- ^[[0;1m|^[[0m
+^[[0;1m|^[[0m Set here                                          ^[[0;2mpermissions.outside_plan^[[0m ^[[0;1m|^[[0m
+^[[0;1m+----------------------------------------------------------------------------+^[[0m
+
+== 80 columns, but in some places
+^[[0;1m+ When a step needs something outside the plan ------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mFor the runs you start. Whatever you pick, the plan's proofs and your^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mproject's judges stay locked, and a person decides anything that can't be^[[0m  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mundone.^[[0m                                                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                                                            ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mGo on and say so^[[0;2m  Default^[[0m  ^[[0;2mYou see it on the step, and again before^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit ships. Changes to existing tests come^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst.^[[0m                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mAsk first in some cases    ^[[0;2mIt goes on in the rest.^[[0m                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;1m> ^[[0m*  ^[[0;1;7mAlways ask first^[[0m           ^[[0;2mThe step waits. Steps that don't depend on^[[0m ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit go on.^[[0m                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;2mExcept in these places^[[0m                                                ^[[0;1m|^[[0m
+^[[0;1m|^[[0m        docs/**                                                             ^[[0;1m|^[[0m
+^[[0;1m|^[[0m        Add a place                                                         ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mStay inside the plan       ^[[0;2mThe step does without it and says so.^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m -------------------------------------------------------------------------- ^[[0;1m|^[[0m
+^[[0;1m|^[[0m Set here                                          ^[[0;2mpermissions.outside_plan^[[0m ^[[0;1m|^[[0m
+^[[0;1m+----------------------------------------------------------------------------+^[[0m
+
+== 80 columns, under a stricter organization, on what it closes
+^[[0;1m+ When a step needs something outside the plan ------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mFor the runs you start. Whatever you pick, the plan's proofs and your^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mproject's judges stay locked, and a person decides anything that can't be^[[0m  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mundone.^[[0m                                                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;1mYour organization picked "Always ask first". Here you can only be^[[0m          ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;1mstricter.^[[0m                                                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                                                            ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;1m> ^[[0;2mo  ^[[0;1;7mGo on and say so^[[0;2m  Default^[[0m  ^[[0;2mYou see it on the step, and again before^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit ships. Changes to existing tests come^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst.^[[0m                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mYour organization picked "Always ask^[[0m       ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst". Here you can only be stricter.^[[0m     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  Ask first in some cases^[[0m    ^[[0;2mIt goes on in the rest.^[[0m                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   *  ^[[0;1mAlways ask first^[[0m           ^[[0;2mThe step waits. Steps that don't depend on^[[0m ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit go on.^[[0m                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mStay inside the plan       ^[[0;2mThe step does without it and says so.^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m -------------------------------------------------------------------------- ^[[0;1m|^[[0m
+^[[0;1m|^[[0m From your organization                            ^[[0;2mpermissions.outside_plan^[[0m ^[[0;1m|^[[0m
+^[[0;1m+----------------------------------------------------------------------------+^[[0m
+
+== 80 columns, without the case it needs
+^[[0;1m+ When a step needs something outside the plan ------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mFor the runs you start. Whatever you pick, the plan's proofs and your^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mproject's judges stay locked, and a person decides anything that can't be^[[0m  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m ^[[0;2mundone.^[[0m                                                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                                                            ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mGo on and say so^[[0;2m  Default^[[0m  ^[[0;2mYou see it on the step, and again before^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit ships. Changes to existing tests come^[[0m   ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mfirst.^[[0m                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   *  ^[[0;1mAsk first in some cases^[[0m    ^[[0;2mIt goes on in the rest.^[[0m                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;2mIn these places^[[0m                                                       ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;1m> ^[[0;2mdocs/**^[[0m                                                             ^[[0;1m|^[[0m
+^[[0;1m|^[[0m        Or past ^[[0;2m[ ^[[0m-^[[0;2m ]^[[0m files in one step                                     ^[[0;1m|^[[0m
+^[[0;1m|^[[0m      ^[[0;1mName a place or a number of files.^[[0m                                    ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mAlways ask first           ^[[0;2mThe step waits. Steps that don't depend on^[[0m ^[[0;1m|^[[0m
+^[[0;1m|^[[0m                                 ^[[0;2mit go on.^[[0m                                  ^[[0;1m|^[[0m
+^[[0;1m|^[[0m   ^[[0;2mo  ^[[0mStay inside the plan       ^[[0;2mThe step does without it and says so.^[[0m      ^[[0;1m|^[[0m
+^[[0;1m|^[[0m -------------------------------------------------------------------------- ^[[0;1m|^[[0m
+^[[0;1m|^[[0m Set here                                          ^[[0;2mpermissions.outside_plan^[[0m ^[[0;1m|^[[0m
+^[[0;1m+----------------------------------------------------------------------------+^[[0m

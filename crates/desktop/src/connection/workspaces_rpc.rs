@@ -34,6 +34,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{Page, PreflightReport, RunView};
 
 use super::DaemonConnection;
+use crate::errors::{decode_protocol_error, present_protocol_inline, task_failed_message};
 use crate::workspace::StatusNotice;
 use crate::workspaces_model::{
     runnable_projects, PlaceChoice, PlacePick, SubmitRefusal, WorkInboxState,
@@ -43,8 +44,7 @@ fn is_method_unsupported(err: &ProtocolError) -> bool {
     matches!(
         err.rule.as_deref(),
         Some("method_unsupported" | "method_not_found" | "unknown_method")
-    ) || (err.code == ErrorCode::NotFound
-        && err.to_string().to_ascii_lowercase().contains("method"))
+    ) || (err.code == ErrorCode::NotFound && err.problem.to_ascii_lowercase().contains("method"))
 }
 
 fn preview_diagnose_suggestions(
@@ -144,25 +144,15 @@ impl DaemonConnection {
                         .invoke_for_generation(expected_gen, Method::WorkspaceList, json!({}))
                         .await
                         .and_then(|v| {
-                            serde_json::from_value::<WorkspaceListResult>(v).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<WorkspaceListResult>(v)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     let orgs_res = transport
                         .invoke_for_generation(expected_gen, Method::OrganizationList, json!({}))
                         .await
                         .and_then(|v| {
-                            serde_json::from_value::<OrganizationListResult>(v).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<OrganizationListResult>(v)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     let has_ws = ws_res.as_ref().is_ok_and(|cat| !cat.items.is_empty());
                     let has_orgs = orgs_res.as_ref().is_ok_and(|list| !list.items.is_empty());
@@ -193,13 +183,8 @@ impl DaemonConnection {
                         )
                         .await
                         .and_then(|v| {
-                            serde_json::from_value::<TeamListResult>(v).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
+                            serde_json::from_value::<TeamListResult>(v)
+                                .map_err(|e| decode_protocol_error(&e))
                         });
                     let knowledge_res = transport
                         .invoke_for_generation(expected_gen, Method::KnowledgeSources, json!({}))
@@ -252,7 +237,8 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.workspace_admin.organizations_supported = true;
-                            s.workspace_admin.organizations_error = Some(err.to_string());
+                            s.workspace_admin.organizations_error =
+                                Some(present_protocol_inline(&err));
                         }
                     }
                     match teams_res {
@@ -268,13 +254,14 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.workspace_admin.teams_supported = true;
-                            s.workspace_admin.teams_error = Some(err.to_string());
+                            s.workspace_admin.teams_error = Some(present_protocol_inline(&err));
                         }
                     }
                     match ws_res {
                         Ok(catalog) => s.apply_workspace_catalog(catalog, enabled),
                         Err(err) => {
-                            s.workspace_admin.workspaces_error = Some(err.to_string());
+                            s.workspace_admin.workspaces_error =
+                                Some(present_protocol_inline(&err));
                         }
                     }
                     if let Some(knowledge) = knowledge_res {
@@ -328,9 +315,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<WorkspaceWorkflowsResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkspaceWorkflowsResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -352,7 +338,8 @@ impl DaemonConnection {
                             s.workspace_admin.workspace_workflows_error = None;
                         }
                         Ok(Err(err)) => {
-                            s.workspace_admin.workspace_workflows_error = Some(err.to_string());
+                            s.workspace_admin.workspace_workflows_error =
+                                Some(present_protocol_inline(&err));
                         }
                         Err(_) => {}
                     }
@@ -482,9 +469,7 @@ impl DaemonConnection {
                             json!(WorkspaceSaveParams { workspace: payload }),
                         )
                         .await?;
-                    serde_json::from_value::<Workspace>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<Workspace>(val).map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -520,7 +505,7 @@ impl DaemonConnection {
                             saved_ok = true;
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if err.code == ErrorCode::Conflict {
                                 had_conflict = true;
                                 if let Some(draft) = s.workspace_admin.workspace_draft.as_mut() {
@@ -534,7 +519,8 @@ impl DaemonConnection {
                             });
                         }
                         Err(err) => {
-                            s.workspace_admin.error = Some(format!("workspace.save failed: {err}"));
+                            s.workspace_admin.error =
+                                Some(task_failed_message("saving the workspace", &err));
                         }
                     }
                     cx.notify();
@@ -667,7 +653,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.workspace_admin.error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -676,7 +662,7 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.workspace_admin.error =
-                                Some(format!("workspace.remove failed: {err}"));
+                                Some(task_failed_message("removing the workspace", &err));
                         }
                     }
                     cx.notify();
@@ -794,9 +780,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<Organization>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<Organization>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -825,7 +810,7 @@ impl DaemonConnection {
                             reload = true;
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if err.code == ErrorCode::Conflict {
                                 reload = true;
                                 if let Some(draft) = s.workspace_admin.org_draft.as_mut() {
@@ -840,7 +825,7 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.workspace_admin.error =
-                                Some(format!("organization.save failed: {err}"));
+                                Some(task_failed_message("saving the organization", &err));
                         }
                     }
                     cx.notify();
@@ -947,7 +932,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.workspace_admin.error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -956,7 +941,7 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.workspace_admin.error =
-                                Some(format!("organization.remove failed: {err}"));
+                                Some(task_failed_message("removing the organization", &err));
                         }
                     }
                     cx.notify();
@@ -1059,9 +1044,7 @@ impl DaemonConnection {
                             json!(TeamSaveParams { team: payload }),
                         )
                         .await?;
-                    serde_json::from_value::<Team>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<Team>(val).map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -1087,7 +1070,7 @@ impl DaemonConnection {
                             reload = true;
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if err.code == ErrorCode::Conflict {
                                 reload = true;
                                 if let Some(draft) = s.workspace_admin.team_draft.as_mut() {
@@ -1101,7 +1084,8 @@ impl DaemonConnection {
                             });
                         }
                         Err(err) => {
-                            s.workspace_admin.error = Some(format!("team.save failed: {err}"));
+                            s.workspace_admin.error =
+                                Some(task_failed_message("saving the team", &err));
                         }
                     }
                     cx.notify();
@@ -1208,7 +1192,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.workspace_admin.error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -1216,7 +1200,8 @@ impl DaemonConnection {
                             });
                         }
                         Err(err) => {
-                            s.workspace_admin.error = Some(format!("team.remove failed: {err}"));
+                            s.workspace_admin.error =
+                                Some(task_failed_message("removing the team", &err));
                         }
                     }
                     cx.notify();
@@ -1290,9 +1275,8 @@ impl DaemonConnection {
                         )
                         .await?;
                     let role = transport.connected_role();
-                    let page = serde_json::from_value::<Page<WorkItem>>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })?;
+                    let page = serde_json::from_value::<Page<WorkItem>>(val)
+                        .map_err(|e| decode_protocol_error(&e))?;
                     Ok::<_, ProtocolError>((page, role))
                 })
                 .await;
@@ -1353,10 +1337,11 @@ impl DaemonConnection {
                             s.revalidate_workspace_and_work_permissions();
                         }
                         Ok(Err(err)) => {
-                            s.work_inbox.error = Some(err.to_string());
+                            s.work_inbox.error = Some(present_protocol_inline(&err));
                         }
                         Err(err) => {
-                            s.work_inbox.error = Some(format!("work.list failed: {err}"));
+                            s.work_inbox.error =
+                                Some(task_failed_message("loading work items", &err));
                         }
                     }
                     cx.notify();
@@ -1431,9 +1416,8 @@ impl DaemonConnection {
                         )
                         .await?;
                     let role = transport.connected_role();
-                    let page = serde_json::from_value::<Page<WorkItem>>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })?;
+                    let page = serde_json::from_value::<Page<WorkItem>>(val)
+                        .map_err(|e| decode_protocol_error(&e))?;
                     let found = page.items.into_iter().find(|item| item.id == target_id);
                     Ok::<_, ProtocolError>((found, role))
                 })
@@ -1471,23 +1455,24 @@ impl DaemonConnection {
                             s.revalidate_workspace_and_work_permissions();
                         }
                         Ok(Err(err)) => {
+                            let msg = present_protocol_inline(&err);
                             if matches!(
                                 err.code,
                                 ErrorCode::Forbidden
                                     | ErrorCode::Unauthenticated
                                     | ErrorCode::NotFound
                             ) {
-                                s.work_inbox.clear_unavailable_detail(&id, err.to_string());
+                                s.work_inbox.clear_unavailable_detail(&id, msg);
                             } else {
                                 s.work_inbox.selected_detail = None;
-                                s.work_inbox.detail_error = Some(err.to_string());
+                                s.work_inbox.detail_error = Some(msg);
                             }
                             s.revalidate_workspace_and_work_permissions();
                         }
                         Err(err) => {
                             s.work_inbox.selected_detail = None;
                             s.work_inbox.detail_error =
-                                Some(format!("work.list detail failed: {err}"));
+                                Some(task_failed_message("loading work item details", &err));
                             s.revalidate_workspace_and_work_permissions();
                         }
                     }
@@ -1567,9 +1552,8 @@ impl DaemonConnection {
                     let val = transport
                         .invoke_for_generation(expected_gen, Method::WorkDiagnose, json!(params))
                         .await?;
-                    serde_json::from_value::<WorkDiagnoseResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkDiagnoseResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -1591,11 +1575,11 @@ impl DaemonConnection {
                             s.work_inbox.diagnose_error = None;
                         }
                         Ok(Err(err)) => {
-                            s.work_inbox.diagnose_error = Some(err.to_string());
+                            s.work_inbox.diagnose_error = Some(present_protocol_inline(&err));
                         }
                         Err(err) => {
                             s.work_inbox.diagnose_error =
-                                Some(format!("work.diagnose failed: {err}"));
+                                Some(task_failed_message("diagnosing the target", &err));
                         }
                     }
                     cx.notify();
@@ -1753,9 +1737,7 @@ impl DaemonConnection {
                     let val = transport
                         .invoke_for_generation(expected_gen, Method::WorkSubmit, json!(params))
                         .await?;
-                    serde_json::from_value::<WorkItem>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkItem>(val).map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -1786,15 +1768,12 @@ impl DaemonConnection {
                             let refusal = SubmitRefusal::from(&err);
                             // A question is for whoever has the form in front of them.
                             if matches!(refusal, SubmitRefusal::Said(_)) {
-                                s.status_notice = Some(StatusNotice {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
+                                s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             }
                             s.work_inbox.submit_draft.refusal = Some(refusal);
                         }
                         Err(err) => {
-                            let why = format!("work.submit failed: {err}");
+                            let why = task_failed_message("submitting the work item", &err);
                             s.work_inbox.submit_draft.refusal = Some(why.into());
                         }
                     }
@@ -1934,9 +1913,8 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    serde_json::from_value::<PreflightReport>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<PreflightReport>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -1956,11 +1934,12 @@ impl DaemonConnection {
                             s.work_inbox.review_preflight_error = None;
                         }
                         Ok(Err(err)) => {
-                            s.work_inbox.review_preflight_error = Some(err.to_string());
+                            s.work_inbox.review_preflight_error =
+                                Some(present_protocol_inline(&err));
                         }
                         Err(err) => {
                             s.work_inbox.review_preflight_error =
-                                Some(format!("run.preflight failed: {err}"));
+                                Some(task_failed_message("running preflight checks", &err));
                         }
                     }
                     cx.notify();
@@ -2099,9 +2078,7 @@ impl DaemonConnection {
                     let val = transport
                         .invoke_for_generation(expected_gen, Method::WorkRespond, json!(params))
                         .await?;
-                    serde_json::from_value::<WorkItem>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<WorkItem>(val).map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2123,7 +2100,7 @@ impl DaemonConnection {
                             s.work_inbox.respond_error = None;
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.work_inbox.respond_error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -2132,7 +2109,7 @@ impl DaemonConnection {
                         }
                         Err(err) => {
                             s.work_inbox.respond_error =
-                                Some(format!("work.respond failed: {err}"));
+                                Some(task_failed_message("responding to the work item", &err));
                         }
                     }
                     cx.notify();
@@ -2209,9 +2186,8 @@ impl DaemonConnection {
                     let val = transport
                         .invoke_for_generation(expected_gen, Method::InitiativeCheck, json!(params))
                         .await?;
-                    serde_json::from_value::<InitiativeCheckResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<InitiativeCheckResult>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch
@@ -2233,7 +2209,7 @@ impl DaemonConnection {
                                 draft.check_result = Some(report);
                             }
                             Ok(Err(err)) => {
-                                let msg = err.to_string();
+                                let msg = present_protocol_inline(&err);
                                 draft.error = Some(msg.clone());
                                 draft.check_result = Some(InitiativeCheckResult {
                                     ok: false,
@@ -2241,7 +2217,8 @@ impl DaemonConnection {
                                 });
                             }
                             Err(err) => {
-                                draft.error = Some(format!("initiative.check failed: {err}"));
+                                draft.error =
+                                    Some(task_failed_message("checking the initiative", &err));
                             }
                         }
                     }
@@ -2333,9 +2310,8 @@ impl DaemonConnection {
                             json!(params),
                         )
                         .await?;
-                    serde_json::from_value::<InitiativeView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<InitiativeView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2368,7 +2344,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             if let Some(d) = s.initiative_panel.draft.as_mut() {
                                 d.error = Some(msg.clone());
                             }
@@ -2379,7 +2355,7 @@ impl DaemonConnection {
                             });
                         }
                         Err(err) => {
-                            let msg = format!("initiative.define failed: {err}");
+                            let msg = task_failed_message("defining the initiative", &err);
                             if let Some(d) = s.initiative_panel.draft.as_mut() {
                                 d.error = Some(msg.clone());
                             }
@@ -2495,9 +2471,8 @@ impl DaemonConnection {
                     let val = transport
                         .invoke_for_generation(expected_gen, Method::InitiativeStart, json!(params))
                         .await?;
-                    serde_json::from_value::<InitiativeView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<InitiativeView>(val)
+                        .map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2526,7 +2501,7 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
+                            let msg = present_protocol_inline(&err);
                             s.initiative_panel.error = Some(msg.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: msg,
@@ -2534,7 +2509,7 @@ impl DaemonConnection {
                             });
                         }
                         Err(err) => {
-                            let msg = format!("initiative.start failed: {err}");
+                            let msg = task_failed_message("starting the initiative", &err);
                             s.initiative_panel.error = Some(msg);
                         }
                     }
@@ -2593,9 +2568,7 @@ impl DaemonConnection {
                             json!(RunIdParams { run_id: parsed_id }),
                         )
                         .await?;
-                    serde_json::from_value::<RunView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    serde_json::from_value::<RunView>(val).map_err(|e| decode_protocol_error(&e))
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2614,14 +2587,11 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                         }
                         Err(err) => {
                             s.status_notice = Some(StatusNotice {
-                                message: format!("run.get failed: {err}"),
+                                message: task_failed_message("opening the run", &err),
                                 is_error: true,
                             });
                         }

@@ -19,7 +19,7 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
 ## Sessions
 
-| Task or role | Model | State |
+| Step or role | Model | State |
 | :--- | :--- | :--- |
 | **sort** | Haiku 5.5 | closed |
 | **plan** | Fable 5.2 | closed |
@@ -53,7 +53,7 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
 ## Sessions
 
-| Task or role | Model | Cost | State |
+| Step or role | Model | Cost | State |
 | :--- | :--- | ---: | :--- |
 | **sort** | Haiku 5.5 | $0.43 | closed |
 | **plan** | Fable 5.2 | $4.10 | closed |
@@ -95,7 +95,7 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
 ## Sessions
 
-| Task or role | Model | Used | State |
+| Step or role | Model | Used | State |
 | :--- | :--- | ---: | :--- |
 | **sort** | Haiku 5.5 | 210K tokens | closed |
 | **plan** | Fable 5.2 | 210K tokens | closed |
@@ -382,13 +382,14 @@ $26.45, over the run's limit of $25.
 2. Stop run (stop)
 
 <!-- a plan that may not fit -->
-# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node implement)
+# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (outside plan, waiting for an answer, node implement)
 
-Task retry-cap wants to change src/worker.rs. Allow it?
+Let step 2 change src/worker.rs?
+The worker has a wait of its own.
 
 ## the plan may not fit
 
-$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.
+$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.
 
 **cost**: `████████████╌╌╌╌╌╌┃╌` $15.60 of $25, $9.40 left
 

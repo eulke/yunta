@@ -52,6 +52,8 @@ mod unix_pty_gate {
     /// The most times a key is pressed on the way to something.
     const MOST_KEYS: usize = 60;
 
+    const PAGE_UP: &[u8] = b"\x1b[5~";
+
     /// Read timeout slice when draining PTY output chunks via channel (zero `sleep` calls).
     const PTY_POLL_MS: u64 = 40;
 
@@ -356,20 +358,22 @@ nodes:
 
         /// Presses `key` until the cursor is on the row that says `words`.
         fn goes_to(&mut self, words: &str, key: &[u8]) {
-            let on = |text: &str| {
-                text.lines()
-                    .any(|row| row.contains('▸') && row.contains(words))
-            };
+            self.moves_until(words, key, |row| row.contains('▸') && row.contains(words));
+        }
+
+        /// Presses `key` until a row on the screen says `words`.
+        fn reads(&mut self, words: &str, key: &[u8]) {
+            self.moves_until(words, key, |row| row.contains(words));
+        }
+
+        fn moves_until(&mut self, sought: &str, key: &[u8], is_it: impl Fn(&str) -> bool) {
             for _ in 0..MOST_KEYS {
-                if on(&self.screen_text()) {
+                if self.screen_text().lines().any(&is_it) {
                     return;
                 }
                 self.moves(key);
             }
-            panic!(
-                "the cursor does not come to {words:?}:\n{}",
-                self.screen_text()
-            );
+            panic!("no key comes to {sought:?}:\n{}", self.screen_text());
         }
 
         /// Presses Tab until Enter would do what `does` says, and presses it.
@@ -769,13 +773,13 @@ nodes:
                 "Keep timeout budget explicit in risk mitigation",
             ),
             (
-                yunta_domain::document::Part::OutOfScope,
+                yunta_domain::document::Part::LeftOut,
                 Some(yunta_domain::document::Passage { start: 1, end: 1 }),
                 "Ensure unrelated refactors remain excluded",
             ),
             (
-                yunta_domain::document::Part::Task {
-                    task: yunta_domain::id::TaskId::parse("implement-change").unwrap(),
+                yunta_domain::document::Part::Step {
+                    step: yunta_domain::id::TaskId::parse("implement-change").unwrap(),
                 },
                 None,
                 "Verify task scope touches only target file",
@@ -824,14 +828,14 @@ printf '%s' "$TEXT" >> "$1"
             pty.wait_for("the run opens at its decision", |scr| {
                 let txt = scr.contents();
                 txt.contains("Needs you")
-                    && txt.contains("Apply requested change")
+                    && txt.contains("Implement requested change cleanly.")
                     && txt.contains("Verify task scope touches only target file")
             });
 
-            // The task opens beside the thread, and a line of its change is quoted in the box.
+            // A step opens beside the thread, and a line of its change is quoted in the box.
             pty.goes_to("Apply requested change", b"\t");
             pty.send(b"\r");
-            pty.wait_for("the task beside the thread", |scr| {
+            pty.wait_for("the step beside the thread", |scr| {
                 let txt = scr.contents();
                 txt.contains("Update target file") && txt.contains("// updated")
             });
@@ -923,7 +927,7 @@ printf '%s' "$TEXT" >> "$1"
             pty.presses_enter();
             pty.wait_for("the thread has the answer", |scr| {
                 let txt = scr.contents();
-                !txt.contains("Confirm: ") && txt.contains("Round 2. No task changed.")
+                !txt.contains("Confirm: ") && txt.contains("Round 2. No step changed.")
             });
 
             pty.leaves_the_run();
@@ -1505,10 +1509,12 @@ fi
 
             pty.send(b"1");
             pty.signs("Send answers");
-            pty.wait_for("the thread has the answers", |scr| {
+            // The plan that comes of them opens at its top, and leaves the answers above it.
+            pty.wait_for("the plan that waits for a yes", |scr| {
                 let txt = scr.contents();
-                !txt.contains("Confirm: ") && txt.contains("3 answers · you answered")
+                !txt.contains("Confirm: ") && txt.contains("Approve the plan?")
             });
+            pty.reads("3 answers · you answered", PAGE_UP);
 
             pty.leaves_the_run();
             pty.send(b"q");
@@ -1717,7 +1723,7 @@ fi
             });
             read.notify_one();
             pty.wait_for("the plan that waits for an answer", |scr| {
-                scr.contents().contains("Decision on plan-gate")
+                scr.contents().contains("Approve the plan?")
             });
 
             pty.leaves_the_run();

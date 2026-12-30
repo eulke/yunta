@@ -7,7 +7,8 @@
 //! that something cut instead: the answer to what its session asked, and a run that goes on by
 //! itself after a restart of the daemon. They go on with the last session of that work, with the
 //! same one of the line, or with the next one when that session was lost to a cause that hands
-//! over.
+//! over. A failure of its node ends the work of a session, except that of one that asked a person
+//! about a step: another step failed, and this one goes on with the answer.
 //!
 //! The log says which of the two a visit is and where the line was, because the process that was
 //! walking it is gone. The rejected alternative, starting every visit at the top, asks the first
@@ -15,7 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use yunta_domain::event::{ActorKind, DecisionKind, Event, EventBody, SessionFailureCause};
+use yunta_domain::event::{
+    ActorKind, DecisionKind, Event, EventBody, SessionFailureCause, PLAN_REPLACED,
+};
 use yunta_domain::id::{DecisionId, ProviderId, RunnerName, SessionId};
 
 use crate::exec_loop::prompt::{events_of_this_call, ResolvedRunner};
@@ -40,6 +43,8 @@ pub(crate) struct CutSession {
 pub(crate) enum Next {
     /// The same one of the line, in the conversation that `handle` resumes when there is one.
     Same { handle: Option<String> },
+    /// The same runner with a new definition. Its old conversation still holds the old instructions.
+    Rebound,
     /// The one after it, because `cause` ended the session. `detail` is how the log says it.
     After {
         cause: SessionFailureCause,
@@ -66,6 +71,8 @@ struct Open<'e> {
     lost: Option<(&'e SessionFailureCause, &'e str)>,
     /// The runners whose model a person picked since it opened.
     picked: BTreeSet<&'e RunnerName>,
+    /// The runners whose definitions a person replaced while this session waited.
+    rebound: BTreeSet<&'e RunnerName>,
     /// Whether a person gave the seat of its step to a runner since it opened.
     seat_given: bool,
 }
@@ -76,29 +83,31 @@ impl CutSession {
     pub(crate) fn find(events: &[Event], work: Work<'_>, line: &[ResolvedRunner]) -> Option<Self> {
         let open = last_open(events_of_this_call(events, work.step), work)?;
         let chosen_since = open.seat_given
-            || line.first().is_some_and(|first| {
-                let mut picked = open.picked.iter();
-                picked.any(|runner| runner.as_str() == first.name)
-            });
-        let ran = |one: &&ResolvedRunner| {
-            one.provider_id == *open.provider
+            || line
+                .first()
+                .is_some_and(|first| open.picked.contains(&first.name));
+        let mut candidates = line.iter().enumerate().filter(|(_, one)| {
+            open.runner.is_none_or(|name| name == &one.name)
+                && one.provider_id == *open.provider
                 && one.model.as_deref().unwrap_or(UNSAID) == open.model
-        };
+        });
         // An adaptive runner gives each task its own level, so one with the exact level is first.
-        let exact = |one: &ResolvedRunner| ran(&one) && one.effort.as_deref() == open.effort;
-        let adaptive = |one: &ResolvedRunner| ran(&one) && one.adapts_to_the_task().is_some();
-        let place = line.iter().position(exact);
-        let place = place.or_else(|| line.iter().position(adaptive));
+        let exact = candidates
+            .clone()
+            .find(|(_, one)| one.effort.as_deref() == open.effort);
+        let place =
+            exact.or_else(|| candidates.find(|(_, one)| one.adapts_to_the_task().is_some()));
         let place = place.filter(|_| !chosen_since);
         let (at, next) = match (open.lost, place) {
             (Some((cause, detail)), place) => (
-                place.map_or(0, |at| at + 1),
+                place.map_or(0, |(at, _)| at + 1),
                 Next::After {
                     cause: cause.clone(),
                     detail: detail.to_owned(),
                 },
             ),
-            (None, Some(at)) => {
+            (None, Some((at, one))) if open.rebound.contains(&one.name) => (at, Next::Rebound),
+            (None, Some((at, _))) => {
                 let handle = open.handle.filter(|_| open.was_told);
                 let handle = handle.map(str::to_owned);
                 (at, Next::Same { handle })
@@ -128,7 +137,17 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
     for event in events {
         let body = &event.body;
         if ends(body, work) {
-            last = None;
+            // What a step beside this one came to takes nothing from what a person is asked, or
+            // answered with nobody there to read it.
+            let of_a_step_beside = work.task.is_some()
+                && matches!(
+                    body,
+                    EventBody::NodeFailed { .. } | EventBody::NodeRouted { .. }
+                );
+            let is_asked = |open: &Open<'_>| !open.asks.is_empty() || open.answered;
+            if !(of_a_step_beside && last.as_ref().is_some_and(is_asked)) {
+                last = None;
+            }
             continue;
         }
         if let EventBody::SessionOpened {
@@ -154,6 +173,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     answered: false,
                     lost: None,
                     picked: BTreeSet::new(),
+                    rebound: BTreeSet::new(),
                     seat_given: false,
                 });
             }
@@ -202,7 +222,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                 decision,
                 decision_kind:
                     kind @ (DecisionKind::Questions
-                    | DecisionKind::Scope
+                    | DecisionKind::OutsidePlan
                     | DecisionKind::Contest
                     | DecisionKind::JudgeChange
                     | DecisionKind::Reopen),
@@ -216,6 +236,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
             } => match open.asks.remove(decision) {
                 // The run goes back to an earlier step, and this one begins again after it.
                 Some(DecisionKind::Reopen) if option.as_str() != "keep" => last = None,
+                Some(_) if option.as_str() == PLAN_REPLACED => last = None,
                 Some(_) => open.answered = true,
                 None => {
                     let asked_nothing = open.asks.is_empty() && !open.answered;
@@ -224,6 +245,9 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     }
                 }
             },
+            EventBody::RunnerRebound { runner, .. } => {
+                open.rebound.insert(runner);
+            }
             EventBody::ModelPicked { pick, .. } => {
                 let is_for_it = pick.step.as_ref().is_none_or(|step| step == work.step)
                     && (pick.role.as_ref()).is_none_or(|role| Some(role) == work.role);
@@ -296,7 +320,7 @@ mod tests {
         };
         let declaration = ProviderDeclaration::resolve_checked(provider, None).unwrap();
         ResolvedRunner {
-            name: name.to_owned(),
+            name: runner(name),
             provider_id: ProviderId::parse(provider).unwrap(),
             kind: declaration.kind,
             declaration,
@@ -321,7 +345,7 @@ mod tests {
             cli: None,
             effort: one.effort,
             review_role: None,
-            runner_name: Some(runner(&one.name)),
+            runner_name: Some(one.name),
             goes_on_from: None,
             launch: SessionLaunch::example(),
         }
@@ -368,6 +392,7 @@ mod tests {
             parked_session: Some(id(number)),
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         }
     }
 
@@ -382,6 +407,7 @@ mod tests {
             text: None,
             checked_revision: None,
             how: DecisionResolutionHow::Person,
+            outside_plan: None,
         }
     }
 
@@ -422,6 +448,7 @@ mod tests {
             plan_origin: None,
             spec_digest: None,
             spec_origin: None,
+            closed_by: yunta_domain::event::TaskCloser::Engine,
         }
     }
 
@@ -492,6 +519,7 @@ mod tests {
         };
         let how = match cut.next {
             Next::Same { handle } => handle.unwrap_or_else(|| "no handle".to_owned()),
+            Next::Rebound => "fresh".to_owned(),
             Next::After { detail, .. } => format!("after, {detail}"),
             Next::Other => "other".to_owned(),
         };
@@ -505,13 +533,26 @@ mod tests {
     /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
     #[test]
     fn a_line_goes_on_where_the_log_says_its_work_was_cut() {
-        use DecisionKind::{Questions, Reopen};
+        use DecisionKind::{OutsidePlan, Questions, Reopen};
         let opus = |number| opens(number, "builder claude opus high");
         let astra = |number| opens(number, "spare codex astra low");
+        let mut unnamed = astra(1);
+        if let EventBody::SessionOpened { runner_name, .. } = &mut unnamed {
+            *runner_name = None;
+        }
         let fails = || EventBody::NodeFailed {
             node: step(),
             visit: 1,
             failure: Failure::Session { cause: FLAGGED },
+        };
+        let rebind = |name| EventBody::RunnerRebound {
+            runner: runner(name),
+            config: yunta_domain::config::RunnerConfig {
+                personality: Some("Check the evidence.".parse().unwrap()),
+                ..yunta_domain::config::RunnerConfig::new(ProviderId::parse("claude").unwrap())
+            },
+            versions: BTreeMap::new(),
+            warnings: Vec::new(),
         };
         let routed = || EventBody::NodeRouted {
             from: step(),
@@ -527,6 +568,12 @@ mod tests {
                 daemon,
                 vec![opus(1), turn(1), resumes(None)],
                 "0 handle-1",
+            ),
+            (
+                "a restart with no runner name in the log",
+                daemon,
+                vec![unnamed, turn(1), resumes(None)],
+                "1 handle-1",
             ),
             (
                 "a restart before the session was told a thing",
@@ -597,6 +644,68 @@ mod tests {
                 "a step that failed",
                 daemon,
                 vec![opus(1), turn(1), lost(1, Some(FLAGGED)), fails()],
+                "begins",
+            ),
+            (
+                "a step beside it that failed while the question waits",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    answer("approve"),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "an answer after the waiting runner gets new instructions",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    rebind("builder"),
+                    answer("approve"),
+                ],
+                "0 fresh, answered",
+            ),
+            (
+                "an answer after a different runner gets new instructions",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    rebind("reviewer"),
+                    answer("approve"),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "a step beside it that failed before anybody read the answer",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    answer("approve"),
+                    fails(),
+                    routed(),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "a question of a plan that another one replaced",
+                daemon,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    answer(PLAN_REPLACED),
+                ],
                 "begins",
             ),
             (

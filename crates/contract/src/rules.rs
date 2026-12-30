@@ -28,13 +28,22 @@ pub enum RuleId {
     RecommendationValid,
     DependsAcyclic,
     ShapesOwned,
+    PlanSays,
+    PlanNames,
+    PlanSums,
+    PlanOrder,
+    PlanWayBack,
+    PlanPicture,
+    PlanBeforeWork,
+    PlanInOneGo,
     ObjectSize,
     NotesOwed,
+    TestsOwed,
     ProtectedPaths,
     SilencersForbidden,
     ToolNotOffered,
-    /// The session ended before its CLI heard of it. Not a rule of [`RULES`]: no session can keep
-    /// it, so no contract says it.
+    /// The turn or session ends before the tool can finish. The agent cannot correct the
+    /// call in that turn, so this refusal stays out of [`RULES`].
     SessionOver,
 }
 
@@ -57,8 +66,17 @@ impl RuleId {
             Self::RecommendationValid => "recommendation-valid",
             Self::DependsAcyclic => "depends-acyclic",
             Self::ShapesOwned => "shapes-owned",
+            Self::PlanSays => "plan-says",
+            Self::PlanNames => "plan-names",
+            Self::PlanSums => "plan-sums",
+            Self::PlanOrder => "plan-order",
+            Self::PlanWayBack => "plan-way-back",
+            Self::PlanPicture => "plan-picture",
+            Self::PlanBeforeWork => "plan-before-work",
+            Self::PlanInOneGo => "plan-in-one-go",
             Self::ObjectSize => "object-size",
             Self::NotesOwed => "notes-owed",
+            Self::TestsOwed => "tests-owed",
             Self::ProtectedPaths => "protected-paths",
             Self::SilencersForbidden => "silencers-forbidden",
             Self::ToolNotOffered => "tool-not-offered",
@@ -73,10 +91,15 @@ pub enum RuleScope {
     All,
     Writers,
     Planners,
+    /// Those that build the plan they write.
+    PlannersOfTheirOwn,
+    /// Those that write a plan which one agent builds whole.
+    PlannersForOneAgent,
     SpecWriters,
     Reviewers,
     Recommenders,
     CarryingNotes,
+    AnsweringForTests,
 }
 
 /// One row of the canonical rules table tying contract prose to engine refusals.
@@ -98,20 +121,24 @@ pub struct ToolRefusal {
     pub remedy: String,
 }
 
+/// What is handed in comes back once with everything wrong in it, whatever rules it breaks, so what
+/// to do about it is the same for every one of them.
+const MEND_IT: &str = "Fix every line above, each at its pointer, and send it again. A document can also be patched with `patch_submission`.";
+
 /// Canonical table of all session contract rules.
 pub const RULES: &[RuleRow] = &[
     RuleRow {
         id: RuleId::Shape,
         scope: RuleScope::All,
-        sentence: "Submitted documents must match their declared schema with no unknown fields.",
+        sentence: "A document you submit must have the shape this contract shows, with no field of your own.",
         refusal_why: "Submitted document violates its required schema.",
-        remedy: "Fix every listed field error or use `patch_submission` on the failing field.",
+        remedy: MEND_IT,
     },
     RuleRow {
         id: RuleId::CriteriaPresent,
         scope: RuleScope::Planners,
-        sentence: "Every task in a `tasks` plan must declare at least one criterion.",
-        refusal_why: "Task declares no criteria.",
+        sentence: "In a plan this run builds, every step without a `who` must declare at least one criterion. A step with a `who` is not for an agent, and the run asks a person when it is done.",
+        refusal_why: "Step declares no criteria.",
         remedy: "Add at least one `cmd`, `run`, or `gone` criterion with `proves`.",
     },
     RuleRow {
@@ -138,30 +165,30 @@ pub const RULES: &[RuleRow] = &[
     RuleRow {
         id: RuleId::UnprovenDeclared,
         scope: RuleScope::Planners,
-        sentence: "A task whose criteria are all guards must explain why with `unproven: <reason>`.",
-        refusal_why: "Task has only guard criteria and omits `unproven`.",
+        sentence: "A step whose criteria are all guards must explain why with `unproven: <reason>`.",
+        refusal_why: "Step has only guard criteria and omits `unproven`.",
         remedy: "Add a red-to-green proof criterion or declare `unproven` explaining the refactor/docs change.",
     },
     RuleRow {
         id: RuleId::ScopeAllowed,
         scope: RuleScope::Writers,
-        sentence: "Edit only paths inside your declared `scope`; request extra paths via `request_scope`.",
-        refusal_why: "Path falls outside declared scope or touches a protected path.",
-        remedy: "Revert out-of-scope edits or call `request_scope` before editing.",
+        sentence: "Edit the files your plan or your `scope` names. For any other, say why with `go_outside_plan`.",
+        refusal_why: "A changed file is not in the plan or the scope of this step.",
+        remedy: "Say why you need it with `go_outside_plan`, or put it back.",
     },
     RuleRow {
         id: RuleId::JudgeChangeDeclared,
         scope: RuleScope::Planners,
-        sentence: "Naming a configured `judges` file in task scope opens a person decision before the task runs.",
-        refusal_why: "Task scope modifies a protected judge file without person approval.",
+        sentence: "Naming a configured `judges` file in the scope of a step opens a person decision before the step runs.",
+        refusal_why: "Step scope modifies a protected judge file without person approval.",
         remedy: "Remove the judge file from scope or wait for person approval.",
     },
     RuleRow {
         id: RuleId::SpecCoversPlan,
         scope: RuleScope::SpecWriters,
-        sentence: "A `spec` must reference only tasks declared in the plan and write only inside each task's scope.",
-        refusal_why: "Spec targets an unknown task or a path outside that task's scope.",
-        remedy: "Align `spec` task ids and file paths with the accepted plan.",
+        sentence: "A `spec` must name only steps of the plan and write only inside the scope of each one.",
+        refusal_why: "Spec names a step the plan does not have, or a path outside its scope.",
+        remedy: "Align the ids and the file paths of `spec` with the steps of the accepted plan.",
     },
     RuleRow {
         id: RuleId::SpecRed,
@@ -194,16 +221,72 @@ pub const RULES: &[RuleRow] = &[
     RuleRow {
         id: RuleId::DependsAcyclic,
         scope: RuleScope::Planners,
-        sentence: "Task `depends_on` and shape `uses` dependencies must reference declared tasks with no cycles.",
-        refusal_why: "Plan task dependency graph contains an unknown task or cycle.",
-        remedy: "Remove the cyclic or dangling task dependency.",
+        sentence: "No step may wait for itself through `depends_on` and the shapes it `uses`.",
+        refusal_why: "Some steps of the plan wait for each other in a circle.",
+        remedy: "Remove the dependency that closes the circle.",
     },
     RuleRow {
         id: RuleId::ShapesOwned,
         scope: RuleScope::Planners,
-        sentence: "Every `shape` must be owned by a task in the plan, every `uses` must name a declared shape, and only the owner may edit its file.",
+        sentence: "Every `shape` must be owned by a step of the plan, every `uses` must name a declared shape, and only the owner may edit its file.",
         refusal_why: "Shape owner is missing, `uses` names an unknown shape, or a non-owner edits the shape file.",
-        remedy: "Assign each shape to a task in the plan and keep its file inside that owner's scope.",
+        remedy: "Assign each shape to a step of the plan and keep its file inside that owner's scope.",
+    },
+    RuleRow {
+        id: RuleId::PlanSays,
+        scope: RuleScope::Planners,
+        sentence: "A plan must say what a person needs to answer it: one claim somebody can check, why and where that comes from, what each step does, what stays the same, and for each risk how it shows and what is done then.",
+        refusal_why: "The plan leaves out something a person needs to answer it.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanNames,
+        scope: RuleScope::Planners,
+        sentence: "Name only what is there: the steps, choices and parts this plan has, and in `why.from` a `<path>:<line>` that exists in the tree.",
+        refusal_why: "The plan names something that is not there.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanSums,
+        scope: RuleScope::Planners,
+        sentence: "The rows of `money` must add up to its `total`, and the total for everybody must fit in `at_most`.",
+        refusal_why: "The amounts of the plan do not add up.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanOrder,
+        scope: RuleScope::Planners,
+        sentence: "A plan with dates must say in `starts` the day it can begin, and may ask a person nothing before what the question waits for is done.",
+        refusal_why: "The dates of the plan do not fit its steps.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanWayBack,
+        scope: RuleScope::Planners,
+        sentence: "A step whose `undo` is `never` must have `ask_first`, or wait for one that has no way back either and has it.",
+        refusal_why: "The plan does something nobody can take back and asks nobody before.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanPicture,
+        scope: RuleScope::Planners,
+        sentence: "A `picture` must fit a phone: few boxes, moments in order inside its line, and an image of plain shapes and texts that loads nothing from outside.",
+        refusal_why: "The drawing of the plan cannot be drawn.",
+        remedy: MEND_IT,
+    },
+    RuleRow {
+        id: RuleId::PlanBeforeWork,
+        scope: RuleScope::PlannersOfTheirOwn,
+        sentence: "When a step of your plan has `who`, `ask_first` or `not_before`, or the plan has `starts`, submit it before you change any file. That ends your session, and the run builds the plan step by step, each step on a commit of its own.",
+        refusal_why: "Files changed before a plan that stops in the middle was submitted.",
+        remedy: "Put every file listed above back as it was, then submit the plan again.",
+    },
+    RuleRow {
+        id: RuleId::PlanInOneGo,
+        scope: RuleScope::PlannersForOneAgent,
+        sentence: "One agent builds your whole plan in one go and nobody can stop it in the middle, so the plan has no `starts` and no step has `who`, `ask_first` or `not_before`. What needs one of them, as something nobody can take back, goes in `limits.left_out`.",
+        refusal_why: "The plan stops in the middle and the agent that builds it does not.",
+        remedy: MEND_IT,
     },
     RuleRow {
         id: RuleId::ObjectSize,
@@ -218,6 +301,13 @@ pub const RULES: &[RuleRow] = &[
         sentence: "Answer every carried person note via `answer_note` before ending your closing turn.",
         refusal_why: "One or more carried person notes were left unanswered.",
         remedy: "Call `answer_note` for each numbered note stating what you changed or why not.",
+    },
+    RuleRow {
+        id: RuleId::TestsOwed,
+        scope: RuleScope::AnsweringForTests,
+        sentence: "Say of every test from before the run listed in your visit whether it had to change, via `answer_test`, before ending your closing turn.",
+        refusal_why: "One or more tests from before the run were left without an answer.",
+        remedy: "Call `answer_test` for each test listed in your visit, by its path there.",
     },
     RuleRow {
         id: RuleId::ProtectedPaths,

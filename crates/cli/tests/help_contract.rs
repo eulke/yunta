@@ -41,6 +41,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
     for required in [
         "Usage: yunta",
         "--json",
+        "--verbose",
         "--socket",
         "--server",
         "init",
@@ -169,6 +170,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
 #[test]
 fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_parity() {
     use std::path::PathBuf;
+    use yunta_domain::id::Timestamp;
     use yunta_protocol::methods::{Method, Role};
     use yunta_protocol::views::{
         AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
@@ -250,7 +252,9 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     let provider_usage = format!("Usage: {bin_label} provider");
     let provider_models_usage = format!("Usage: {bin_label} provider models");
     let doctor_usage = format!("Usage: {bin_label} doctor");
-    let mut help_cases: Vec<(&[&str], Vec<&str>)> = vec![
+    #[cfg(unix)]
+    let restore_usage = format!("Usage: {bin_label} restore");
+    let help_cases: Vec<(&[&str], Vec<&str>)> = vec![
         (
             &["migrate", "--help"],
             vec![
@@ -299,11 +303,9 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         ),
         (&["decide", "--help"], vec!["--model", "retry"]),
         (&["doctor", "--help"], vec![doctor_usage.as_str()]),
+        #[cfg(unix)]
+        (&["restore", "--help"], vec![restore_usage.as_str()]),
     ];
-    #[cfg(unix)]
-    let restore_usage = format!("Usage: {bin_label} restore");
-    #[cfg(unix)]
-    help_cases.push((&["restore", "--help"], vec![restore_usage.as_str()]));
 
     for (args, expected_tokens) in help_cases {
         let out = Command::new(bin).args(args).output().unwrap();
@@ -430,8 +432,12 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (Method::ProviderModels, &models_val),
         (Method::RunPreflight, &preflight_val),
     ] {
-        let doc = yunta_render::method_views::render_method_typed(method, val)
-            .unwrap_or_else(|| panic!("yunta-render missing typed renderer for {}", method.name()));
+        let doc = yunta_render::method_views::render_method_typed(
+            method,
+            val,
+            yunta_render::plan::card::Reading::at(Timestamp::example()),
+        )
+        .unwrap_or_else(|| panic!("yunta-render missing typed renderer for {}", method.name()));
         let rendered = term.draw(&doc);
         assert!(
             !rendered.trim().is_empty() && !rendered.trim_start().starts_with('{'),

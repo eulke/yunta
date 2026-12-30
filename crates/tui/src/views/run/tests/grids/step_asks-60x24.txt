@@ -1,0 +1,24 @@
+ yunta / Runs / T43PPM                            Connected
+ Give the attempts of each webhook a log of their own
+ Needs you  Step 2 waits for you. Step 3 goes on.     $0.06
+ ? change ── ◆ ship
+─────────────────────────────────────────── 34 more above ──
+ Stays the same: everything the steps do not name. No
+ choices were made for you. No risks found.
+
+ Read 1 source  Where this comes from
+
+ ● guide builder · Opus 5.6 · High                    5 s ▴
+   The guide says nothing of where the attempts are. I am
+   adding a sentence.
+   · Running grep -n 'attempts/' docs/webhooks…  active now
+
+┌ ? Is step 2 done? ───────────────────────────────────────┐
+│   Look for a delivery in the new log. They take one that │
+│   a customer asked about this week, and say if a line is │
+│   missing. The support team does it. It leaves their     │
+│   yes, or the line they miss.                            │
+│ Add a note to your answer…                               │
+│ Answer change ▾         2 [Leave it out]  1 [It is done] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

@@ -1,0 +1,75 @@
+{
+  "claim": "The invoice button says what it does",
+  "why": {
+    "reason": "“Submit” does not tell people that the invoice leaves for the customer. Support explains it about twice a week.",
+    "from": [
+      "web/src/invoices/Form.tsx:88"
+    ]
+  },
+  "picture": {
+    "title": "One word changes, in one place",
+    "note": "A test reads the button and fails today.",
+    "draw": {
+      "kind": "words",
+      "was": "Submit",
+      "now": "Send invoice"
+    }
+  },
+  "steps": [
+    {
+      "id": "word",
+      "title": "Change the word on the button",
+      "does": "Changes the text of the button. What it does stays the same.",
+      "takes": "4m",
+      "scope": [
+        "web/src/invoices/Form.tsx",
+        "web/src/invoices/Form.test.tsx"
+      ],
+      "criteria": [
+        {
+          "cmd": "npx vitest run Form",
+          "proves": "The button reads “Send invoice”",
+          "proof": [
+            "web/src/invoices/Form.test.tsx"
+          ]
+        }
+      ],
+      "changes": [
+        {
+          "at": "web/src/invoices/Form.tsx",
+          "what": "Changes the text of the button. What it does stays the same.",
+          "code": "<Button type=\"submit\">\n  Send invoice\n</Button>"
+        },
+        {
+          "at": "web/src/invoices/Form.test.tsx",
+          "what": "The test of this step",
+          "code": "expect(button).toHaveTextContent(\"Send invoice\")"
+        }
+      ]
+    }
+  ],
+  "work_cost": 0.15,
+  "meanwhile": "Nothing reaches customers until you ship.",
+  "outside": [
+    {
+      "what": "The invoice form",
+      "note": "one button says something else",
+      "touch": "changes",
+      "unit": "screen",
+      "steps": [
+        "word"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "What the button does, and every other form."
+    ]
+  },
+  "sources": {
+    "read": [
+      "web/src/invoices/Form.tsx",
+      "web/src/invoices/Form.test.tsx"
+    ]
+  }
+}

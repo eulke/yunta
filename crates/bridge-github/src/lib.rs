@@ -142,7 +142,10 @@ impl GitHub {
         let written = async move {
             let written =
                 tokio::task::spawn_blocking(move || forge.post_comment(number, &text)).await;
-            let written = written.map_err(|lost| ProtocolError::internal(lost.to_string()))?;
+            let written = written.map_err(|lost| {
+                tracing::warn!(%lost, number, "GitHub comment task failed");
+                ProtocolError::internal("Could not complete the GitHub comment request.")
+            })?;
             written.map_err(not_written)
         };
         self.deliveries.once(&name, written).await

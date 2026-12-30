@@ -7,6 +7,7 @@ import { type Marked, marked } from "../../lib/marks";
 import { ordinal, visited } from "../../lib/visits";
 import { counted } from "../../lib/words";
 import type { ThreadEntryBody } from "../../protocol/generated";
+import { markedVisit } from "./runView";
 import { failureSays } from "./runWindow";
 
 type StepBody = Extract<ThreadEntryBody, { kind: "step" }>;
@@ -22,7 +23,7 @@ export function isVisit(body: ThreadEntryBody): body is VisitBody {
  *  must answer. */
 export function stands(row: VisitBody): Marked {
   return row.kind === "step"
-    ? marked("VisitState", row.state, "unknown")
+    ? markedVisit(row, "unknown")
     : marked("ChecksState", row.state, "unknown");
 }
 

@@ -1,0 +1,129 @@
+== 80 columns, closed
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mNothing is written until you answer^[[0m           ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------- 16 more above --
+ # ^[[0;2mdecides when it ends^[[0m   :,, ^[[0;2mhas time to spare^[[0m
+                                                      ^[[0;2m0^[[0m    ^[[0;2m2^[[0m     ^[[0;2m4^[[0m    ^[[0;2m6^[[0m   ^[[0;2m8 min^[[0m
+ 1  ^[[0;1mCap the delay at one minute^[[0m                       #########################
+    ^[[0;2msrc/retry.rs^[[0m
+ 2  ^[[0;1mStop the overflow at attempt 64^[[0m                   ::::::::::::::::::::::^[[0;2m,,,^[[0m
+    ^[[0;2msrc/retry.rs - 1 min to spare^[[0m
+
+ ^[[0;1mChoices made for you^[[0m
+ ^[[0;1mWhere does the limit live?^[[0m
+^[[0;1m>^[[0m* ^[[0;1;7mIn a constant^[[0m  ^[[0;2mNobody asked to change it.^[[0m
+ ^[[0;2m5 more below -^[[0m G^[[0;2m goes to the end^[[0m
++ ^[[0;1;7m?^[[0m ^[[0;1mChanges 1 file on a branch.^[[0m -----------------------------------------------+
+|   It works on its own v. It asks you again before it ships, or if it gets    |
+|   stuck.                                                                     |
+|   2 steps. review recommends Approve plan: It covers the request.            |
+|   ^[[0;1m1 step has no proof.^[[0m                                                       |
+| ^[[0;2mWhat should change in the plan?^[[0m                                              |
+|             2 [Adjust plan <- plan]  1 ^[[0;1m[Approve plan -> build - recommended]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  Enter^[[0m Quote in note^[[0;1m  a^[[0m Ask about this^[[0;1m  1 2^[[0m Answer^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, open
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mNothing is written until you answer^[[0m           ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------- 16 more above --
+ # ^[[0;2mdecides when it ends^[[0m   :,, ^[[0;2mhas time to spare^[[0m
+                                                      ^[[0;2m0^[[0m    ^[[0;2m2^[[0m     ^[[0;2m4^[[0m    ^[[0;2m6^[[0m   ^[[0;2m8 min^[[0m
+ 1  ^[[0;1mCap the delay at one minute^[[0m                       #########################
+    ^[[0;2msrc/retry.rs^[[0m
+ 2  ^[[0;1mStop the overflow at attempt 64^[[0m                   ::::::::::::::::::::::^[[0;2m,,,^[[0m
+    ^[[0;2msrc/retry.rs - 1 min to spare^[[0m
+ ^[[0;2m9 more below -^[[0m G^[[0;2m goes to the end^[[0m
++ ^[[0;1;7m?^[[0m ^[[0;1mChanges 1 file on a branch.^[[0m -----------------------------------------------+
+|   ^[[0;1m1 step has no proof.^[[0m                                                       |
+|                                                                              |
+|   ^[[0;2mOnly for this plan^[[0m                                                         |
+|^[[0;1m>^[[0m  *  ^[[0;1;7mGo on and say so^[[0m      ^[[0;2mYou see it on the step, and again before it^[[0m       |
+|                            ^[[0;2mships. Changes to existing tests come first.^[[0m      |
+|   ^[[0;2mo  ^[[0mAlways ask first      ^[[0;2mThe step waits. Steps that don't depend on it go^[[0m  |
+|                            ^[[0;2mon.^[[0m                                               |
+|   ^[[0;2mo  ^[[0mStay inside the plan  ^[[0;2mThe step does without it and says so.^[[0m             |
+| ^[[0;2mWhat should change in the plan?^[[0m                                              |
+|             2 [Adjust plan <- plan]  1 ^[[0;1m[Approve plan -> build - recommended]^[[0m |
++--------------------------------------------------------------- ^[[0;2m3 more above^[[0m -+
+^[[0;1m  UpDown^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 80 columns, another one picked
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mNothing is written until you answer^[[0m           ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------- 16 more above --
+ # ^[[0;2mdecides when it ends^[[0m   :,, ^[[0;2mhas time to spare^[[0m
+                                                      ^[[0;2m0^[[0m    ^[[0;2m2^[[0m     ^[[0;2m4^[[0m    ^[[0;2m6^[[0m   ^[[0;2m8 min^[[0m
+ 1  ^[[0;1mCap the delay at one minute^[[0m                       #########################
+    ^[[0;2msrc/retry.rs^[[0m
+ 2  ^[[0;1mStop the overflow at attempt 64^[[0m                   ::::::::::::::::::::::^[[0;2m,,,^[[0m
+    ^[[0;2msrc/retry.rs - 1 min to spare^[[0m
+ ^[[0;2m9 more below -^[[0m G^[[0;2m goes to the end^[[0m
++ ^[[0;1;7m?^[[0m ^[[0;1mChanges 1 file on a branch.^[[0m -----------------------------------------------+
+|   ^[[0;1m1 step has no proof.^[[0m                                                       |
+|                                                                              |
+|   ^[[0;2mOnly for this plan^[[0m                                                         |
+|   ^[[0;2mo  ^[[0mGo on and say so      ^[[0;2mYou see it on the step, and again before it^[[0m       |
+|                            ^[[0;2mships. Changes to existing tests come first.^[[0m      |
+|^[[0;1m>^[[0m  *  ^[[0;1;7mAlways ask first^[[0m      ^[[0;2mThe step waits. Steps that don't depend on it go^[[0m  |
+|                            ^[[0;2mon.^[[0m                                               |
+|   ^[[0;2mo  ^[[0mStay inside the plan  ^[[0;2mThe step does without it and says so.^[[0m             |
+| ^[[0;2mWhat should change in the plan?^[[0m                                              |
+|             2 [Adjust plan <- plan]  1 ^[[0;1m[Approve plan -> build - recommended]^[[0m |
++--------------------------------------------------------------- ^[[0;2m3 more above^[[0m -+
+^[[0;1m  UpDown^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 80 columns, closed again, for this plan alone
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mNothing is written until you answer^[[0m           ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------- 16 more above --
+ # ^[[0;2mdecides when it ends^[[0m   :,, ^[[0;2mhas time to spare^[[0m
+                                                      ^[[0;2m0^[[0m    ^[[0;2m2^[[0m     ^[[0;2m4^[[0m    ^[[0;2m6^[[0m   ^[[0;2m8 min^[[0m
+ 1  ^[[0;1mCap the delay at one minute^[[0m                       #########################
+    ^[[0;2msrc/retry.rs^[[0m
+ 2  ^[[0;1mStop the overflow at attempt 64^[[0m                   ::::::::::::::::::::::^[[0;2m,,,^[[0m
+    ^[[0;2msrc/retry.rs - 1 min to spare^[[0m
+
+ ^[[0;1mChoices made for you^[[0m
+ ^[[0;1mWhere does the limit live?^[[0m
+ * ^[[0;1mIn a constant^[[0m  ^[[0;2mNobody asked to change it.^[[0m
+ ^[[0;2m5 more below -^[[0m G^[[0;2m goes to the end^[[0m
++ ^[[0;1;7m?^[[0m ^[[0;1mChanges 1 file on a branch.^[[0m -----------------------------------------------+
+|^[[0;1m>^[[0m  It ^[[0;1;7masks you before it goes outside the plan v^[[0m, before it ships, and if it  |
+|   gets stuck. Only for this plan.                                            |
+|   2 steps. review recommends Approve plan: It covers the request.            |
+|   ^[[0;1m1 step has no proof.^[[0m                                                       |
+| ^[[0;2mWhat should change in the plan?^[[0m                                              |
+|             2 [Adjust plan <- plan]  1 ^[[0;1m[Approve plan -> build - recommended]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  Enter^[[0m Change it for this plan^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, on one nobody can pick
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mNeeds you^[[0m  ^[[0;2mNothing is written until you answer^[[0m           ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+---------------------------------------------------------------- 5 more above --
+ ^[[0;1mPlan^[[0m
+
+ ^[[0;1mCaps the delay and stops the overflow.^[[0m
+ Each delay doubles with no limit.
+ ^[[0;2mThe request^[[0m
+
+ ^[[0;2m20 more below -^[[0m G^[[0;2m goes to the end^[[0m
++ ^[[0;1;7m?^[[0m ^[[0;1mChanges 1 file on a branch.^[[0m -----------------------------------------------+
+|   ^[[0;2mOnly for this plan^[[0m                                                         |
+|^[[0;1m>^[[0m  ^[[0;2mo  ^[[0;1;7mGo on and say so^[[0m         ^[[0;2mYou see it on the step, and again before it^[[0m    |
+|                               ^[[0;2mships. Changes to existing tests come first.^[[0m   |
+|                               ^[[0;2mYour organization picked "Ask first in some^[[0m    |
+|                               ^[[0;2mcases". Here you can only be stricter.^[[0m         |
+|   ^[[0;2mo  ^[[0mAsk first in some cases  ^[[0;2mIn migrations/**. It goes on in the rest.^[[0m      |
+|   *  ^[[0;1mAlways ask first^[[0m         ^[[0;2mThe step waits. Steps that don't depend on it^[[0m  |
+|                               ^[[0;2mgo on.^[[0m                                         |
+| ^[[0;2mWhat should change in the plan?^[[0m                                              |
+|             2 [Adjust plan <- plan]  1 ^[[0;1m[Approve plan -> build - recommended]^[[0m |
++------------------------------------------------------ ^[[0;2m6 more above, 1 below^[[0m -+
+^[[0;1m  UpDown^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys

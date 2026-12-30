@@ -8,11 +8,14 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::json;
+use yunta_domain::id::Digest;
+use yunta_domain::plan::card::PlanStanding;
 use yunta_protocol::thread::{ChecksState, RunThread, ThreadEntry};
 use yunta_render::run_window::{held_open, rows_kept};
 use yunta_testkit::run_thread::RecordedRun;
 
-/// One line of `rows_kept.json`. Each row is a visit to the checks, whatever its name says.
+/// One line of `rows_kept.json`. Each row is a visit to the checks, whatever its name says, or a
+/// round of a plan.
 #[derive(Deserialize)]
 struct Case {
     case: String,
@@ -41,6 +44,8 @@ struct Row {
     inside: Vec<Self>,
     #[serde(default)]
     over: bool,
+    /// How the plan of a round stands.
+    plan: Option<PlanStanding>,
 }
 
 const fn failed() -> ChecksState {
@@ -52,12 +57,18 @@ fn entries(rows: Vec<Row>) -> Vec<ThreadEntry> {
         let sign = row
             .sign
             .map(|total| json!({"total": total, "title": "", "parts": []}));
-        let entry = json!({"id": row.id, "at": 0, "body": {
-            "kind": "checks", "commit": "", "label": "", "state": row.state, "passed": 0,
-            "failed": 0, "visit": 1, "failures": [], "sign": sign, "inside": entries(row.inside),
-            "over": row.over,
-        }});
-        serde_json::from_value(entry).unwrap()
+        let body = match row.plan {
+            Some(standing) => json!({
+                "kind": "plan", "node": "plan", "document": Digest::example(), "round": 1,
+                "card": {"title": "", "standing": standing, "blocks": []},
+            }),
+            None => json!({
+                "kind": "checks", "commit": "", "label": "", "state": row.state, "passed": 0,
+                "failed": 0, "visit": 1, "failures": [], "sign": sign,
+                "inside": entries(row.inside), "over": row.over,
+            }),
+        };
+        serde_json::from_value(json!({"id": row.id, "at": 0, "body": body})).unwrap()
     };
     rows.into_iter().map(entry).collect()
 }

@@ -41,6 +41,7 @@ use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, Digest, NodePath, ProviderId, RunId, SessionId, Timestamp};
 use yunta_domain::model::{ExactModel, ModelPick};
+use yunta_domain::outside_plan::OutsidePlan;
 use yunta_domain::spend::MeterLevel;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{PartNote, Role};
@@ -182,6 +183,15 @@ pub enum Step {
     /// Taps the amount that reads `amount`.
     TapAmount {
         amount: String,
+    },
+    /// Presses the words of the box that open how far the run goes by itself, or closes it when it
+    /// is not `open`.
+    ShowLeeway {
+        open: bool,
+    },
+    /// Picks the option of it that reads `option`, and looks at the options still.
+    PickLeeway {
+        option: String,
     },
     /// Presses the button of the box that reads `button`.
     Press {
@@ -676,6 +686,9 @@ pub struct SentAnswer {
     pub answers: BTreeMap<String, Value>,
     #[serde(default)]
     pub model: Option<ModelPick>,
+    /// How far the run goes by itself, picked for the plan it approves.
+    #[serde(default)]
+    pub outside_plan: Option<OutsidePlan>,
     /// The revision of the run it stands for.
     pub revision: u64,
 }
@@ -784,6 +797,10 @@ pub struct ShownBox {
     pub asks: Option<ShownAsks>,
     pub done: Option<Vec<String>>,
     pub heading: Option<String>,
+    /// How far the run goes by itself after the yes, the whole line.
+    pub leeway: Option<String>,
+    /// The ways it can go, while they show.
+    pub leeway_options: Option<Vec<ShownLeeway>>,
     pub details: Option<Vec<String>>,
     /// What a published operation was given.
     pub unchecked_inputs: Option<BTreeMap<String, String>>,
@@ -816,6 +833,19 @@ pub enum ShownAsks {
     Decision,
     Questions,
     Failure,
+}
+
+/// One way for the run to go on after the yes to a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownLeeway {
+    pub name: String,
+    pub says: String,
+    #[serde(default)]
+    pub picked: bool,
+    /// Why nobody can pick it.
+    #[serde(default)]
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

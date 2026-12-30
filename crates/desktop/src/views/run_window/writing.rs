@@ -7,48 +7,48 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Hsla,
-    MouseButton, Role, SharedString, Stateful, Window,
+    canvas, div, prelude::*, px, AnyElement, App, Context, Div, Entity, Focusable, FontWeight,
+    Hsla, MouseButton, Role, SharedString, Stateful, Window,
 };
 use surco_tokens::Tone;
 use yunta_domain::mark::Marked;
 use yunta_render::mark::tone_of;
 use yunta_render::run_window::{
-    Action, Asks, Button, KeptNote, LineTone, Press, TonedLine, Writing, WritingBox,
+    Action, Asks, Audience, Button, KeptNote, LineTone, Press, TonedLine, Writing, WritingBox,
     UNCHECKED_INPUTS,
 };
 
 use super::amounts::{band, may_not_fit};
 use super::choose::Value;
 use super::fields::Field;
+use super::leeway::open_ways;
 use super::paint::ink_of;
 use super::piece::{tone_of_telling, Does};
 use super::text::with_code;
 use super::{RunWindowView, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::Icon;
+use crate::views::components::{runner_face, tip, Icon, RunnerMark};
 use crate::views::picker::focus_ring;
 use crate::views::signs::sign;
 use crate::views::text_input::TextInput;
-use crate::views::writing_box::{inner_corner, writing_box, COLUMN_WIDTH, SEND_KEYS};
+use crate::views::writing_box::{
+    box_corner, delivery_bar, writing_area, writing_box, writing_column, SEND_KEYS,
+};
 use crate::workspaces_model::format_operation_inputs_for_display;
 
 /// The most of the window that what stands over the text takes. Past it, it scrolls: the text and
 /// the buttons stay in sight.
 const ABOVE_SHARE: f32 = 0.34;
 
+/// The same while the ways a run can go are open in it: a person opened them to read them all, and
+/// the thread gives way.
+const OPEN_SHARE: f32 = 0.6;
+
 /// How strong the color behind what is asked is: it says how it stands and leaves the words read.
 const ASKED_SHADE: f32 = 0.55;
 
 /// The most rows of the inputs of an operation in sight, in pixels.
 const INPUTS_HEIGHT: f32 = 176.;
-
-fn toned(tone: LineTone, text: impl Into<String>) -> TonedLine {
-    TonedLine {
-        tone,
-        text: text.into(),
-    }
-}
 
 pub(super) fn keeps_the_focus(control: Stateful<Div>) -> Stateful<Div> {
     control.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -201,31 +201,55 @@ pub(super) enum Weight {
     Quiet,
 }
 
+/// The buttons move to the next line together when the recipient and usage take the first.
+pub(super) fn box_actions(grows: bool, t: &DesktopTheme) -> Div {
+    div()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap(t.scaled(8.))
+        .when(grows, Styled::flex_grow_1)
+}
+
 /// The face of a button of the box, around `button`, which says what it does.
 pub(super) fn faced(
     button: Stateful<Div>,
     weight: Weight,
-    off: bool,
+    muted: bool,
     grows: bool,
     t: &DesktopTheme,
 ) -> Stateful<Div> {
     let button = keeps_the_focus(button)
-        .flex_shrink_0()
-        .when(grows, |button| button.flex_grow(1.))
+        .min_w_0()
+        .max_w_full()
+        .when(grows, Styled::flex_grow_1)
         .flex()
         .items_center()
         .justify_center()
-        .gap(t.scaled(6.))
-        .min_h(t.scaled(36.))
-        .px(t.scaled(if weight == Weight::Quiet { 10. } else { 12. }))
-        .rounded(t.scaled(8.))
+        .gap(t.scaled(8.))
+        .min_h(t.scaled(40.))
+        .px(t.scaled(if grows { 8. } else { 13. }))
+        .py(t.scaled(6.))
+        .rounded(t.scaled(11.))
         .border_1()
-        .text_size(t.scaled(if weight == Weight::Quiet { 13. } else { 13.5 }))
+        .text_size(t.scaled(13.))
+        .line_height(t.scaled(18.))
+        .text_center()
         .font_weight(if weight == Weight::Quiet {
             FontWeight::MEDIUM
         } else {
             FontWeight::SEMIBOLD
         });
+    if muted {
+        return button
+            .border_color(gpui::transparent_black())
+            .bg(t.surface_subtle())
+            .text_color(t.ink_muted())
+            .cursor_default();
+    }
     let button = match weight {
         Weight::Main => button
             .border_color(gpui::transparent_black())
@@ -239,10 +263,6 @@ pub(super) fn faced(
             .border_color(gpui::transparent_black())
             .text_color(t.ink_body()),
     };
-    if off {
-        // It can be pressed all the same: the press says what is missing.
-        return button.opacity(0.5).cursor_default();
-    }
     button.hover(|button| {
         button.bg(match weight {
             Weight::Main => t.control_primary_highlight(),
@@ -277,20 +297,23 @@ impl RunWindowView {
         cx: &mut Context<Self>,
     ) -> Div {
         let height = f32::from(window.viewport_size().height) / t.zoom;
+        if open_ways(writing).is_none() {
+            self.leeway.are_closed();
+        }
         let content = match writing {
             WritingBox::ReadOnly(says) => {
-                return self.around_the_box(read_only(says, t), t);
+                let row = read_only(says, self.run_meter(None, t, cx), t);
+                return self.around_the_box(row, t);
             }
-            WritingBox::Reading => self.parts(None, height, t, cx),
-            WritingBox::Writing(writing) => self.parts(Some(writing), height, t, cx),
+            WritingBox::Reading => self.parts(None, height, t, window, cx),
+            WritingBox::Writing(writing) => self.parts(Some(writing), height, t, window, cx),
             WritingBox::Confirming(confirms) => self.confirming(confirms, height, t, cx),
         };
         let writes = self.is_in_the_box(window, cx);
         // In a short window it gives way in what scrolls, and its buttons stay in sight.
-        let framed = writing_box("run-box", "Write to the run", writes, t)
+        let narrow = self.shares.talk < NARROW_TALK;
+        let framed = writing_box("run-box", "Write to the run", writes, narrow, t)
             .min_h_0()
-            .flex()
-            .flex_col()
             .overflow_hidden()
             .child(content);
         let framed = self.kept_parts(cx).writing_box.bring(framed, gone);
@@ -299,26 +322,11 @@ impl RunWindowView {
 
     fn around_the_box(&self, content: impl IntoElement, t: &DesktopTheme) -> Div {
         let narrow = self.shares.talk < NARROW_TALK;
-        let (sides, below) = if narrow { (10., 10.) } else { (20., 14.) };
-        div()
+        writing_column(div().child(content), narrow, t)
             .flex_shrink_1()
             .min_h_0()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(t.scaled(sides))
             .pt(t.scaled(6.))
-            .pb(t.scaled(below))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .max_w(t.scaled(COLUMN_WIDTH))
-                    .flex()
-                    .flex_col()
-                    .child(content),
-            )
+            .pb(t.scaled(if narrow { 10. } else { 14. }))
     }
 
     /// The box while a person writes. With no `writing` the thread is on its way and nothing can
@@ -328,26 +336,34 @@ impl RunWindowView {
         writing: Option<&Writing>,
         height: f32,
         t: &DesktopTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let above = writing.map(|writing| self.above(writing, height, t, cx));
+        let above = writing.map(|writing| self.above(writing, height, t, window, cx));
         let text = self.input(&Field::Text).map(|input| {
-            div()
+            writing_area(t)
                 .debug_selector(|| "run-text".to_string())
                 .flex_shrink_0()
-                .px(t.scaled(15.))
-                .pt(t.scaled(12.))
-                .pb(t.scaled(2.))
+                .when(
+                    writing.is_some_and(|writing| writing.heading.is_some()),
+                    |area| {
+                        let narrow = self.shares.talk < NARROW_TALK;
+                        area.px(t.scaled(if narrow { 12. } else { 17. }))
+                            .pt(t.scaled(if narrow { 10. } else { 13. }))
+                    },
+                )
                 .child(input)
         });
-        let bar = writing.map(|writing| self.bar(writing, t, cx));
+        let bar = match writing {
+            Some(writing) => self.bar(writing, t, cx),
+            None => self.box_bar(true, t).children(self.run_meter(None, t, cx)),
+        };
         let written = Rc::clone(&self.box_height);
         // The confirmation that takes its place is as tall, so the thread over it does not move.
         let measure = canvas(
             move |bounds, _, _| written.set(bounds.size.height),
             |_, (), _, _| {},
         );
-        let bar = bar.unwrap_or_else(|| div().min_h(t.scaled(52.)).into_any_element());
         div()
             .relative()
             .w_full()
@@ -367,6 +383,7 @@ impl RunWindowView {
         writing: &Writing,
         height: f32,
         t: &DesktopTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let line = t.border_subtle();
@@ -381,6 +398,14 @@ impl RunWindowView {
                 .children(lines("run-done", &writing.done, 13., t))
         });
         let asked = self.asked(writing, t, cx);
+        let ways = writing.leeway.as_ref();
+        let ways = ways.and_then(|leeway| leeway.options.as_ref());
+        let share = if ways.is_some() {
+            OPEN_SHARE
+        } else {
+            ABOVE_SHARE
+        };
+        let ways = ways.map(|ways| self.ways(ways, t, window, cx));
         let fits = writing.may_not_fit.as_ref();
         let fits = fits.map(|fit| band(t).child(may_not_fit(fit, t)));
         let amount = writing.amount.as_ref();
@@ -410,11 +435,14 @@ impl RunWindowView {
         });
         div()
             .id("run-above")
+            .debug_selector(|| "run-above".to_string())
             .min_h_0()
-            .max_h(t.scaled(height * ABOVE_SHARE))
+            .max_h(t.scaled(height * share))
             .overflow_y_scroll()
+            .track_scroll(&self.leeway.above)
             .children(done)
             .children(asked)
+            .children(ways)
             .children(fits)
             .children(amount)
             .children(notes)
@@ -422,8 +450,27 @@ impl RunWindowView {
             .into_any_element()
     }
 
+    /// What is said under a question. The words that warn of files open the change of the first.
+    fn asked_lines(
+        &mut self,
+        details: &[TonedLine],
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut said = lines("run-asks-more", details, 13., t);
+        for (at, (line, painted)) in details.iter().zip(&mut said).enumerate() {
+            if let Some(path) = &line.opens {
+                let id = format!("run-asks-more-{at}").into();
+                let link = self.warning(&id, &line.text, path, t, cx);
+                *painted = keeps_the_focus(link).into_any_element();
+            }
+        }
+        said
+    }
+
     fn asked(&mut self, writing: &Writing, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
         let (heading, painted) = with_code(writing.heading.as_deref()?, t);
+        let narrow = self.shares.talk < NARROW_TALK;
         let mark = writing.asks.mark();
         let shade = match tone_of(mark) {
             Tone::Danger => t.tone_danger_bg(),
@@ -443,6 +490,8 @@ impl RunWindowView {
             let words = SharedString::from(words.clone());
             keeps_the_focus(self.link(&id, &words, &goes, 13., t, cx)).flex_shrink_0()
         });
+        let leeway = writing.leeway.as_ref();
+        let leeway = leeway.map(|leeway| self.leeway_line(leeway, t, cx));
         let said = div()
             .flex_1()
             .min_w_0()
@@ -453,43 +502,49 @@ impl RunWindowView {
                     .aria_level(2)
                     .aria_label(heading)
                     .debug_selector(|| "run-asks".to_string())
-                    .text_size(t.scaled(14.))
+                    .text_size(t.scaled(if narrow { 14. } else { 15. }))
                     .line_height(t.scaled(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_primary())
                     .child(painted),
             )
-            .children(lines("run-asks-more", &writing.details, 13., t))
-            .children(unchecked("run-asks-inputs", &writing.unchecked_inputs, t));
+            .children(leeway)
+            .children(self.asked_lines(&writing.details, t, cx))
+            .children(unchecked("run-asks-inputs", &writing.unchecked_inputs, t))
+            .children(which.map(|link| div().flex().child(link)));
         Some(
             div()
                 .flex()
                 .items_start()
-                .gap(t.scaled(10.))
-                .px(t.scaled(14.))
-                .pt(t.scaled(11.))
-                .pb(t.scaled(10.))
+                .gap(t.scaled(if narrow { 6. } else { 8. }))
+                .pl(t.scaled(if narrow { 12. } else { 17. }))
+                .pr(t.scaled(if narrow { 9. } else { 12. }))
+                .pt(t.scaled(if narrow { 11. } else { 13. }))
+                .pb(t.scaled(if narrow { 9. } else { 11. }))
                 .border_b_1()
                 .border_color(t.border_subtle())
                 .bg(faded(shade))
                 .when(writing.done.is_empty(), |band| {
-                    band.rounded_t(inner_corner(t))
+                    // GPUI clips to a rectangle. Keep the fill inside the frame's border.
+                    band.rounded_t(box_corner(narrow, t) - px(1.))
                 })
                 .child(
                     div()
                         .debug_selector(|| selector.to_string())
-                        .mt(t.scaled(3.))
-                        .child(sign(mark, 16., t)),
+                        .mt(t.scaled(2.))
+                        .child(sign(mark, 17., t)),
                 )
-                .child(said)
-                .children(which),
+                .child(said),
         )
     }
 
     fn note(&mut self, at: usize, note: &KeptNote, t: &DesktopTheme, cx: &Context<Self>) -> Div {
         let says = Some(note.says()).filter(|says| !says.is_empty());
         let tone = tone_of_telling(note.standing.mark());
-        let says: Vec<TonedLine> = says.map(|says| toned(tone, says)).into_iter().collect();
+        let says: Vec<TonedLine> = says
+            .map(|says| TonedLine::toned(tone, says))
+            .into_iter()
+            .collect();
         let acts = [
             ("Open", Action::OpenNote(note.clone())),
             ("Remove", Action::RemoveNote(note.clone())),
@@ -530,13 +585,29 @@ impl RunWindowView {
             .children(links)
     }
 
-    /// Whom it goes to and what can be done with it.
-    fn bar(&mut self, writing: &Writing, t: &DesktopTheme, cx: &mut Context<Self>) -> AnyElement {
+    /// Messages end in a round send button. Answers and signatures need room for their words.
+    pub(super) fn box_bar(&self, delivery: bool, t: &DesktopTheme) -> Div {
         let narrow = self.shares.talk < NARROW_TALK;
-        let (aside, others): (Vec<&Button>, Vec<&Button>) =
-            (writing.buttons.iter()).partition(|button| button.press == Press::AskInSideChat);
+        let bar = delivery_bar(narrow, t)
+            .debug_selector(|| "run-bar".to_string())
+            .justify_end();
+        if delivery {
+            return bar;
+        }
+        bar.gap(t.scaled(8.))
+            .pl(t.scaled(if narrow { 12. } else { 17. }))
+            .pr(t.scaled(if narrow { 10. } else { 14. }))
+            .pt(t.scaled(if narrow { 6. } else { 10. }))
+            .pb(t.scaled(if narrow { 10. } else { 13. }))
+    }
+
+    /// Whom it goes to and what can be done with it.
+    fn bar(&mut self, writing: &Writing, t: &DesktopTheme, cx: &mut Context<Self>) -> Div {
+        let narrow = self.shares.talk < NARROW_TALK;
+        let audience = writing.audience();
+        let delivery = audience.is_some();
         let off = writing.why_off.iter();
-        let off = off.map(|why| toned(LineTone::Plain, why.clone()));
+        let off = off.map(|why| TonedLine::toned(LineTone::Plain, why.clone()));
         let mut why: Vec<TonedLine> = off.collect();
         // The title says only how the connection stands, and here it says what becomes of the words.
         why.extend(writing.off.clone());
@@ -552,6 +623,8 @@ impl RunWindowView {
                 .id("run-from")
                 .role(Role::Label)
                 .aria_label(note.clone())
+                .flex_grow_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(t.scaled(6.))
@@ -561,35 +634,36 @@ impl RunWindowView {
                 .child(Icon::Branch.draw(t, 14., t.ink_muted()))
                 .child(SharedString::from(note.clone()))
         });
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(t.scaled(6.))
-            .min_h(t.scaled(52.))
-            .px(t.scaled(10.))
-            .pt(t.scaled(6.))
-            .pb(t.scaled(10.))
-            .children(recipients.map(|to| div().when(narrow, |to| to.w_full()).child(to)))
-            .children(from);
-        for button in aside {
-            bar = bar.child(self.box_button(button, writing, t, cx));
-        }
-        if !narrow && !writing.recipients.is_empty() {
-            bar = bar.child(div().flex_1());
-        }
-        for button in others {
+        let mut actions = box_actions(narrow && !delivery, t);
+        for button in writing
+            .buttons
+            .iter()
+            .filter(|button| !delivery || button.main)
+        {
             let pressed = self.box_button(button, writing, t, cx);
-            bar = bar.child(match &button.model {
+            actions = actions.child(match &button.model {
                 None => pressed.into_any_element(),
                 Some(pill) => {
                     let off = writing.off.as_ref().map(|line| line.text.as_str());
-                    let pair = self.with_its_model(pill, pressed, off, narrow, t, cx);
-                    pair.into_any_element()
+                    self.with_its_model(pill, pressed.flex_shrink_0(), off, narrow, t, cx)
+                        .into_any_element()
                 }
             });
         }
-        div().children(why).child(bar).into_any_element()
+        let bar = self
+            .box_bar(delivery, t)
+            .children(recipients.map(|to| {
+                div()
+                    .min_w_0()
+                    .flex_grow_1()
+                    .flex_basis(t.scaled(120.))
+                    .flex()
+                    .child(to)
+            }))
+            .children(from)
+            .children(self.run_meter(audience, t, cx))
+            .children((!writing.buttons.is_empty()).then_some(actions));
+        div().children(why).child(bar)
     }
 
     fn recipients(
@@ -598,28 +672,119 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if let [alone] = writing.recipients.as_slice() {
-            let label = SharedString::from(alone.label.clone());
-            let said = div()
-                .id("run-to")
-                .role(Role::Label)
-                .aria_label(label.clone())
-                .pl(t.scaled(5.))
-                .text_size(t.scaled(13.))
-                .text_color(t.ink_muted())
-                .child(label);
+        let chosen = writing
+            .recipients
+            .iter()
+            .find(|recipient| recipient.chosen)?;
+        let audience = writing.audience();
+        let private = audience == Some(Audience::SideChat);
+        let interrupt = writing
+            .buttons
+            .iter()
+            .find(|button| !private && button.press == Press::Interrupt && button.off.is_none());
+        let label = if private {
+            "Side chat".into()
+        } else {
+            SharedString::from(chosen.label.clone())
+        };
+        let alone = writing.recipients.len() == 1 && !writing.may_ask && interrupt.is_none();
+        let id = if alone { "run-to" } else { "run-recipient" };
+        let theme = *t;
+        let runner = chosen.runner.as_ref().filter(|_| !private);
+        let words = if private {
+            "Side chat. Only you can see this question.".into()
+        } else if let Some(runner) = runner {
+            let hint = if interrupt.is_some() {
+                ". Change recipient or interrupt turn"
+            } else {
+                ""
+            };
+            format!("Runner: {runner}{hint}").into()
+        } else if interrupt.is_some() {
+            "Change recipient or interrupt turn".into()
+        } else {
+            label.clone()
+        };
+        let to = div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .min_w_0()
+            .max_w_full()
+            .min_h(t.scaled(40.))
+            .flex()
+            .items_center()
+            .gap(t.scaled(6.))
+            .pl(t.scaled(5.))
+            .pr(t.scaled(8.))
+            .text_size(t.scaled(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.ink_primary())
+            .tooltip(move |_, cx| tip(words.clone(), theme, cx))
+            .when_some(runner, |to, runner| {
+                to.aria_description(format!("Runner: {runner}"))
+            })
+            .children(audience.map(|audience| match audience {
+                Audience::SideChat => Icon::Lock.draw(t, 19., t.tone_accent_fg()),
+                Audience::Agent => runner_face(chosen.icon, t, 22.),
+            }))
+            .child(div().min_w_0().truncate().child(label.clone()));
+        if alone {
+            let said = to.role(Role::Label).aria_label(label);
             return Some(said.into_any_element());
         }
-        if writing.recipients.is_empty() {
-            return None;
+        let open = self.is_list_open(id);
+        let handle = self.handle(&id.into(), cx);
+        let to = to
+            .role(Role::Button)
+            .aria_label(format!("Recipient: {label}"))
+            .aria_value(label)
+            .when(private, |to| {
+                to.aria_description("Only you can see this question.")
+            })
+            .aria_expanded(open)
+            .rounded(t.scaled(10.))
+            .cursor_pointer()
+            .when(open, |to| to.bg(t.control_active()))
+            .hover(|to| to.bg(t.control_highlight()))
+            .focus_visible(|to| to.shadow(focus_ring(t)))
+            .child(Icon::Down.draw(t, 14., t.ink_muted()));
+        let mut values: Vec<_> = writing
+            .recipients
+            .iter()
+            .map(|recipient| {
+                let select = if audience.is_some() && recipient.chosen {
+                    Action::AddressMessage(Audience::Agent)
+                } else {
+                    Action::WriteTo(recipient.to.clone())
+                };
+                Value {
+                    label: recipient.label.clone().into(),
+                    runner: recipient
+                        .runner
+                        .as_deref()
+                        .and_then(|name| RunnerMark::new(name, recipient.icon)),
+                    picked: recipient.chosen && !private,
+                    does: Does::Act(select),
+                }
+            })
+            .collect();
+        if writing.may_ask {
+            values.push(Value {
+                label: "Side chat".into(),
+                runner: None,
+                picked: private,
+                does: Does::Act(Action::AddressMessage(Audience::SideChat)),
+            });
         }
-        let values = writing.recipients.iter().map(|recipient| Value {
-            label: recipient.label.clone().into(),
-            picked: recipient.chosen,
-            does: Does::Act(Action::WriteTo(recipient.to.clone())),
-        });
-        let values = values.collect();
-        Some(self.select("run-recipient", "Recipient", values, t, cx))
+        if let Some(interrupt) = interrupt {
+            values.push(Value {
+                label: interrupt.label.clone().into(),
+                runner: None,
+                picked: false,
+                does: Does::Act(Action::Press(Press::Interrupt)),
+            });
+        }
+        Some(self.opens(to, &handle, id, "Recipient".into(), Role::Menu, values, cx))
     }
 
     fn box_button(
@@ -638,14 +803,27 @@ impl RunWindowView {
         };
         let off = writing.off.as_ref().map(|line| line.text.clone());
         let off = off.or_else(|| button.off.clone());
-        let ink = match weight {
-            Weight::Main => t.control_primary_ink(),
-            Weight::Plain | Weight::Quiet => t.ink_muted(),
+        let ink = if weight == Weight::Main && off.is_none() {
+            t.control_primary_ink()
+        } else {
+            t.ink_muted()
         };
         let mut label = button.label.clone();
-        if let Some(to) = &button.to {
-            label = format!("{label}, goes to {to}");
+        if button.press == Press::Send {
+            if let Some(to) = writing.recipients.iter().find(|to| to.chosen) {
+                label = format!("Send to {}", to.label.trim_start_matches("To "));
+            }
         }
+        let destination = button.to.as_ref().map(|to| {
+            let (arrow, words) = if to.is_return() {
+                ("↩", ", returns to ")
+            } else {
+                ("→", ", goes to ")
+            };
+            label.push_str(words);
+            label.push_str(to.node());
+            SharedString::from(format!("{arrow} {}", to.node()))
+        });
         if button.recommended {
             label.push_str(", recommended");
         }
@@ -658,7 +836,7 @@ impl RunWindowView {
         let pressed = div()
             .id(id)
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
             .debug_selector(move || selector.clone())
             .track_focus(&handle)
             .cursor_pointer()
@@ -671,18 +849,47 @@ impl RunWindowView {
                     view.text_focus(&Field::Text, cx).focus(window, cx);
                 }
             }));
-        faced(pressed, weight, off.is_some(), narrow, t)
-            .children((button.press == Press::AskInSideChat).then(|| Icon::Note.draw(t, 15., ink)))
+        let send = writing.audience().is_some() && button.main;
+        let aside = button.press == Press::AskInSideChat;
+        let icon_only = send || (aside && !button.main);
+        if icon_only {
+            let theme = *t;
+            let hint = SharedString::from(off.as_ref().unwrap_or(&label).clone());
+            let icon = if send { Icon::Up } else { Icon::Lock };
+            let size = if send { 38. } else { 40. };
+            return faced(pressed, weight, off.is_some(), false, t)
+                .flex_shrink_0()
+                .min_h(t.scaled(size))
+                .size(t.scaled(size))
+                .p_0()
+                .when(send, Styled::rounded_full)
+                .tooltip(move |_, cx| tip(hint.clone(), theme, cx))
+                .child(icon.draw(t, 22., ink));
+        }
+        let words = div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(5.))
+            .min_w_0()
+            .children(aside.then(|| Icon::Ask.draw(t, 17., ink)))
             .child(SharedString::from(button.label.clone()))
-            .children(button.to.as_ref().map(|to| {
+            .children(
+                button
+                    .recommended
+                    .then(|| Icon::Recommended.draw(t, 13., ink)),
+            );
+        faced(pressed, weight, off.is_some(), narrow && !quiet, t)
+            .when(narrow && destination.is_some(), |button| {
+                button.flex_col().gap(t.scaled(1.)).min_h(t.scaled(46.))
+            })
+            .child(words)
+            .children(destination.map(|to| {
                 div()
                     .text_size(t.scaled(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
-                    .opacity(0.85)
-                    .child(SharedString::from(format!("→ {to}")))
+                    .child(to)
             }))
-            .children((button.recommended).then(|| Icon::Recommended.draw(t, 13., ink)))
     }
 
     /// Whether the person is in the text, the confirmation or one of their buttons.
@@ -718,14 +925,15 @@ pub(super) fn place(words: &str, t: &DesktopTheme) -> Div {
 }
 
 /// The line in place of the box for a reader who cannot write.
-fn read_only(says: &'static str, t: &DesktopTheme) -> AnyElement {
+fn read_only(says: &'static str, meter: Option<AnyElement>, t: &DesktopTheme) -> Div {
     div()
-        .id("run-read-only")
-        .role(Role::Status)
-        .aria_label(says)
         .debug_selector(|| "run-read-only".to_string())
+        .flex()
+        .items_center()
+        .gap(t.scaled(8.))
+        .min_h(t.scaled(48.))
         .px(t.scaled(14.))
-        .py(t.scaled(12.))
+        .py(t.scaled(6.))
         .border_1()
         .border_color(t.border_subtle())
         .rounded(t.scaled(12.))
@@ -733,6 +941,14 @@ fn read_only(says: &'static str, t: &DesktopTheme) -> AnyElement {
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .text_color(t.ink_muted())
-        .child(says)
-        .into_any_element()
+        .child(
+            div()
+                .id("run-read-only")
+                .role(Role::Status)
+                .aria_label(says)
+                .flex_1()
+                .min_w_0()
+                .child(says),
+        )
+        .children(meter)
 }

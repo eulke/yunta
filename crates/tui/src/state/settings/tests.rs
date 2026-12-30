@@ -44,7 +44,8 @@ fn fixture() -> TuiApp {
                      {"id":"codex","cli":"codex","efforts":["low","high"]},
                      {"id":"custom","cli":null,"efforts":[]}],
         "runners":[{"name":"build","provider":"team","model":"sonnet","effort":"high","fallback":["stale","rescue"]},
-                   {"name":"rescue","provider":"codex","model":"test-pin","effort":null,"fallback":[]},
+                   {"name":"rescue","provider":"codex","model":"test-pin","effort":null,"fallback":[],
+                    "icon":"owl","personality":"Read the failing test."},
                    {"name":"other","provider":"team","model":null,"effort":null,"fallback":[]}],
         "environments":["linux"],"commands":["lint"],"secrets":["CI_TOKEN"]
     })).unwrap());
@@ -68,6 +69,138 @@ fn fixture() -> TuiApp {
 
 fn values(app: &TuiApp) -> &Value {
     &app.project_config.fields.form.as_ref().unwrap().values
+}
+
+/// Editing identity keeps the model and fallback list, and sends only the checked layer on save.
+/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`, `crates/tui/src/state.rs`
+#[test]
+fn runner_identity_uses_the_settings_draft() {
+    let mut app = fixture();
+    find(&mut app, "runners.build");
+    let before = screen(&mut app);
+    assert!(before.contains("f identity"), "{before}");
+    type_text(&mut app, "f");
+    let open = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_ascii());
+    assert!(open.contains("Edit identity for build"), "{open}");
+    assert!(
+        open.contains("[Default]") && open.contains("Personality"),
+        "{open}"
+    );
+    assert!(open.contains("Keep secrets out."), "{open}");
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Tab);
+    app.handle_paste("Check  every test.\r\nKeep $MODEL literal.");
+    key(&mut app, KeyCode::Enter);
+    let closed = screen(&mut app);
+    assert!(closed.contains("[Helmet] build"), "{closed}");
+    assert!(!closed.contains("Check  every test."), "{closed}");
+    assert_eq!(
+        values(&app)["runners"]["build"],
+        json!({
+            "provider": "team", "model": "sonnet", "effort": "high",
+            "fallback": ["stale", "rescue"], "icon": "helmet",
+            "personality": "Check  every test.\nKeep $MODEL literal."
+        })
+    );
+    let source = app.project_config.source.clone();
+    type_text(&mut app, "f");
+    assert!(screen(&mut app).contains("Keep $MODEL literal."));
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.project_config.source, source);
+    let effects = key(&mut app, KeyCode::Char('w'));
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::CheckConfig { scope: SettingsScope::Project, source: sent, expected_revision }
+            if sent == &source && expected_revision.as_deref() == Some("rev")
+    )));
+}
+
+/// A named fallback keeps its own identity. Only an edit copies it into the selected layer.
+/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`
+#[test]
+fn inherited_runner_identity_stays_private_until_edited() {
+    let mut app = fixture();
+    find(&mut app, "runners.build");
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    let fallbacks = screen(&mut app);
+    assert!(fallbacks.contains("[Owl] rescue"), "{fallbacks}");
+    assert!(!fallbacks.contains("Read the failing test."), "{fallbacks}");
+    key(&mut app, KeyCode::Esc);
+    type_text(&mut app, "/failing test");
+    let search = screen(&mut app);
+    assert!(search.contains("No matches."), "{search}");
+    key(&mut app, KeyCode::Esc);
+    type_text(&mut app, "/owl");
+    let search = screen(&mut app);
+    assert!(search.contains("[Owl] rescue"), "{search}");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "f");
+    let editor = screen(&mut app);
+    assert!(editor.contains("Read the failing test."), "{editor}");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.project_config.dirty);
+    type_text(&mut app, "f");
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        values(&app)["runners"]["rescue"],
+        json!({"provider":"codex","model":"test-pin","icon":"fox","personality":"Read the failing test."})
+    );
+    type_text(&mut app, "f");
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Tab);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        false,
+    );
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        values(&app)["runners"]["rescue"],
+        json!({"provider":"codex","model":"test-pin"})
+    );
+}
+
+/// Losing access closes an open personality, including the unsaved text.
+/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runners.rs`
+#[test]
+fn runner_identity_closes_as_soon_as_edit_access_ends() {
+    let mut app = fixture();
+    find(&mut app, "runners.rescue");
+    type_text(&mut app, "f");
+    let before = screen(&mut app);
+    assert!(before.contains("Read the failing test."), "{before}");
+    app.apply_news(News::ConnectedRole(Some(Role::Approver)));
+    let after = screen(&mut app);
+    assert!(!after.contains("Read the failing test."), "{after}");
+    assert!(app.settings_edit_line.is_empty());
+    key(&mut app, KeyCode::Char('f'));
+    assert!(!screen(&mut app).contains("Edit identity"));
+    assert!(!app.project_config.dirty);
+}
+
+/// A refused paste or an overlong personality leaves the editor open and the draft intact.
+/// Reached by: `crates/domain/src/config/runner.rs`, `crates/tui/src/intent.rs`, `crates/tui/src/views/runners.rs`
+#[test]
+fn runner_identity_recovers_from_bad_input() {
+    let mut app = fixture();
+    find(&mut app, "runners.build");
+    type_text(&mut app, "f");
+    key(&mut app, KeyCode::Tab);
+    app.handle_paste("unsafe\x1b[2J");
+    assert!(screen(&mut app).contains("unsafe terminal controls"));
+    app.handle_paste(&"é".repeat(yunta_domain::config::RunnerPersonality::MAX_CHARS + 1));
+    assert!(!screen(&mut app).contains("unsafe terminal controls"));
+    key(&mut app, KeyCode::Enter);
+    let refused = screen(&mut app);
+    assert!(refused.contains("2000 characters"), "{refused}");
+    assert!(!app.project_config.dirty);
+    key(&mut app, KeyCode::Backspace);
+    key(&mut app, KeyCode::Enter);
+    let text = values(&app)["runners"]["build"]["personality"]
+        .as_str()
+        .unwrap();
+    assert_eq!(text.chars().count(), 2000);
 }
 
 #[test]

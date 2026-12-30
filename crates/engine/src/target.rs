@@ -10,6 +10,7 @@ use yunta_domain::config::{AskPolicy, Config, ForgeConfig, RunConfig};
 use yunta_domain::event::RunTarget;
 use yunta_domain::id::{Digest, ProjectId};
 use yunta_domain::ingestion::AdoptionLevel;
+use yunta_domain::outside_plan::Leeway;
 use yunta_domain::protected::OpenedSettings;
 use yunta_domain::workflow::{
     ExternalGateKind, NodeKind, ReadKind, ReadSpec, ScopeSpec, TaskPlanSource, Workflow,
@@ -18,7 +19,7 @@ use yunta_workspace::git::WorkspaceError;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    exemptible_protected_patterns, hard_unconditional_protected_patterns, rules_that_grant_scope,
+    exemptible_protected_patterns, hard_unconditional_protected_patterns,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 
@@ -63,7 +64,7 @@ impl Engine {
         let (repository_id, repository) = self.repository_origin(run);
         let (read_paths, knowledge_sources) = authorized_read_context(run, workflows);
         let (writable_paths, dynamic_scope) = declared_scope(run, workflows, level);
-        let protected_paths = protected_scope(run, &writable_paths, self.project_root());
+        let protected_paths = protected_scope(run, workflows, &writable_paths, self.project_root());
         let delivery_conditions = declared_delivery_conditions(run, workflows, level);
         RunTarget {
             project_id: project_id.to_owned(),
@@ -337,10 +338,21 @@ fn declared_scope(
 }
 
 /// What the run leaves as it is. Of the settings of the person's tools, those at the root of the
-/// project that no step names in its scope, nor a rule that grants more.
-fn protected_scope(config: &RunConfig, scope: &[String], project: &Path) -> Vec<String> {
+/// project that no step names in its scope, nor anybody as a place for one to go on in.
+fn protected_scope(
+    config: &RunConfig,
+    workflows: &[Workflow],
+    scope: &[String],
+    project: &Path,
+) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
-    let opened = scope.iter().chain(rules_that_grant_scope(config, None));
+    let of_a_workflow = |workflow: &Workflow| {
+        let steps = workflow.nodes.iter().filter(|(_, step)| step.writes_tree());
+        let places = |(id, _)| Leeway::before_a_run(config, workflow, id).goes_on_in();
+        steps.flat_map(places).collect::<Vec<_>>()
+    };
+    let by_themselves: Vec<String> = workflows.iter().flat_map(of_a_workflow).collect();
+    let opened = scope.iter().chain(&by_themselves);
     let closed = OpenedSettings::by(opened).closed_at_the_root().into_iter();
     let of_the_project = closed
         .filter(|settings| project.join(settings).exists())

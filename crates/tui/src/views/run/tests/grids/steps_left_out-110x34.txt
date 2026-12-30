@@ -1,0 +1,34 @@
+ yunta / Runs / T43PPM                                                                              Connected
+      Give the attempts of each webhook a log of their own
+      Needs you  The run waits for your answer                             $0.09   r Record  a Side chat
+      ✓ change ── ? ship
+───────────────────────────────────────────────────────────────────────────────────────────── 31 more above ──
+           docs/webhooks.md · after 1                                                              │
+      4 −  Stop writing to the old log
+           src/log.rs · left out
+      5 −  Delete the old log
+           docs/webhooks.md · left out with 4
+      ◆    You approve the changes                                                                 ◆
+
+      Stays the same: everything the steps do not name. No choices were made for you. No risks found.
+
+      Read 1 source  Where this comes from
+
+      › They found it, with every attempt.
+        Step 2 is done · you said so
+
+      › Billing still reads the old one. We look again in spring.
+        Steps 4 and 5 were left out · you chose it
+
+      ✓ Checks · 2 checks passed
+
+      Changes 2 files · +7 −0
+      ±  docs/webhooks.md                                                                          +2 −0
+      ±  src/log.rs                                                                                +5 −0
+
+     ┌ ? Ship the change as a pull request? ────────────────────────────────────────────────────────────┐
+     │   Steps 4 and 5 were left out.                                                                   │
+     │ What should change before it ships?                                                              │
+     │                                              2 [Ask for changes ↩ change]  1 [Ship pull request] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

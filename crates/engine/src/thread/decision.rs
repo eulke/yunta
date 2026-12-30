@@ -9,6 +9,7 @@ use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, Timestamp};
 use yunta_domain::model::capital;
 use yunta_domain::outline::step_name;
+use yunta_domain::plan::card::NotInThePlan;
 use yunta_protocol::thread::{DecisionDeadline, DecisionState, ThreadEntryBody, ThreadNote};
 
 use super::plan::Written;
@@ -16,10 +17,12 @@ use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::answers;
 use crate::model_views::NobodyLeft;
+use crate::working_time::Moment;
 
 pub(super) struct Asked {
     pub(super) place: Place,
     pub(super) at: Timestamp,
+    pub(super) moment: Moment,
     pub(super) decision: DecisionId,
     pub(super) kind: DecisionKind,
     pub(super) node: NodePath,
@@ -27,6 +30,11 @@ pub(super) struct Asked {
     pub(super) asker: Option<String>,
     pub(super) menu: Vec<DecisionOption>,
     pub(super) about: About,
+    /// What the question itself says to look at before the answer.
+    pub(super) caution: Option<String>,
+    /// What an answer came to, by its option, where the option's name leaves out what it was
+    /// about: `Allowed docs/limits.md`, for `Allow it`.
+    pub(super) once_answered: Vec<(&'static str, String)>,
     pub(super) recommender: Option<String>,
     pub(super) answer: Option<Answer>,
 }
@@ -42,6 +50,8 @@ pub(super) enum About {
         recommended: Option<GateRecommendation>,
         /// The findings still open among those it shows.
         findings: Vec<FindingSeverity>,
+        /// `Steps 7 and 8 were left out.`, when it shows a change without them.
+        left_out: Option<String>,
         /// `Includes the change of a run`, for one that started from it.
         includes: Option<String>,
         /// The forge answers it, and it takes no note.
@@ -72,7 +82,32 @@ pub(super) struct Answer {
     pub(super) applied: Option<String>,
 }
 
+impl Answer {
+    /// Whether a person gave it, here or in the forge, and not a rule or an agent for them.
+    pub(super) const fn is_a_persons(&self) -> bool {
+        matches!(
+            self.how,
+            DecisionResolutionHow::Person | DecisionResolutionHow::Forge
+        )
+    }
+}
+
 impl Asked {
+    /// The plan it shows, by its place among those of the run.
+    pub(super) const fn plan(&self) -> Option<usize> {
+        match &self.about {
+            About::Gate { plan, .. } => *plan,
+            _ => None,
+        }
+    }
+
+    /// Whether the run waited for somebody there. One whose time ran out did.
+    pub(super) fn stops_for_a_person(&self) -> bool {
+        self.answer.as_ref().is_none_or(|answer| {
+            answer.is_a_persons() || answer.how == DecisionResolutionHow::Expiry
+        })
+    }
+
     /// What waits for the answer: the agent that asked, the checks that failed, or the step.
     pub(super) fn whom(&self) -> String {
         match (&self.about, &self.asker) {
@@ -101,7 +136,7 @@ impl Asked {
         run: &RunState,
         plan: Option<&Written>,
         notes: &[ThreadNote],
-        takes: Option<&str>,
+        (takes, differs): (Option<&str>, Option<&NotInThePlan>),
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
@@ -117,6 +152,7 @@ impl Asked {
             (None, _) => DecisionState::Closed,
         };
         let waits = matches!(state, DecisionState::Open { .. });
+        let differs = differs.filter(|_| waits && self.shows_changes());
         let caution = waits.then(|| self.caution(plan)).flatten();
         ThreadEntryBody::Decision {
             decision: self.decision.clone(),
@@ -125,6 +161,7 @@ impl Asked {
             question: from.clean(&self.question()),
             detail: from.clean(&self.detail(run, plan, waits, from, reads)),
             caution,
+            not_in_the_plan: differs.cloned(),
             state,
         }
     }
@@ -173,6 +210,7 @@ impl Asked {
             About::Gate {
                 recommended,
                 findings,
+                left_out,
                 includes,
                 ..
             } => {
@@ -191,7 +229,7 @@ impl Asked {
                 // While somebody decides, a grave finding is in the caution.
                 let findings = (!waits || !self.is_grave()).then(|| words::open_findings(findings));
                 let includes = includes.as_deref().map(words::sentence);
-                let said = [of_plan, recommended, findings, includes]
+                let said = [of_plan, left_out.clone(), recommended, findings, includes]
                     .into_iter()
                     .flatten();
                 let said: Vec<String> = said.filter(|part| !part.is_empty()).collect();
@@ -261,12 +299,18 @@ impl Asked {
         }
     }
 
+    /// Whether it asks about what the run changed.
+    pub(super) const fn shows_changes(&self) -> bool {
+        matches!(self.about, About::Gate { changes: true, .. })
+    }
+
     fn caution(&self, plan: Option<&Written>) -> Option<String> {
         let findings = self
             .is_grave()
             .then(|| words::open_findings(self.open_findings()));
         let unproven = plan.and_then(Written::unproven);
-        let look: Vec<String> = findings.into_iter().chain(unproven).collect();
+        let asked = self.caution.clone();
+        let look: Vec<String> = findings.into_iter().chain(unproven).chain(asked).collect();
         (!look.is_empty()).then(|| look.join(" "))
     }
 
@@ -283,8 +327,11 @@ impl Asked {
             (About::Questions(asked), Some(payload)) => answers::as_said(&payload, asked.as_ref()),
             (_, written) => (None, written),
         };
+        let mut told = self.once_answered.iter();
+        let told = told.find(|(id, _)| *id == answer.option.as_str());
         let label = label
             .or_else(|| answer.applied.clone())
+            .or_else(|| told.map(|(_, says)| says.clone()))
             .or_else(|| option.map(|option| words::option_name(self.kind, &option.label)))
             .unwrap_or_else(|| capital(answer.option.as_str()));
         // A cap's text is the amount granted, which the answer already says.

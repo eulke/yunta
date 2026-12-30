@@ -110,7 +110,7 @@
  › Cap the retry delay at one minute                                  ^[[0;1m│^[[0m ^[[0;2mchat questions never enter it.^[[0m
    Attempt 64 overflows today.                                        ^[[0;1m│^[[0m
                                                                       ^[[0;1m│^[[0m ^[[0;2mEvents^[[0m  ^[[0;2mReceipt^[[0m  ^[[0;1m[Usage]^[[0m  ^[[0;2mSteps^[[0m  ^[[0;2mDetails^[[0m
- ✓ ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                      ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m
+ ✓ ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                      ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m
  ✓ ^[[0;1mApprove plan^[[0;2m · you signed^[[0m                                          ^[[0;1m│^[[0m ^[[0;1m$22.31^[[0;2m of $25^[[0m                                          ^[[0;1m! $2.69 left^[[0m
                                                                       ^[[0;1m│^[[0m █████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░
  ● ^[[0;1mcap^[[0m ^[[0;2mfast · Gemini 4 Neon^[[0m                       ^[[0;1m$1.05^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m▴^[[0m ^[[0;1m│^[[0m ^[[0;2mAt API prices, not billed by your plans.^[[0m

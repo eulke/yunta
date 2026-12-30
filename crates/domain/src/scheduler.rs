@@ -10,12 +10,12 @@ use crate::check::CheckedWorkflow;
 use crate::document::{DocumentKind, FindingSeverity};
 use crate::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody, Failure,
-    LimitStop, RouteRule, RoutingDecision, RunOutcome, RunStatus,
+    LimitStop, RouteRule, RoutingDecision, RunOutcome, RunStatus, TaskRef,
 };
 use crate::expr::{
     eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv, RefPath, ValueEnv,
 };
-use crate::fold::RunState;
+use crate::fold::{RunState, Work};
 use crate::grant::GrantProposal;
 use crate::id::{
     DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
@@ -271,15 +271,18 @@ pub fn is_walked(state: &RunState, plan: &CheckedWorkflow) -> bool {
     let progress = walk_progress(state, plan, &walk.active);
     let mut visits = state.nodes.values();
     walk.unresolved.is_empty()
-        && !progress.values().any(|visit| matches!(visit, Visit::Ready))
+        && !progress
+            .values()
+            .any(|visit| matches!(visit, Visit::Ready | Visit::AtRest))
         && !visits
-            .any(|visit| visit.in_flight || visit.owed_by_route || visit.last_failed.is_some())
+            .any(|visit| visit.work.is_open() || visit.owed_by_route || visit.last_failed.is_some())
 }
 
 fn is_ready(id: &NodeId, state: &RunState, progress: &BTreeMap<NodeId, Visit>) -> bool {
     let visit = state.nodes.get(&NodePath::from_node(id));
+    // One that rests and is ready worked from what was written again since, and begins anew.
     matches!(progress.get(id), Some(Visit::Ready))
-        && !visit.is_some_and(|visit| visit.in_flight || visit.last_failed.is_some())
+        && !visit.is_some_and(|visit| visit.in_flight() || visit.last_failed.is_some())
 }
 
 /// Projects a parent [`RunState`] into the child-relative view for an active `call` frame
@@ -298,6 +301,12 @@ pub fn project_call_state(
         }
     }
 
+    // The path this call knows a node by. The node of another call keeps its own.
+    let known_as = |node: &NodePath| node.strip_prefix(call_path).unwrap_or_else(|| node.clone());
+    let within = |task: &TaskRef| TaskRef {
+        node: known_as(&task.node),
+        ..task.clone()
+    };
     let mut open_decisions = BTreeMap::new();
     let mut expired_decisions = BTreeSet::new();
     for (did, od) in &root_state.open_decisions {
@@ -305,6 +314,7 @@ pub fn project_call_state(
             if rel.depth() == 1 {
                 let mut child_od = od.clone();
                 child_od.node = rel;
+                child_od.about = od.about.as_ref().map(within);
                 open_decisions.insert(did.clone(), child_od);
                 if root_state.expired_decisions.contains(did) {
                     expired_decisions.insert(did.clone());
@@ -312,7 +322,8 @@ pub fn project_call_state(
                 continue;
             }
         }
-        // Keep non-local open decisions visible so the child scheduler waits instead of advancing.
+        // Keep non-local open decisions visible so the child scheduler waits instead of advancing
+        // when one asks about the run.
         open_decisions.insert(did.clone(), od.clone());
     }
 
@@ -323,10 +334,16 @@ pub fn project_call_state(
         }
     }
 
+    let mut held_tasks = root_state.held_tasks.clone();
+    for held in held_tasks.values_mut() {
+        held.task = within(&held.task);
+    }
+
     let writer_lease_held_by = root_state
         .writer_lease_held_by
         .as_ref()
         .and_then(|p| p.strip_prefix(call_path));
+    let step_in_the_tree = root_state.tree_kept_by().map(known_as);
 
     // A grant to the whole run stays the run's; a grant to a node of this call reads under the
     // path the call knows the node by; a grant to any other node is not this call's.
@@ -379,6 +396,8 @@ pub fn project_call_state(
         active_sessions,
         active_leases: root_state.active_leases.clone(),
         deadlines: root_state.deadlines.clone(),
+        held_tasks,
+        outside_plan: root_state.outside_plan.clone(),
         grants,
         open_findings: root_state.open_findings.clone(),
         delivery_judgments: frame.delivery_judgments.clone(),
@@ -393,6 +412,7 @@ pub fn project_call_state(
         // Their paths are the ones of the run, and the walk inside a call asks for none of them.
         visits: Visits::default(),
         writer_lease_held_by,
+        step_in_the_tree,
         bound_branch: root_state.bound_branch.clone(),
         knowledge_pins: root_state.knowledge_pins.clone(),
         external_refs: root_state.external_refs.clone(),
@@ -624,8 +644,9 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
-    // 2. If any decision is open (or a session is parked), wait for resolution.
-    if !state.open_decisions.is_empty() || state.has_parked_session() {
+    // 2. A question about the run holds all of it. One about a step holds that step, and the node
+    // that builds the plan knows which.
+    if state.asks_about_the_run() {
         return Vec::new();
     }
 
@@ -638,7 +659,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
 
     // 3b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`).
     for (path, ns) in &state.nodes {
-        if ns.in_flight {
+        if ns.work.is_open() {
             continue;
         }
         let Some(failure) = &ns.last_failed else {
@@ -738,14 +759,25 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
+    // A node at rest goes on where it was while what it reads is what it read, and so does what it
+    // left in the tree of the run. One whose plan is being written again waits for that plan.
+    let goes_on = |path: &NodePath| {
+        path.depth() > 1
+            || matches!(
+                progress.get(&path.leaf()),
+                Some(Visit::AtRest | Visit::Skipped(_))
+            )
+    };
+    let tree_kept_by = state.tree_kept_by().filter(|keeper| goes_on(keeper));
+
     // 5. Check standby nodes first when owed a visit by a route.
     for (nid, node) in &plan.workflow.nodes {
-        if !node.common.standby {
+        if !node.common.standby || tree_kept_by.is_some() {
             continue;
         }
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
-        if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
+        if ns.is_some_and(|s| s.owed_by_route && !s.work.is_open()) {
             if let Some(step) = judgment_before(nid, &node.kind, state, plan, is_subworkflow) {
                 return vec![step];
             }
@@ -753,14 +785,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                 return vec![asks];
             }
             let visit = ns.map_or(1, |s| s.visits + 1);
-            if let Some(env_name) = node_required_environment(node, &state.config) {
-                if !state.active_environments.contains_key(&env_name) {
-                    return vec![Step::ProvisionEnv {
-                        step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
-                        node: path,
-                        env_name,
-                    }];
-                }
+            if let Some(step) = provision_before(&path, node, visit, state) {
+                return vec![step];
             }
             return vec![step_for_node(
                 nid,
@@ -774,12 +800,30 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
     }
 
-    // 6. Find ready nodes in the active walk using the single "up to date" rule.
-    let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
         .writer_lease_held_by
         .as_ref()
-        .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight));
+        .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight()));
+
+    // 5b. Go back to a node that rested, once something woke it. Its visit goes on, so it spends
+    // none of the visits a person allowed.
+    let mut rested = state.nodes.iter().filter(|(path, visit)| {
+        let tree_is_free = !writer_scheduled && tree_kept_by.is_none_or(|keeper| keeper == *path);
+        // What rests inside a call goes on with the workflow of that call.
+        path.depth() == 1 && visit.work == Work::Woken && tree_is_free && goes_on(path)
+    });
+    if let Some((path, visit)) = rested.next() {
+        let nid = path.leaf();
+        if let Some(node) = plan.workflow.nodes.get(&nid) {
+            let step = provision_before(path, node, visit.visits, state).unwrap_or_else(|| {
+                step_for_node(&nid, node, visit.visits, state, plan, &active_walk, &env)
+            });
+            return vec![step];
+        }
+    }
+
+    // 6. Find ready nodes in the active walk using the single "up to date" rule.
+    let mut ready_steps = Vec::new();
 
     for nid in &plan.topo_order {
         let Some(node) = plan.workflow.nodes.get(nid) else {
@@ -790,7 +834,14 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
         let path = NodePath::from_node(nid);
 
-        if let Some(step) = judgment_before(nid, &node.kind, state, plan, is_subworkflow) {
+        let judged_before = judgment_before(nid, &node.kind, state, plan, is_subworkflow);
+        // A person can be asked beside a step that is half done in the tree of the run. Whatever
+        // reads, writes or judges that tree waits.
+        let only_asks = matches!(node.kind, NodeKind::Gate(_)) && judged_before.is_none();
+        if tree_kept_by.is_some() && !only_asks {
+            continue;
+        }
+        if let Some(step) = judged_before {
             return vec![step];
         }
 
@@ -811,14 +862,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
             break;
         }
         let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
-        if let Some(env_name) = node_required_environment(node, &state.config) {
-            if !state.active_environments.contains_key(&env_name) {
-                return vec![Step::ProvisionEnv {
-                    step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
-                    node: path,
-                    env_name,
-                }];
-            }
+        if let Some(step) = provision_before(&path, node, visit, state) {
+            return vec![step];
         }
         ready_steps.push(step_for_node(
             nid,
@@ -839,7 +884,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
     if state
         .nodes
         .values()
-        .any(|s| s.in_flight || s.last_failed.is_some())
+        .any(|s| s.work.is_open() || s.last_failed.is_some())
     {
         return Vec::new();
     }
@@ -884,6 +929,21 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
     }]
 }
 
+/// Provisions the environment `node` runs in, when nobody did yet.
+fn provision_before(
+    path: &NodePath,
+    node: &crate::workflow::Node,
+    visit: u32,
+    state: &RunState,
+) -> Option<Step> {
+    let env_name = node_required_environment(node, &state.config)?;
+    (!state.active_environments.contains_key(&env_name)).then(|| Step::ProvisionEnv {
+        step: StepId::derive(path, visit, None, StepKind::ProvisionEnv, 1),
+        node: path.clone(),
+        env_name,
+    })
+}
+
 /// Returns the ephemeral environment required before executing `node`, checking both
 /// the node's own `environment:` field and (for command nodes) the referenced command spec.
 #[must_use]
@@ -922,11 +982,13 @@ pub fn input_value_for_parts(
             .parse()
             .map(ExprValue::Int)
             .map_err(|_| "an integer"),
-        InputType::Document(DocumentKind::Tasks) => serde_json::from_str::<
-            crate::document::TasksDocument,
-        >(raw)
-        .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.tasks.len()).unwrap_or(i64::MAX)))
-        .map_err(|_| "a tasks document in JSON"),
+        InputType::Document(DocumentKind::Tasks) => {
+            serde_json::from_str::<crate::plan::PlanDocument>(raw)
+                .map(|doc| {
+                    ExprValue::DocumentCount(i64::try_from(doc.steps.len()).unwrap_or(i64::MAX))
+                })
+                .map_err(|_| "a tasks document in JSON")
+        }
         InputType::Document(DocumentKind::Findings) => serde_json::from_str::<
             crate::document::FindingsDocument,
         >(raw)
@@ -1022,7 +1084,7 @@ pub fn excluded_reasons(
                 if state
                     .nodes
                     .get(&path)
-                    .is_some_and(|n| n.in_flight || n.owed_by_route)
+                    .is_some_and(|n| n.work.is_open() || n.owed_by_route)
                 {
                     return None;
                 }
@@ -1327,7 +1389,7 @@ fn known_values(state: &RunState, plan: &CheckedWorkflow, paths: &BTreeSet<Strin
         // A preview without simulated facts must still wait for the producer.
         if NodeId::parse(path.as_str()).is_ok_and(|id| plan.call_outputs.contains_key(&id))
             && ns.last_finished_seq.is_some()
-            && !ns.in_flight
+            && !ns.work.is_open()
             && ns.last_failed.is_none()
         {
             for name in declared.iter().flat_map(|d| d.keys()) {
@@ -1437,6 +1499,33 @@ pub fn value_env_for_node(
     env
 }
 
+/// Whether a question is open about a step of a plan that a visit to `target` writes again:
+/// `target` wrote it, or a node after `target` did and runs again with it. The answer would be
+/// about a plan that is gone.
+fn asks_about_a_plan_of(target: &NodeId, state: &RunState, plan: &CheckedWorkflow) -> bool {
+    // A visit wrote what was accepted between its start and its end. A call wrote what the nodes
+    // beneath it did.
+    let wrote = |node: &NodeId, plan: u64| {
+        let visit = state.nodes.get(&NodePath::from_node(node));
+        visit.is_some_and(|visit| {
+            let ended = visit.last_finished_seq.is_some_and(|end| plan < end);
+            visit.last_started_seq.is_some_and(|start| start < plan)
+                && (ended || visit.work.is_open())
+        })
+    };
+    let mut asked = state
+        .open_decisions
+        .values()
+        .filter_map(|open| open.about.as_ref());
+    asked.any(|step| {
+        let mut nodes = plan.workflow.nodes.keys();
+        nodes.any(|node| {
+            wrote(node, step.plan.get())
+                && (node == target || plan.ancestors(node).contains(target))
+        })
+    })
+}
+
 /// What the run asks in the place of a visit to `node` that its limit has no room for, after the ones
 /// that start with it. `None` while there is room. A person answers a gate, so no limit holds it.
 fn out_of_visits(
@@ -1499,6 +1588,9 @@ fn route_failed_node(
                     .get(target)
                     .is_some_and(|n| n.common.standby);
             if used < *max && target_reachable {
+                if asks_about_a_plan_of(target, state, plan) {
+                    return None;
+                }
                 return Some(Step::RouteFailure {
                     step: StepId::derive(
                         path,
@@ -1751,6 +1843,8 @@ pub(crate) fn can_skip_advice(
 /// latest active predecessor finish so a later visit also invalidates the join.
 pub(crate) enum Visit {
     Ready,
+    /// It waits for a person or a day, and nothing it read was written again since.
+    AtRest,
     Current(u64),
     Skipped(u64),
 }
@@ -1772,7 +1866,7 @@ pub(crate) fn walk_progress(
             .flatten()
             .try_fold(0, |latest, dep| match progress.get(dep) {
                 Some(Visit::Current(seq) | Visit::Skipped(seq)) => Some(latest.max(*seq)),
-                Some(Visit::Ready) | None => None,
+                Some(Visit::Ready | Visit::AtRest) | None => None,
             });
         let Some(latest) = latest else {
             continue;
@@ -1781,20 +1875,24 @@ pub(crate) fn walk_progress(
             progress.insert(nid.clone(), Visit::Skipped(latest));
             continue;
         }
-        let finished = state
+        let since = state
             .nodes
             .get(&NodePath::from_node(nid))
             .and_then(|visit| {
                 let start = visit.last_started_seq?;
-                let finish = visit.last_finished_seq?;
-                (start > latest
-                    && finish >= start
-                    && !visit.in_flight
-                    && !visit.owed_by_route
-                    && visit.last_failed.is_none())
-                .then_some(finish)
+                if start <= latest || visit.owed_by_route || visit.last_failed.is_some() {
+                    return None;
+                }
+                match visit.work {
+                    Work::Asleep | Work::Woken => Some(Visit::AtRest),
+                    Work::InFlight => None,
+                    Work::None => {
+                        let finish = visit.last_finished_seq?;
+                        (finish >= start).then_some(Visit::Current(finish))
+                    }
+                }
             });
-        progress.insert(nid.clone(), finished.map_or(Visit::Ready, Visit::Current));
+        progress.insert(nid.clone(), since.unwrap_or(Visit::Ready));
     }
     progress
 }
@@ -2252,6 +2350,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2278,6 +2377,7 @@ pub fn run_pure_driver(
                         text: None,
                         how,
                         checked_revision: None,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2316,6 +2416,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2327,6 +2428,7 @@ pub fn run_pure_driver(
                         text: None,
                         checked_revision: None,
                         how: DecisionResolutionHow::Fit,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2366,6 +2468,7 @@ pub fn run_pure_driver(
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                     &mut state,
                     &mut events,
@@ -2400,6 +2503,7 @@ pub fn run_pure_driver(
                         text: None,
                         checked_revision: None,
                         how: DecisionResolutionHow::Expiry,
+                        outside_plan: None,
                     },
                     &mut state,
                     &mut events,
@@ -2573,10 +2677,8 @@ nodes:
         cfg.run.runners.insert(
             crate::id::RunnerName::parse("builder").unwrap(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("claude-sonnet-4-6".to_string()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg
@@ -2676,6 +2778,7 @@ nodes:
                             parked_session: None,
                             discarded_auto: None,
                             allowed_approvers: None,
+                            about: None,
                         },
                     );
                     log(
@@ -2686,6 +2789,7 @@ nodes:
                             text: None,
                             checked_revision: None,
                             how: DecisionResolutionHow::Person,
+                            outside_plan: None,
                         },
                     );
                     if let Some(grant) = grant {
@@ -2984,7 +3088,7 @@ nodes:
                 3,
                 EventBody::DecisionOpened {
                     decision: decision.clone(),
-                    decision_kind: DecisionKind::Scope,
+                    decision_kind: DecisionKind::OutsidePlan,
                     node: node.clone(),
                     menu: vec![],
                     commit: None,
@@ -2992,6 +3096,7 @@ nodes:
                     parked_session: Some(SessionId::example()),
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3016,6 +3121,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         );
@@ -3252,6 +3358,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3262,6 +3369,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
             mk_ev(
@@ -3313,6 +3421,7 @@ nodes:
                     parked_session: Some(sess),
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3323,6 +3432,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         ];
@@ -3365,6 +3475,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         ));
         events.push(mk_ev(
@@ -3375,6 +3486,7 @@ nodes:
                 text: None,
                 checked_revision: None,
                 how: DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         ));
         let state_after_retry = replay(&events);
@@ -3491,6 +3603,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -3501,6 +3614,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
         ];
@@ -3896,9 +4010,10 @@ nodes:
         state
             .inputs
             .insert("issues".into(), r#"{"findings":[]}"#.into());
-        state
-            .inputs
-            .insert("work".into(), r#"{"summary":"No work","tasks":[]}"#.into());
+        state.inputs.insert(
+            "work".into(),
+            r#"{"claim":"No work","why":{"reason":"Nothing asks for it","from":[]},"steps":[],"limits":{"same":[]},"sources":{"read":[]}}"#.into(),
+        );
         for (enabled, count, expected) in [
             ("", "", true),
             ("true", "2", true),
@@ -4402,6 +4517,7 @@ nodes:
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -4412,6 +4528,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             ),
             mk_ev(

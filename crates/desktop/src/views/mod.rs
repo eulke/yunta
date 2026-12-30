@@ -27,6 +27,7 @@ pub mod run_window;
 pub mod signs;
 pub mod text_input;
 pub(crate) mod usage_meter;
+pub(crate) mod ways;
 pub(crate) mod when;
 pub(crate) mod writing_box;
 

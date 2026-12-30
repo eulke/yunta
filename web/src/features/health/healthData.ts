@@ -1,4 +1,10 @@
-import { decodeUlidTimestampMs, formatDollars, formatTokens, microsOf } from "../../lib/format";
+import {
+  decodeUlidTimestampMs,
+  formatDollars,
+  formatTokens,
+  goesOnByItself,
+  microsOf,
+} from "../../lib/format";
 import type {
   EconomicsMetrics,
   FlakyTestRecord,
@@ -179,7 +185,7 @@ export function buildHealthData(args: {
       bucket.noChanges += 1;
     } else if (run.status === "waiting") {
       bucket.waiting += 1;
-    } else if (run.status === "running") {
+    } else if (goesOnByItself(run.status)) {
       bucket.running += 1;
     } else if (isStoppedOrCancelledRun(run)) {
       bucket.stopped += 1;

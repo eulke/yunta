@@ -16,12 +16,16 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
-use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId, TaskId};
-use yunta_domain::mark::Answerer;
+use yunta_domain::config::RunnerIcon;
+use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
+use yunta_domain::outside_plan::Choice;
+use yunta_domain::plan::card::PlanTarget;
+use yunta_domain::plan::PlanPlace;
 use yunta_protocol::thread::ThreadEntry;
 use yunta_render::relay::Relay;
-use yunta_render::run_window::{KeptNote, Press, TalkLine, Ticket};
+use yunta_render::run_window::{Press, TalkLine, Ticket};
 
+use super::plan::CardNow;
 use super::Keyboard;
 
 /// A line of an entry where another model comes in. The entry is part of it because a later one
@@ -79,25 +83,31 @@ pub(crate) enum Stop {
     },
     SendAgain(Ticket),
     TakeBack(Ticket),
-    /// The headline of a plan that has a round before it.
-    RoundBefore(DecisionId),
-    Task {
+    /// The title of a round of a plan that another one replaced, which opens and folds its card.
+    PlanRound(String),
+    /// A name of the index of a card.
+    PlanPart {
         entry: String,
-        task: TaskId,
+        block: String,
     },
-    Choice {
+    /// A place of a card, which a person can write on. The one of a step opens it. The block is
+    /// part of it because two of them can be about one place.
+    PlanPlace {
         entry: String,
-        choice: TaskId,
+        block: String,
+        place: PlanPlace,
+        /// Which one it is of those the block says of that place: a step nobody can take back can
+        /// also change a test.
+        nth: usize,
     },
-    QuoteChoice {
+    /// Words of a card that lead somewhere.
+    PlanLink {
         entry: String,
-        choice: TaskId,
+        block: String,
+        to: PlanTarget,
+        /// Which one it is of those that lead there from the same block.
+        nth: usize,
     },
-    AskChoice {
-        entry: String,
-        choice: TaskId,
-    },
-    RestOfPlan(String),
     File {
         entry: String,
         path: String,
@@ -119,12 +129,18 @@ pub(crate) enum Stop {
     },
     /// An open decision that is not in the box.
     Answer(DecisionId),
+    /// What an open question warns of, by the file whose change its words open.
+    Warning(String),
     Receipt,
 
     // The box.
     /// What the box has no room to show at once.
     ReadOn,
     OtherDecision(DecisionId),
+    /// The words that say how far the run goes by itself, which open the ways it can go.
+    Leeway,
+    /// One of those ways.
+    Way(Choice),
     OpenNote(usize),
     RemoveNote(usize),
     Amount,
@@ -170,6 +186,8 @@ pub(crate) struct Spot {
     pub(crate) stop: Stop,
     pub(crate) column: usize,
     pub(crate) cells: usize,
+    /// Its first words are in a row above, which is where a person comes to it.
+    pub(crate) goes_on: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -211,9 +229,18 @@ pub(crate) enum PieceId {
         entry: String,
         name: String,
     },
+    /// Some rows of a block of a plan's card. The first ones have no name of their own.
+    Block {
+        entry: String,
+        block: String,
+        row: String,
+    },
     /// Rows that belong to no entry.
     Loose(&'static str),
 }
+
+/// The piece with the title of the ways a run can go, and the entry each of them is a part of.
+pub(crate) const WAYS: &str = "ways";
 
 impl PieceId {
     pub(crate) fn part(entry: &str, name: impl Into<String>) -> Self {
@@ -228,8 +255,17 @@ impl PieceId {
             Self::Entry(entry)
             | Self::Said { entry, .. }
             | Self::Relay(RelayAt { entry, .. })
-            | Self::Part { entry, .. } => Some(entry),
+            | Self::Part { entry, .. }
+            | Self::Block { entry, .. } => Some(entry),
             Self::Loose(_) => None,
+        }
+    }
+
+    /// The block of a card it has rows of.
+    pub(crate) fn block(&self) -> Option<&str> {
+        match self {
+            Self::Block { block, .. } => Some(block),
+            _ => None,
         }
     }
 }
@@ -319,15 +355,36 @@ impl Roll {
             .map(|((row, cell), start)| (start + row, cell))
     }
 
-    /// Every stop with the row it is in, from top to bottom.
-    pub(crate) fn stops(&self) -> impl Iterator<Item = (usize, &Stop)> {
+    /// The piece that `row` is of.
+    pub(crate) fn piece_of(&self, row: usize) -> Option<&PieceId> {
+        let piece = self.pieces.get(self.piece_at(row)?)?;
+        Some(&piece.id)
+    }
+
+    /// The rows of `block` of the card of `entry`, from its first words on.
+    pub(crate) fn rows_of_block(&self, entry: &str, block: &str) -> Option<Range<usize>> {
+        let of_it =
+            |id: &PieceId| id.entry() == Some(entry) && id.block().is_some_and(|it| it == block);
+        let first = self.pieces.iter().position(|piece| of_it(&piece.id))?;
+        let pieces = self.pieces.iter().skip(first);
+        let rows = pieces.take_while(|piece| of_it(&piece.id));
+        let rows: usize = rows.map(|piece| piece.rows.len()).sum();
+        let starts = self.row_of(&self.pieces.get(first)?.id)?;
+        Some(starts..self.starts.get(first)? + rows)
+    }
+
+    fn spots(&self) -> impl Iterator<Item = (usize, &Spot)> {
         let pieces = self.pieces.iter().zip(&self.starts);
         pieces.flat_map(|(piece, start)| {
             let rows = piece.rows.iter().enumerate();
-            rows.flat_map(move |(at, row)| {
-                row.spots.iter().map(move |spot| (start + at, &spot.stop))
-            })
+            rows.flat_map(move |(at, row)| row.spots.iter().map(move |spot| (start + at, spot)))
         })
+    }
+
+    /// Every stop with the row it starts in, from top to bottom.
+    pub(crate) fn stops(&self) -> impl Iterator<Item = (usize, &Stop)> {
+        let starts = self.spots().filter(|(_, spot)| !spot.goes_on);
+        starts.map(|(row, spot)| (row, &spot.stop))
     }
 
     pub(crate) fn row_with(&self, stop: &Stop) -> Option<usize> {
@@ -336,17 +393,27 @@ impl Roll {
             .map(|(row, _)| row)
     }
 
-    /// The row of `stop`, with what a relay says under it.
+    /// The rows of `stop`, with what a relay or a way of the run says under it.
     pub(crate) fn rows_with(&self, stop: &Stop) -> Option<Range<usize>> {
         let row = self.row_with(stop)?;
         let end = match stop {
-            Stop::Relay(_) => {
+            Stop::Relay(_) | Stop::Way(_) => {
                 let at = self.piece_at(row)?;
                 self.starts.get(at)? + self.pieces.get(at)?.rows.len()
             }
-            _ => row + 1,
+            _ => {
+                let held = self.spots().filter(|(_, spot)| spot.stop == *stop);
+                held.map(|(row, _)| row + 1).last()?
+            }
         };
         Some(row..end)
+    }
+
+    /// The rows of all the ways the run can go, with their title.
+    pub(crate) fn rows_of_the_ways(&self) -> Option<Range<usize>> {
+        let is_way = |stop: &&Stop| matches!(stop, Stop::Way(_));
+        let last = self.stops().map(|(_, stop)| stop).filter(is_way).last()?;
+        Some(self.row_of(&PieceId::Loose(WAYS))?..self.rows_with(last)?.end)
     }
 
     /// What counts and starts in the rows from `top` on.
@@ -483,7 +550,7 @@ impl Position {
 enum PaintedFrom {
     Entry(Box<ThreadEntry>),
     Talk {
-        line: TalkLine,
+        line: Box<TalkLine>,
         /// The cells its rows start at, which change when its step goes inside another row.
         inset: usize,
     },
@@ -511,23 +578,15 @@ pub(crate) struct StepColumns {
 pub(crate) enum How {
     /// Nothing in it folds.
     Still,
-    /// The line of a step that ended.
-    Step(StepColumns),
+    /// The line of a step that ended. Its session can arrive after its thread.
+    Step(StepColumns, Option<RunnerIcon>),
+    Message(bool, Option<RunnerIcon>),
     Whole(bool),
     Relay {
         counts: bool,
         open: bool,
     },
-    Plan {
-        /// Who must answer what each of its tasks waits for, which their count says.
-        answerers: Vec<Answerer>,
-        /// Which of its choices are open.
-        choices: Vec<bool>,
-        /// What the button that quotes each of them reads, while the box takes a quote.
-        quotes: Vec<Option<String>>,
-        rest: Option<String>,
-        notes: Vec<KeptNote>,
-    },
+    Card(CardNow),
     /// What an agent said. It counts as something new while the agent is at work: later, whoever
     /// opens the step sees it for the first time and it is old.
     Words {
@@ -595,9 +654,9 @@ impl Memo {
         how: How,
         paint: impl FnOnce() -> Vec<Piece>,
     ) -> &[Arc<Piece>] {
-        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk { line: held, inset: at } if held == line && *at == inset);
+        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk { line: held, inset: at } if held.as_ref() == line && *at == inset);
         let from = || PaintedFrom::Talk {
-            line: line.clone(),
+            line: Box::new(line.clone()),
             inset,
         };
         self.piece(id, same, from, how, paint)
@@ -657,6 +716,11 @@ impl Pane {
 
     pub(crate) const fn below(&self) -> usize {
         self.roll.total.saturating_sub(self.top + self.height)
+    }
+
+    /// The rows that show.
+    pub(crate) const fn shown(&self) -> Range<usize> {
+        self.top..self.top + self.height
     }
 
     /// The row on top after a scroll of `by` rows.

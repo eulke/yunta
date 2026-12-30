@@ -8,6 +8,7 @@ import type { Config } from "../../protocol/generated";
 import { Connected } from "../models/connected";
 import { ProviderMark } from "../models/ProviderMark";
 import { ProjectRunners } from "../models/projectRunners";
+import { RunnerName } from "../models/RunnerName";
 import type { ApplyEdit } from "./StudioProperties";
 import "../models/runner-control.css";
 import "./runner-fields.css";
@@ -139,7 +140,10 @@ export function StepRunners({
         none={
           runner === null || byDefault === null
             ? null
-            : { label: "Workflow default", detail: byDefault }
+            : {
+                label: "Workflow default",
+                detail: <RunnerName name={byDefault} icon={runners.model.find(byDefault)?.icon} />,
+              }
         }
         onNone={() => apply({ op: "remove_key", node: node.id, key: "runner" })}
         onPick={(value) => apply({ op: "set_key", node: node.id, key: "runner", value })}
@@ -203,7 +207,7 @@ function Field({
 
 interface NoRunner {
   readonly label: string;
-  readonly detail: string;
+  readonly detail: ReactNode;
 }
 
 function Control({
@@ -254,11 +258,14 @@ function Control({
           disabled={disabled}
           aria-label={`${label}: ${said.join(", ")}`}
         >
-          <span data-empty={name === null}>{name ?? empty}</span>
+          <span data-empty={name === null} title={name ?? undefined}>
+            {here ? <RunnerName name={here.name} icon={here.icon} /> : (name ?? empty)}
+          </span>
           {missing === null ? null : <small data-state="missing">{missing}</small>}
           {here ? (
             <small>
-              <ProviderMark cli={here.cli} size={14} /> {here.runs}
+              <ProviderMark cli={here.cli} size={14} />{" "}
+              <span className="truncate">{here.runs}</span>
             </small>
           ) : null}
           <ChevronDown aria-hidden />
@@ -310,10 +317,10 @@ function Choose({
               onPick={pick(() => onPick(missing))}
             />
           )}
-          {all.map(({ name, cli, rule }) => (
+          {all.map(({ name, icon, cli, rule }) => (
             <Row
               key={name}
-              name={name}
+              name={<RunnerName name={name} icon={icon} />}
               detail={
                 <>
                   <ProviderMark cli={cli} size={14} /> {rule}
@@ -350,7 +357,7 @@ function Row({
   picked = false,
   onPick,
 }: {
-  name: string;
+  name: ReactNode;
   detail: ReactNode;
   warns?: boolean;
   picked?: boolean;

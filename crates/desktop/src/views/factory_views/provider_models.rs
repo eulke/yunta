@@ -11,6 +11,7 @@ use yunta_render::views::{by_family, default_model_words, runner_model_words};
 use yunta_render::words::time_ago;
 
 use crate::theme::DesktopTheme;
+use crate::views::components::runner_face;
 
 /// Holds the name of a family, so that its versions read as a column.
 const FAMILY_WIDTH: f32 = 96.;
@@ -26,7 +27,7 @@ fn line(id: String, words: impl Into<SharedString>, t: &DesktopTheme) -> Div {
 }
 
 /// A name and what goes with it, in two columns.
-fn pair(id: String, name: &str, words: String, t: &DesktopTheme) -> Div {
+fn pair(id: String, name: impl IntoElement, words: String, t: &DesktopTheme) -> Div {
     div()
         .flex()
         .gap(t.scaled(12.))
@@ -38,7 +39,7 @@ fn pair(id: String, name: &str, words: String, t: &DesktopTheme) -> Div {
                 .line_height(t.scaled(19.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.ink_primary())
-                .child(name.to_owned()),
+                .child(name),
         )
         .child(line(id, words, t).flex_1().min_w_0())
 }
@@ -102,7 +103,7 @@ pub(super) fn models(
         let versions = versions.collect::<Vec<_>>().join(", ");
         pair(
             format!("provider-family-{provider}-{}", family.id),
-            &family.name,
+            family.name.clone(),
             versions,
             t,
         )
@@ -136,7 +137,13 @@ pub(super) fn runners(
 ) -> Option<Div> {
     let rows = runners.iter().map(|(name, model)| {
         let id = format!("provider-runner-{provider}-{name}");
-        pair(id, name, runner_model_words(model), t)
+        let who = div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(5.))
+            .children(model.icon.map(|icon| runner_face(Some(icon), t, 18.)))
+            .child(div().min_w_0().child(name.clone()));
+        pair(id, who, runner_model_words(model), t)
     });
     (!runners.is_empty()).then(|| {
         div()

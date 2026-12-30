@@ -39,6 +39,7 @@
 
 import type { ProjectChoice } from "../../components/projectChoices";
 import { shortRunId } from "../../lib/format";
+import { type PresentedError, presentError } from "../../lib/presentError";
 import { counted } from "../../lib/words";
 import {
   type EarlyAnswer,
@@ -60,6 +61,7 @@ import {
   type PreflightIssueKind,
   type PreflightReport,
   type ProjectView,
+  type ProtocolError,
   type ProviderModelsView,
   type Refresh,
   type RemediationAction,
@@ -331,10 +333,25 @@ export function wayOutLabel(wayOut: WayOut): string {
 }
 
 /** What the daemon answered instead of what it was asked for. */
-export interface DaemonError {
-  readonly rule?: string | undefined;
-  readonly fix: string;
-  readonly data?: unknown;
+export type DaemonError = ProtocolError;
+
+/** A failed start can still create a run if the reply is lost. */
+export function presentStartError(error: DaemonError): PresentedError {
+  const presented = presentError(error);
+  if (
+    (error.code === "unavailable" &&
+      (error.rule === "daemon_disconnected" ||
+        error.rule === "request_timeout" ||
+        error.rule === "http_body")) ||
+    (error.code === "internal" && error.rule === "invalid_rpc_response")
+  ) {
+    return {
+      problem: "Yunta lost the connection before confirming whether the run started.",
+      fix: "Check runs.",
+      technical: presented.technical,
+    };
+  }
+  return presented;
 }
 
 /** A run's request and workflow, to start another like it. */
@@ -343,10 +360,14 @@ export interface RecentRun {
   readonly workflow: string;
 }
 
-/** What the screen starts. */
+/** A draft keeps only the last start until an edit or a successful reply. */
 type Subject =
-  /** A run of the workflow picked, or of the first offered. */
-  { readonly kind: "draft"; picked: string | null } | Followed;
+  | {
+      readonly kind: "draft";
+      picked: string | null;
+      sent: { readonly request: RunRequest; readonly key: string } | null;
+    }
+  | Followed;
 
 /** The earlier run this one follows. Its workflow is the one the screen starts. */
 interface Followed {
@@ -382,7 +403,15 @@ interface Followed {
  * The daemon answers a key it knows with the run it has, whatever the request says now, so each
  * request has its own, and keeps it when it goes again.
  */
-function keyFor({ sendsAs, sent }: Followed, request: RunRequest): string {
+function keyFor(subject: Subject, request: RunRequest): string {
+  if (subject.kind === "draft") {
+    if (!subject.sent || !same(subject.sent.request, request)) {
+      const key = `draft-${crypto.getRandomValues(new Uint32Array(4)).join("-")}`;
+      subject.sent = { request, key };
+    }
+    return subject.sent.key;
+  }
+  const { sendsAs, sent } = subject;
   const at = sent.findIndex((held) => same(held, request));
   return `${sendsAs}-${at < 0 ? sent.push(request) - 1 : at}`;
 }
@@ -447,7 +476,13 @@ type Start =
   /** It was not sent: this field needs a value. */
   | { readonly kind: "unfilled"; readonly field: Field }
   /** The daemon answered it with an error that carries no report. */
-  | { readonly kind: "failed"; readonly run: RunRequest; readonly error: DaemonError };
+  | {
+      readonly kind: "failed";
+      readonly run: RunRequest;
+      readonly error: DaemonError;
+      /** True when the error answered `run.start`, false when it answered preflight. */
+      readonly fromStart: boolean;
+    };
 
 const NOTHING: Reaction = { send: [], focus: null };
 
@@ -497,7 +532,7 @@ export class NewRun {
 
   /** The screen of `target` with nothing picked. */
   static of(target: Target): NewRun {
-    return new NewRun(target, { kind: "draft", picked: null }, "");
+    return new NewRun(target, { kind: "draft", picked: null, sent: null }, "");
   }
 
   /**
@@ -552,11 +587,16 @@ export class NewRun {
         return NOTHING;
       case "start":
         return this.sendStart();
-      case "take":
-        return this.take(action.remedy);
+      case "take": {
+        const reaction = this.take(action.remedy);
+        this.invalidateStaleDraftKey();
+        return reaction;
+      }
       case "models":
         if (action.action.kind !== "close") {
-          return { send: listModels(this.pickModel(action.action)), focus: null };
+          const reaction = { send: listModels(this.pickModel(action.action)), focus: null };
+          this.invalidateStaleDraftKey();
+          return reaction;
         }
         this.picking = null;
         break;
@@ -605,7 +645,19 @@ export class NewRun {
         this.uncommitted = action.on;
         break;
     }
+    this.invalidateStaleDraftKey();
     return { send: [...this.ask(), ...reads], focus };
+  }
+
+  /** Editing the request and then undoing the edit still asks for a new run. */
+  private invalidateStaleDraftKey(): void {
+    if (this.subject.kind !== "draft" || this.subject.sent === null) {
+      return;
+    }
+    const current = this.request();
+    if (!same(current, this.subject.sent.request)) {
+      this.subject.sent = null;
+    }
   }
 
   private typeText(field: Field, text: string): void {
@@ -1050,12 +1102,18 @@ export class NewRun {
     }
     this.start = { kind: "in_flight", run };
     const earlier = this.followed();
-    const follows = earlier ? { follows: earlier.run, idempotency_key: keyFor(earlier, run) } : {};
+    const idempotency_key = keyFor(this.subject, run);
+    const follows = earlier ? { follows: earlier.run } : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
     // checked.
     const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
     return {
-      send: [{ kind: "start", params: { ...run, ...follows, base, return_after_commit: true } }],
+      send: [
+        {
+          kind: "start",
+          params: { ...run, ...follows, idempotency_key, base, return_after_commit: true },
+        },
+      ],
       focus: null,
     };
   }
@@ -1113,6 +1171,7 @@ export class NewRun {
     if (stays && this.subject.kind === "draft") {
       this.subject.picked = onScreen;
     }
+    this.invalidateStaleDraftKey();
     if (this.isStarting()) {
       return NOTHING;
     }
@@ -1213,7 +1272,7 @@ export class NewRun {
     if (this.start.kind !== "asking") {
       return NOTHING;
     }
-    this.start = { kind: "failed", run: this.start.run, error };
+    this.start = { kind: "failed", run: this.start.run, error, fromStart: false };
     return { send: [], focus: this.firstWayOut() };
   }
 
@@ -1235,6 +1294,9 @@ export class NewRun {
       return;
     }
     this.setups.delete(this.start.run.workflow);
+    if (this.subject.kind === "draft") {
+      this.subject.sent = null;
+    }
     this.start = { kind: "ready" };
     this.text = "";
     this.textOpen = false;
@@ -1258,7 +1320,7 @@ export class NewRun {
     const { run } = this.start;
     const report = refusedReport(error);
     if (!report) {
-      this.start = { kind: "failed", run, error };
+      this.start = { kind: "failed", run, error, fromStart: true };
       return { send: [], focus: this.firstWayOut() };
     }
     this.start = { kind: "ready" };
@@ -2077,8 +2139,8 @@ export class NewRun {
       first,
       this.modelPill(),
       this.decisionsPill(),
-      this.limitPill(),
       this.optionsPill(),
+      this.limitPill(),
     ].filter((pill) => pill !== null);
   }
 
@@ -2214,8 +2276,9 @@ export class NewRun {
         offer({ at: "elsewhere", action: { kind: "inspect_workflow", workflow: "" } });
       }
     }
-    if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
-      say(sentence(this.start.error.fix));
+    const failure = this.failedError();
+    if (failure) {
+      say(sentence(failure.problem), failure.fix ? sentence(failure.fix) : "");
       offerHere({ kind: "try_again" });
     }
     const issues = this.issues().filter((issue) => this.fieldNamed(issue) === null);
@@ -2265,6 +2328,19 @@ export class NewRun {
       offerHere({ kind: "clear_models_and_decisions" });
     }
     return says.length > 0 ? { says, waysOut } : null;
+  }
+
+  /**
+   * Structured error presentation for the last failed start when the current request matches what
+   * failed.
+   */
+  failedError(): PresentedError | null {
+    if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
+      return this.start.fromStart
+        ? presentStartError(this.start.error)
+        : presentError(this.start.error);
+    }
+    return null;
   }
 
   /** The name people know `provider` by, when this run can use it. */
@@ -2430,15 +2506,17 @@ export class NewRun {
     const offer = this.offer(at, now);
     const sections = picker.sections(offer);
     const row = rows.find(({ sessions }) => same(sessions, at));
+    const runner = row && this.declared(row.runner);
     const several = rows.length > 1;
     const title = row ? (several ? labelOf(row) : PILL_NAMES.model) : ALL_STEPS;
     const nothingPicked =
-      row && !this.declared(row.runner)
+      row && !runner
         ? `The configuration declares no runner ${row.runner}. Pick a model for this run.`
         : "Pick a model to use it in every step.";
     return {
       kind: "models",
       title,
+      runner: runner ?? null,
       goesBack: several,
       byStep: at.kind === "of_runner" && (row?.seats.length ?? 0) > 1,
       models: {
@@ -2459,6 +2537,7 @@ export class NewRun {
       together.length > 1
         ? {
             sessions: EVERY_STEP,
+            runner: null,
             label: ALL_STEPS,
             model,
             reads: model ? modelWords(model) : CHOOSE_ONE_FOR_ALL,
@@ -2472,6 +2551,7 @@ export class NewRun {
         const own = this.modelOf(row);
         return {
           sessions: row.sessions,
+          runner: this.declared(row.runner),
           label: labelOf(row),
           model: own,
           reads: own ? modelWords(own) : CHOOSE_A_MODEL,
@@ -2721,6 +2801,8 @@ export interface StepModels {
 export interface StepRow {
   /** What an `enter` takes. */
   readonly sessions: Sessions;
+  /** A pick for all steps has no single runner. */
+  readonly runner: Pick<ExecutionRunner, "name" | "icon"> | null;
   /** Their steps: `plan, implement`, `review, second reviewer`. */
   readonly label: string;
   /** `null` when the steps differ, or nobody chose one. */
@@ -2736,6 +2818,7 @@ export interface StepRow {
 export interface RowModels {
   /** `Model` for a run with one row, else the row's label. */
   readonly title: string;
+  readonly runner: StepRow["runner"];
   /** Whether there are rows to go back to. */
   readonly goesBack: boolean;
   /** Whether `CHOOSE_BY_STEP` is offered. */

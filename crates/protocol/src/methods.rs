@@ -33,6 +33,7 @@ use yunta_domain::organizations::{
     Organization, OrganizationListResult, OrganizationRemoveParams, OrganizationSaveParams, Team,
     TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
 };
+use yunta_domain::outside_plan::OutsidePlan;
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 use yunta_domain::routing::{
     WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
@@ -60,11 +61,12 @@ use crate::views::{
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `8` because a version `7`
-/// peer reads how a step, a task or a session stands from fields that this protocol does not send,
-/// and counts attempts where this one numbers the visits of a run; a breaking wire change
-/// increments it, so such a peer fails at `initialize`, not on the first run it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// Current wire protocol version negotiated during `initialize`. It is `10` because a version `9`
+/// peer expects a single required `fix` field on `ProtocolError` instead of a plain-English
+/// `problem` statement with optional `fix`, `fault_id`, and `retry_after_ms` fields; a breaking
+/// wire change increments it, so such a peer fails at `initialize`, not on the first error it
+/// cannot decode.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -759,6 +761,19 @@ pub struct InitializeParams {
     pub project_root: Option<String>,
 }
 
+impl InitializeParams {
+    /// Both normal and maintenance connections negotiate the protocol before any other work.
+    pub fn check_protocol_version(&self) -> Result<(), ProtocolError> {
+        if self.protocol_version == PROTOCOL_VERSION {
+            return Ok(());
+        }
+        Err(ProtocolError::version_mismatch(format!(
+            "Client protocol {} does not match daemon protocol {PROTOCOL_VERSION}.",
+            self.protocol_version
+        )))
+    }
+}
+
 /// Result of `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitializeResult {
@@ -1216,14 +1231,15 @@ pub struct PartNote {
     pub text: String,
 }
 
-/// Reads where a note goes as people write it, such as `task:global-flag`, or
-/// `4-6@task:global-flag:crates/cli/src/pack.rs` for some lines of a file.
+/// Reads where a note goes as people write it, such as `step:global-flag`, or
+/// `4-6@step:global-flag:crates/cli/src/pack.rs` for some lines of a file.
 pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
     let (passage, part) = Passage::parse_address(raw).map_err(|e| {
         ProtocolError::invalid(
             "invalid_note_address",
-            format!("invalid note address `{raw}`: {e}"),
+            format!("note address `{raw}` is invalid: {e}"),
         )
+        .with_fix("Use a note address such as `plan`, `step:global-flag`, or `4-6@step:global-flag:crates/cli/src/pack.rs`.")
     })?;
     Ok((part, passage))
 }
@@ -1351,6 +1367,11 @@ pub struct DecisionResolveParams {
     /// open. Refused with any other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
+    /// What the steps of the plan do with a file the plan does not name, chosen with the yes to
+    /// it. Refused with any other answer, and when it is looser than the machine or the
+    /// organization allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_plan: Option<OutsidePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
 }
@@ -1544,6 +1565,8 @@ pub struct ConfigEditParams {
     pub source: String,
     #[serde(default)]
     pub edits: Vec<yunta_domain::settings::ConfigEdit>,
+    /// The project whose settings `source` holds, or the one a person looks at while they edit their
+    /// own: a field can then say what that project picked over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
@@ -3456,6 +3479,17 @@ pub struct BlobPresignResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_examples_offered_for_an_invalid_note_are_valid_addresses() {
+        let error = parse_note_address("unknown").unwrap_err();
+        let fix = error.fix.as_deref().unwrap();
+        let examples = fix.split('`').skip(1).step_by(2).collect::<Vec<_>>();
+        assert!(!examples.is_empty());
+        for example in examples {
+            assert!(parse_note_address(example).is_ok(), "{example}");
+        }
+    }
 
     #[test]
     fn a_queue_holds_what_is_still_to_merge_and_is_paused_while_all_of_it_is() {

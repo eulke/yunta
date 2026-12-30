@@ -21,7 +21,7 @@ export type Breakdown = readonly BreakdownPart[];
 /** What is counted: one of them, and several. */
 export type Noun = readonly [one: string, many: string];
 
-export const TASKS: Noun = ["task", "tasks"];
+export const STEPS: Noun = ["step", "steps"];
 export const CHECKS: Noun = ["check", "checks"];
 
 const ORDER = Object.keys(MARK_WORDS) as Mark[];
@@ -68,13 +68,13 @@ export function failedOf(counts: Breakdown): Breakdown {
 
 /** What a count is made of, for who asks: a title over its parts. */
 export interface CountCard {
-  /** `Visited 4 times`, `3 tasks`. */
+  /** `Visited 4 times`, `3 steps`. */
   readonly title: string;
   /** Each part with its words: `failed 3 times`, `1 failed`. */
   readonly parts: readonly { readonly mark: Mark; readonly said: string }[];
 }
 
-/** `3 tasks`, and each of its parts. */
+/** `3 steps`, and each of its parts. */
 export function cardOf(counts: Breakdown, noun: Noun): CountCard {
   return {
     title: counted(totalOf(counts), ...noun),
@@ -93,7 +93,7 @@ export function partSays({ count, word }: BreakdownPart): string {
   return `${grouped(count)} ${says}`;
 }
 
-/** A total that fills up, for who reads words and sees no sign: `2 of 3 tasks done, 1 failed`.
+/** A total that fills up, for who reads words and sees no sign: `2 of 3 steps done, 1 failed`.
  *  Without its noun where the title beside it has it: `2 of 3 done`. */
 export function doneSays(counts: Breakdown, noun?: Noun): string {
   const total = totalOf(counts);

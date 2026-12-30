@@ -3,7 +3,7 @@ import { memo, useState } from "react";
 import { Filled } from "../../../components/count/Total";
 import { Visits } from "../../../components/count/Visits";
 import { ErrorBanner } from "../../../components/StateNotice";
-import { TASKS } from "../../../lib/breakdown";
+import { STEPS } from "../../../lib/breakdown";
 import { ordinal } from "../../../lib/visits";
 import type {
   Event,
@@ -14,18 +14,20 @@ import type {
 } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
 import { ExplainedFigure } from "../../models/ModelFigure";
+import { RunnerName } from "../../models/RunnerName";
 import { stepAgents } from "../../models/relay";
 import {
   decidedAt,
   decisionCame,
+  PLAN_STEPS,
   stepSays,
   stepsFacts,
   stepsInOrder,
   taskSays,
-  tasksOf,
   visitsOf,
 } from "../recordWords";
 import { useRunScreen } from "../runScreen";
+import { tasksOf } from "../runView";
 import { Facts } from "./Facts";
 import { StepsMap } from "./StepsMap";
 
@@ -67,7 +69,7 @@ export const Steps = memo(function Steps({
       {run.tasks.length > 0 ? (
         <section>
           <h3>
-            Tasks <Filled counts={tasksOf(run)} noun={TASKS} />
+            {PLAN_STEPS} <Filled counts={tasksOf(run)} noun={STEPS} />
           </h3>
           <ul className="run-items">
             {run.tasks.map((task) => (
@@ -112,10 +114,10 @@ function OneStep({
         <Visits sign={step.sign} />
       </p>
       <small>{stepSays(run, step)}</small>
-      {stepAgents(run.sessions, step).map(({ role, figure }) => (
+      {stepAgents(run.sessions, step).map(({ role, runner, icon, figure }) => (
         <small key={role} className="run-step-agent">
-          {role === null ? null : <span>{role} </span>}
-          <ExplainedFigure of={figure} />
+          {role && role !== runner && <span>{role} </span>}
+          {runner && <RunnerName name={runner} icon={icon} />} <ExplainedFigure of={figure} />
         </small>
       ))}
       {visits.length > 0 ? (

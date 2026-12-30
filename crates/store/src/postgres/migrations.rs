@@ -4,14 +4,14 @@
 use tokio_postgres::Client;
 
 use crate::migrations::{
-    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL,
-    INCIDENT_REQUESTS_SQL, PROJECTION_VERSION, REAL_SPEND_SQL, RUN_EXTERNAL_REFS_SQL,
-    RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
+    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, HELD_TASKS_SQL, INCIDENTS_BY_WORK_SQL,
+    INCIDENT_REQUESTS_SQL, PLACES_INDEX_SQL, PROJECTION_VERSION, REAL_SPEND_SQL,
+    RUN_EXTERNAL_REFS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL, WORKSPACE_EVENTS_SQL,
 };
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 12;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 13;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -604,6 +604,11 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS repeat_visits_sent_back BIGINT NOT NUL
 ALTER TABLE runs DROP COLUMN IF EXISTS reroutes;
 "#;
 
+/// How each run goes on. An older schema marker can come back over the tables of today.
+const HOW_A_RUN_GOES_ON_SQL: &str = "
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS holds_place BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE runs SET holds_place = TRUE WHERE status = 'running';";
+
 /// Every schema change by its version, in the order they apply. The parts of each one run as one
 /// batch.
 pub const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
@@ -636,6 +641,10 @@ pub const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
         ],
     ),
     (12, &[REPEAT_VISITS_SQL]),
+    (
+        13,
+        &[HELD_TASKS_SQL, HOW_A_RUN_GOES_ON_SQL, PLACES_INDEX_SQL],
+    ),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -1110,6 +1119,10 @@ mod tests {
             (
                 12u32,
                 "e2d041ad27366a0b73246872fc51b65c169218d6e9f36ceb3ab2043909d41c26",
+            ),
+            (
+                13u32,
+                "a1970378ff70ed0414881cb151ca2cd5cd8e787a75f1f1d71ba020a288957d16",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

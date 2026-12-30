@@ -124,7 +124,7 @@ impl Deliveries {
         event: impl Future<Output = Result<Done, ProtocolError>>,
     ) -> Result<Done, ProtocolError> {
         let Some(at_work) = self.begin(name).await else {
-            let why = format!("the event `{name}` was handled before");
+            let why = format!("Event `{name}` was already handled.");
             let seen = Some(rule::DELIVERY_SEEN);
             return Err(ProtocolError::new(ErrorCode::Conflict, seen, why));
         };
@@ -177,7 +177,8 @@ impl Deliveries {
         let written = counting.await;
         let written = written.unwrap_or_else(|lost| Err(std::io::Error::other(lost)));
         written.map_err(|error| {
-            ProtocolError::internal(format!("cannot keep what the bridge handled: {error}"))
+            tracing::warn!(%error, "cannot keep what the bridge handled");
+            ProtocolError::internal("Could not record the handled bridge delivery on disk.")
         })
     }
 }

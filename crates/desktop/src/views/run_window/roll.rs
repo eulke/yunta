@@ -122,9 +122,35 @@ impl<P: PartialEq> Row<P> {
 pub(super) struct Roll<P> {
     pub(super) list: ListState,
     rows: Vec<Row<P>>,
+    places: Places,
     fresh: usize,
     /// Where the column was painted last.
     stood: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// Where things are in a column. A frame asks for them many times, and a run of hours has
+/// thousands of rows, so nothing goes through the rows to find one.
+#[derive(Default)]
+struct Places {
+    /// The rows of each thing, which stand together.
+    things: BTreeMap<SharedString, Range<usize>>,
+    /// The row of each control, and its place among the ones of the row.
+    controls: BTreeMap<SharedString, (usize, usize)>,
+}
+
+impl Places {
+    fn of<P>(rows: &[Row<P>]) -> Self {
+        let mut places = Self::default();
+        for (at, row) in rows.iter().enumerate() {
+            let thing = places.things.entry(row.of.clone()).or_insert(at..at);
+            thing.end = at + 1;
+            for (inside, control) in row.controls.iter().enumerate() {
+                let held = places.controls.entry(control.clone());
+                held.or_insert((at, inside));
+            }
+        }
+        places
+    }
 }
 
 /// How many things each part of a column had begun to say.
@@ -196,6 +222,7 @@ impl<P: PartialEq> Roll<P> {
         Self {
             list,
             rows: Vec::new(),
+            places: Places::default(),
             fresh: 0,
             stood: Rc::default(),
         }
@@ -267,6 +294,7 @@ impl<P: PartialEq> Roll<P> {
             self.list.remeasure_items(at..at + 1);
         }
         self.rows = next;
+        self.places = Places::of(&self.rows);
         if away {
             return;
         }
@@ -300,7 +328,12 @@ impl<P: PartialEq> Roll<P> {
     }
 
     pub(super) fn first_of(&self, of: &str) -> Option<usize> {
-        self.rows.iter().position(|row| &*row.of == of)
+        self.rows_of(of).map(|rows| rows.start)
+    }
+
+    /// The rows of the thing `of`, first to last.
+    pub(super) fn rows_of(&self, of: &str) -> Option<Range<usize>> {
+        self.places.things.get(of).cloned()
     }
 
     pub(super) fn place_where(&self, is_it: impl Fn(&P) -> bool) -> Option<usize> {
@@ -315,16 +348,16 @@ impl<P: PartialEq> Roll<P> {
         self.row_of_control(id).is_some()
     }
 
-    fn shown(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    /// The rows that show, in whole or in part, as the column was laid out last.
+    pub(super) fn shown(&self) -> Range<usize> {
         let view = self.list.viewport_bounds();
-        (0..self.rows.len()).filter(move |at| {
-            let row = self.list.bounds_for_item(*at);
-            row.is_some_and(|row| row.bottom() > view.top() && row.top() < view.bottom())
-        })
-    }
-
-    pub(super) fn first_in_sight(&self) -> usize {
-        self.shown().next().unwrap_or_default()
+        let top = self.list.logical_scroll_top().item_ix;
+        let laid = |at: &usize| self.list.bounds_for_item(*at);
+        let from = (top..self.rows.len())
+            .find(|at| laid(at).is_none_or(|row| row.bottom() > view.top()))
+            .unwrap_or(self.rows.len());
+        let shows = |at: &usize| laid(at).is_some_and(|row| row.top() < view.bottom());
+        from..from + (from..self.rows.len()).take_while(shows).count()
     }
 
     /// The first control that shows, or the last one, with the row it is in.
@@ -353,8 +386,8 @@ impl<P: PartialEq> Roll<P> {
         });
     }
 
-    /// Scrolls the least that shows the row `at` whole.
-    pub(super) fn reveal(&self, at: usize) {
+    /// Scrolls the least that shows the row `at` whole. Says whether it had to.
+    pub(super) fn reveal(&self, at: usize) -> bool {
         self.list.pause_following_tail();
         let shows = self.list.bounds_for_item(at).is_some_and(|row| {
             let view = self.list.viewport_bounds();
@@ -363,14 +396,12 @@ impl<P: PartialEq> Roll<P> {
         if !shows {
             self.list.scroll_to_reveal_item(at);
         }
+        !shows
     }
 
     /// The row that has the control `id`, and its place among the ones of the row.
     fn row_of_control(&self, id: &str) -> Option<(usize, usize)> {
-        self.rows.iter().enumerate().find_map(|(at, row)| {
-            let inside = row.controls.iter().position(|held| &**held == id)?;
-            Some((at, inside))
-        })
+        self.places.controls.get(id).copied()
     }
 
     /// The control after `id`, or before it, with the row it is in. `None` past the last one.

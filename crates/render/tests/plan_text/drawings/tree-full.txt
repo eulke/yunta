@@ -1,0 +1,64 @@
+36 columns
+
+9 of 10 new people stay after three
+months, in every team and in every
+country  today, 6 of 10
+├─ They know what to do from day one
+│  2 of 10 say so today, 9 after
+│  ├─ Write the first week, day by
+│  │  day  Ana · step 1
+│  └─ Give each one a person to ask
+│     each team · step 2
+├─ Everything works when they arrive
+│  5 of 10 today, all after
+│  ├─ Order the computer when they
+│  │  sign  Pablo · step 3
+│  └─ Open the accounts the day
+│     before  Pablo · step 4
+├─ They talk with their lead every
+│  week  3 of 10 today, 9 after
+│  └─ Block 30 minutes on both
+│     calendars  Ana · step 5
+├─ Somebody outside their team knows
+│  them  nobody counts it today, 8
+│  after
+│  └─ Give each one a person to ask
+│     each team · step 2
+├─ They ship something in their
+│  first month  4 of 10 today, 8
+│  after
+│  └─ Write the first week, day by
+│     day  Ana · step 1
+├─ Their pay arrives whole  9 of 10
+│  today, all after
+│  └─ Open the accounts the day
+│     before  Pablo · step 4
+└─ They say what went wrong  1 of 10
+   today, all after
+   ├─ Block 30 minutes on both
+   │  calendars  Ana · step 5
+   └─ Give each one a person to ask
+      each team · step 2
+
+80 columns
+
+9 of 10 new people stay after three months, in every team and in every country
+today, 6 of 10
+├─ They know what to do from day one  2 of 10 say so today, 9 after
+│  ├─ Write the first week, day by day  Ana · step 1
+│  └─ Give each one a person to ask  each team · step 2
+├─ Everything works when they arrive  5 of 10 today, all after
+│  ├─ Order the computer when they sign  Pablo · step 3
+│  └─ Open the accounts the day before  Pablo · step 4
+├─ They talk with their lead every week  3 of 10 today, 9 after
+│  └─ Block 30 minutes on both calendars  Ana · step 5
+├─ Somebody outside their team knows them  nobody counts it today, 8 after
+│  └─ Give each one a person to ask  each team · step 2
+├─ They ship something in their first month  4 of 10 today, 8 after
+│  └─ Write the first week, day by day  Ana · step 1
+├─ Their pay arrives whole  9 of 10 today, all after
+│  └─ Open the accounts the day before  Pablo · step 4
+└─ They say what went wrong  1 of 10 today, all after
+   ├─ Block 30 minutes on both calendars  Ana · step 5
+   └─ Give each one a person to ask  each team · step 2
+

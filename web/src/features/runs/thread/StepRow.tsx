@@ -1,6 +1,6 @@
 import { ArrowRightLeft } from "lucide-react";
 import { UsageMeter } from "../../../components/UsageMeter";
-import { markOf, wordOf } from "../../../lib/marks";
+import { markOf } from "../../../lib/marks";
 import type { ThreadEntry } from "../../../protocol/generated";
 import { spoken } from "../../models/relay";
 import type { Step } from "../evidenceWords";
@@ -9,6 +9,7 @@ import { useRunScreen } from "../runScreen";
 import { visitStands } from "../runView";
 import { useOfWindow, useWindow } from "../useLiveRun";
 import { Earlier } from "./Earlier";
+import { StepBy } from "./SessionTalk";
 import { StepInside } from "./StepInside";
 import { Took, VisitRow } from "./VisitRow";
 
@@ -27,11 +28,9 @@ export function StepRow({
   const { live } = useRunScreen();
   const { state } = step;
   // One that waits says who must answer, which only the run knows.
-  const word = useOfWindow(live, ({ run }) =>
-    run ? visitStands(run, step.node, state).word : wordOf("VisitState", state),
-  );
+  const word = useOfWindow(live, ({ run }) => visitStands(run, step).word);
   const shows = open ?? opensByItself(step);
-  const says = shows ? (step.by ?? step.summary) : step.summary || step.by;
+  const showsAuthor = step.by && (shows || !step.summary);
   return (
     <VisitRow
       id={entry.id}
@@ -39,10 +38,10 @@ export function StepRow({
       label={step.label}
       visits={step.sign}
       over={step.over}
-      says={says}
+      says={showsAuthor ? <StepBy step={step} /> : step.summary}
       used={
         <>
-          {step.model_changed && step.by && says !== step.by ? <ModelChanged by={step.by} /> : null}
+          {step.model_changed && step.by && !showsAuthor ? <ModelChanged by={step.by} /> : null}
           <StepAmount step={step} />
         </>
       }

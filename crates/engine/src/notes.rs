@@ -2,15 +2,17 @@
 //! routing to owed visits or tasks, round-over-round diffing, and answer enforcement.
 //!
 //! The text of an answer that sends work back is a note too, on the whole decision
-//! ([`Part::Decision`]). It is read from the recorded answer by `DecisionNotes`, never recorded
-//! a second time, so the answer and what the agent is told cannot differ.
+//! ([`Part::Decision`]), and so is the one that goes with an answer about files outside the plan:
+//! the step that asked goes on with it. It is read from the recorded answer by `DecisionNotes`,
+//! never recorded a second time, so the answer and what the agent is told cannot differ.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::document::{split_lines, Part, Passage, TasksDocument};
+use yunta_domain::document::{split_lines, Part, Passage};
 use yunta_domain::event::{DecisionKind, DecisionOption, Event, EventBody, NoteKey};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::PartNote;
@@ -67,7 +69,7 @@ impl OpenedDecision {
 }
 
 /// What people wrote on the decisions of a run, read from its events: the notes on the parts a
-/// decision shows, and the text of each answer that sends work back.
+/// decision shows, and the text of each answer that some step goes on with.
 #[derive(Default)]
 pub(crate) struct DecisionNotes {
     opened: BTreeMap<DecisionId, OpenedDecision>,
@@ -126,7 +128,7 @@ impl DecisionNotes {
                     option,
                     text: Some(digest),
                     ..
-                } if read.sent_back(decision, option).is_some() => {
+                } if read.reaches_a_step(decision, option) => {
                     read.notes.entry(decision.clone()).or_default().insert(
                         NoteKey {
                             decision: decision.clone(),
@@ -167,6 +169,14 @@ impl DecisionNotes {
         })
     }
 
+    /// Whether what a person writes with `option` is a note that a step answers.
+    fn reaches_a_step(&self, decision: &DecisionId, option: &OptionId) -> bool {
+        let Some(opened) = self.opened.get(decision) else {
+            return false;
+        };
+        opened.kind == DecisionKind::OutsidePlan || opened.sent_back(option).is_some()
+    }
+
     /// The step `option` of `decision` sends back to work, if any.
     pub(crate) fn sent_back(&self, decision: &DecisionId, option: &OptionId) -> Option<&NodePath> {
         self.opened.get(decision)?.sent_back(option)
@@ -176,7 +186,7 @@ impl DecisionNotes {
 /// Resolves the numbered lines or items of `part` from `plan`, `proof_files`, and `diff_files`.
 pub fn part_lines(
     part: &Part,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
@@ -188,31 +198,29 @@ pub fn part_lines(
 /// mismatched `(task, path)` pairs are never conflated.
 pub(crate) fn part_lines_with_task_proofs(
     part: &Part,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
     match part {
-        Part::Change { task, path } => {
+        Part::Change { step: task, path } => {
             let p = plan.ok_or_else(|| {
                 ProtocolError::invalid("missing_plan", "this decision does not show a plan")
             })?;
             let item = p
-                .tasks
+                .steps
                 .iter()
                 .find(|t| &t.id == task)
-                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
-            let ch = item
-                .changes
-                .iter()
-                .find(|c| &c.at == path)
-                .ok_or_else(|| ProtocolError::not_found("change", path))?;
-            let code = ch.code.as_deref().unwrap_or(&ch.what);
-            Ok(split_lines(code)
+                .ok_or_else(|| ProtocolError::not_found("step", task.as_str()))?;
+            let file = item
+                .by_file()
                 .into_iter()
-                .enumerate()
-                .map(|(i, s)| (i + 1, s.to_string()))
+                .find(|file| &file.path == path)
+                .ok_or_else(|| ProtocolError::not_found("change", path))?;
+            Ok(file
+                .lines()
+                .map(|(number, line)| (number as usize, line.to_string()))
                 .collect())
         }
         Part::Shape { name } => {
@@ -231,15 +239,15 @@ pub(crate) fn part_lines_with_task_proofs(
                 .map(|(i, s)| (i + 1, s.to_string()))
                 .collect())
         }
-        Part::Proof { task } => {
+        Part::Proof { step: task } => {
             let p = plan.ok_or_else(|| {
                 ProtocolError::invalid("missing_plan", "this decision does not show a plan")
             })?;
             let item = p
-                .tasks
+                .steps
                 .iter()
                 .find(|t| &t.id == task)
-                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
+                .ok_or_else(|| ProtocolError::not_found("step", task.as_str()))?;
             Ok(item
                 .criteria
                 .iter()
@@ -247,7 +255,7 @@ pub(crate) fn part_lines_with_task_proofs(
                 .map(|(i, c)| (i + 1, serde_json::to_string(c).unwrap_or_default()))
                 .collect())
         }
-        Part::ProofFile { task, path } => {
+        Part::ProofFile { step: task, path } => {
             let content = match task_proof_files {
                 Some(owned) => owned.get(&(task.clone(), path.clone())).ok_or_else(|| {
                     ProtocolError::not_found("proof_file", &format!("{task}:{path}"))
@@ -262,24 +270,19 @@ pub(crate) fn part_lines_with_task_proofs(
                 .map(|(i, s)| (i + 1, s.to_string()))
                 .collect())
         }
-        Part::OutOfScope => {
+        Part::LookFirst
+        | Part::Outcomes
+        | Part::Risks
+        | Part::Same
+        | Part::LeftOut
+        | Part::Unchecked => {
             let p = plan.ok_or_else(|| {
                 ProtocolError::invalid("missing_plan", "this decision does not show a plan")
             })?;
-            Ok(p.out_of_scope
-                .iter()
+            Ok(rows_of(p, part)
+                .into_iter()
                 .enumerate()
-                .map(|(i, s)| (i + 1, s.clone()))
-                .collect())
-        }
-        Part::Risks => {
-            let p = plan.ok_or_else(|| {
-                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
-            })?;
-            Ok(p.risks
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (i + 1, s.clone()))
+                .map(|(i, s)| (i + 1, s.to_string()))
                 .collect())
         }
         Part::ChangedFile { path } => diff_files
@@ -293,11 +296,39 @@ pub(crate) fn part_lines_with_task_proofs(
     }
 }
 
+/// What each row of a list of `plan` says first, which is the line a note on that row quotes.
+fn rows_of<'a>(plan: &'a PlanDocument, list: &Part) -> Vec<&'a str> {
+    let limits = &plan.limits;
+    match list {
+        Part::LookFirst => plan.look_first.iter().map(|one| &*one.what).collect(),
+        Part::Outcomes => plan.outcomes.iter().map(|one| &*one.what).collect(),
+        Part::Risks => plan.risks.iter().map(|one| &*one.what).collect(),
+        Part::Same => limits.same.iter().map(|one| &**one).collect(),
+        Part::LeftOut => limits.left_out.iter().map(|one| &*one.what).collect(),
+        Part::Unchecked => limits.unchecked.iter().map(|one| &*one.what).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `plan` has the section `part` names. `None` when `part` is no section a plan may leave
+/// out.
+pub(crate) fn has_section(plan: &PlanDocument, part: &Part) -> Option<bool> {
+    match part {
+        Part::Picture => Some(plan.picture.is_some()),
+        Part::How => Some(plan.how.is_some()),
+        Part::Money => Some(plan.money.is_some()),
+        Part::LookFirst | Part::Outcomes | Part::Same | Part::Unchecked => {
+            Some(!rows_of(plan, part).is_empty())
+        }
+        _ => None,
+    }
+}
+
 /// Validates that `part` references an actual artifact present in the decision
 /// snapshot (even when `passage` is `None`).
 pub fn validate_part_exists(
     part: &Part,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<(), ProtocolError> {
@@ -309,7 +340,7 @@ pub fn validate_part_exists(
 /// 1-based `Part::Shown` / `Part::QualifiedShown` indices against `shown_count`.
 pub fn validate_part_exists_in_decision(
     part: &Part,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
     finding_ids: Option<&[&str]>,
@@ -329,7 +360,7 @@ pub fn validate_part_exists_in_decision(
 /// Validates `part` existence while enforcing exact `(TaskId, path)` proof-file ownership.
 pub(crate) fn validate_part_exists_with_task_proofs(
     part: &Part,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
@@ -341,7 +372,29 @@ pub(crate) fn validate_part_exists_with_task_proofs(
             "note_on_whole_decision",
             "write what you say about the whole decision as the text of your answer; a note is on one part of what it shows",
         )),
-        Part::Plan | Part::OutOfScope | Part::Risks | Part::Choices | Part::Findings => Ok(()),
+        Part::Plan
+        | Part::Claim
+        | Part::Why
+        | Part::LeftOut
+        | Part::Risks
+        | Part::Choices
+        | Part::Findings => Ok(()),
+        Part::Picture
+        | Part::LookFirst
+        | Part::Outcomes
+        | Part::How
+        | Part::Money
+        | Part::Same
+        | Part::Unchecked => {
+            let Some(doc) = plan else {
+                return Err(ProtocolError::not_found("plan", "plan"));
+            };
+            if has_section(doc, part) == Some(true) {
+                Ok(())
+            } else {
+                Err(ProtocolError::not_found("plan_section", &part.to_string()))
+            }
+        }
         Part::Finding { id } => {
             if let Some(ids) = finding_ids {
                 if !ids.contains(&id.as_str()) {
@@ -359,14 +412,14 @@ pub(crate) fn validate_part_exists_with_task_proofs(
             }
             Ok(())
         }
-        Part::Task { task } => {
+        Part::Step { step: task } => {
             let Some(doc) = plan else {
                 return Err(ProtocolError::not_found("plan", "plan"));
             };
-            if doc.tasks.iter().any(|t| &t.id == task) {
+            if doc.steps.iter().any(|t| &t.id == task) {
                 Ok(())
             } else {
-                Err(ProtocolError::not_found("task", task.as_str()))
+                Err(ProtocolError::not_found("step", task.as_str()))
             }
         }
         Part::Choice { id } => {
@@ -410,21 +463,29 @@ pub(crate) fn validate_part_exists_with_task_proofs(
     }
 }
 
-/// Returns `true` when `part` (after unwrapping any `QualifiedShown`) targets a `TasksDocument`
-/// plan or any of its sections/items (`Plan`, `Task`, `Change`, `Shape`, `Proof`, `Choices`,
-/// `Choice`, `OutOfScope`, `Risks`).
+/// Returns `true` when `part` (after unwrapping any `QualifiedShown`) targets a `PlanDocument`
+/// or any of its sections and items. A proof file belongs to the spec.
 pub(crate) fn is_plan_part(part: &Part) -> bool {
     matches!(
         unwrap_qualified_shown(part),
         Part::Plan
-            | Part::Task { .. }
+            | Part::Claim
+            | Part::Why
+            | Part::Picture
+            | Part::LookFirst
+            | Part::Outcomes
+            | Part::How
+            | Part::Money
+            | Part::Step { .. }
             | Part::Change { .. }
             | Part::Shape { .. }
             | Part::Proof { .. }
             | Part::Choices
             | Part::Choice { .. }
-            | Part::OutOfScope
             | Part::Risks
+            | Part::Same
+            | Part::LeftOut
+            | Part::Unchecked
     )
 }
 
@@ -441,7 +502,7 @@ fn unwrap_qualified_shown(mut part: &Part) -> &Part {
 pub fn extract_passage(
     part: &Part,
     passage: Option<Passage>,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
@@ -453,7 +514,7 @@ pub fn extract_passage(
 pub(crate) fn extract_passage_with_task_proofs(
     part: &Part,
     passage: Option<Passage>,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     proof_files: &BTreeMap<String, String>,
     task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
@@ -543,12 +604,12 @@ pub fn compare_passage_across_rounds(
 }
 
 /// Returns the task id that `part` is about, if any (task, change, owned shape, proof, proof file).
-pub fn task_of_part(part: &Part, plan: Option<&TasksDocument>) -> Option<TaskId> {
+pub fn task_of_part(part: &Part, plan: Option<&PlanDocument>) -> Option<TaskId> {
     match part {
-        Part::Task { task }
-        | Part::Change { task, .. }
-        | Part::Proof { task }
-        | Part::ProofFile { task, .. } => Some(task.clone()),
+        Part::Step { step: task }
+        | Part::Change { step: task, .. }
+        | Part::Proof { step: task }
+        | Part::ProofFile { step: task, .. } => Some(task.clone()),
         Part::Shape { name } => plan.and_then(|p| {
             p.shapes
                 .iter()
@@ -751,7 +812,7 @@ pub fn route_note_for_option(
     passage: Option<Passage>,
     option_to: Option<&NodePath>,
     workflow: &Workflow,
-    plan: Option<&TasksDocument>,
+    plan: Option<&PlanDocument>,
     spec_writer_node: Option<&NodePath>,
     unstarted_tasks: &BTreeSet<TaskId>,
 ) -> NoteDestination {
@@ -853,19 +914,45 @@ pub fn derive_note_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::document::{TaskChange, TaskItem};
+    use yunta_domain::plan::PlannedChange;
+    use yunta_testkit::plans;
+
+    #[test]
+    fn a_note_on_the_second_piece_of_a_file_quotes_that_piece() {
+        let mut plan = plans::parser();
+        let piece = |what: &str, code: &str| PlannedChange {
+            at: "src/parse.rs".into(),
+            what: what.into(),
+            code: Some(code.into()),
+        };
+        plan.steps[0].changes = vec![
+            piece("Read the head", "head1\nhead2\n"),
+            piece("Read the tail", "tail1\ntail2\n"),
+        ];
+        let part = Part::Change {
+            step: plan.steps[0].id.clone(),
+            path: "src/parse.rs".into(),
+        };
+        let quoted = |line: u32| {
+            let at = Passage::new(line, line).unwrap();
+            let none = BTreeMap::new();
+            extract_passage(&part, Some(at), Some(&plan), &none, &BTreeMap::new())
+        };
+        assert_eq!(quoted(3).unwrap(), vec![(3, "tail1".to_string())]);
+        assert!(quoted(5).unwrap_err().problem.contains("4 lines"));
+    }
 
     #[test]
     fn extracts_lines_rejects_out_of_bounds_and_tracks_shifted_lines_across_rounds() {
-        let mut plan = TasksDocument::example();
-        plan.tasks[0].changes = vec![TaskChange {
+        let mut plan = plans::parser();
+        plan.steps[0].changes = vec![PlannedChange {
             at: "src/parse.rs".into(),
             what: "fix".into(),
             code: Some("line1\nline2\nline3\nline4\nline5\nline6\nline7\n".into()),
         }];
 
         let part = Part::Change {
-            task: plan.tasks[0].id.clone(),
+            step: plan.steps[0].id.clone(),
             path: "src/parse.rs".into(),
         };
         let p46 = Passage::new(4, 6).unwrap();
@@ -895,7 +982,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap_err();
-        assert!(err.fix.contains("7 lines"), "got {}", err.fix);
+        assert!(err.problem.contains("7 lines"), "got {}", err.problem);
 
         // Non-passage part refuses passage.
         assert!(extract_passage(
@@ -963,8 +1050,6 @@ mod tests {
             .len(),
             2
         );
-
-        let _ = TaskItem::files;
     }
 
     #[test]

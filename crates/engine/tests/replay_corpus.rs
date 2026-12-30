@@ -11,9 +11,9 @@ use yunta_domain::config::Config;
 use yunta_domain::event::{Event, RunOutcome, RunStatus};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::NodePath;
+use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::spend::{Cost, Measure, ModelSpend, Spend, SpendLimit, TokenTotals, Usd, Used};
 use yunta_domain::workflow::parse_workflow;
-use yunta_protocol::thread::TaskState;
 use yunta_protocol::views::RunView;
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
@@ -178,10 +178,10 @@ fn version_one_bundled_pack_workflows_remain_valid() {
         config.run.runners.insert(
             yunta_domain::id::RunnerName::parse(runner).unwrap(),
             yunta_domain::config::RunnerConfig {
-                provider: yunta_domain::id::ProviderId::parse("codex").unwrap(),
                 model: Some("gpt-5.3-codex".to_string()),
-                effort: None,
-                fallback: Vec::new(),
+                ..yunta_domain::config::RunnerConfig::new(
+                    yunta_domain::id::ProviderId::parse("codex").unwrap(),
+                )
             },
         );
     }
@@ -393,7 +393,7 @@ nodes:
         view(&events)
             .tasks
             .iter()
-            .filter(|t| t.state == TaskState::Proposed)
+            .filter(|t| t.state == PlanStepState::Proposed)
             .count(),
         8
     );
@@ -419,6 +419,7 @@ nodes:
                 task: TaskId::parse(id).unwrap(),
                 passed: true,
                 commit: None,
+                closed_by: yunta_domain::event::TaskCloser::Engine,
             },
         );
     }
@@ -486,7 +487,7 @@ nodes:
         final_view
             .tasks
             .iter()
-            .filter(|t| t.state == TaskState::Done)
+            .filter(|t| t.state == PlanStepState::Done)
             .count(),
         8
     );

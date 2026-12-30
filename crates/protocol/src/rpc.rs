@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use crate::error::ProtocolError;
+use crate::error::{ErrorCode, ProtocolError};
 
 /// Maximum JSON-RPC single-frame size accepted by local and remote transports (16 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -74,7 +74,7 @@ impl RpcResponse {
     /// Builds a structured error JSON-RPC 2.0 response frame.
     pub fn err(id: RpcId, err: ProtocolError) -> Self {
         let code = err.code.json_rpc_code();
-        let message = err.fix.clone();
+        let message = err.problem.clone();
         Self {
             jsonrpc: "2.0".to_string(),
             id,
@@ -135,10 +135,29 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Presence<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum WireVersion {
+    Supported(TwoPointZero),
+    Unsupported(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireError {
+    Structured(RpcErrorObject),
+    Other {
+        code: i64,
+        #[serde(rename = "message")]
+        _message: String,
+        data: Value,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireFrame {
     #[serde(default)]
-    jsonrpc: Presence<TwoPointZero>,
+    jsonrpc: Presence<WireVersion>,
     #[serde(default)]
     id: Presence<RpcId>,
     #[serde(default)]
@@ -148,7 +167,15 @@ struct WireFrame {
     #[serde(default)]
     result: Presence<Value>,
     #[serde(default)]
-    error: Presence<RpcErrorObject>,
+    error: Presence<WireError>,
+}
+
+fn invalid_frame() -> ProtocolError {
+    ProtocolError::invalid(
+        "invalid_frame",
+        "The message is not a valid JSON-RPC frame.",
+    )
+    .with_fix("Send a JSON-RPC 2.0 request, response, or notification.")
 }
 
 fn validate_structured_params(params: Presence<Value>) -> Result<Value, ProtocolError> {
@@ -157,8 +184,9 @@ fn validate_structured_params(params: Presence<Value>) -> Result<Value, Protocol
         Presence::Present(val @ (Value::Object(_) | Value::Array(_))) => Ok(val),
         Presence::Present(_) => Err(ProtocolError::invalid(
             "invalid_params",
-            "JSON-RPC 2.0 `params` must be a JSON object or array when present",
-        )),
+            "JSON-RPC 2.0 `params` is not a JSON object or array",
+        )
+        .with_fix("Send `params` as a JSON object or array.")),
     }
 }
 
@@ -169,27 +197,25 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
     if raw.len() > MAX_RPC_FRAME_BYTES {
         return Err(ProtocolError::invalid(
             "frame_too_large",
-            "reduce JSON-RPC payload below 16 MiB",
-        ));
+            "JSON-RPC payload exceeds the 16 MiB frame limit",
+        )
+        .with_fix("Reduce the JSON-RPC payload size below 16 MiB."));
     }
-    let wire: WireFrame = serde_json::from_slice(raw).map_err(|e| {
-        if e.is_syntax() || e.is_eof() {
-            ProtocolError::invalid("malformed_json", format!("send valid JSON: {e}"))
+    let wire: WireFrame = serde_json::from_slice(raw).map_err(|error| {
+        if error.is_syntax() || error.is_eof() {
+            ProtocolError::invalid("malformed_json", "The RPC message contains invalid JSON.")
+                .with_fix("Send a complete JSON object.")
         } else {
-            let msg = e.to_string();
-            if msg.contains("a string \"2.0\"") {
-                ProtocolError::invalid("invalid_jsonrpc_version", "set `jsonrpc` to `\"2.0\"`")
-            } else {
-                ProtocolError::invalid("invalid_frame", format!("malformed JSON-RPC frame: {e}"))
-            }
+            invalid_frame()
         }
     })?;
 
-    if matches!(wire.jsonrpc, Presence::Absent) {
+    if !matches!(wire.jsonrpc, Presence::Present(WireVersion::Supported(_))) {
         return Err(ProtocolError::invalid(
             "invalid_jsonrpc_version",
-            "set `jsonrpc` to `\"2.0\"`",
-        ));
+            "The message is missing the JSON-RPC version or uses an unsupported one.",
+        )
+        .with_fix(r#"Set `jsonrpc` to `"2.0"`."#));
     }
 
     match (wire.method, wire.id, wire.result, wire.error) {
@@ -215,15 +241,17 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
         // Invalid request/notification carrying response fields.
         (Presence::Present(_), _, _, _) => Err(ProtocolError::invalid(
             "invalid_request",
-            "JSON-RPC request or notification must not contain `result` or `error`",
-        )),
+            "JSON-RPC request or notification contains response fields (`result` or `error`)",
+        )
+        .with_fix("Omit `result` and `error` from requests and notifications.")),
         // Success response: id + result, no method/error/params.
         (Presence::Absent, Presence::Present(id), Presence::Present(result), Presence::Absent) => {
             if !matches!(wire.params, Presence::Absent) {
                 return Err(ProtocolError::invalid(
                     "invalid_response",
-                    "JSON-RPC response must not contain `params`",
-                ));
+                    "JSON-RPC response contains `params`",
+                )
+                .with_fix("Omit `params` from JSON-RPC responses."));
             }
             Ok(RpcFrame::Response(RpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -237,34 +265,58 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
             if !matches!(wire.params, Presence::Absent) {
                 return Err(ProtocolError::invalid(
                     "invalid_response",
-                    "JSON-RPC response must not contain `params`",
-                ));
+                    "JSON-RPC response contains `params`",
+                )
+                .with_fix("Omit `params` from JSON-RPC responses."));
             }
-            Ok(RpcFrame::Response(RpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id,
-                result: None,
-                error: Some(error),
-            }))
+            let response = match error {
+                WireError::Structured(error) => RpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: None,
+                    error: Some(error),
+                },
+                // A daemon can refuse initialize before it knows the client's error format.
+                WireError::Other { code, data, .. }
+                    if code == ErrorCode::Incompatible.json_rpc_code()
+                        && data.get("code").and_then(Value::as_str)
+                            == Some(ErrorCode::Incompatible.as_str())
+                        && data.get("rule").and_then(Value::as_str) == Some("protocol_version")
+                        && data.get("problem").is_none()
+                        && data.get("fix").is_some_and(Value::is_string) =>
+                {
+                    RpcResponse::err(
+                        id,
+                        ProtocolError::version_mismatch(
+                            "The client and daemon use different protocol versions.",
+                        ),
+                    )
+                }
+                WireError::Other { .. } => return Err(invalid_frame()),
+            };
+            Ok(RpcFrame::Response(response))
         }
         // Invalid response: both result and error, or neither.
         (Presence::Absent, Presence::Present(_), Presence::Present(_), Presence::Present(_)) => {
             Err(ProtocolError::invalid(
                 "invalid_response",
-                "JSON-RPC response must contain either `result` or `error`, not both",
-            ))
+                "JSON-RPC response contains both `result` and `error`",
+            )
+            .with_fix("Include either `result` or `error`, not both."))
         }
         (Presence::Absent, Presence::Present(_), Presence::Absent, Presence::Absent) => {
             Err(ProtocolError::invalid(
                 "invalid_response",
-                "JSON-RPC response must contain either `result` or `error`",
-            ))
+                "JSON-RPC response contains neither `result` nor `error`",
+            )
+            .with_fix("Include either `result` or `error` in the response."))
         }
         // Neither method nor id.
         (Presence::Absent, Presence::Absent, _, _) => Err(ProtocolError::invalid(
             "invalid_frame",
-            "frame must carry `method` or `id`",
-        )),
+            "JSON-RPC frame carries neither `method` nor `id`",
+        )
+        .with_fix("Include `method` or `id` in the JSON-RPC frame.")),
     }
 }
 
@@ -272,6 +324,42 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn malformed_frames_explain_what_to_send_without_quoting_parser_diagnostics() {
+        for (frame, rule) in [
+            (r#"{"jsonrpc":"2.0","method":"ping","#, "malformed_json"),
+            (r#"{"jsonrpc":"2.0","private_field":1}"#, "invalid_frame"),
+            (
+                r#"{"jsonrpc":2,"method":"ping"}"#,
+                "invalid_jsonrpc_version",
+            ),
+        ] {
+            let error = parse_frame(frame.as_bytes()).unwrap_err();
+            assert_eq!(error.rule.as_deref(), Some(rule));
+            assert!(!error.problem.contains("line 1"), "{error}");
+            assert!(!error.problem.contains("private_field"), "{error}");
+            assert!(error.fix.is_some(), "{error}");
+        }
+    }
+
+    #[test]
+    fn incomplete_errors_cannot_claim_a_protocol_version_mismatch() {
+        for data in [
+            json!(null),
+            json!({"rule": "protocol_version", "fix": "upgrade"}),
+            json!({"code": "incompatible", "fix": "upgrade"}),
+            json!({"code": "incompatible", "rule": "protocol_version", "fix": false}),
+            json!({"code": "incompatible", "rule": "protocol_version", "fix": "upgrade", "problem": null}),
+        ] {
+            let frame = json!({
+                "jsonrpc": "2.0", "id": 1,
+                "error": {"code": -32006, "message": "upgrade", "data": data},
+            });
+            let error = parse_frame(&serde_json::to_vec(&frame).unwrap()).unwrap_err();
+            assert_eq!(error.rule.as_deref(), Some("invalid_frame"), "{frame}");
+        }
+    }
 
     #[test]
     fn roundtrips_request_response_and_notification() {

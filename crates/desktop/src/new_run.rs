@@ -31,8 +31,8 @@ use yunta_render::new_run::{
 };
 
 use crate::workspace::{
-    ConnectionState, DesktopStore, EditorTab, FactorySection, OperationalState, StatusNotice,
-    TabKind,
+    ConnectionState, DaemonProblem, DesktopStore, EditorTab, FactorySection, OperationalState,
+    StatusNotice, TabKind,
 };
 use crate::workspaces_model::{effective_project_access, max_effective_project_access};
 
@@ -212,22 +212,54 @@ impl DesktopStore {
         self.is_admin() && self.workspace_picker.can_manage
     }
 
+    /// Typed connection or operational problem blocking a run start, if any.
+    #[must_use]
+    pub fn start_access_problem(&self) -> Option<&DaemonProblem> {
+        match (&self.connection_state, &self.operational_state) {
+            (ConnectionState::Disconnected(problem), _) | (_, OperationalState::Error(problem)) => {
+                Some(problem)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this person can start a run from [`Self::new_run_place`]. The daemon judges the
     /// start again: this only spares a person the start it would refuse.
     #[must_use]
     pub fn start_access(&self) -> StartAccess {
-        let offline = match (&self.connection_state, &self.operational_state) {
-            (ConnectionState::Disconnected(why), _) | (_, OperationalState::Error(why)) => {
-                Some(why)
-            }
-            _ => None,
-        };
-        if let Some(why) = offline {
-            return refused(
-                "Daemon offline (local buffer kept usable):",
-                why.clone(),
-                Some(WayOut::Here(Remedy::CheckAgain)),
-            );
+        if let Some(problem) = self.start_access_problem() {
+            return match problem {
+                DaemonProblem::Offline(info) => refused(
+                    "Daemon offline (local buffer kept usable):",
+                    info.inline_text(),
+                    Some(WayOut::Here(Remedy::CheckAgain)),
+                ),
+                DaemonProblem::Unauthenticated(info) => refused(
+                    &info.problem,
+                    info.fix.clone().unwrap_or_default(),
+                    Some(WayOut::Here(Remedy::CheckAgain)),
+                ),
+                DaemonProblem::Forbidden(info) => refused(
+                    &info.problem,
+                    info.fix.clone().unwrap_or_default(),
+                    Some(WayOut::Here(Remedy::CheckAgain)),
+                ),
+                DaemonProblem::Incompatible(info) => refused(
+                    &info.problem,
+                    info.fix.clone().unwrap_or_default(),
+                    Some(WayOut::Here(Remedy::CheckAgain)),
+                ),
+                DaemonProblem::Maintenance(info) => refused(
+                    "Daemon maintenance required.",
+                    info.inline_text(),
+                    Some(WayOut::Elsewhere(RemediationAction::RunMigrate)),
+                ),
+                DaemonProblem::RequestFailed(info) => refused(
+                    &info.problem,
+                    info.fix.clone().unwrap_or_default(),
+                    Some(WayOut::Here(Remedy::CheckAgain)),
+                ),
+            };
         }
         if let Some(reason) = &self.maintenance_reason {
             return refused(

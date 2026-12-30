@@ -72,7 +72,7 @@ pub fn load_index_html_from(dist_dir: Option<&Path>, meta_csp: &str) -> Vec<u8> 
             rewritten.into_bytes()
         }
         None => format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{meta_csp}\"><title>Yunta</title></head>\n<body><div id=\"root\">Yunta web workspace ready. Run <code>cargo xtask web</code> to build the web bundle.</div></body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{meta_csp}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Yunta Web UI Unavailable</title><style>body{{font-family:system-ui,-apple-system,sans-serif;margin:3rem auto;max-width:36rem;padding:0 1.25rem;line-height:1.5;color:#111}}h1{{font-size:1.25rem;margin-bottom:.5rem}}code{{background:#f3f4f6;padding:.15rem .35rem;border-radius:4px}}</style></head>\n<body><main id=\"root\"><h1>Web UI unavailable</h1><p>This daemon does not have the web workspace bundle installed.</p><p>Use the CLI (<code>yunta</code>) or terminal interface (<code>yunta tui</code>), or contact your operator to enable the web UI bundle.</p></main></body>\n</html>\n"
         )
         .into_bytes(),
     }
@@ -445,8 +445,8 @@ mod tests {
     fn sanitize_next_path_blocks_open_redirects() {
         assert_eq!(sanitize_next_path(None), "/inbox");
         assert_eq!(
-            sanitize_next_path(Some("/runs/r1/decisions/d1?place=task:auth&lines=12-24")),
-            "/runs/r1/decisions/d1?place=task:auth&lines=12-24"
+            sanitize_next_path(Some("/runs/r1/decisions/d1?place=step:auth&lines=12-24")),
+            "/runs/r1/decisions/d1?place=step:auth&lines=12-24"
         );
         assert_eq!(sanitize_next_path(Some("https://evil.example")), "/inbox");
         assert_eq!(sanitize_next_path(Some("//evil.example")), "/inbox");

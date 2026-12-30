@@ -80,6 +80,7 @@ export const SCREEN_MARKS = {
     running: "running",
     needs_you: "needs_you",
     waiting_for_approver: "needs_you",
+    resumes_later: "running",
     stopped: "stopped",
     delivered: "done",
     finished_without_changes: "not_needed",
@@ -108,6 +109,7 @@ export const SCREEN_MARKS = {
   // by hand: whether this machine has the notes of the person
   NoteStanding: {
     kept: "done",
+    marked: "done",
     keeping: "running",
     not_kept: "failed",
     private: "not_needed",
@@ -124,6 +126,7 @@ export const SCREEN_MARKS = {
 const SCREEN_WORDS = {
   Standing: {
     waiting_for_approver: WAITING_WORDS.approver,
+    resumes_later: OWN_WORDS.RunStatus.held,
     delivered: OWN_WORDS.RunOutcome.delivered,
     finished_without_changes: OWN_WORDS.RunOutcome.no_changes,
     closed: OWN_WORDS.RunStatus.closed,

@@ -11,8 +11,8 @@
 
       Reading the map of the workflow…
 
-      Tasks            ✓ 3/3
-      Review reports   ✓ 2/2
+      Steps of the plan  ✓ 3/3
+      Review reports     ✓ 2/2
       plan ↻ 2
       done
       Opus 5.6 · High

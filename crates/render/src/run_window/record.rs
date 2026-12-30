@@ -42,8 +42,9 @@ pub const VERIFYING: &str =
 pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
 pub const NO_EVENTS: &str = "No events match these filters.";
-/// Over the tasks of the run, before how many of them are done.
-pub const TASKS: &str = "Tasks";
+/// Over the steps of the run's plans, before how many of them are done. The record has the steps of
+/// the workflow under `Steps`.
+pub const PLAN_STEPS: &str = "Steps of the plan";
 
 /// In place of the usage of a run that has none yet.
 pub const NOTHING_USED: &str = "This run used nothing yet.";
@@ -121,7 +122,7 @@ pub fn show_all(sessions: usize) -> Option<String> {
 }
 
 impl Spent<'_> {
-    /// The task it was at, the reviewer it was, or its step.
+    /// The step of the plan it was at, the reviewer it was, or its step of the workflow.
     #[must_use]
     pub fn about(&self) -> String {
         let named = self.counts.task.as_ref();
@@ -224,12 +225,12 @@ fn in_a_line(named: &[(&'static str, Option<String>)]) -> String {
 
 // Its steps.
 
-/// How far the run is, over its steps: the tasks that passed, and the reviews of the commit it is
-/// at.
+/// How far the run is, over its steps: the steps of its plans that are done, and the reviews of the
+/// commit it is at.
 #[must_use]
 pub fn steps_facts(run: &RunView) -> Vec<Fact> {
     let facts = [
-        filled(TASKS, tasks_of(run)),
+        filled(PLAN_STEPS, tasks_of(run)),
         filled("Review reports", review_reports_of(run)),
     ];
     facts.into_iter().flatten().collect()
@@ -281,8 +282,8 @@ pub fn at_event(seq: u64) -> String {
     format!("at event {seq}")
 }
 
-/// What a decision of a step came to, by the name of the option as the thread says it, or what one
-/// that is open asks. A thread that is not read yet can tell neither.
+/// What a decision of a step came to, as the thread says it, or what one that is open asks. A
+/// thread that is not read yet can tell neither.
 #[must_use]
 pub fn decision_came(decision: &DecisionSummaryView, entries: &[ThreadEntry]) -> String {
     let told = entries.iter().find_map(|entry| match &entry.body {
@@ -304,7 +305,7 @@ pub fn decision_came(decision: &DecisionSummaryView, entries: &[ThreadEntry]) ->
     }
 }
 
-/// A task under its title: `overflow · done · 8b3e2f2`.
+/// A step of a plan under its title: `overflow · done · 8b3e2f2`.
 #[must_use]
 pub fn task_says(run: &RunView, task: &TaskView) -> String {
     let commit = task.commit.as_deref().map(short_commit);
@@ -512,8 +513,8 @@ mod tests {
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
     use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::plan::card::PlanStepState;
     use yunta_domain::spend::{Measure, SpendLimit, TokenTotals, Usd, Used};
-    use yunta_protocol::thread::TaskState;
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -606,7 +607,7 @@ mod tests {
         let mut tasks = |decisions: &[DecisionSummaryView]| {
             building.decisions = decisions.to_vec();
             for (task, asked) in building.tasks[1..].iter_mut().zip(decisions) {
-                task.state = TaskState::Waiting { on: asked.kind };
+                task.state = PlanStepState::Waiting { on: asked.kind };
             }
             let each = building.tasks[1..].iter();
             let each: Vec<String> = each.map(|task| task_says(&building, task)).collect();
@@ -617,7 +618,7 @@ mod tests {
             tasks(&[asked(DecisionKind::Questions, true)]),
             says(
                 "1 of 3 done, 1 needs you",
-                "docs · needs you, overflow · running"
+                "docs · needs you, overflow · working now"
             )
         );
         assert_eq!(

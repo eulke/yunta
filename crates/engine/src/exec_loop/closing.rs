@@ -1,4 +1,4 @@
-//! Live closing judgment, synchronous criterion evaluation (`red-at-base`,
+//! Live closing judgment, confined criterion evaluation (`red-at-base`,
 //! `spec-red`, `finding-fails-now`), live `check` execution, and findings projection.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,18 +10,19 @@ use serde_json::{json, Value};
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, RunConfig};
-use yunta_domain::document::{
-    FindingSeverity, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
-};
+use yunta_domain::document::{FindingSeverity, SpecDocument, TaskCriterion};
 use yunta_domain::event::{
     Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure,
-    LimitStop, NoteKey,
+    InfraCause, LimitStop, NoteKey,
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::launch::LaunchIssue;
-use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
+use yunta_domain::outside_plan::OutsideRecord;
+use yunta_domain::path_pattern::path_matches_pattern_list;
+use yunta_domain::plan::{PlanDocument, PlanStep};
+use yunta_domain::protected::{is_closed_to_all, is_rule_of_a_run};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -31,6 +32,7 @@ use yunta_exec::judge::{
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore;
+use yunta_workspace::manager::prepare_proof_without_git;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
@@ -45,20 +47,22 @@ use crate::exec_loop::{
     short_run_id, EngineRuntimeHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::unanswered_notes_for_session;
+use crate::outside::{Outside, Owed};
+use crate::owed_tests::{self, Reviewer};
 use crate::refusal::LaunchFailure;
 use crate::tools::session_handler::{CommandEvalOutcome, CommandEvalTarget, SessionToolState};
-use crate::tools::validate::{
-    detect_added_silencers, is_hard_protected_path, path_in_scope_list, path_matches_pattern_list,
-};
+use crate::tools::validate::detect_added_silencers;
 
 /// Inconclusive checks require an infrastructure decision, never code repair.
 pub(super) fn inconclusive_check(v: &yunta_exec::judge::CheckVerdict) -> Option<Failure> {
     (v.status == CheckStatus::NoResult).then(|| Failure::Infra {
-        detail: format!(
-            "{}: {}",
-            v.id,
-            v.cause.as_deref().unwrap_or(&v.distilled_output)
-        ),
+        cause: InfraCause::CheckUnavailable {
+            detail: format!(
+                "{}: {}",
+                v.id,
+                v.cause.as_deref().unwrap_or(&v.distilled_output)
+            ),
+        },
         retries: v.infra_retries,
     })
 }
@@ -99,7 +103,7 @@ pub(crate) async fn judge_specs_with_command_specs(
 ) -> Result<JudgmentReport, LaunchFailure> {
     let active_policy = engine.active_policy();
     let base_secrets = engine.collect_redaction_secrets();
-    judge_specs_core(
+    Box::pin(judge_specs_core(
         phase,
         specs,
         tree,
@@ -116,7 +120,7 @@ pub(crate) async fn judge_specs_with_command_specs(
         env_bindings,
         timeout,
         clone_ms,
-    )
+    ))
     .await
 }
 
@@ -308,35 +312,6 @@ fn dir_size_bytes_bounded(root: &Path, limit: u64) -> u64 {
     total
 }
 
-/// Computes the effective write scope for closing judgment and live `check`, preserving
-/// prior `ScopeDecided` grants and mid-session `request_scope` grants while clamping every
-/// pattern under Adoption Level 0 (`repro_only`) to `workspace.test_paths`.
-pub(crate) fn effective_session_scope(
-    plan_self: bool,
-    scope_patterns: &[String],
-    granted_scope: &[String],
-    accepted_plan_self: Option<&TasksDocument>,
-    extra_scope: &[String],
-    level0_test_paths: Option<&[String]>,
-) -> Vec<String> {
-    let mut effective_scope = if plan_self {
-        if let Some(plan) = accepted_plan_self {
-            plan.tasks.iter().flat_map(|t| t.scope.clone()).collect()
-        } else {
-            scope_patterns.to_vec()
-        }
-    } else {
-        scope_patterns.to_vec()
-    };
-    effective_scope.extend(granted_scope.iter().cloned());
-    effective_scope.extend(extra_scope.iter().cloned());
-    if let Some(test_paths) = level0_test_paths {
-        effective_scope
-            .retain(|pat| crate::tools::validate::scope_pattern_contained_in(pat, test_paths));
-    }
-    effective_scope
-}
-
 /// What the tree of a session has changed so far, against what its step may change. `None` where
 /// Git cannot tell.
 async fn audit_of_session(
@@ -344,27 +319,20 @@ async fn audit_of_session(
     inv: &SessionInvocation,
     tool_state: &Arc<Mutex<SessionToolState>>,
 ) -> Option<AuditedTree> {
-    let (extra_scope, accepted_plan_self) = tool_state
+    let own_plan = tool_state
         .lock()
-        .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
-        .unwrap_or_default();
-    let level0_test_paths = (inv.state.effective_level == Some(0))
-        .then_some(inv.state.config.workspace.test_paths.as_slice());
-    let effective_scope = effective_session_scope(
-        inv.plan_self,
-        &inv.scope_patterns,
-        &inv.granted_scope,
-        accepted_plan_self.as_ref(),
-        &extra_scope,
-        level0_test_paths,
-    );
+        .ok()
+        .and_then(|g| g.accepted_tasks.clone());
+    let outside = inv.outside.with_its_plan(own_plan.as_ref());
+    let events = engine.events_for_run(&inv.run_id).ok()?;
     audit_tree_against_policy(
         engine.workspace(),
         &inv.tree,
         &inv.base_commit,
         &inv.state.config,
-        &effective_scope,
-        level0_test_paths,
+        &outside,
+        &OutsideRecord::of(&events, &outside.asker),
+        inv.repairing_integration,
         inv.current_task.as_ref(),
         inv.accepted_spec.as_ref(),
         &inv.spec_protected_files,
@@ -376,7 +344,9 @@ async fn audit_of_session(
 
 fn checkout_not_inspected() -> ClosingVerdict {
     ClosingVerdict::Terminal(Failure::Infra {
-        detail: "Cannot inspect the task checkout before judgment".into(),
+        cause: InfraCause::CheckUnavailable {
+            detail: "Cannot inspect the task checkout before judgment".into(),
+        },
         retries: 0,
     })
 }
@@ -385,6 +355,18 @@ fn protected_failure(paths: Vec<String>) -> Failure {
     let paths = paths.into_iter();
     Failure::Protected {
         paths: paths.map(|p| (p, "protected path".to_string())).collect(),
+    }
+}
+
+fn owes_for_files(owed: &Owed) -> ClosingVerdict {
+    ClosingVerdict::Retryable {
+        feedback: format!(
+            "Closing judgment refused (`scope-allowed`): {}",
+            owed.says()
+        ),
+        failure: Failure::Scope {
+            paths: owed.files(),
+        },
     }
 }
 
@@ -419,6 +401,24 @@ pub(crate) async fn evaluate_closing_judgment(
         }
     }
 
+    // Check the answers a review owes for the tests from before the run (`RuleId::TestsOwed`).
+    if !inv.owed_tests.is_empty() {
+        let events = engine.events_for_run(&inv.run_id)?;
+        let reviewer = Reviewer::of(session_id, &inv.node, &events);
+        let owed = reviewer.owes(&inv.owed_tests, &events);
+        if !owed.is_empty() {
+            return Ok(ClosingVerdict::Retryable {
+                feedback: format!(
+                    "Closing judgment refused (`tests-owed`): say via `answer_test` whether each of these tests from before the run had to change, before ending your turn:\n{}",
+                    owed_tests::listed(&owed)
+                ),
+                failure: Failure::TestsOwed {
+                    paths: owed.into_iter().map(|test| test.path).collect(),
+                },
+            });
+        }
+    }
+
     // 2. Check all declared outputs were submitted.
     let accepted_outputs = tool_state
         .lock()
@@ -447,6 +447,18 @@ pub(crate) async fn evaluate_closing_judgment(
         });
     }
 
+    // The run builds this plan. Each step is judged where it is built, and nothing is built yet.
+    let handed_over = inv.plan_self
+        && tool_state.lock().is_ok_and(|tools| {
+            let own = tools.accepted_tasks.as_ref();
+            own.is_some_and(PlanDocument::has_a_stop)
+        });
+    if handed_over {
+        return Ok(ClosingVerdict::Passed {
+            needs_commit: false,
+        });
+    }
+
     // 3. For writer nodes: audit worktree changes against scope, protected paths, and silencers.
     let writes_tree =
         inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
@@ -456,7 +468,7 @@ pub(crate) async fn evaluate_closing_judgment(
         if let Some(audited) = audit_of_session(engine, inv, tool_state).await {
             let AuditedTree {
                 changed,
-                out_of_scope,
+                owed,
                 touched_protected,
                 silencers,
             } = audited;
@@ -467,8 +479,9 @@ pub(crate) async fn evaluate_closing_judgment(
                 Actor::engine(),
                 EventBody::TreeAudited {
                     node: inv.node.clone(),
+                    task: inv.current_task.as_ref().map(|task| task.id.clone()),
                     changed_paths: changed,
-                    out_of_scope: out_of_scope.clone(),
+                    out_of_scope: owed.files(),
                     silencers: silencers.clone(),
                 },
             )?;
@@ -482,16 +495,8 @@ pub(crate) async fn evaluate_closing_judgment(
                     failure: protected_failure(touched_protected),
                 });
             }
-            if !out_of_scope.is_empty() {
-                return Ok(ClosingVerdict::Retryable {
-                    feedback: format!(
-                        "Closing judgment refused (`scope-allowed`): edits outside scope: {}. Revert them or call `request_scope`.",
-                        out_of_scope.join(", ")
-                    ),
-                    failure: Failure::Scope {
-                        paths: out_of_scope,
-                    },
-                });
+            if !owed.is_empty() {
+                return Ok(owes_for_files(&owed));
             }
             if !silencers.is_empty() {
                 return Ok(ClosingVerdict::Retryable {
@@ -537,7 +542,7 @@ pub(crate) async fn evaluate_closing_judgment(
             .ok()
             .and_then(|g| g.accepted_tasks.clone())
         {
-            for t in &plan.tasks {
+            for t in &plan.steps {
                 specs.extend(task_check_specs(
                     t,
                     &inv.state.config,
@@ -711,7 +716,9 @@ pub(crate) async fn evaluate_closing_judgment(
                             proof_failures.push(spec.id.clone());
                         } else {
                             inconclusive = Some(Failure::Infra {
-                                detail: cause.clone(),
+                                cause: InfraCause::CheckUnavailable {
+                                    detail: cause.clone(),
+                                },
                                 retries: 0,
                             });
                         }
@@ -896,18 +903,20 @@ pub(crate) async fn evaluate_closing_judgment(
 
         if !runnable_specs.is_empty() {
             let nonce = next_temp_nonce();
-            let sess_dir = engine
-                .data_dir()
-                .join("r")
-                .join(short_run_id(&inv.run_id))
-                .join(format!("close-judge-{}-{nonce}", inv.visit));
+            let sess_dir = ScratchDir(
+                engine
+                    .data_dir()
+                    .join("r")
+                    .join(short_run_id(&inv.run_id))
+                    .join(format!("close-judge-{}-{nonce}", inv.visit)),
+            );
             let env_bindings = engine.active_run_env_bindings(&inv.run_id);
             let report = match judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Work,
                 &runnable_specs,
                 &inv.tree,
-                &sess_dir,
+                sess_dir.path(),
                 &ProcessMark::new(
                     engine.data_dir(),
                     &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
@@ -1115,7 +1124,9 @@ pub(crate) async fn evaluate_closing_judgment(
         if is_audited && had_specs {
             let audited = audit_of_session(engine, inv, tool_state).await;
             let Some(AuditedTree {
-                touched_protected, ..
+                owed,
+                touched_protected,
+                ..
             }) = audited
             else {
                 return Ok(checkout_not_inspected());
@@ -1128,6 +1139,9 @@ pub(crate) async fn evaluate_closing_judgment(
                     ),
                     failure: protected_failure(touched_protected),
                 });
+            }
+            if !owed.is_empty() {
+                return Ok(owes_for_files(&owed));
             }
         }
     }
@@ -1201,6 +1215,75 @@ pub(crate) async fn evaluate_closing_judgment(
     })
 }
 
+/// Scratch can contain read-only tools. Remove it after the child and proxy, even on cancellation.
+#[derive(Debug)]
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // best-effort: a busy file must not replace the verdict or the setup error.
+        let _ = yunta_blocking::run(|| yunta_sandbox::tools_home::remove_all(self.path()));
+    }
+}
+
+/// Every command gets a fresh checkout. Only compiler intermediates survive between
+/// plain Cargo commands at the same commit, until the plan check ends.
+#[derive(Default, Debug)]
+pub struct BaseChecks {
+    cargo: Option<CargoBuild>,
+}
+
+#[derive(Debug)]
+struct CargoBuild {
+    commit: String,
+    // Cargo can bake the checkout path into a binary, so reuse its name across clean checkouts.
+    checkout: u64,
+    dir: ScratchDir,
+}
+
+impl BaseChecks {
+    fn take_build(&mut self, root: &Path, commit: &str, nonce: u64) -> Option<CargoBuild> {
+        if let Some(build) = self.cargo.take().filter(|build| build.commit == commit) {
+            return Some(build);
+        }
+        // Caching is optional. A read-only or full cache parent leaves the command unchanged.
+        std::fs::create_dir_all(root).ok()?;
+        let dir = tempfile::Builder::new()
+            .prefix("tool-build-")
+            .tempdir_in(root)
+            .ok()?;
+        Some(CargoBuild {
+            commit: commit.to_owned(),
+            checkout: nonce,
+            dir: ScratchDir(dir.keep()),
+        })
+    }
+}
+
+fn plain_cargo_check(cmd: &str) -> bool {
+    let Ok(parsed) = yunta_domain::shell::parse_shell_command(cmd) else {
+        return false;
+    };
+    let Some(simple) = parsed.as_single_safe_simple() else {
+        return false;
+    };
+    let [program, subcommand, ..] = simple.argv.as_slice() else {
+        return false;
+    };
+    !simple.has_expansion
+        && program == "cargo"
+        && matches!(
+            subcommand.as_str(),
+            "test" | "check" | "build" | "clippy" | "nextest" | "xtask"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn eval_criterion_command(
     engine: &EngineRuntimeHandle,
@@ -1210,53 +1293,51 @@ pub(crate) async fn eval_criterion_command(
     base_sha: &str,
     cmd: &str,
     command_name: Option<&CommandName>,
-    target: CommandEvalTarget,
+    target: CommandEvalTarget<'_>,
 ) -> Result<CommandEvalOutcome, String> {
     let short_run = short_run_id(run_id);
     let nonce = next_temp_nonce();
-    let has_git = engine.project_root.join(".git").exists();
-    let (eval_tree, mut temp_judgment_tree, temp_fallback_dir) = match target {
-        CommandEvalTarget::CurrentTree => (current_tree.to_path_buf(), None, None),
-        CommandEvalTarget::Base if !has_git => (current_tree.to_path_buf(), None, None),
-        CommandEvalTarget::Base => {
-            // Never link build caches from an untrusted session worktree into a base judgment tree.
-            let jt = engine
-                .workspace
+    let has_git = has_checkout(&engine.project_root, base_sha);
+    let cmd_spec = command_name.and_then(|cn| config.run.commands.get(cn));
+    let workspace = &engine.workspace;
+    let warm = &config.run.workspace.warm;
+    let root = engine.data_dir.join("r").join(short_run);
+    let checkout;
+    let mut cargo = None;
+    let fallback;
+    let eval_tree: &Path = match target {
+        CommandEvalTarget::CurrentTree => current_tree,
+        CommandEvalTarget::Base(batch) => {
+            if warm.is_empty()
+                && cmd_spec.is_none_or(|spec| {
+                    spec.secrets.is_empty() && spec.network.is_none() && spec.environment.is_none()
+                })
+                && plain_cargo_check(cmd)
+            {
+                // The call owns the build until the child exits. Cancellation drops it.
+                cargo = batch
+                    .take_build(&root, base_sha, nonce)
+                    .map(|build| (batch, build));
+            }
+            let id = cargo.as_ref().map_or(nonce, |(_, build)| build.checkout);
+            let tree = workspace
                 .prepare_judgment_tree_with_warm(
-                    &format!("base-{short_run}-{nonce}"),
+                    &format!("base-{short_run}-{id}"),
                     base_sha,
-                    &config.run.workspace.warm,
+                    warm,
                     None,
                 )
                 .map_err(|e| format!("cannot prepare base judgment tree: {e}"))?;
-            let p = jt.path.clone();
-            (p, Some(jt), None)
+            checkout = workspace.temporary(tree);
+            &checkout.path
         }
         CommandEvalTarget::ProofOverBase { files } if !has_git => {
-            let dir = engine
-                .data_dir
-                .join("r")
-                .join(short_run)
-                .join(format!("proof-fallback-{nonce}"));
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| format!("cannot create proof directory: {e}"))?;
-            for (rel, content) in &files {
-                let dst = dir.join(rel);
-                if let Some(parent) = dst.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("cannot create proof parent directory: {e}"))?;
-                }
-                tokio::fs::write(&dst, content)
-                    .await
-                    .map_err(|e| format!("cannot write proof file `{rel}`: {e}"))?;
-            }
-            (dir.clone(), None, Some(dir))
+            fallback = yunta_blocking::run(|| prepare_proof_without_git(&root, &files))
+                .map_err(|e| format!("cannot prepare proof directory: {e}"))?;
+            fallback.path()
         }
         CommandEvalTarget::ProofOverBase { files } => {
-            let jt = engine
-                .workspace
+            let tree = workspace
                 .prepare_proof_tree(
                     &format!("proof-{short_run}-{nonce}"),
                     base_sha,
@@ -1264,21 +1345,16 @@ pub(crate) async fn eval_criterion_command(
                     None,
                     &[],
                     &files,
-                    &config.run.workspace.warm,
+                    warm,
                 )
                 .map_err(|e| format!("cannot prepare proof judgment tree: {e}"))?;
-            let p = jt.path.clone();
-            (p, Some(jt), None)
+            checkout = workspace.temporary(tree);
+            &checkout.path
         }
     };
 
-    let sess_dir = engine
-        .data_dir
-        .join("r")
-        .join(short_run)
-        .join(format!("tool-eval-{nonce}"));
+    let sess_dir = ScratchDir(root.join(format!("tool-eval-{nonce}")));
     let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
-    let cmd_spec = command_name.and_then(|cn| config.run.commands.get(cn));
     let mut existing_secrets: Vec<String> = engine
         .cached_resolved_secrets
         .lock()
@@ -1293,9 +1369,9 @@ pub(crate) async fn eval_criterion_command(
         existing_secrets.extend(hook());
     }
     let process_mark = ProcessMark::new(&engine.data_dir, &format!("eval-{short_run}-{nonce}"));
-    let spec_runtime = match prepare_command_spec_runtime(
-        &sess_dir,
-        &eval_tree,
+    let spec_runtime = prepare_command_spec_runtime(
+        sess_dir.path(),
+        eval_tree,
         &engine.project_root,
         &engine.data_dir,
         &engine.host_paths,
@@ -1306,30 +1382,18 @@ pub(crate) async fn eval_criterion_command(
         existing_secrets,
     )
     .await
-    {
-        Ok(rt) => rt,
-        Err(failure) => {
-            if let Some(jt) = temp_judgment_tree.take() {
-                // best-effort: clean up temporary judgment tree after runtime setup error.
-                let _ = engine.workspace.remove_tree(&jt.path);
-                drop(jt);
-            }
-            if let Some(tmp_dir) = temp_fallback_dir {
-                // best-effort: clean up temporary non-git proof directory after runtime setup error.
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            }
-            return Err(format!(
-                "cannot prepare command runtime: {}",
-                failure.into_text(engine.is_remote_mode())
-            ));
-        }
-    };
-    let built = build_command_confinement(&CommandConfinementInput {
-        tree: &eval_tree,
+    .map_err(|failure| {
+        format!(
+            "cannot prepare command runtime: {}",
+            failure.into_text(engine.is_remote_mode())
+        )
+    })?;
+    let mut conf = build_command_confinement(&CommandConfinementInput {
+        tree: eval_tree,
         project_root: &engine.project_root,
         git_folder: engine.workspace.git_folder(),
         data_dir: &engine.data_dir,
-        session_dir: &sess_dir,
+        session_dir: sess_dir.path(),
         process_mark: &process_mark,
         step_id: Some("tool-eval"),
         writable_tree: true,
@@ -1342,34 +1406,27 @@ pub(crate) async fn eval_criterion_command(
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         host_paths: &engine.host_paths,
     })
-    .map_err(|e| e.to_string());
-    let built = match built {
-        Ok(mut c) => spec_runtime
-            .ca_bundle
-            .stage(&sess_dir, &mut c)
-            .await
-            .map(|()| c)
-            .map_err(|issue| {
-                LaunchFailure::Refused(issue.into()).into_text(engine.is_remote_mode())
-            }),
-        Err(e) => Err(e),
-    };
-    let conf = match built {
-        Ok(c) => c,
-        Err(e) => {
-            drop(spec_runtime.proxy);
-            if let Some(jt) = temp_judgment_tree.take() {
-                // best-effort: clean up temporary judgment tree after confinement error.
-                let _ = engine.workspace.remove_tree(&jt.path);
-                drop(jt);
-            }
-            if let Some(tmp_dir) = temp_fallback_dir {
-                // best-effort: clean up temporary non-git proof directory after confinement error.
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            }
-            return Err(format!("cannot build confinement: {e}"));
+    .map_err(|e| format!("cannot build confinement: {e}"))?;
+    if let Some((_, build)) = &cargo {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            conf.env.entry("CARGO_BUILD_BUILD_DIR".into())
+        {
+            let dir = build.dir.path();
+            entry.insert(dir.display().to_string());
+            conf.readable.push(dir.to_owned());
+            conf.writable.push(dir.to_owned());
         }
-    };
+    }
+    spec_runtime
+        .ca_bundle
+        .stage(sess_dir.path(), &mut conf)
+        .await
+        .map_err(|issue| {
+            format!(
+                "cannot build confinement: {}",
+                LaunchFailure::Refused(issue.into()).into_text(engine.is_remote_mode())
+            )
+        })?;
     let res = run_confined_command(
         &conf,
         cmd,
@@ -1382,18 +1439,11 @@ pub(crate) async fn eval_criterion_command(
     .await;
     drop(spec_runtime.proxy);
 
-    if let Some(jt) = temp_judgment_tree.take() {
-        // best-effort: clean up temporary judgment tree while still holding its lease.
-        let _ = engine.workspace.remove_tree(&jt.path);
-        drop(jt);
-    }
-    if let Some(tmp_dir) = temp_fallback_dir {
-        // best-effort: clean up temporary non-git proof directory after criterion evaluation.
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-    }
-
     match res {
         Ok(outcome) => {
+            if let Some((batch, build)) = cargo {
+                batch.cargo = Some(build);
+            }
             let put_res = engine
                 .blobs
                 .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
@@ -1430,14 +1480,15 @@ pub(crate) async fn eval_criterion_command(
 
 struct AuditedTree {
     changed: Vec<String>,
-    out_of_scope: Vec<String>,
+    /// What it changed outside the plan and cannot leave as it is.
+    owed: Owed,
     touched_protected: Vec<String>,
     silencers: Vec<String>,
 }
 
 /// Projects outside Git use a null base. A missing checkout with a real base
 /// still requires an audit and must fail if that audit cannot run.
-fn has_checkout(tree: &Path, base: &str) -> bool {
+pub(super) fn has_checkout(tree: &Path, base: &str) -> bool {
     base.bytes().any(|b| b != b'0') || tree.join(".git").exists()
 }
 
@@ -1448,9 +1499,10 @@ async fn audit_tree_against_policy(
     tree: &Path,
     base_commit: &str,
     config: &RunConfig,
-    scope: &[String],
-    level0_test_paths: Option<&[String]>,
-    current_task: Option<&TaskItem>,
+    outside: &Outside,
+    record: &OutsideRecord,
+    repairs: bool,
+    current_task: Option<&PlanStep>,
     accepted_spec: Option<&SpecDocument>,
     spec_protected_files: &[PathBuf],
     closed_tasks: &super::tasks::ClosedTasks,
@@ -1491,18 +1543,19 @@ async fn audit_tree_against_policy(
         .chain(audit.untracked_files.iter())
         .cloned()
         .collect();
-    let settings = OpenedSettings::by(scope);
     let mut touched_protected: Vec<String> = changed
         .iter()
         .filter(|p| {
             if unchanged_spec_files.contains(p.as_str()) {
                 return false;
             }
-            if is_rule_of_a_run(p) || settings.leave_closed(p) {
+            // Only a scope that a person wrote gives a step the instructions of a folder.
+            let is_given = !outside.scope.needs_leave_for(p);
+            if is_rule_of_a_run(p) || (is_closed_to_all(p) && !is_given) {
                 return true;
             }
             audit.touched_protected.contains(p)
-                && (is_hard_protected_path(p)
+                && (is_closed_to_all(p)
                     || path_matches_pattern_list(p, &uncond_patterns)
                     || !path_matches_pattern_list(p, &approved_list))
         })
@@ -1513,18 +1566,12 @@ async fn audit_tree_against_policy(
             touched_protected.push(tampered);
         }
     }
-    let out_of_scope: Vec<String> = changed
-        .iter()
-        .filter(|p| {
-            if unchanged_spec_files.contains(p.as_str()) {
-                return false;
-            }
-            let in_session_scope = path_in_scope_list(p, scope);
-            let in_level0_ceiling = level0_test_paths.is_none_or(|tp| path_in_scope_list(p, tp));
-            !in_session_scope || !in_level0_ceiling
-        })
-        .cloned()
-        .collect();
+    // Nobody can say yes to a protected file, so it owes no reason: it goes back.
+    let may_stay = changed.iter().filter(|file| {
+        !unchanged_spec_files.contains(file.as_str()) && !touched_protected.contains(file)
+    });
+    let may_stay: Vec<String> = may_stay.cloned().collect();
+    let owed = outside.owes(&may_stay, record, tree, repairs);
 
     let mut diff_text = workspace
         .git()
@@ -1559,7 +1606,7 @@ async fn audit_tree_against_policy(
 
     Some(AuditedTree {
         changed,
-        out_of_scope,
+        owed,
         touched_protected,
         silencers,
     })
@@ -1574,11 +1621,11 @@ pub(crate) async fn run_live_check(
     config: &Config,
     tree: &Path,
     base_commit: &str,
-    scope: &[String],
-    level0_test_paths: Option<&[String]>,
+    outside: &Outside,
+    repairs: bool,
     writes_tree: bool,
-    current_task: Option<&TaskItem>,
-    plan_self_tasks: Option<&TasksDocument>,
+    current_task: Option<&PlanStep>,
+    plan_self_tasks: Option<&PlanDocument>,
     accepted_spec: Option<&SpecDocument>,
     closed_task_guards: &super::tasks::ClosedTasks,
     spec_protected_files: &[PathBuf],
@@ -1595,7 +1642,7 @@ pub(crate) async fn run_live_check(
         specs.extend(task_check_specs(t, &config.run, accepted_spec));
         gone_checks.extend(task_gone_specs(t));
     } else if let Some(plan) = plan_self_tasks {
-        for t in &plan.tasks {
+        for t in &plan.steps {
             specs.extend(task_check_specs(t, &config.run, accepted_spec));
             gone_checks.extend(task_gone_specs(t));
         }
@@ -1683,18 +1730,20 @@ pub(crate) async fn run_live_check(
     }
 
     let AuditedTree {
-        out_of_scope,
+        owed,
         touched_protected,
         silencers,
         ..
     } = if writes_tree && has_checkout(tree, base_commit) {
+        let outside = outside.with_its_plan(plan_self_tasks);
         audit_tree_against_policy(
             &engine.workspace,
             tree,
             base_commit,
             &config.run,
-            scope,
-            level0_test_paths,
+            &outside,
+            &OutsideRecord::of(&run_events, &outside.asker),
+            repairs,
             current_task,
             accepted_spec,
             spec_protected_files,
@@ -1706,23 +1755,24 @@ pub(crate) async fn run_live_check(
     } else {
         AuditedTree {
             changed: Vec::new(),
-            out_of_scope: Vec::new(),
+            owed: Owed::default(),
             touched_protected: Vec::new(),
             silencers: Vec::new(),
         }
     };
 
     let mut verdicts = Vec::new();
-    let mut passed =
-        out_of_scope.is_empty() && touched_protected.is_empty() && silencers.is_empty();
+    let mut passed = owed.is_empty() && touched_protected.is_empty() && silencers.is_empty();
     if !specs.is_empty() && touched_protected.is_empty() {
         let short_run = short_run_id(run_id);
         let nonce = next_temp_nonce();
-        let sess_dir = engine
-            .data_dir
-            .join("r")
-            .join(short_run)
-            .join(format!("live-check-{nonce}"));
+        let sess_dir = ScratchDir(
+            engine
+                .data_dir
+                .join("r")
+                .join(short_run)
+                .join(format!("live-check-{nonce}")),
+        );
         let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
         let mut existing_secrets: Vec<String> = engine
             .cached_resolved_secrets
@@ -1745,7 +1795,7 @@ pub(crate) async fn run_live_check(
             &engine.workspace,
             &engine.data_dir,
             &engine.host_paths,
-            &sess_dir,
+            sess_dir.path(),
             &ProcessMark::new(&engine.data_dir, &format!("chk-{short_run}-{nonce}")),
             Some("check"),
             config,
@@ -1827,7 +1877,8 @@ pub(crate) async fn run_live_check(
     Ok(json!({
         "passed": passed,
         "verdicts": verdicts,
-        "out_of_scope": out_of_scope,
+        "out_of_scope": owed.files(),
+        "outside_plan": owed.says(),
         "touched_protected": touched_protected,
         "silencers": silencers,
     }))
@@ -1849,7 +1900,7 @@ enum ProofError {
     MissingCheckout,
     #[error(transparent)]
     Checkout(#[from] yunta_workspace::git::WorkspaceError),
-    #[error("{}", .0.fix)]
+    #[error("{}", .0.problem)]
     Check(#[from] ProtocolError),
     /// The proof's launch was refused before it started: its step fails with the issue, so no
     /// caller shows this as text.
@@ -1896,21 +1947,26 @@ impl ProofBase<'_> {
             &[],
             &self.config.run.workspace.warm,
         )?;
+        let jt = engine.workspace().temporary(jt);
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
                 (None, Some(name)) => {
-                    let name = yunta_domain::id::EnvName::parse(name).map_err(|e| {
-                        LaunchFailure::Engine(ProtocolError::invalid("environment", e.to_string()))
+                    let name = yunta_domain::id::EnvName::parse(name).map_err(|err| {
+                        tracing::warn!(%name, error = %err, "invalid environment name in proof check");
+                        LaunchFailure::Engine(
+                            ProtocolError::invalid("environment", "the environment name is invalid")
+                                .with_fix("Use a valid environment name in the check configuration."),
+                        )
                     })?;
                     Some(
-                        crate::environments::provision_virgin_envs_for_delivery(
+                        Box::pin(crate::environments::provision_virgin_envs_for_delivery(
                             engine,
                             self.run_id,
                             self.config,
                             &[name],
                             &jt.path,
                             nonce,
-                        )
+                        ))
                         .await?,
                     )
                 }
@@ -1920,24 +1976,26 @@ impl ProofBase<'_> {
                 Some(l) => Some((l.sandbox_endpoints.clone(), l.env_vars.clone())),
                 None => task_step.map(|_| engine.active_run_env_bindings(self.run_id)),
             };
-            let sess_dir = engine
-                .data_dir()
-                .join("r")
-                .join(short)
-                .join(format!("proof-judge-{nonce}"));
-            let report = judge_specs_with_command_specs(
+            let sess_dir = ScratchDir(
+                engine
+                    .data_dir()
+                    .join("r")
+                    .join(short)
+                    .join(format!("proof-judge-{nonce}")),
+            );
+            let report = Box::pin(judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Proof,
                 std::slice::from_ref(spec),
                 &jt.path,
-                &sess_dir,
+                sess_dir.path(),
                 &ProcessMark::new(engine.data_dir(), &format!("pf-{short}-{nonce}")),
                 task_step.map(StepId::as_str),
                 self.config,
                 bindings.as_ref(),
                 self.config.run.limits.judgment_timeout(),
                 u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-            )
+            ))
             .await;
             if let Some(lease) = lease {
                 crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
@@ -1945,8 +2003,6 @@ impl ProofBase<'_> {
             report
         }
         .await;
-        // best-effort: preserve the verdict or setup error on checkout cleanup failure.
-        let _ = engine.workspace().remove_tree(&jt.path);
         result.map_err(ProofError::from)
     }
 
@@ -2001,7 +2057,7 @@ pub(crate) fn proof_checks<'a>(
 }
 
 pub(crate) fn task_check_specs(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<CheckSpec> {
@@ -2012,7 +2068,7 @@ pub(crate) fn task_check_specs(
 }
 
 fn task_proof_specs(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
@@ -2023,7 +2079,7 @@ fn task_proof_specs(
 }
 
 pub(super) fn task_checks_with_files(
-    task: &TaskItem,
+    task: &PlanStep,
     config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
@@ -2092,7 +2148,7 @@ pub(super) fn task_checks_with_files(
 /// audits) and tampered or missing files (which must fail with `Failure::Protected`).
 async fn classify_spec_files(
     tree: &Path,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
     accepted_spec: Option<&SpecDocument>,
 ) -> (BTreeSet<String>, Vec<String>) {
     let mut unchanged = BTreeSet::new();
@@ -2121,7 +2177,7 @@ async fn classify_spec_files(
     (unchanged, tampered)
 }
 
-pub(crate) fn task_gone_specs(task: &TaskItem) -> Vec<(String, String, String, String)> {
+pub(crate) fn task_gone_specs(task: &PlanStep) -> Vec<(String, String, String, String)> {
     let mut out = Vec::new();
     for (idx, c) in task.criteria.iter().enumerate() {
         if let TaskCriterion::Gone {
@@ -2199,6 +2255,8 @@ pub(crate) fn collect_findings_json(
 
 #[cfg(test)]
 mod tests {
+    use yunta_domain::outside_plan::{AskedUnder, Asker, Leeway, StepScope};
+
     use super::*;
 
     /// A repository with one commit of these files, and what audits it.
@@ -2244,14 +2302,24 @@ mod tests {
             }
         }
 
-        async fn audit(&self, scope: &[&str], level0_test_paths: Option<&[String]>) -> AuditedTree {
+        async fn audit(&self, scope: StepScope) -> AuditedTree {
+            let outside = Outside {
+                asker: Asker {
+                    node: NodePath::parse("build").unwrap(),
+                    task: None,
+                    plan: AskedUnder::Accepted(None),
+                },
+                scope,
+                leeway: Leeway::default(),
+            };
             audit_tree_against_policy(
                 &self.workspace,
                 &self.repo,
                 &self.base_commit,
                 &Config::default().run,
-                &scope.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                level0_test_paths,
+                &outside,
+                &OutsideRecord::default(),
+                false,
                 None,
                 None,
                 &[],
@@ -2263,6 +2331,10 @@ mod tests {
         }
     }
 
+    fn owned(places: &[&str]) -> Vec<String> {
+        places.iter().map(ToString::to_string).collect()
+    }
+
     #[tokio::test]
     async fn audit_tree_enforces_level0_nonrecursive_test_paths_ceiling() {
         let files = ["tests/repro.rs", "tests/sub/deep.rs"];
@@ -2271,24 +2343,21 @@ mod tests {
         // (matched by literal directory prefix `tests/sub`, but OUTSIDE non-recursive `tests/*`).
         tree.write(&files, "// updated\n");
 
-        let level0_test_paths = vec!["tests/*".to_string()];
-        let scope = ["tests/repro.rs", "tests/sub"];
-        let audited = tree.audit(&scope, Some(&level0_test_paths)).await;
-        assert!(
-            audited.out_of_scope.iter().any(|p| p == "tests/sub/deep.rs"),
-            "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`: {:?}",
-            audited.out_of_scope
+        let scope = StepScope::of_the_workflow(&owned(&["tests/repro.rs", "tests/sub"]), None);
+        let audited = tree.audit(scope.only_in(Some(owned(&["tests/*"])))).await;
+        assert_eq!(
+            audited.owed.shut_out,
+            ["tests/sub/deep.rs"],
+            "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`, and permit `tests/repro.rs`: {:?}",
+            audited.owed
         );
-        assert!(
-            !audited.out_of_scope.iter().any(|p| p == "tests/repro.rs"),
-            "`tests/repro.rs` must remain permitted under `tests/*`: {:?}",
-            audited.out_of_scope
-        );
+        assert_eq!(audited.owed.files(), ["tests/sub/deep.rs"]);
     }
 
     /// The box closes the settings of tools at the root of the tree, and the audit finds the rest:
     /// a person opens the folders inside it too, and a Mac finds them in any letter case. The scope
-    /// of a step about them opens them.
+    /// of a step about them opens them. A wide one leaves them as any other file it does not name:
+    /// the step says why, or puts them back.
     /// Reached by: `crates/domain/src/protected.rs`
     #[tokio::test]
     async fn an_audit_finds_the_settings_of_tools_that_no_scope_names() {
@@ -2296,14 +2365,221 @@ mod tests {
         let changed = ["web/.vscode/tasks.json", "web/main.ts", "web/.Envrc"];
         tree.write(&changed, "// updated\n");
 
-        let wide = tree.audit(&["**"], None).await;
-        assert_eq!(
-            wide.touched_protected,
-            ["web/.vscode/tasks.json", "web/.Envrc"]
-        );
-        let about_them = ["web/**", "web/.vscode/**", "web/.Envrc"];
-        let named = tree.audit(&about_them, None).await;
+        let wide = StepScope::of_the_workflow(&owned(&["**"]), None);
+        let wide = tree.audit(wide).await;
+        assert_eq!(wide.owed.unsaid, ["web/.vscode/tasks.json", "web/.Envrc"]);
+        assert_eq!(wide.touched_protected, [""; 0]);
+        let about_them = owned(&["web/**", "web/.vscode/**", "web/.Envrc"]);
+        let named = tree
+            .audit(StepScope::of_the_workflow(&about_them, None))
+            .await;
+        assert!(named.owed.is_empty(), "{:?}", named.owed);
         assert_eq!(named.touched_protected, [""; 0]);
-        assert_eq!(named.out_of_scope, [""; 0]);
+    }
+
+    #[cfg(unix)]
+    mod criteria {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe;
+        use tokio::time::timeout;
+
+        struct Checks {
+            runtime: EngineRuntimeHandle,
+            config: Config,
+            base: String,
+            _tmp: tempfile::TempDir,
+        }
+
+        impl Checks {
+            fn new(cargo: &str) -> Self {
+                let tree = Audited::new(&["tracked"]);
+                tree.write(&["Cargo.toml"], "[workspace]\n");
+                tree.write(&[".gitignore"], "target/\n*.tmp\n");
+                let base = tree
+                    .workspace
+                    .git()
+                    .commit_all(&tree.repo, "Cargo project")
+                    .unwrap()
+                    .unwrap();
+                let root = tree._tmp.path();
+                let host = yunta_testkit::host::host_paths(root.join("home"));
+                let stub = host.home.join(".local/bin/cargo");
+                std::fs::write(&stub, format!("#!/bin/sh\nset -eu\n{cargo}\n")).unwrap();
+                std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let engine = Engine::open(
+                    tree.repo,
+                    root.join("person"),
+                    root.join("data"),
+                    Arc::new(yunta_forge::port::InMemoryForge::new()),
+                    Arc::new(|| yunta_domain::id::Timestamp::from_millis(1_750_000_000_000)),
+                    true,
+                    host,
+                )
+                .unwrap();
+                Self {
+                    runtime: engine.runtime_handle(),
+                    config: Config::default(),
+                    base,
+                    _tmp: tree._tmp,
+                }
+            }
+
+            async fn run(&self, cmd: &str, target: CommandEvalTarget<'_>) {
+                let result = eval_criterion_command(
+                    &self.runtime,
+                    &RunId::example(),
+                    &self.config,
+                    &self.runtime.project_root,
+                    &self.base,
+                    cmd,
+                    None,
+                    target,
+                )
+                .await
+                .unwrap();
+                assert!(result.passed, "{cmd}: {result:?}");
+            }
+
+            fn has_scratch(&self, prefix: &str) -> bool {
+                let root = self
+                    .runtime
+                    .data_dir
+                    .join("r")
+                    .join(short_run_id(&RunId::example()));
+                std::fs::read_dir(root).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(prefix)
+                })
+            }
+        }
+
+        /// Every criterion starts with a fresh tree. Cargo alone shares its intermediate files
+        /// across commands in one batch, never the final artifacts or an unrelated target file.
+        /// Reached by: `crates/workspace/src/manager.rs`, `crates/domain/src/shell.rs`
+        #[tokio::test]
+        async fn only_cargo_checks_in_one_batch_share_compiler_intermediates() {
+            let mut checks = Checks::new(
+                r#"
+case "$1" in
+    build)
+        test ! -e target
+        if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
+            test ! -e "$CARGO_BUILD_BUILD_DIR/artifact"
+            touch "$CARGO_BUILD_BUILD_DIR/artifact"
+            mkdir "$CARGO_BUILD_BUILD_DIR/readonly"
+            touch "$CARGO_BUILD_BUILD_DIR/readonly/file"
+            chmod a-w "$CARGO_BUILD_BUILD_DIR/readonly"
+        fi
+        mkdir -p target/debug sub/target
+        touch target/debug/artifact target/web-dist sub/target/artifact marker.tmp untracked
+        echo dirty > tracked
+        git init -q nested
+        ;;
+    check)
+        test -f proof
+        test -z "${CARGO_BUILD_BUILD_DIR:-}"
+        test ! -e target
+        mkdir target
+        touch target/proof
+        ;;
+    xtask)
+        test ! -e target
+        test -f "$CARGO_BUILD_BUILD_DIR/artifact"
+        test "$(cat tracked)" = "// base"
+        for file in marker.tmp untracked sub/target nested proof target/proof; do
+            test ! -e "$file"
+        done
+        ;;
+esac"#,
+            );
+            let mut batch = BaseChecks::default();
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run(
+                    "cargo check",
+                    CommandEvalTarget::ProofOverBase {
+                        files: vec![("proof".into(), "test".into())],
+                    },
+                )
+                .await;
+            checks
+                .run("test ! -e target", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run("cargo build && true", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run("cargo xtask quick", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run(
+                    "cargo build",
+                    CommandEvalTarget::Base(&mut BaseChecks::default()),
+                )
+                .await;
+            checks.config.run.workspace.warm.push("target".into());
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            assert!(!checks.has_scratch("tool-eval-"));
+            assert!(checks.has_scratch("tool-build-"));
+            drop(batch);
+            assert!(!checks.has_scratch("tool-build-"));
+            assert!(checks.runtime.workspace.list_trees().unwrap().is_empty());
+        }
+
+        /// The child keeps a pipe open until it exits. Cancelling its check closes the pipe,
+        /// removes scratch and releases the checkout even while the batch still exists.
+        /// Reached by: `crates/exec/src/command.rs`, `crates/sandbox/src/process.rs`, `crates/workspace/src/manager.rs`
+        #[tokio::test]
+        async fn cancelling_a_check_stops_the_child_and_discards_its_partial_build() {
+            let checks = Checks::new(
+                r#"
+if [ "$1" = build ]; then touch "$CARGO_BUILD_BUILD_DIR/artifact"; exit 0; fi
+test -f "$CARGO_BUILD_BUILD_DIR/artifact"
+exec 3>"$HOME/ready"
+printf R >&3
+exec cat "$HOME/hold""#,
+            );
+            let home = &checks.runtime.host_paths.home;
+            let ready = home.join("ready");
+            for fifo in [&ready, &home.join("hold")] {
+                nix::unistd::mkfifo(fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            }
+            let mut reader = pipe::OpenOptions::new().open_receiver(&ready).unwrap();
+            // Prevent EOF before the child opens its end.
+            let sender = pipe::OpenOptions::new().open_sender(&ready).unwrap();
+            let mut batch = BaseChecks::default();
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            let mut check = Box::pin(checks.run("cargo test", CommandEvalTarget::Base(&mut batch)));
+            let limit = Duration::from_secs(10);
+            tokio::select! {
+                () = &mut check => panic!("command exits before cancellation"),
+                byte = timeout(limit, reader.read_u8()) => assert_eq!(byte.unwrap().unwrap(), b'R'),
+            }
+            assert!(checks.has_scratch("tool-eval-"));
+            assert_eq!(checks.runtime.workspace.list_trees().unwrap().len(), 1);
+            drop(sender);
+            drop(check);
+            assert_eq!(
+                timeout(limit, reader.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert!(!checks.has_scratch("tool-eval-"));
+            assert!(!checks.has_scratch("tool-build-"));
+            assert!(checks.runtime.workspace.list_trees().unwrap().is_empty());
+        }
     }
 }

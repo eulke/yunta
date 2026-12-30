@@ -154,10 +154,8 @@ mod tests {
 
     fn runner(provider: &str, model: &str) -> RunnerConfig {
         RunnerConfig {
-            provider: ProviderId::parse(provider).unwrap(),
             model: Some(model.into()),
-            effort: None,
-            fallback: Vec::new(),
+            ..RunnerConfig::new(ProviderId::parse(provider).unwrap())
         }
     }
 
@@ -227,6 +225,7 @@ mod tests {
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             })
         }
 
@@ -237,6 +236,7 @@ mod tests {
                 text: None,
                 how: DecisionResolutionHow::Person,
                 checked_revision: None,
+                outside_plan: None,
             })
         }
 

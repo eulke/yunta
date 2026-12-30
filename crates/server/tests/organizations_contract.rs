@@ -318,6 +318,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -338,6 +339,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await
@@ -371,6 +373,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
         )
         .await

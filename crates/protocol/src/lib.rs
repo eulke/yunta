@@ -30,6 +30,10 @@ pub type JsonValue = serde_json::Value;
 
 /// Serializes a protocol parameter struct into a [`JsonValue`].
 pub fn to_value_checked<T: serde::Serialize>(value: &T) -> Result<JsonValue, error::ProtocolError> {
-    serde_json::to_value(value)
-        .map_err(|e| error::ProtocolError::invalid("serialize_params", e.to_string()))
+    serde_json::to_value(value).map_err(|e| {
+        error::ProtocolError::invalid(
+            "serialize_params",
+            format!("cannot serialize request parameters: {e}"),
+        )
+    })
 }

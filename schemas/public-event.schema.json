@@ -56,17 +56,35 @@
     },
     "DecisionKind": {
       "description": "Closed set of decision kinds.",
-      "enum": [
-        "gate",
-        "questions",
-        "scope",
-        "contest",
-        "judge_change",
-        "failure",
-        "cap",
-        "reopen"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "gate",
+            "questions",
+            "contest",
+            "judge_change",
+            "failure",
+            "cap",
+            "reopen"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "outside_plan",
+          "description": "Whether a step takes a file its plan does not name.",
+          "type": "string"
+        },
+        {
+          "const": "start_step",
+          "description": "Whether a step of a plan starts, asked where the plan says a person says so.",
+          "type": "string"
+        },
+        {
+          "const": "step_done",
+          "description": "Whether a step somebody else does is done.",
+          "type": "string"
+        }
+      ]
     },
     "DecisionResolutionHow": {
       "description": "How a decision was resolved.",
@@ -96,6 +114,7 @@
         "document",
         "findings",
         "notes",
+        "tests_owed",
         "command",
         "merge",
         "forge",

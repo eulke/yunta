@@ -55,7 +55,7 @@ fn opus_is_not_on_this_plan(scene: &Scene<'_>) -> Vec<Act> {
     answers()
 }
 
-fn sonnet() -> ModelPick {
+pub fn sonnet() -> ModelPick {
     ModelPick {
         runner: Some(RunnerName::parse("builder").unwrap()),
         model: "claude-sonnet-5-6".into(),

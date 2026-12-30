@@ -143,8 +143,8 @@ pub(crate) fn plan(
             let refusal = validate_launches_against_policy(&judged, cfg, org, request.remote);
             let refusal = refusal.err()?;
             Some(LaunchIssueView {
-                code: refusal.rule.unwrap_or_else(|| "policy".to_owned()),
-                message: refusal.fix,
+                code: refusal.rule.as_deref().unwrap_or("policy").to_owned(),
+                message: refusal.into_inner().problem,
                 fix: POLICY_REFUSAL_FIX.to_owned(),
             })
         };
@@ -184,6 +184,7 @@ pub(crate) fn plan(
         let own = versions.and_then(|versions| versions.own.as_ref());
         plan.runners.push(ExecutionRunner {
             name: name.clone(),
+            icon: runner.icon,
             provider: cfg.host.launches_as(&runner.provider),
             rule: request.providers.rule_of(runner),
             model: said(name, &Origin::Runner, own),

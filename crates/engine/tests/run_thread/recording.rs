@@ -9,13 +9,19 @@ use serde_json::Value;
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::spend::Prices;
+use yunta_engine::notes::AnswerDraft;
 use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_testkit::run_thread::RecordedRun;
 
-use crate::project::Project;
-use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
+use crate::beside_the_plan;
+use crate::building::{days_that_came, SECONDS_OF_A_DAY};
+use crate::project::{reader, Project};
+use crate::stories::{
+    beside, history, small, webhooks, BESIDE, BESIDE_ALONE, HISTORY, HISTORY_REQUEST, REQUEST,
+    SMALL, SMALL_REQUEST, WEBHOOKS,
+};
 
 /// How far apart two things an agent does are in the recording, in milliseconds: about as long as
 /// a sentence takes.
@@ -42,7 +48,11 @@ impl Project {
         let order = sessions(&thread);
         (view.sessions).sort_by_key(|session| order.iter().position(|named| **named == session.id));
         let open = view.decisions.iter().find(|decision| decision.open);
-        let decision = open.map(|open| self.engine.get_decision(run, &open.id).unwrap());
+        let (ana, nothing) = (reader("ana", true), AnswerDraft::default());
+        let decision = open.map(|open| {
+            let as_ana = (self.engine).get_decision_for_reader(run, &open.id, &nothing, &ana);
+            as_ana.unwrap()
+        });
         let rows = || thread.every_row().rev().map(|entry| &entry.body);
         let plan = rows().find_map(|body| match body {
             ThreadEntryBody::Plan { document, .. } => Some(document),
@@ -67,7 +77,7 @@ impl Project {
         RecordedRun {
             state: state.to_owned(),
             decision,
-            plan: plan.map(|plan| self.engine.run_plan(run, plan).unwrap()),
+            plan: plan.map(|plan| self.engine.run_plan(run, plan, &ana).unwrap()),
             changes: shows_changes.then(|| self.changes(run)),
             voice: voice.collect(),
             run: view,
@@ -159,9 +169,7 @@ impl Project {
 fn sessions(thread: &RunThread) -> Vec<&SessionId> {
     let named = thread.every_row().map(|entry| match &entry.body {
         ThreadEntryBody::Step { sessions, .. } => sessions.iter().collect(),
-        ThreadEntryBody::Plan { tasks, .. } => {
-            tasks.iter().flat_map(|task| &task.sessions).collect()
-        }
+        ThreadEntryBody::Plan { sessions, .. } => sessions.values().flatten().collect(),
         _ => Vec::new(),
     });
     named.flatten().collect()
@@ -199,6 +207,7 @@ async fn records_the_story() -> Vec<Value> {
     states.push(at.record("building", &run));
 
     at.cast.let_go("overflow");
+    at.lands(&run, "overflow").await;
     at.cast.let_go("docs");
     at.settles().await;
     states.push(at.record("checks_failed", &run));
@@ -219,7 +228,7 @@ async fn records_the_rest() -> Vec<Value> {
     let mut states = Vec::new();
     for (state, workflow) in [
         ("questions", "brief"),
-        ("scope_request", "guide"),
+        ("outside_plan", "guide"),
         ("repaired", "waits"),
     ] {
         let run = at.runs(workflow, Some(SMALL_REQUEST)).await;
@@ -270,12 +279,70 @@ async fn records_the_rest() -> Vec<Value> {
     stable
 }
 
+/// What a plan leaves to a person: a step somebody else does, a day that has to come, a yes, and
+/// what the change is without the steps that got none.
+async fn records_the_stops() -> Vec<Value> {
+    let mut at = Project::with(&[("history", HISTORY)], history);
+    let mut states = Vec::new();
+    at.cast.hold("guide");
+    let run = at.starts("history", Some(HISTORY_REQUEST)).await;
+    at.is_there("guide").await;
+    states.push(at.record("step_asks", &run));
+
+    at.hands.pass(60);
+    at.signs(&run, "it_is_done", |answer| {
+        answer.text = Some("They found it, with every attempt.".to_owned());
+    });
+    at.cast.let_go("guide");
+    at.settles().await;
+    states.push(at.record("resumes_later", &run));
+
+    at.hands.pass(SECONDS_OF_A_DAY);
+    assert_eq!(days_that_came(&at), 1);
+    at.goes_on(&run);
+    at.settles().await;
+    states.push(at.record("step_to_start", &run));
+
+    at.answers_with(&run, "leave_out", |answer| {
+        answer.text = Some("Billing still reads the old one. We look again in spring.".to_owned());
+    })
+    .await;
+    at.settles().await;
+    states.push(at.record("steps_left_out", &run));
+    stable(&at, states)
+}
+
+/// What the work did beside its plan: while the review looks at it, in the question that ships it,
+/// and with nobody to review it.
+async fn records_what_differs() -> Vec<Value> {
+    let mut at = beside_the_plan::project(BESIDE, beside);
+    let run = beside_the_plan::is_reviewed(&mut at).await;
+    let mut states = vec![at.record("beside_reviewing", &run)];
+    beside_the_plan::is_to_ship(&mut at).await;
+    states.push(at.record("beside_to_ship", &run));
+    let mut reviewed = stable(&at, states);
+
+    let mut at = beside_the_plan::project(BESIDE_ALONE, beside);
+    let run = at.starts("beside", Some(REQUEST)).await;
+    beside_the_plan::builds(&mut at, &run).await;
+    at.settles().await;
+    let alone = vec![at.record("beside_unreviewed", &run)];
+    reviewed.extend(stable(&at, alone));
+    reviewed
+}
+
 /// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/projection.rs`,
 /// `crates/domain/src/outline.rs`, `crates/protocol/src/thread.rs`
 #[tokio::test]
 async fn a_run_reads_as_it_is_recorded_in_every_state() {
-    let (story, rest) = tokio::join!(records_the_story(), records_the_rest());
-    let recorded: Vec<Value> = story.into_iter().chain(rest).collect();
+    let (story, rest, stops, differs) = tokio::join!(
+        records_the_story(),
+        records_the_rest(),
+        records_the_stops(),
+        records_what_differs(),
+    );
+    let recorded = story.into_iter().chain(rest).chain(stops).chain(differs);
+    let recorded: Vec<Value> = recorded.collect();
     if std::env::var_os(RECORDS).is_some() {
         let text = serde_json::to_string_pretty(&recorded).unwrap() + "\n";
         std::fs::write(file(), text).unwrap();
@@ -352,6 +419,10 @@ fn stable(at: &Project, states: Vec<RecordedRun>) -> Vec<Value> {
             let mut state = serde_json::to_value(state).unwrap();
             names.learn(&state);
             names.replace("", &mut state);
+            // What the agents said is in the order of the ids they had, and the ones that start at
+            // once get theirs in either order.
+            let voice = state.get_mut("voice").and_then(Value::as_object_mut);
+            voice.unwrap().sort_keys();
             state
         })
         .collect()

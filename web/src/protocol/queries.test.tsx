@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../components/usageCases";
 import { yuntaClient } from "./client";
 import type { InitializeResult, RunView } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
@@ -91,6 +92,12 @@ function RunReader() {
   useRuns(false);
   useRun(RUN_A.id);
   return null;
+}
+
+function WsErrorProbe({ onValue }: { onValue: (rt: ReturnType<typeof useRealtime>) => void }) {
+  const rt = useRealtime();
+  onValue(rt);
+  return <p>{rt.wsError?.problem ?? "ok"}</p>;
 }
 
 /** `RunReader` on screen, before the daemon answers its two questions, and what is said to it. */
@@ -457,6 +464,19 @@ describe("RealtimeProvider", () => {
     expect(shown()).toEqual({ list: ["1 at 3"], run: "1 at 3" });
   });
 
+  it("keeps live usage when a slower read of the same revision arrives", async () => {
+    const { queryClient, moves, answers } = await aPageThatWaits();
+    const meter = meterOf("working");
+    const active = { ...RUN_A, usage: { ...RUN_A.usage, meter } };
+    moves(active);
+    moves(RUN_A);
+    await answers([RUN_A], RUN_A);
+    const cached = () => queryClient.getQueryData<RunView>(queryKeys.run(RUN_A.id));
+    expect(cached()?.usage.meter).toEqual(meter);
+    moves({ ...RUN_A, revision: 2 });
+    expect(cached()?.usage.meter).toBeUndefined();
+  });
+
   it("keeps a pull request merged at the revision it was open at", async () => {
     const at = (state: string) => ({ ...RUN_A, pull_request: { state } });
     for (const [told, answered] of [
@@ -478,6 +498,76 @@ describe("RealtimeProvider", () => {
     expect(shown()).toEqual({ list: [], run: undefined });
     expect(queryClient.getQueryState(queryKeys.run(RUN_A.id))?.error).toMatchObject({
       code: "not_found",
+    });
+  });
+
+  it("exposes non-401 WebSocket initialize errors as wsError and clears them on reconnect", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    const sockets: MockWebSocket[] = [];
+    let latestRealtime: ReturnType<typeof useRealtime> | null = null;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <WsErrorProbe
+            onValue={(rt) => {
+              latestRealtime = rt;
+            }}
+          />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => {
+      sockets[0]?.open();
+      const initFrame = JSON.parse(sockets[0]?.sent[0] ?? "{}") as { id: number };
+      sockets[0]?.receive({
+        jsonrpc: "2.0",
+        id: initFrame.id,
+        error: {
+          code: -32006,
+          message: "Protocol mismatch",
+          data: {
+            code: "incompatible",
+            rule: "protocol_version_mismatch",
+            problem: "Client protocol version is incompatible.",
+            fix: "Reload the page.",
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.container.textContent).toBe("Client protocol version is incompatible.");
+    });
+
+    act(() => {
+      latestRealtime?.reconnectRealtime();
+    });
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    act(() => {
+      sockets[1]?.open();
+      const init2 = JSON.parse(sockets[1]?.sent[0] ?? "{}") as { id: number };
+      sockets[1]?.receive({
+        jsonrpc: "2.0",
+        id: init2.id,
+        result: { protocol_version: PROTOCOL_VERSION },
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.container.textContent).toBe("ok");
     });
   });
 });

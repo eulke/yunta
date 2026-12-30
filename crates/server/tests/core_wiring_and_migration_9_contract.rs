@@ -1341,6 +1341,8 @@ fn sign_ed25519_jwt(kp: &Ed25519KeyPair, kid: &str, claims: &Value) -> String {
     format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
 }
 
+/// Rate-limited HTTP calls carry the delay the policy applies to the next request.
+/// Reached by: `crates/server/src/http.rs`, `crates/server/src/policy.rs`
 #[tokio::test]
 async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract() {
     let tmp = TempDir::new().unwrap();
@@ -2095,6 +2097,10 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
             .await
             .unwrap();
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            let error: yunta_protocol::error::ProtocolError = resp.json().await.unwrap();
+            assert_eq!(error.rule.as_deref(), Some("rate_limited"));
+            assert!(matches!(error.retry_after_ms, Some(1..=60_000)));
+            assert!(error.fix.is_some());
             saw_429 = true;
             break;
         }
@@ -2631,6 +2637,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -2665,6 +2672,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -2817,6 +2825,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await
@@ -8731,6 +8740,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 }),
             ),
             Surface::Cli,
@@ -8801,6 +8811,7 @@ nodes:
                 text: None,
                 checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
+                outside_plan: None,
             },
         })
         .unwrap();
@@ -9061,6 +9072,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -9215,6 +9227,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         }),
     )
     .await;
@@ -9604,11 +9617,14 @@ nodes:
     );
     let admin = AuthContext::local_admin("admin".into());
 
+    // Each part below is an `async` block, so the stack of this test holds what one of them needs at
+    // a time. All five in one body leave a run too little of a thread’s 2 MiB in a debug build.
+
     // 1. Mid-batch policy tightening between two simultaneously ready sibling nodes:
     //    positive control runs both `a_first` and `b_second` to Finished; tightening policy
     //    during `a_first` MUST break out of the ready-step batch, run continuation validation,
     //    and refuse before `b_second` ever starts.
-    {
+    async {
         let eng_pos = Arc::clone(&engine);
         engine.set_provider_factory(Arc::new(move |_| {
             Box::new(MidBatchPolicyTighteningDriver {
@@ -9694,9 +9710,10 @@ nodes:
             .await
             .unwrap();
     }
+    .await;
 
     // 2. Cross-pod PolicyManager monotonic persistence & equal-revision conflict detection.
-    {
+    async {
         let shared_kp_a = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
         let shared_kp_b = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
         let shared_store = engine.store_arc();
@@ -9791,12 +9808,13 @@ nodes:
         );
         shared_store.clear_policy_bundle_json().unwrap();
     }
+    .await;
 
     // 3. Schedules hardening:
     //    3a. Transient `parallel_runs` refusal preserves durable queue + reserved `run_id`.
     //    3b. Deleting/recreating or reassigning a schedule clears orphaned `starting` firings.
     //    3c. `record_schedule_firing_run` never regresses terminal `'started'` back to `'queued'`.
-    {
+    async {
         // Occupy the single `limits.parallel_runs: 1` slot with an active `Running` run.
         let occupying = engine
             .start_run(
@@ -9846,6 +9864,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         };
         let occ_events = engine.events_for_run(&occupying.id).unwrap();
         let occ_next_seq = occ_events.last().unwrap().seq.next();
@@ -9862,6 +9881,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: yunta_domain::event::DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             })
             .unwrap();
@@ -10248,6 +10268,7 @@ nodes:
         )
         .await;
     }
+    .await;
 
     // 4. Merge-queue hardening:
     //    4a. Stale PR head before sync-conflict repair updates `pr_head_sha` and requeues cleanly
@@ -10258,7 +10279,7 @@ nodes:
     //        resetting `clean_pr_streak` when the PR moved after re-enqueue.
     //    4d. Direct store `enqueue_merge_queue_item_with_parent_binding_atomic` enforces unique
     //        parent-run PR binding atomically without engine prechecks.
-    {
+    async {
         let main_sha = String::from_utf8(
             std::process::Command::new("git")
                 .current_dir(&project)
@@ -10786,6 +10807,7 @@ nodes:
             .unwrap();
         }
     }
+    .await;
 
     // 5. Worker hardening:
     //    5a. Interrupted non-repeatable checkpoint -> atomic stale-lease reap -> atomic
@@ -10793,7 +10815,7 @@ nodes:
     //        `retry_authorization` -> real `yunta_worker::executor::execute_claimed_run` refuses
     //        when `retry_authorization` is missing/wrong-epoch and SUCCEEDS with authentic token!
     //    5b. `rollback_worker_claim_atomic` deactivates the lease AND restores `worker_queue`.
-    {
+    async {
         disp.set_remote_mode(true);
         let remote_srv = RemoteServer::bind(
             "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -10989,6 +11011,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -11165,6 +11188,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
         let saved: String = db
@@ -11397,6 +11421,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -11719,6 +11744,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 }),
             )
             .await;
@@ -12069,6 +12095,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -12149,6 +12176,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
         let before_stop = engine.events_for_run(&parked_run.id).unwrap();
@@ -12201,6 +12229,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             }),
         )
         .await;
@@ -12700,4 +12729,5 @@ nodes:
             .iter()
             .any(|ev| matches!(ev.body, EventBody::WorkerInterruptionRecorded { .. })));
     }
+    .await;
 }

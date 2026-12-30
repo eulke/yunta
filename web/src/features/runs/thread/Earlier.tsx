@@ -5,6 +5,7 @@ import { earlierRow, type VisitBody, visitsSay } from "../earlier";
 import { entryId, visitsId } from "../rowIds";
 import { OpenRows, useRunScreen } from "../runScreen";
 import { PrintedByEach } from "./PrintedByEach";
+import { StepBy } from "./SessionTalk";
 import { StepInside } from "./StepInside";
 import { StepAmount, StepTook } from "./StepRow";
 
@@ -57,7 +58,7 @@ function OneEarlier({ held, holder }: { held: ThreadEntry; holder: VisitBody }) 
     <>
       <span className="run-nth">{nth}</span>
       <span className="run-step-says">
-        {says ? <b>{says}</b> : null} {(open && step?.by) || came}
+        {says ? <b>{says}</b> : null} {open && step?.by ? <StepBy step={step} /> : came}
       </span>
       {step ? (
         <>

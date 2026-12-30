@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use yunta_domain::id::RunRef;
 use yunta_domain::model::ModelPick;
+use yunta_domain::outside_plan::OutsidePlan;
 
 use super::args::{
     parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue, WorkflowShape,
@@ -165,6 +166,10 @@ pub struct DecideArgs {
         requires = "option"
     )]
     pub model: Option<ModelPick>,
+    /// With the yes to a plan, what a step does when it needs something outside it, only for this
+    /// plan: `go_on`, `'{ ask_in: [migrations/**], ask_after_files: 4 }'`, `ask` or `never`.
+    #[arg(long, value_name = "VALUE", requires = "option")]
+    pub outside_plan: Option<OutsidePlan>,
     /// Attach a note to a plan part (`[lines@]part text`). With an option it goes in the answer.
     #[arg(
         short = 'n',
@@ -174,7 +179,7 @@ pub struct DecideArgs {
         action = clap::ArgAction::Append
     )]
     pub notes: Vec<String>,
-    /// Record that a review place (`overview`, `task:<id>`, `file:<path>`, `findings`) was opened.
+    /// Record that a review place (`overview`, `step:<id>`, `file:<path>`, `findings`) was opened.
     #[arg(long = "mark-opened", value_name = "PLACE")]
     pub mark_opened: Option<String>,
 }

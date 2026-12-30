@@ -14,7 +14,7 @@ Start with the outcome you need. Every link in the table opens the real YAML def
 | Scale process to change risk | [`yunta/fragua`](../packs/fragua/workflows/fragua.yaml) | Adaptive depth (`quick`, `direct`, `thorough`) with optional spec gate and two independent reviewers. |
 | Repair a failing queued PR | [`yunta/merge-repair`](../packs/merge-repair/workflows/merge-repair.yaml) | Repaired commit against the merge-queue baseline; requires fresh human approval on the repaired SHA. |
 
-`yunta init` installs `starter` and `workflow-builder`. Install other bundled packs by name (`yunta pack add fragua`) and [audit their capabilities](guides/writing-packs.md) before use.
+`yunta init` installs `starter` and `workflow-builder`. Install other bundled packs by name (`yunta pack add fragua`) and [verify their contents](guides/writing-packs.md) before use.
 
 ## Explore Fragua's three depths
 
@@ -23,10 +23,10 @@ Start with the outcome you need. Every link in the table opens the real YAML def
 | Depth | Route after choosing depth | When to use it |
 | --- | --- | --- |
 | Quick | `change` → `ship` → `pr` | Small, self-contained edits (up to two estimated files). |
-| Direct | `plan` → `implement` → `review-direct` → `ship` → `pr` | Multi-step changes (up to three planned tasks) with a separate reviewer. |
+| Direct | `plan` → `implement` → `review-direct` → `ship` → `pr` | Multi-step changes (up to three planned steps) with a separate reviewer. |
 | Thorough | `plan` → `spec` → `approve-plan` → `implement` → `review-thorough` → `ship` → `pr` | High-risk changes requiring approved proof specs before edits and two independent reviewers. |
 
-Fragua uses `fits` expressions to escalate automatically when scope grows: a `quick` estimate exceeding two files moves to `direct`, and a `direct` plan exceeding three tasks escalates to `thorough`.
+Fragua uses `fits` expressions to escalate automatically when scope grows: a `quick` estimate exceeding two files moves to `direct`, and a `direct` plan with more than three steps escalates to `thorough`.
 
 If a reviewer leaves an open `major` finding (`open("major") == 0` fails), Fragua routes to the standby `fix-findings` agent and re-runs review (up to `max: 2`). Every depth enforces the standalone `tests` invariant at delivery.
 
@@ -43,7 +43,7 @@ See [`packs/bugfix-repro`](../packs/bugfix-repro/workflows/bugfix-repro.yaml) fo
 
 ### 2. Approve the plan before any code edit
 
-Add a read-only `plan` agent emitting structured tasks (`outputs: { tasks: tasks }`), followed by a human `gate` with `shows: [nodes.plan.tasks]` and a `revise` loop back to `plan`. Downstream `kind: tasks` nodes run only after approval.
+Add a read-only `plan` agent that hands in a [plan](guides/web.md#read-a-plan) (`outputs: { tasks: tasks }`), followed by a human `gate` with `shows: [nodes.plan.tasks]` and a `revise` loop back to `plan`. Downstream `kind: tasks` nodes run only after approval.
 
 ### 3. Independent multi-model review
 

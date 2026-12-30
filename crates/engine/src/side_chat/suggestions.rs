@@ -6,6 +6,7 @@
 use yunta_domain::breakdown::counted;
 use yunta_domain::id::DecisionId;
 use yunta_domain::outline::Stage;
+use yunta_domain::plan::card::PlanBlockBody;
 use yunta_domain::spend::Prices;
 use yunta_protocol::thread::{DecisionState, RunThread, StepDoes, ThreadEntryBody, VisitState};
 
@@ -122,19 +123,24 @@ fn choice_to_ask_about(thread: &RunThread) -> Option<String> {
             _ => None,
         })
         .collect();
-    let choices = thread
+    let card = thread
         .entries
         .iter()
         .rev()
         .find_map(|entry| match &entry.body {
             ThreadEntryBody::Plan {
                 decision: Some(decision),
-                choices,
+                card,
                 ..
-            } if open.contains(&decision) => Some(choices),
+            } if open.contains(&decision) => Some(card),
             _ => None,
-        });
-    let choice = choices?.first()?.choice.trim().trim_end_matches('.');
+        })?;
+    let choices = card.blocks.iter().find_map(|block| match &block.body {
+        PlanBlockBody::Choices { rows } => Some(rows),
+        _ => None,
+    });
+    let taken = choices?.first()?.options.iter().find(|one| one.picked)?;
+    let choice = taken.name.trim().trim_end_matches('.');
     let one_line = !choice.is_empty() && !choice.contains('\n');
     (one_line && choice.chars().count() <= LONGEST_CHOICE).then(|| choice.to_string())
 }
@@ -205,9 +211,18 @@ mod tests {
     fn a_long_choice_is_not_quoted_in_a_question() {
         let chooses = |words: &str| {
             let mut thread = thread("plan_gate");
-            for entry in &mut thread.entries {
-                if let ThreadEntryBody::Plan { choices, .. } = &mut entry.body {
-                    choices.first_mut().unwrap().choice = words.to_string();
+            let cards = thread
+                .entries
+                .iter_mut()
+                .filter_map(|entry| match &mut entry.body {
+                    ThreadEntryBody::Plan { card, .. } => Some(card),
+                    _ => None,
+                });
+            for block in cards.flat_map(|card| &mut card.blocks) {
+                if let PlanBlockBody::Choices { rows } = &mut block.body {
+                    // The one the plan takes goes first.
+                    let taken = rows.first_mut().unwrap().options.first_mut();
+                    taken.unwrap().name = words.to_string();
                 }
             }
             choice_to_ask_about(&thread)

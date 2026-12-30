@@ -1,4 +1,10 @@
-import { decodeUlidTimestampMs, formatDollars, formatTokens, microsOf } from "../../lib/format";
+import {
+  decodeUlidTimestampMs,
+  formatDollars,
+  formatTokens,
+  goesOnByItself,
+  microsOf,
+} from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { formatDurationMs, isDeliveredRun, isFinishedRun } from "./healthData";
 import { totalRepeats } from "./RepeatVisits";
@@ -97,7 +103,7 @@ export function totals(
     closed: count((r) => r.status === "closed" && !r.outcome),
     waiting: count((r) => r.status === "waiting"),
     stopped: count((r) => r.status === "stopped"),
-    running: count((r) => r.status === "running"),
+    running: count((r) => goesOnByItself(r.status)),
     noChanges: count((r) => r.outcome === "no_changes"),
     rate: finished ? (100 * delivered) / finished : null,
     repeat: total && repeated !== null ? (100 * repeated) / total : null,

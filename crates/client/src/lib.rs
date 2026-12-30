@@ -61,22 +61,150 @@ pub fn canonical_exe_path(path: &Path) -> String {
     }
 }
 
+/// Plain-English description of an [`std::io::ErrorKind`] without exposing raw OS error numbers.
+#[cfg(any(feature = "socket", feature = "https"))]
+#[must_use]
+pub(crate) fn io_kind_description(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "not found",
+        ErrorKind::PermissionDenied => "permission denied",
+        ErrorKind::ConnectionRefused => "connection refused",
+        ErrorKind::ConnectionReset => "connection reset",
+        ErrorKind::ConnectionAborted => "connection aborted",
+        ErrorKind::NotConnected => "not connected",
+        ErrorKind::AddrInUse => "address already in use",
+        ErrorKind::AddrNotAvailable => "address not available",
+        ErrorKind::BrokenPipe => "broken pipe",
+        ErrorKind::TimedOut => "timed out",
+        ErrorKind::UnexpectedEof => "unexpected end of stream",
+        ErrorKind::NetworkUnreachable => "network unreachable",
+        ErrorKind::HostUnreachable => "host unreachable",
+        ErrorKind::WouldBlock => "operation would block",
+        ErrorKind::InvalidInput | ErrorKind::InvalidData => "invalid input or data",
+        _ => "I/O error",
+    }
+}
+
 /// Whether `err` says this client reached no daemon, so the call never arrived: no socket or
 /// server took the connection, a daemon the client started did not come up, or the connection
 /// was closed before the request left. Not an error a daemon answered with, nor a connection
 /// that dropped once the request left, which a daemon may have read.
 #[must_use]
 pub fn reached_no_daemon(err: &yunta_protocol::error::ProtocolError) -> bool {
-    err.code == yunta_protocol::error::ErrorCode::Unavailable
-        && matches!(
+    use yunta_protocol::error::{rule, ErrorCode};
+
+    match err.code {
+        ErrorCode::Unavailable => matches!(
             err.rule.as_deref(),
             Some(
-                "daemon_unreachable"
-                    | "daemon_start_timeout"
-                    | "daemon_spawn_failed"
-                    | "daemon_connect_aborted"
-                    | "daemon_closed"
-                    | "server_unreachable"
+                rule::DAEMON_UNREACHABLE
+                    | rule::DAEMON_START_TIMEOUT
+                    | rule::DAEMON_SPAWN_FAILED
+                    | rule::DAEMON_CONNECT_ABORTED
+                    | rule::DAEMON_CLOSED
+                    | rule::DAEMON_STALE_SOCKET
+                    | rule::DAEMON_PERMISSION_DENIED
+                    | rule::SERVER_UNREACHABLE
+                    | rule::TLS_UNTRUSTED
+                    | rule::NETWORK_UNREACHABLE
+                    | rule::WS_CONNECT
             )
-        )
+        ),
+        ErrorCode::Forbidden => err.rule.as_deref() == Some(rule::DAEMON_PERMISSION_DENIED),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
+
+    use super::*;
+
+    #[test]
+    fn reached_no_daemon_separates_pre_send_from_lost_after_send() {
+        let pre_send = [
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_UNREACHABLE),
+                "not running",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_START_TIMEOUT),
+                "start timeout",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_SPAWN_FAILED),
+                "spawn failed",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_CONNECT_ABORTED),
+                "aborted",
+            ),
+            ProtocolError::new(ErrorCode::Unavailable, Some(rule::DAEMON_CLOSED), "closed"),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_STALE_SOCKET),
+                "stale socket",
+            ),
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some(rule::DAEMON_PERMISSION_DENIED),
+                "permission denied",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::SERVER_UNREACHABLE),
+                "server unreachable",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::TLS_UNTRUSTED),
+                "untrusted certificate",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::NETWORK_UNREACHABLE),
+                "network unreachable",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::WS_CONNECT),
+                "ws connect failed",
+            ),
+        ];
+        for err in &pre_send {
+            assert!(reached_no_daemon(err), "expected pre-send true: {err:?}");
+        }
+
+        let after_send_or_server = [
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_DISCONNECTED),
+                "lost reply",
+            ),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::REQUEST_TIMEOUT),
+                "timed out awaiting reply",
+            ),
+            ProtocolError::new(ErrorCode::Unavailable, Some(rule::HTTP_STATUS), "HTTP 500"),
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some(rule::HTTP_STATUS),
+                "HTTP 401",
+            ),
+            ProtocolError::internal("daemon internal failure"),
+        ];
+        for err in &after_send_or_server {
+            assert!(
+                !reached_no_daemon(err),
+                "expected pre-send false for lost-after-send or server reply: {err:?}"
+            );
+        }
+    }
 }

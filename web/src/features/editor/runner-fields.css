@@ -23,7 +23,7 @@
   white-space: nowrap;
 }
 .step-runners .runner-control > span {
-  flex: 1 1 auto;
+  flex: 1 1 7em;
   font-weight: 600;
 }
 .step-runners .runner-control > span[data-empty="true"] {

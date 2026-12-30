@@ -4,18 +4,25 @@
 //! [`Spot`] says which text a part is of and which place it has in it. GPUI's own
 //! `InteractiveText` selects nothing.
 //!
+//! A text with something to press among its words is a [`Flow`].
+//!
 //! Only line breaks and `code` are painted. An agent reads what anybody put in the repository, so
 //! a link or an image of its own could take the reader somewhere else.
+
+mod flow;
+
+pub(super) use flow::{Flow, Heard, Stretch};
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use gpui::{
     combine_highlights, div, prelude::*, ClipboardItem, Context, Div, HighlightStyle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Role, SharedString, Stateful, StyledText,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, SharedString, Stateful, StyledText,
 };
 
 use super::paint::relay::room_for;
+use super::piece::Byline;
 use super::RunWindowView;
 use crate::theme::{mono_font_family, DesktopTheme};
 
@@ -48,7 +55,7 @@ pub(super) struct End<'a> {
     /// Its agent writes on, so it ends in a caret.
     pub(super) goes_on: bool,
     /// Who wrote it, whose name is painted over the room it takes here.
-    pub(super) by: Option<&'a SharedString>,
+    pub(super) by: Option<&'a Byline>,
 }
 
 /// Letters that take their room and show nothing. A color with no ink does not say that: a style
@@ -56,6 +63,20 @@ pub(super) struct End<'a> {
 fn unseen() -> HighlightStyle {
     HighlightStyle {
         fade_out: Some(1.),
+        ..HighlightStyle::default()
+    }
+}
+
+fn selected_look(t: &DesktopTheme) -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(t.control_selected()),
+        ..HighlightStyle::default()
+    }
+}
+
+fn code_look(t: &DesktopTheme) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(t.ink_primary()),
         ..HighlightStyle::default()
     }
 }
@@ -72,6 +93,16 @@ impl Words {
         Self {
             plain: text.into(),
             code: Vec::new(),
+        }
+    }
+
+    /// The same, in the letters of code.
+    pub(super) fn code(text: impl Into<SharedString>) -> Self {
+        let plain: SharedString = text.into();
+        let whole = 0..plain.len();
+        Self {
+            plain,
+            code: vec![whole],
         }
     }
 
@@ -107,10 +138,7 @@ impl Words {
 /// a heading, which nobody selects.
 pub(super) fn with_code(text: &str, t: &DesktopTheme) -> (SharedString, StyledText) {
     let words = Words::coded(text);
-    let code = HighlightStyle {
-        color: Some(t.ink_primary()),
-        ..HighlightStyle::default()
-    };
+    let code = code_look(t);
     let fonts = (words.code.iter()).map(|range| (range.clone(), mono_font_family()));
     let painted = StyledText::new(words.plain.clone())
         .with_highlights(words.code.iter().map(|range| (range.clone(), code)))
@@ -196,24 +224,11 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let selected = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.within(spot, words.plain.len()))
-            .filter(|range| {
-                words.plain.is_char_boundary(range.start) && words.plain.is_char_boundary(range.end)
-            });
-        let fill = HighlightStyle {
-            background_color: Some(t.control_selected()),
-            ..HighlightStyle::default()
-        };
-        let code = HighlightStyle {
-            color: Some(t.ink_primary()),
-            ..HighlightStyle::default()
-        };
+        let selected = self.selected_of(spot, &words.plain);
+        let (fill, code) = (selected_look(t), code_look(t));
         let end = words.plain.len();
         let caret = if after.goes_on { CARET } else { "" };
-        let room = after.by.map(|by| room_for(by)).unwrap_or_default();
+        let room = after.by.map(room_for).unwrap_or_default();
         let writing = HighlightStyle {
             color: Some(t.tone_accent_fg()),
             ..HighlightStyle::default()
@@ -241,15 +256,34 @@ impl RunWindowView {
         let at = move |position| match layout.index_for_position(position) {
             Ok(at) | Err(at) => at.min(end),
         };
+        self.selects(spot, &words.plain, at, cx)
+            .role(Role::Label)
+            .aria_label(words.plain.clone())
+            .child(styled)
+    }
+
+    /// What of `text` is selected.
+    fn selected_of(&self, spot: &Spot, text: &str) -> Option<Range<usize>> {
+        let range = self.selection.as_ref()?.within(spot, text.len())?;
+        let is_whole = text.is_char_boundary(range.start) && text.is_char_boundary(range.end);
+        is_whole.then_some(range)
+    }
+
+    /// The ground of `text`, where a person selects its words. `at` says which byte is where.
+    fn selects(
+        &self,
+        spot: &Spot,
+        text: &SharedString,
+        at: impl Fn(Point<Pixels>) -> usize + Clone + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let at_down = at.clone();
         let (down, over) = (spot.clone(), spot.clone());
-        let (text_down, text_over) = (words.plain.clone(), words.plain.clone());
+        let (text_down, text_over) = (text.clone(), text.clone());
         let selector = spot.id();
         div()
             .id(spot.id())
             .debug_selector(move || selector.to_string())
-            .role(Role::Label)
-            .aria_label(words.plain.clone())
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -266,7 +300,23 @@ impl RunWindowView {
                     cx.notify();
                 }
             }))
-            .child(styled)
+    }
+
+    pub(super) fn has_selected_words(&self) -> bool {
+        self.selection.as_ref().is_some_and(|held| !held.is_empty())
+    }
+
+    /// The words a person selected of a text of the row `row`. `None` when they selected none of
+    /// it.
+    pub(super) fn selected_in(&self, row: &str) -> Option<String> {
+        let selection = self.selection.as_ref().filter(|held| !held.is_empty())?;
+        let of_row = selection.text.strip_prefix(row)?;
+        if !of_row.starts_with('#') {
+            return None;
+        }
+        let words = self.selected_words(selection);
+        let words = words.trim();
+        (!words.is_empty()).then(|| words.to_string())
     }
 
     fn begin_selection(
@@ -327,6 +377,11 @@ impl RunWindowView {
         let Some(selection) = self.selection.as_ref().filter(|held| !held.is_empty()) else {
             return false;
         };
+        Self::copy(self.selected_words(selection), cx);
+        true
+    }
+
+    fn selected_words(&self, selection: &Selection) -> String {
         let (from, to) = selection.ends();
         let copied: Vec<String> = (from.0..=to.0)
             .filter_map(|part| {
@@ -336,12 +391,14 @@ impl RunWindowView {
                     text: selection.text.clone(),
                     part,
                 };
-                let range = selection.within(&spot, text.len())?;
-                text.get(range).map(str::to_string)
+                match selection.within(&spot, text.len()) {
+                    Some(range) => text.get(range).map(str::to_string),
+                    // A blank line between two that are selected.
+                    None => (from.0 < part && part < to.0).then(String::new),
+                }
             })
             .collect();
-        cx.write_to_clipboard(ClipboardItem::new_string(copied.join("\n")));
-        true
+        copied.join("\n")
     }
 
     pub(super) fn copy(text: String, cx: &mut Context<Self>) {

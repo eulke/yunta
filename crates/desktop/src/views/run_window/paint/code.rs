@@ -1,16 +1,20 @@
-//! The lines of code of the evidence, and the other rows a person points at.
+//! The lines of code of the evidence.
 //!
 //! A line is an option of the page's list and no stop of Tab: a file has thousands. The page has
 //! the focus and the arrows move the line that is pointed at.
 
 use gpui::{
     combine_highlights, div, prelude::*, px, AnyElement, BoxShadow, ClickEvent, Context, Div,
-    FontWeight, HighlightStyle, MouseButton, MouseDownEvent, Role, SharedString, StyledText,
+    HighlightStyle, MouseButton, MouseDownEvent, Role, SharedString, Stateful, StyledText,
 };
 
 use super::super::evidence::code::{reaching, CodeLine};
-use super::super::piece::Does;
-use super::super::RunWindowView;
+use super::super::piece::{Does, Piece, Voice};
+use super::super::roll::Row;
+use super::super::text::with_code;
+use super::super::{RunWindowView, Side};
+use super::in_the_voice;
+use crate::run_window::Pointed;
 use crate::syntax::DiffLineKind;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
@@ -83,17 +87,41 @@ const fn sign(kind: DiffLineKind) -> (&'static str, &'static str) {
     }
 }
 
+/// The side of a change that is as the run found it.
+const BASE: &str = "base";
+
+/// How a line is in what a person points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Picked {
+    Apart,
+    Chosen,
+    /// The last one of it, which is the one that is read out: only one thing at a time can be.
+    Last,
+}
+
+/// The line around what the pointer is over, inside its edges.
+fn ring(t: &DesktopTheme) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.), t.border_focus())
+        .spread_radius(px(1.))
+        .inset()]
+}
+
 impl RunWindowView {
-    fn is_pointed_at(&self, line: &CodeLine, cx: &Context<Self>) -> bool {
+    fn picked(&self, line: &CodeLine, cx: &Context<Self>) -> Picked {
         let screen = self.store.read(cx).run_screen(&self.run);
         let pointed = screen.and_then(|screen| screen.pointed());
-        pointed.is_some_and(|pointed| line.is_in(pointed))
+        match pointed {
+            Some(pointed) if line.ends(pointed) => Picked::Last,
+            Some(pointed) if line.is_in(pointed) => Picked::Chosen,
+            _ => Picked::Apart,
+        }
     }
 
     fn line(
         &self,
         id: SharedString,
         line: &CodeLine,
+        picked: Picked,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -121,27 +149,48 @@ impl RunWindowView {
                 .child(line.text.clone())
                 .into_any_element();
         };
-        let chosen = self.is_pointed_at(line, cx);
+        let chosen = picked != Picked::Apart;
         let (mark, how) = sign(line.kind);
         let label = format!("{} {how} {}", line.number, line.text.trim());
         let selector = id.to_string();
-        let ring = vec![BoxShadow::new(px(0.), px(0.), t.border_focus())
-            .spread_radius(px(1.))
-            .inset()];
-        row.role(Role::ListBoxOption)
+        self.points(row, &place, picked, cx)
             .aria_label(label)
-            .aria_selected(chosen)
-            .when(chosen && self.reads_code, |row| {
-                row.aria_active_descendant()
-            })
             .debug_selector(move || selector.clone())
-            .cursor_pointer()
             .map(|row| match fill {
                 _ if chosen => row.bg(t.tone_accent_bg()),
                 Some(fill) => row.bg(fill),
                 None => row,
             })
-            .hover(|row| row.shadow(ring))
+            .hover(|row| row.shadow(ring(t)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(t.scaled(NUMBER_WIDTH))
+                    .pr(t.scaled(10.))
+                    .text_right()
+                    .text_color(t.ink_muted())
+                    .child(SharedString::from(line.number.to_string())),
+            )
+            .child(div().flex_shrink_0().w(t.scaled(SIGN_WIDTH)).child(mark))
+            .child(div().flex_1().min_w_0().child(letters(line, t)))
+            .into_any_element()
+    }
+
+    /// `row`, where a press points at `place` or lets it go, and one with Shift reaches it.
+    fn points(
+        &self,
+        row: Stateful<Div>,
+        place: &Pointed,
+        picked: Picked,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let place = place.clone();
+        row.role(Role::ListBoxOption)
+            .aria_selected(picked != Picked::Apart)
+            .when(picked == Picked::Last && self.reads_code, |row| {
+                row.aria_active_descendant()
+            })
+            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseDownEvent, window, cx| {
@@ -161,17 +210,36 @@ impl RunWindowView {
                 };
                 view.does(&Does::Point(at), window, cx);
             }))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(t.scaled(NUMBER_WIDTH))
-                    .pr(t.scaled(10.))
-                    .text_right()
-                    .text_color(t.ink_muted())
-                    .child(SharedString::from(line.number.to_string())),
-            )
-            .child(div().flex_shrink_0().w(t.scaled(SIGN_WIDTH)).child(mark))
-            .child(div().flex_1().min_w_0().child(letters(line, t)))
+    }
+
+    /// Words that stand where a change has no code: they read as prose, and answer as a line.
+    pub(super) fn told(
+        &self,
+        row: &Row<Piece>,
+        lines: &[CodeLine],
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(place) = row.piece.places().into_iter().next() else {
+            return div().into_any_element();
+        };
+        let words: Vec<&str> = lines.iter().map(|line| &*line.text).collect();
+        let (label, words) = with_code(&words.join("\n"), t);
+        let mut stand = lines.iter().map(|line| self.picked(line, cx));
+        let chosen = stand.any(|picked| picked != Picked::Apart);
+        // All of it is one thing to point at, so it is the last one too.
+        let picked = if chosen { Picked::Last } else { Picked::Apart };
+        let selector = row.key.to_string();
+        let told = div().id(row.key.clone());
+        self.points(told, &place, picked, cx)
+            .aria_label(label)
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .px(t.scaled(self.gutter(Side::Evidence)))
+            .py(t.scaled(3.))
+            .when(chosen, |told| told.bg(t.tone_accent_bg()))
+            .hover(|told| told.shadow(ring(t)))
+            .child(in_the_voice(Voice::Body, Side::Evidence, t).child(words))
             .into_any_element()
     }
 
@@ -182,7 +250,7 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.line(key.clone(), line, t, cx)
+        self.line(key.clone(), line, self.picked(line, cx), t, cx)
     }
 
     pub(super) fn split_line(
@@ -194,16 +262,21 @@ impl RunWindowView {
     ) -> AnyElement {
         let side = |line: &Option<CodeLine>, name: &str| {
             let half = div().flex_1().min_w_0();
-            match line {
-                Some(line) => half.child(self.line(format!("{key}/{name}").into(), line, t, cx)),
-                None => half.bg(t.surface_subtle()),
-            }
+            let Some(line) = line else {
+                return half.bg(t.surface_subtle());
+            };
+            let picked = match self.picked(line, cx) {
+                // A line both sides have is painted in each, and is read in one.
+                Picked::Last if name == BASE && left == right => Picked::Chosen,
+                picked => picked,
+            };
+            half.child(self.line(format!("{key}/{name}").into(), line, picked, t, cx))
         };
         div()
             .w_full()
             .flex()
             .items_stretch()
-            .child(side(left, "base"))
+            .child(side(left, BASE))
             .child(div().flex_shrink_0().w(px(1.)).bg(t.border_subtle()))
             .child(side(right, "head"))
             .into_any_element()
@@ -235,41 +308,6 @@ impl RunWindowView {
             .hover(|row| row.bg(t.control_highlight()))
             .child(Icon::Next.draw(t, 14., t.ink_muted()))
             .child(div().min_w_0().truncate().child(says.clone()))
-            .into_any_element()
-    }
-
-    pub(super) fn pointable(
-        &mut self,
-        key: &SharedString,
-        words: &SharedString,
-        chosen: bool,
-        does: &Does,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        self.control(key, Role::Button, words.clone(), does, t, cx)
-            .aria_toggled(chosen.into())
-            .w_full()
-            .flex()
-            .gap(t.scaled(8.))
-            .px(t.scaled(6.))
-            .mx(t.scaled(-6.))
-            .py(t.scaled(3.))
-            .rounded(t.scaled(6.))
-            .text_size(t.scaled(13.))
-            .line_height(t.scaled(20.))
-            .text_color(t.ink_body())
-            .map(|row| {
-                if chosen {
-                    row.bg(t.tone_accent_bg())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.ink_primary())
-                } else {
-                    row.hover(|row| row.bg(t.control_highlight()))
-                }
-            })
-            .child(div().flex_shrink_0().text_color(t.ink_muted()).child("•"))
-            .child(div().flex_1().min_w_0().child(words.clone()))
             .into_any_element()
     }
 }

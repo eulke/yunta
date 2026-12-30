@@ -9,6 +9,10 @@ export function runWindow(page: Page) {
   const confirmation = page.locator("#run-confirmation");
   const evidence = page.locator(".run-side");
   const chat = page.getByRole("complementary", { name: "Side chat" });
+  const picks = async (item: string | RegExp) => {
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: item }).click();
+  };
 
   /** Closes the evidence, and the side chat where it covers the run. */
   const uncover = async () => {
@@ -22,10 +26,15 @@ export function runWindow(page: Page) {
    */
   const asks = async (button: string) => {
     const label = button.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    await box.getByRole("button", { name: new RegExp(`^${label}(?= →|,|$)`) }).click();
+    await box.getByRole("button", { name: new RegExp(`^${label}(?:\\s*,|$)`) }).click();
     await expect(confirmation).toBeVisible();
+    // What nobody opened, which has to be accepted, comes with what follows from the answer.
+    await expect(confirmation).not.toContainText("Reading what follows");
     const accepts = confirmation.getByRole("checkbox");
     if (await accepts.count()) await accepts.check();
+    // What does not fit on a small screen is read to its end before anybody can sign.
+    const words = confirmation.locator(".run-to-sign");
+    await words.evaluate((text) => text.scrollTo(0, text.scrollHeight));
     const sign = confirmation.locator(".run-bar [data-main]");
     await expect(sign).toBeEnabled();
     return sign;
@@ -44,12 +53,9 @@ export function runWindow(page: Page) {
       await (await asks(button)).click();
       await expect(confirmation).toBeHidden();
     },
-    async picks(item: string | RegExp) {
-      await page.getByRole("button", { name: "More actions" }).click();
-      await page.getByRole("menuitem", { name: item }).click();
-    },
+    picks,
     async reads(section: string) {
-      await page.getByRole("button", { name: "Record", exact: true }).click();
+      await picks("Record");
       await evidence.getByRole("button", { name: section, exact: true }).click();
     },
   };

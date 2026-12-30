@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, Bounds, Context, Entity, FocusHandle, Focusable, Pixels, Point, Render,
-    ScrollHandle, SharedString, Subscription, Window,
+    container_query, div, prelude::*, Bounds, Context, Entity, FocusHandle, Focusable, Pixels,
+    Point, Render, ScrollHandle, SharedString, Subscription, Window,
 };
 use yunta_domain::spend::Measure;
 use yunta_protocol::views::RemediationAction;
@@ -35,15 +35,12 @@ use yunta_render::new_run::{
 use super::arrival::KeptParts;
 use super::model_picker::{Does, HoldsModelPicker, ModelPanel};
 use super::text_input::{TextInput, TextInputEvent};
-use super::writing_box::{LETTER, LINE, MOST_HEIGHT};
+use super::writing_box::{LEAST_HEIGHT, LETTER, LINE, MOST_HEIGHT, NARROW_TALK};
 use crate::actions::StartRun;
 use crate::connection::DaemonConnection;
 use crate::new_run::NewRunPlace;
 use crate::theme::DesktopTheme;
 use crate::workspace::{ConfigScope, DesktopStore, FactorySection};
-
-/// Three rows: room to write more than a title before the box grows.
-const LEAST_HEIGHT: f32 = 72.;
 
 /// A field in a picker is as tall as one of its rows until its text needs more.
 const OPTION_LEAST_HEIGHT: f32 = 21.;
@@ -636,7 +633,7 @@ impl Render for NewRunView {
             .text_size(theme.scaled(14.))
             .line_height(theme.scaled(21.));
         let Some((held_for, texts, still)) = shown else {
-            return page;
+            return page.into_any_element();
         };
         let moved = |before: &HeldFor| before.place != held_for.place;
         if still || self.held_for.as_ref().is_some_and(moved) {
@@ -649,6 +646,13 @@ impl Render for NewRunView {
             window.defer(cx, move |window, cx| page.focus(window, cx));
         }
         self.follow_focus(window, cx);
-        page.child(self.page(&theme, window, cx))
+        let view = cx.entity();
+        container_query(move |size, window, cx| {
+            let narrow = size.width < theme.scaled(NARROW_TALK);
+            view.update(cx, |view, cx| {
+                page.child(view.page(narrow, &theme, window, cx))
+            })
+        })
+        .into_any_element()
     }
 }

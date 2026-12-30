@@ -9,9 +9,9 @@ use super::{
 };
 use crate::config::{
     effort_choices, AskPolicy, Config, ConfigLayer, ConfigScope, KnownCli, ReadMode,
-    ScopeRequestMode,
 };
 use crate::ingestion::MAX_ADOPTION_LEVEL;
+use crate::outside_plan::Choice;
 
 pub(super) fn explain_limit(
     path: &[String],
@@ -26,8 +26,11 @@ pub(super) fn explain_limit(
         "env.pass" if value == "none" => {
             "No variables pass through. A trusted layer must authorize them first.".into()
         }
-        "permissions.read.mode" | "permissions.scope_requests.mode" => {
+        "permissions.read.mode" => {
             "A project can only restrict access. Check the parent policy.".into()
+        }
+        "permissions.outside_plan" => {
+            format!("Every layer counts, and the strictest decides each file: {value}.")
         }
         "side_chat.enabled" => {
             "Another layer turned the side chat off. This layer cannot turn it on.".into()
@@ -88,6 +91,8 @@ impl ConfigCatalog {
                 model: runner.model.clone(),
                 effort: runner.effort.clone(),
                 fallback: runner.fallback.iter().map(ToString::to_string).collect(),
+                icon: runner.icon,
+                personality: runner.personality.clone(),
             })
             .collect();
         Self {
@@ -198,13 +203,11 @@ pub(super) fn restrict_choices(
                 block("private-home", "A parent layer permits only listed paths.");
             }
         }
-        "permissions.scope_requests.mode" if project || parents.iter().any(|p| p.explicit_scope_requests_mode) => {
-            let mode = base.run.permissions.scope_requests_mode;
-            if mode > ScopeRequestMode::Rules {
-                block("rules", "This layer cannot loosen the inherited scope policy.");
-            }
-            if mode > ScopeRequestMode::Ask {
-                block("ask", "A parent layer denies requests for more files.");
+        "permissions.outside_plan" => {
+            for choice in Choice::ALL {
+                if let Some(line) = base.run.permissions.outside_plan.blocks(choice) {
+                    block(choice.key(), &line);
+                }
             }
         }
         _ => {}

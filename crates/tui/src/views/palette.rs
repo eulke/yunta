@@ -300,6 +300,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("Enter / x", "Edit a setting / remove the local override"),
                 ("← → / Enter", "Choose a value / keep it in this draft"),
                 ("+ / c", "Add a runner / add a command"),
+                ("f", "Edit the runner's icon and personality"),
                 (
                     "← → / Enter",
                     "On a runner: its model or fallbacks / open it",

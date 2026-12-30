@@ -355,6 +355,7 @@ export function refusalOf(run: RunRequest, verdict: Verdict): YuntaRpcError {
   return new YuntaRpcError({
     code: issues.some((issue) => CALLER_ERRORS.has(issue.kind.code)) ? "invalid" : "refused",
     rule: PREFLIGHT_REFUSAL_RULE,
+    problem: leading.message,
     fix: leading.fix,
     data: reportOf(run, "launch", verdict),
   });

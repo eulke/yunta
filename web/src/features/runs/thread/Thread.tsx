@@ -3,6 +3,7 @@ import { memo, type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { shortRunId } from "../../../lib/format";
 import type { ThreadEntry } from "../../../protocol/generated";
 import { PlainText } from "../PlainText";
+import { PlanCard } from "../plan/PlanCard";
 import { entryId, isInside } from "../rowIds";
 import { useRunScreen } from "../runScreen";
 import { insideOf, type RunWindow } from "../runWindow";
@@ -14,7 +15,6 @@ import { DecisionEntry } from "./DecisionEntry";
 import { Fact } from "./Fact";
 import { OutcomeCard } from "./OutcomeCard";
 import { MessageBubble, OutgoingBubble, RequestBubble } from "./PersonSays";
-import { PlanCard } from "./PlanCard";
 import { RunLink } from "./RunLink";
 import { StepRow } from "./StepRow";
 
@@ -95,9 +95,14 @@ export function Thread({
           ))}
         </div>
         {model.untold ? (
-          <p className="run-col run-line run-untold" data-tone={model.untold.tone}>
-            <PlainText text={model.untold.text} />
-          </p>
+          <div role="alert" className="run-col run-untold flex flex-wrap items-center gap-3">
+            <p className="run-line" data-tone={model.untold.tone}>
+              <PlainText text={model.untold.text} />
+            </p>
+            <button type="button" className="run-button run-small" onClick={() => live.readAgain()}>
+              Retry
+            </button>
+          </div>
         ) : null}
       </section>
       <FreshRows pane={pane} scroll={scroll} />
@@ -195,7 +200,7 @@ function Body({
     case "message":
       return <MessageBubble message={body} />;
     case "plan":
-      return <PlanCard entry={entry} plan={body} rows={rows} stays={stays} />;
+      return <PlanCard entry={entry} plan={body} isOpen={open ?? stays} />;
     case "checks":
       return <Checks entry={entry} checks={body} open={open ?? (stays || undefined)} />;
     case "decision":

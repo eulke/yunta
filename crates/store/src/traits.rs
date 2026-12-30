@@ -4,8 +4,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yunta_domain::event::{DecisionKind, Event, PublicEvent, RunOutcome, RunStatus};
-use yunta_domain::id::{DecisionId, Digest, NodePath, ProjectId, RunId, Timestamp, WorkflowName};
+use yunta_domain::event::{DecisionKind, Event, PublicEvent, RunOutcome, RunStatus, TaskRef};
+use yunta_domain::id::{
+    DecisionId, Digest, NodePath, ProjectId, RunId, Seq, Timestamp, WorkflowName,
+};
 
 pub(crate) fn check_deletable(
     run: &RunId,
@@ -171,6 +173,16 @@ pub struct OpenDecisionRow {
     pub node: NodePath,
     pub opened_at: Timestamp,
     pub expires_at: Option<Timestamp>,
+}
+
+/// A step of a live run whose time came, maintained in the derived `held_tasks` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueTask {
+    pub run: RunId,
+    /// The `task_held` event, which `deadline_reached` names.
+    pub held: Seq,
+    pub task: TaskRef,
+    pub until: Timestamp,
 }
 
 /// Coarse public event row served by `events.since` in strictly ordered `position` sequence.
@@ -341,14 +353,13 @@ pub trait EventStore {
     /// Lists all run summaries from the derived `runs` table.
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError>;
 
-    /// Counts runs currently in [`RunStatus::Running`] without deserializing full rows.
-    fn count_running_runs(&self) -> Result<usize, StoreError> {
-        Ok(self
-            .list_runs()?
-            .into_iter()
-            .filter(|r| r.status == RunStatus::Running)
-            .count())
-    }
+    /// Counts the runs that hold one of the `parallel_runs` places without deserializing full
+    /// rows.
+    fn count_places_taken(&self) -> Result<usize, StoreError>;
+
+    /// The steps of live runs whose time is `now` or before, oldest first. A stopped run has
+    /// nobody to go on with its steps, and what came meanwhile is due once it resumes.
+    fn due_tasks(&self, now: Timestamp) -> Result<Vec<DueTask>, StoreError>;
 
     /// Lists all currently open decisions from the derived `decisions` table.
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError>;

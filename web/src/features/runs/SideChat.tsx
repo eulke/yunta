@@ -18,6 +18,7 @@ import { CopyValue } from "./CopyValue";
 import { evidenceCited } from "./evidence/evidence";
 import { Status } from "./Header";
 import { PlainText } from "./PlainText";
+import { cardPartAt } from "./places";
 import { keepFocus } from "./presses";
 import { useRunScreen } from "./runScreen";
 import { type ChatAct, type ChatCost, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
@@ -70,7 +71,7 @@ function RunStrip() {
   const header = useWindow(live).header(useClock(live));
   return header ? (
     <p className="run-strip">
-      <Status standing={header.standing} calm={header.calm} />
+      <Status {...header} />
     </p>
   ) : null;
 }
@@ -121,8 +122,12 @@ function Log({ asked, children }: { asked: number; children: ReactNode }) {
 
 function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAct) => void }) {
   const { id, about, question, reading, answer, by, cites, draft, used, problem } = exchange;
+  const [initialProblem] = useState(problem);
   const writes = exchange.stops && answer !== "";
   const finished = answer !== "" && !exchange.stops && !problem;
+  const isNewFailure = Boolean(
+    problem && problem !== initialProblem && problem !== "You stopped it.",
+  );
   return (
     <div className="run-exchange">
       <div className="run-asks">
@@ -149,7 +154,7 @@ function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAc
       )}
       {cites.length > 0 ? <Cites cites={cites} /> : null}
       {problem ? (
-        <p className="run-line" data-tone="caution">
+        <p role={isNewFailure ? "alert" : undefined} className="run-line" data-tone="caution">
           {problem}
         </p>
       ) : null}
@@ -206,7 +211,7 @@ function FinishedAloud({ answer }: { answer: string | null }) {
 
 /** Where an answer comes from. Each goes to its entry of the thread or opens its evidence. */
 function Cites({ cites }: { cites: readonly RunReference[] }) {
-  const { open, goTo } = useRunScreen();
+  const { live, open, goTo, goToPart } = useRunScreen();
   return (
     <div className="run-cites">
       {cites.map(({ label, to }) => (
@@ -216,6 +221,12 @@ function Cites({ cites }: { cites: readonly RunReference[] }) {
           onClick={() => {
             if (to.kind === "entry") {
               goTo(to.id);
+              return;
+            }
+            if (to.kind === "choice") {
+              const { choice: id, document } = to;
+              const part = cardPartAt(live.model.thread, { place: "choices", of: document });
+              if (part) goToPart(part.entry, part.block, { part: { kind: "choice", id } });
               return;
             }
             const cited = evidenceCited(to);
@@ -235,6 +246,8 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
   const suggestions = useRef<HTMLDivElement>(null);
   const why = useId();
   const { about, text, off, suggestions: offered } = box;
+  const [initialOff] = useState(off);
+  const isNewOffFailure = Boolean(off && off !== initialOff && off !== "It is still answering.");
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
     if (event.key === "Enter" && !event.shiftKey) {
@@ -299,7 +312,12 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
           <ArrowUp aria-hidden />
         </button>
       </div>
-      <p id={why} className="run-cost" data-off={off !== null}>
+      <p
+        id={why}
+        role={isNewOffFailure ? "alert" : undefined}
+        className="run-cost"
+        data-off={off !== null}
+      >
         {off ?? (box.cost ? <Cost of={box.cost} /> : null)}
       </p>
     </>

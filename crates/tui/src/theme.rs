@@ -11,9 +11,34 @@ use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_term::{Ansi16, ColorDepth, GlyphSet, TermColor, TermPalette};
 use surco_tokens::{Theme, Tone};
 use yunta_domain::breakdown::counted;
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::grant::grouped;
 use yunta_domain::mark::Mark;
 use yunta_render::mark::tone_of;
+
+/// Terminals disagree on the width of pictographs. The icon's name fits the same cells in
+/// plain, ASCII and color terminals.
+pub(crate) fn with_runner_icon(label: &str, icon: Option<RunnerIcon>) -> String {
+    match icon {
+        Some(icon) => format!("[{}] {label}", icon.label()),
+        None => label.to_owned(),
+    }
+}
+
+/// Names the configured runner beside its work. Where the label already gives the role,
+/// only a fallback or a reviewer working under another name needs both names.
+pub(crate) fn with_runner(
+    words: &str,
+    role: Option<&str>,
+    runner: &str,
+    icon: Option<RunnerIcon>,
+) -> String {
+    match icon {
+        Some(_) if role == Some(runner) => with_runner_icon(words, icon),
+        Some(_) if !runner.is_empty() => format!("{} · {words}", with_runner_icon(runner, icon)),
+        _ => words.to_owned(),
+    }
+}
 
 /// Environment variable names governing Yunta TUI theme, hyperlinks, glyphs, and motion.
 pub const YUNTA_TUI_ENV_NAMES: EnvNames = EnvNames::new(
@@ -258,6 +283,13 @@ impl TuiTheme {
         }
     }
 
+    /// Words that lead somewhere else. They stand among others, so an underline tells them apart
+    /// where the accent does not.
+    #[must_use]
+    pub fn link(&self) -> Style {
+        self.tone(Tone::Accent).add_modifier(Modifier::UNDERLINED)
+    }
+
     /// Diff added line style.
     #[must_use]
     pub fn diff_added(&self, emphasized: bool) -> Style {
@@ -363,6 +395,33 @@ impl TuiTheme {
         }
     }
 
+    /// A choice that is not in force, beside the one that is (`○` or `o`).
+    #[must_use]
+    pub const fn not_in_force_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "○",
+            GlyphSet::Ascii => "o",
+        }
+    }
+
+    /// What has no way back (`■` or `#`).
+    #[must_use]
+    pub const fn final_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "■",
+            GlyphSet::Ascii => "#",
+        }
+    }
+
+    /// What has a way back, or a last moment for it (`↶` or `<`).
+    #[must_use]
+    pub const fn undo_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "↶",
+            GlyphSet::Ascii => "<",
+        }
+    }
+
     /// What goes before the title of a list that has another to go back to (`‹` or `<`).
     #[must_use]
     pub const fn back_glyph(&self) -> &'static str {
@@ -424,14 +483,58 @@ impl TuiTheme {
         }
     }
 
+    /// `text` of a drawing in the glyphs this terminal has. Each sign gives one of as many cells,
+    /// so that what stands in columns stays in them.
+    #[must_use]
+    pub fn drawn(&self, text: &str) -> String {
+        // The shades keep how dense they are.
+        const IN_ASCII: [(char, char); 26] = [
+            ('█', '#'),
+            ('▓', '%'),
+            ('▒', ':'),
+            ('░', '.'),
+            ('▚', 'x'),
+            ('▞', '?'),
+            ('▄', '_'),
+            ('═', '='),
+            ('─', '-'),
+            ('│', '|'),
+            ('├', '+'),
+            ('┤', '+'),
+            ('┼', '+'),
+            ('┌', '+'),
+            ('┐', '+'),
+            ('└', '+'),
+            ('┘', '+'),
+            ('◆', '?'),
+            ('·', ','),
+            ('→', '>'),
+            ('←', '<'),
+            ('↓', 'v'),
+            ('↑', '^'),
+            ('↗', '^'),
+            ('‹', '<'),
+            ('…', '.'),
+        ];
+        if self.glyphs == GlyphSet::Unicode || text.is_ascii() {
+            return text.to_string();
+        }
+        let sign = |sign: char| {
+            let known = IN_ASCII.iter().find(|(glyph, _)| *glyph == sign);
+            known.map_or(sign, |(_, ascii)| *ascii)
+        };
+        self.words(&text.chars().map(sign).collect::<String>())
+    }
+
     /// `text` with the marks a shared model and a screen write in, in the glyphs this terminal
     /// has.
     #[must_use]
     pub fn words(&self, text: &str) -> String {
-        const IN_ASCII: [(char, &str); 14] = [
+        const IN_ASCII: [(char, &str); 17] = [
             ('·', "-"),
             ('…', "..."),
             ('→', "->"),
+            ('↩', "<-"),
             ('←', "<-"),
             ('›', ">"),
             ('−', "-"),
@@ -443,6 +546,9 @@ impl TuiTheme {
             ('“', "\""),
             ('”', "\""),
             ('’', "'"),
+            // The two dashes a text may have.
+            ('\u{2013}', "-"),
+            ('\u{2014}', "-"),
         ];
         if self.glyphs == GlyphSet::Unicode || text.is_ascii() {
             return text.to_string();

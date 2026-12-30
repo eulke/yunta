@@ -21,7 +21,7 @@
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
@@ -55,7 +55,7 @@
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
@@ -89,7 +89,7 @@
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37mclosed^[[0m
@@ -124,7 +124,7 @@
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
@@ -164,7 +164,7 @@ sort       ^[[0;94m█^[[0m                            ^[[0;37m$0.43^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
@@ -204,7 +204,7 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m Cost^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m$0.43^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m$4.10^[[0m  ^[[0;37mclosed^[[0m
@@ -245,7 +245,7 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or …^[[0m  ^[[0;1;37mModel       ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or …^[[0m  ^[[0;1;37mModel       ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m       ^[[0;37mHaiku 5.5^[[0m     ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m       ^[[0;37mFable 5.2^[[0m     ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
@@ -285,7 +285,7 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
@@ -325,7 +325,7 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mSessions^[[0m
 
-^[[0;1;37mTask or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
+^[[0;1;37mStep or role^[[0m  ^[[0;1;37mModel        ^[[0m  ^[[0;1;37m       Used^[[0m  ^[[0;1;37mState^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 ^[[0;1;37msort^[[0m          ^[[0;37mHaiku 5.5^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
 ^[[0;1;37mplan^[[0m          ^[[0;37mFable 5.2^[[0m      ^[[0;37m210K tokens^[[0m  ^[[0;37mclosed^[[0m
@@ -1135,17 +1135,17 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m2. Stop run (stop)^[[0m
 === a plan that may not fit · 45 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope,^[[0m
-^[[0;1;37mwaiting for an answer, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside^[[0m
+^[[0;1;37mplan, waiting for an answer, node implement)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;37mTask retry-cap wants to change src/worker.rs.^[[0m
-^[[0;37mAllow it?^[[0m
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
 
 ^[[0;1;33mthe plan may not fit^[[0m
 
 ^[[0;37m$9.40 left. At the average so far, the 4^[[0m
-^[[0;37mtasks that did not start may use about^[[0m
+^[[0;37msteps that did not start may use about^[[0m
 ^[[0;37m$11.20.^[[0m
 
 ^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████╌╌╌╌^[[0;37m┃^[[0m  ^[[0;2m$9.40 left^[[0m
@@ -1154,15 +1154,16 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m1. Stop run (stop)^[[0m
 === a plan that may not fit · 80 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside plan, waiting for an answer, node^[[0m
 ^[[0;1;37mimplement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;37mTask retry-cap wants to change src/worker.rs. Allow it?^[[0m
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
 
 ^[[0;1;33mthe plan may not fit^[[0m
 
-^[[0;37m$9.40 left. At the average so far, the 4 tasks that did not start may use about^[[0m
+^[[0;37m$9.40 left. At the average so far, the 4 steps that did not start may use about^[[0m
 ^[[0;37m$11.20.^[[0m
 
 ^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████████████████████╌╌╌╌╌╌╌╌╌╌╌╌╌╌^[[0;37m┃^[[0;94m╌╌^[[0m  ^[[0;2m$9.40 left^[[0m
@@ -1171,14 +1172,15 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m1. Stop run (stop)^[[0m
 === a plan that may not fit · 120 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (outside plan, waiting for an answer, node implement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;37mTask retry-cap wants to change src/worker.rs. Allow it?^[[0m
+^[[0;37mLet step 2 change src/worker.rs?^[[0m
+^[[0;37mThe worker has a wait of its own.^[[0m
 
 ^[[0;1;33mthe plan may not fit^[[0m
 
-^[[0;37m$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.^[[0m
+^[[0;37m$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.^[[0m
 
 ^[[0;2mcost^[[0;37m  $15.60^[[0;2m of $25^[[0m  ^[[0;94m███████████████████████╌╌╌╌╌╌╌╌╌╌╌╌╌╌^[[0;37m┃^[[0;94m╌╌^[[0m  ^[[0;2m$9.40 left^[[0m
 
