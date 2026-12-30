@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import "./studio.css";
 import { ArrowUpRight, ChevronDown, ChevronUp, Plus, Search, Workflow } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -12,12 +12,9 @@ import {
 import { Button, ModalDialog } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
 import { workflowNameError } from "../workflowBuilder";
+import { StudioOutline } from "./StudioOutline";
 import { type Creation, WorkflowCreation } from "./WorkflowCreation";
 import { useWorkflowCatalog } from "./workflowCatalog";
-
-const StudioOutline = lazy(() =>
-  import("./StudioOutline").then((m) => ({ default: m.StudioOutline })),
-);
 
 type View = { query: string; filter: string; current: string };
 
@@ -222,15 +219,13 @@ function Catalog({
               ))}
             </ul>
             {selected && (
-              <Suspense fallback={<LoadingSkeleton rows={4} label="Loading preview" />}>
-                <StudioOutline
-                  key={selected.id}
-                  name={selected.name}
-                  place={selected.place}
-                  search={selected.search}
-                  onOpen={() => remember(selected.id)}
-                />
-              </Suspense>
+              <StudioOutline
+                key={selected.id}
+                name={selected.name}
+                place={selected.place}
+                search={selected.search}
+                onOpen={() => remember(selected.id)}
+              />
             )}
           </div>
           {!shown.length && (

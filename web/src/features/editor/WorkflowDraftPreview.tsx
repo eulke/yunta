@@ -13,16 +13,7 @@ import {
   Terminal,
   Workflow,
 } from "lucide-react";
-import {
-  Fragment,
-  lazy,
-  type ReactNode,
-  Suspense,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { LoadingSkeleton } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import type { WasmGraphNode, WasmWorkflowGraph } from "../../lib/domainWasm";
@@ -38,19 +29,12 @@ import {
   times,
   tryCase,
 } from "./draftPath";
+import { StudioMap } from "./StudioMap";
 import { propertyName } from "./StudioProperties";
 import { DownloadSource } from "./StudioToolbar";
 import { useStudioEngine } from "./studioEngine";
 import { WorkflowComparison } from "./WorkflowComparison";
 import "./workflow-draft-preview.css";
-
-const StudioMap = lazy(async () => {
-  const [{ WorkflowCanvas }] = await Promise.all([
-    import("./WorkflowCanvas"),
-    import("./studio.css"),
-  ]);
-  return { default: WorkflowCanvas };
-});
 
 const views = [
   ["map", Workflow, "Map"],
@@ -365,18 +349,15 @@ function DraftGraph({
         <PathMap path={path} trial={trial} />
       ) : (
         <div className="min-h-0 flex-1">
-          <Suspense fallback={<LoadingSkeleton label="Loading workflow map" />}>
-            <StudioMap
-              graph={graph}
-              diagnostics={[]}
-              selectedNodeId={selected}
-              focusEnabled={false}
-              focusRequest={null}
-              readOnly
-              onSelectNode={setSelected}
-              onShowYaml={showYaml}
-            />
-          </Suspense>
+          <StudioMap
+            graph={graph}
+            diagnostics={[]}
+            selectedNodeId={selected}
+            focusEnabled={false}
+            focusRequest={null}
+            onSelectNode={setSelected}
+            onShowYaml={showYaml}
+          />
         </div>
       )}
       {!turn ? (
