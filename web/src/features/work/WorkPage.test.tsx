@@ -311,6 +311,32 @@ describe("raising a limit from the work page", () => {
     expect(ofTheRun.map(({ value }) => value)).toEqual([...RUN_ONLY_CAP_KINDS]);
   });
 
+  it("keeps an empty amount under the caret when a proposal arrives late", async () => {
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    });
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const answer = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      if (method === "run.grant_preview") await wait;
+      return answer?.(method, params) as never;
+    });
+    const dialog = await openRaise();
+    const amount = within(dialog).getByLabelText<HTMLInputElement>("Amount to add");
+    fireEvent.focus(amount);
+    release();
+    const choice = await within(dialog).findByRole("button", { name: "$10" });
+    expect(amount.value).toBe("");
+    expect(
+      within(dialog).getByRole<HTMLButtonElement>("button", { name: "Raise the limit" }).disabled,
+    ).toBe(true);
+    fireEvent.click(choice);
+    expect(amount.value).toBe("$10");
+  });
+
   it("starts at the amount the daemon proposes and says what each one leaves", async () => {
     const { grants } = renderWork(() => ({ granted: "granted the run $5 more", run: STOPPED_RUN }));
     const dialog = await openRaise();

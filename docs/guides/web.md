@@ -304,7 +304,7 @@ The box of a stopped run says why it stopped and offers the ways to go on:
 - **Continue** goes on with another model. [Pick it](#go-on-with-another-model) beside the button.
 - **Start over** begins another run with what you write. Commit your fix first. The box says where the new run starts, such as **From a fresh base**, and the stopped run stays as it is.
 
-The rows under **Runs** offer the same acts without opening the run. There, **Raise a limit…** raises a limit of a stopped run. Choose the limit, a step or **The whole run**, and the amount.
+The rows under **Runs** offer the same acts without opening the run. There, **Raise a limit…** raises a limit of a stopped run. Choose the limit, a step or **The whole run**, and the amount. If you focus the amount before a suggestion arrives, the field stays empty until you type or choose a suggestion.
 
 If the process that runs the steps is lost, the header offers **Resume from checkpoint**.
 
