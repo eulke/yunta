@@ -20,6 +20,17 @@ export function runWindow(page: Page) {
     const back = chat.getByRole("button", { name: "Go to run" });
     if (await back.isVisible()) await back.click();
   };
+  const main = confirmation.locator(".run-bar [data-main]");
+  const read = async () => {
+    // What nobody opened, which has to be accepted, comes with what follows from the answer.
+    await expect(confirmation).not.toContainText("Reading what follows");
+    const accepts = confirmation.getByRole("checkbox");
+    if (await accepts.count()) await accepts.check();
+    // What does not fit on a small screen is read to its end before anybody can sign.
+    const words = confirmation.locator(".run-to-sign");
+    await words.evaluate((text) => text.scrollTo(0, text.scrollHeight));
+    await expect(main).toBeEnabled();
+  };
   /**
    * Presses `button` in the box and gives the way to sign, once it can be pressed. It takes the
    * whole label: a part of one, or the step it leads to, may stand in the button beside it.
@@ -28,16 +39,18 @@ export function runWindow(page: Page) {
     const label = button.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     await box.getByRole("button", { name: new RegExp(`^${label}(?:\\s*,|$)`) }).click();
     await expect(confirmation).toBeVisible();
-    // What nobody opened, which has to be accepted, comes with what follows from the answer.
-    await expect(confirmation).not.toContainText("Reading what follows");
-    const accepts = confirmation.getByRole("checkbox");
-    if (await accepts.count()) await accepts.check();
-    // What does not fit on a small screen is read to its end before anybody can sign.
-    const words = confirmation.locator(".run-to-sign");
-    await words.evaluate((text) => text.scrollTo(0, text.scrollHeight));
-    const sign = confirmation.locator(".run-bar [data-main]");
-    await expect(sign).toBeEnabled();
-    return sign;
+    await read();
+    // A newer revision can replace the signature with a request to read again.
+    const again = confirmation.getByRole("button", { name: "Read again", exact: true });
+    if (await again.isVisible()) {
+      await expect(confirmation).toContainText("The run moved while this was open.");
+      const heading = confirmation.locator(".run-to-sign > h2");
+      const choice = await heading.innerText();
+      await again.click();
+      await read();
+      await expect(heading).toHaveText(choice);
+    }
+    return main.filter({ hasNotText: /^Read again$/ });
   };
   return {
     box,
