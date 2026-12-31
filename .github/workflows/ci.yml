@@ -24,13 +24,13 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: fmt
@@ -96,12 +96,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: install bubblewrap for Linux confinement tests
@@ -131,12 +131,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: >-
@@ -161,12 +161,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: install PostgreSQL client tools for pg_dump verification
@@ -213,12 +213,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: build yunta helper binary
@@ -244,16 +244,16 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: install bubblewrap for Linux confinement tests
@@ -287,12 +287,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: build Windows yunta client binary (CLI, MCP, TUI)
@@ -316,12 +316,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: clippy yunta-desktop on macOS
@@ -350,12 +350,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
@@ -396,12 +396,12 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
     - name: clippy yunta-desktop on Windows
@@ -430,16 +430,16 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b
       with:
         tool: nextest@0.9.152
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: build embedded browser workspace bundle into target/web-dist
