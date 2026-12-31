@@ -441,7 +441,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "web",
         os: Os::Linux,
-        timeout_minutes: 30,
+        // A hosted build takes seven minutes before Chromium starts. The three viewports
+        // run serially for 23 to 28 minutes. Leave room for slower builds and the manual checks.
+        timeout_minutes: 45,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Action {
