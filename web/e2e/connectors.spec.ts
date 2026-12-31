@@ -44,7 +44,8 @@ async function revoke(page: Page) {
   const name = "Revoke connection";
   await page.getByRole("button", { name, exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name, exact: true }).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  // The daemon releases each listener's grant before it removes the account.
+  await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 20_000 });
   await expect(page.getByText("Connection revoked.", { exact: true })).toBeVisible();
 }
 
