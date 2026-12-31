@@ -126,7 +126,7 @@ mod unix_side_chat {
             write(
                 &repo.join(".yunta/config.yaml"),
                 &format!(
-                    "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{entry}runners:\n  builder:\n    provider: {id}\n",
+                    "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{entry}agent_profiles:\n  builder:\n    provider: {id}\n",
                     id = cli.id,
                     double = double.display(),
                     script = installed.path().join(SCRIPT).display(),
@@ -135,7 +135,7 @@ mod unix_side_chat {
             write(
                 &repo.join(".yunta/workflows/look.yaml"),
                 &format!(
-                    "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  look:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    prompt: {TOLD_TO_THE_AGENT}.\n  ship:\n    kind: gate\n    after: [look]\n    ask: always\n    options: [{{ id: ship, label: Ship it }}]\n"
+                    "version: 1\ndefaults:\n  role: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  look:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    prompt: {TOLD_TO_THE_AGENT}.\n  ship:\n    kind: gate\n    after: [look]\n    ask: always\n    options: [{{ id: ship, label: Ship it }}]\n"
                 ),
             );
             write(&repo.join("animals.txt"), "One axolotl.\n");

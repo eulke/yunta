@@ -144,7 +144,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -162,7 +162,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "triage",
+            "role": "triage",
             "provider": "codex",
             "model": "gpt-6.3-astra",
             "effort": "low"
@@ -220,7 +220,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -253,7 +253,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -278,7 +278,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "triage",
+            "role": "triage",
             "provider": "antigravity",
             "model": "gemini-4-neon",
             "effort": "low"
@@ -323,7 +323,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -352,7 +352,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "review",
-            "runner": "reviewer",
+            "role": "reviewer",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -382,7 +382,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "reviewer",
+            "role": "reviewer",
             "provider": "codex",
             "model": "gpt-6.2-sol",
             "effort": "high"
@@ -432,7 +432,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "review",
-            "runner": "reviewer",
+            "role": "reviewer",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -482,13 +482,13 @@
     },
     {
       "name": "one_of_several_reviewers_is_named_by_its_role",
-      "rule": "A reviewer that must differ from others of its runner is told apart by the step and its role, so the pick leaves the others alone and says so.",
+      "rule": "A reviewer that must differ from others of its agent profile is told apart by the step and its role, so the pick leaves the others alone and says so.",
       "place": {
         "stopped_run": {
           "stopped_on": {
             "step": "audit",
-            "runner": "reviewer",
-            "role": "reviewer-2",
+            "role": "reviewer",
+            "review_role": "reviewer-2",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -513,7 +513,7 @@
           "step": "pick_sent",
           "pick": {
             "step": "audit",
-            "runner": "reviewer-2",
+            "role": "reviewer-2",
             "provider": "claude",
             "model": "claude-sonnet-5-6",
             "effort": "high"
@@ -528,7 +528,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -571,7 +571,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -620,7 +620,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -652,7 +652,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": "claude-haiku-5-5",
             "effort": "medium"
@@ -667,7 +667,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -699,7 +699,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "triage",
+            "role": "triage",
             "provider": "codex",
             "model": "gpt-6.3-astra",
             "effort": "low"
@@ -714,7 +714,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -773,7 +773,7 @@
         { "step": "goes_on_with", "provider": "Claude Code", "model": "Haiku 4.5" },
         {
           "step": "pick_sent",
-          "pick": { "runner": "triage", "provider": "claude", "model": "claude-haiku-4-5" }
+          "pick": { "role": "triage", "provider": "claude", "model": "claude-haiku-4-5" }
         }
       ]
     },
@@ -784,7 +784,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "implement",
-            "runner": "builder",
+            "role": "builder",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -824,7 +824,7 @@
         {
           "step": "pick_sent",
           "pick": {
-            "runner": "builder",
+            "role": "builder",
             "provider": "codex",
             "model": "corp-model",
             "effort": "xhigh"
@@ -839,7 +839,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -880,7 +880,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -926,7 +926,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -995,7 +995,7 @@
       "rule": "A run that knows neither the version it ran nor any other goes on as it was, with no pick.",
       "place": {
         "stopped_run": {
-          "stopped_on": { "step": "sort", "runner": "triage", "provider": "antigravity" }
+          "stopped_on": { "step": "sort", "role": "triage", "provider": "antigravity" }
         }
       },
       "lists": {
@@ -1017,7 +1017,7 @@
       "rule": "A run that stopped without an effort asks for none, so each model a person passes over comes at the one it has by default.",
       "place": {
         "stopped_run": {
-          "stopped_on": { "step": "sort", "runner": "triage", "provider": "antigravity" }
+          "stopped_on": { "step": "sort", "role": "triage", "provider": "antigravity" }
         }
       },
       "steps": [
@@ -1035,7 +1035,7 @@
         "stopped_run": {
           "stopped_on": {
             "step": "sort",
-            "runner": "triage",
+            "role": "triage",
             "provider": "claude",
             "model": {
               "provider": "claude",
@@ -1074,12 +1074,12 @@
       ]
     },
     {
-      "name": "each_runner_says_its_rule_and_what_it_runs_today",
+      "name": "each_agent_profile_says_its_rule_and_what_it_runs_today",
       "rule": "The table says the rule in words, with the effort it writes or the one of the model, and beside it only what the rule leaves unsaid: the version, or the whole model for a default.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1101,11 +1101,11 @@
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows use runners by name. Choose each runner's icon, personality, and model in payments-api."
+          "words": "Choose the model, identity and fallback for each profile in payments-api."
         },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
@@ -1150,15 +1150,15 @@
       ]
     },
     {
-      "name": "the_runners_of_every_project",
-      "rule": "A layer of every project says so.",
+      "name": "the_agent_profiles_outside_a_project",
+      "rule": "When the screen names no project, the profile picker makes no promise about where a change applies.",
       "place": {
-        "settings": { "runners": { "triage": { "provider": "claude", "model": "haiku" } } }
+        "settings": { "agent_profiles": { "triage": { "provider": "claude", "model": "haiku" } } }
       },
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows use runners by name. Choose each runner's icon, personality, and model in every project."
+          "words": "Choose a model, identity and fallback for each profile."
         }
       ]
     },
@@ -1168,7 +1168,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1188,7 +1188,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         {
           "step": "rule_shows",
           "title": "builder",
@@ -1250,12 +1250,12 @@
         },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "builder", "model"], "value": "sonnet" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "sonnet" }]
         },
         { "step": "close_models" },
         { "step": "models_open", "open": false },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Sonnet · High",
           "provider": "Claude Code",
@@ -1267,11 +1267,11 @@
     },
     {
       "name": "provider_model_and_effort_change_together",
-      "rule": "A runner that goes to another provider never keeps the model of the one it left.",
+      "rule": "An agent profile that goes to another provider never keeps the model of the one it left.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1291,13 +1291,13 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "pick_model", "provider": "Codex", "model": "Default" },
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "codex" },
-            { "op": "unset", "path": ["runners", "builder", "model"] }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "codex" },
+            { "op": "unset", "path": ["agent_profiles", "builder", "model"] }
           ]
         },
         {
@@ -1326,8 +1326,8 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "antigravity" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "gemini-neon" }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "antigravity" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "gemini-neon" }
           ]
         },
         {
@@ -1344,7 +1344,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1364,7 +1364,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "pick_model", "provider": "Antigravity", "model": "Default" },
         { "step": "dock_shows", "about": "Antigravity decides the model and doesn't say which." },
         {
@@ -1376,13 +1376,13 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "antigravity" },
-            { "op": "unset", "path": ["runners", "builder", "model"] },
-            { "op": "unset", "path": ["runners", "builder", "effort"] }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "antigravity" },
+            { "op": "unset", "path": ["agent_profiles", "builder", "model"] },
+            { "op": "unset", "path": ["agent_profiles", "builder", "effort"] }
           ]
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Antigravity default",
           "provider": "Antigravity",
@@ -1394,9 +1394,9 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "claude" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "opus" },
-            { "op": "set", "path": ["runners", "builder", "effort"], "value": "high" }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "claude" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "opus" },
+            { "op": "set", "path": ["agent_profiles", "builder", "effort"], "value": "high" }
           ]
         }
       ]
@@ -1407,7 +1407,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1427,7 +1427,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "show_tab", "tab": "Fixed version" },
         {
           "step": "rule_shows",
@@ -1473,7 +1473,7 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "claude-opus-5-5" }
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "claude-opus-5-5" }
           ]
         },
         {
@@ -1512,7 +1512,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1532,7 +1532,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "fixer" },
+        { "step": "open_models", "agent_profile": "fixer" },
         {
           "step": "rule_shows",
           "title": "fixer",
@@ -1551,10 +1551,10 @@
         { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "fixer", "model"], "value": "opus" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "fixer", "model"], "value": "opus" }]
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "fixer",
           "model": "Latest Opus · Medium",
           "provider": "Claude Code",
@@ -1569,7 +1569,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1589,7 +1589,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "reviewer" },
+        { "step": "open_models", "agent_profile": "reviewer" },
         { "step": "show_tab", "tab": "Fixed version" },
         {
           "step": "dock_shows",
@@ -1615,7 +1615,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1635,7 +1635,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "triage" },
+        { "step": "open_models", "agent_profile": "triage" },
         {
           "step": "dock_shows",
           "about": "Moves to each new Haiku by itself.",
@@ -1646,7 +1646,7 @@
         { "step": "raise_effort" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "triage", "effort"], "value": "high" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "triage", "effort"], "value": "high" }]
         },
         {
           "step": "dock_shows",
@@ -1660,12 +1660,12 @@
         { "step": "take_own_effort" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "unset", "path": ["runners", "triage", "effort"] }]
+          "edits": [{ "op": "unset", "path": ["agent_profiles", "triage", "effort"] }]
         },
         { "step": "take_effort", "level": "Adaptive" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "triage", "effort"], "value": "adaptive" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "triage", "effort"], "value": "adaptive" }]
         },
         {
           "step": "dock_shows",
@@ -1677,7 +1677,7 @@
         { "step": "lower_effort" },
         { "step": "edits_made", "edits": [] },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "triage",
           "model": "Latest Haiku · Adaptive",
           "provider": "Claude Code",
@@ -1692,7 +1692,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1712,18 +1712,18 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "take_effort", "level": "Max" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "builder", "effort"], "value": "max" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "builder", "effort"], "value": "max" }]
         },
         { "step": "pick_model", "provider": "Claude Code", "model": "Haiku" },
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "haiku" },
-            { "op": "unset", "path": ["runners", "builder", "effort"] }
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "haiku" },
+            { "op": "unset", "path": ["agent_profiles", "builder", "effort"] }
           ]
         },
         {
@@ -1737,8 +1737,8 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "sonnet" },
-            { "op": "set", "path": ["runners", "builder", "effort"], "value": "max" }
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "sonnet" },
+            { "op": "set", "path": ["agent_profiles", "builder", "effort"], "value": "max" }
           ]
         }
       ]
@@ -1749,7 +1749,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1769,7 +1769,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "show_tab", "tab": "Fixed version" },
         { "step": "search_models", "text": "claude-saga-6" },
         {
@@ -1788,7 +1788,7 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "claude-saga-6" }
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "claude-saga-6" }
           ]
         },
         {
@@ -1803,7 +1803,7 @@
         { "step": "take_own_effort" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "unset", "path": ["runners", "builder", "effort"] }]
+          "edits": [{ "op": "unset", "path": ["agent_profiles", "builder", "effort"] }]
         },
         {
           "step": "rule_shows",
@@ -1813,7 +1813,7 @@
         },
         { "step": "close_models" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Saga 6",
           "provider": "Claude Code",
@@ -1824,11 +1824,11 @@
     },
     {
       "name": "enter_takes_a_model_before_the_text",
-      "rule": "Enter in the search takes the first model it finds. Where it finds none it takes the text as an ID, for the provider the runner has. Its effort comes back with its provider, whatever a person passes over.",
+      "rule": "Enter in the search takes the first model it finds. Where it finds none it takes the text as an ID, for the provider the agent profile has. Its effort comes back with its provider, whatever a person passes over.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1848,7 +1848,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "reviewer" },
+        { "step": "open_models", "agent_profile": "reviewer" },
         { "step": "show_tab", "tab": "Fixed version" },
         { "step": "search_models", "text": "haiku" },
         {
@@ -1870,22 +1870,22 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "reviewer", "provider"], "value": "claude" },
+            { "op": "set", "path": ["agent_profiles", "reviewer", "provider"], "value": "claude" },
             {
               "op": "set",
-              "path": ["runners", "reviewer", "model"],
+              "path": ["agent_profiles", "reviewer", "model"],
               "value": "claude-haiku-4-5"
             },
-            { "op": "unset", "path": ["runners", "reviewer", "effort"] }
+            { "op": "unset", "path": ["agent_profiles", "reviewer", "effort"] }
           ]
         },
         { "step": "pick_model", "provider": "Codex", "model": "Use “haiku”" },
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "reviewer", "provider"], "value": "codex" },
-            { "op": "set", "path": ["runners", "reviewer", "model"], "value": "haiku" },
-            { "op": "set", "path": ["runners", "reviewer", "effort"], "value": "medium" }
+            { "op": "set", "path": ["agent_profiles", "reviewer", "provider"], "value": "codex" },
+            { "op": "set", "path": ["agent_profiles", "reviewer", "model"], "value": "haiku" },
+            { "op": "set", "path": ["agent_profiles", "reviewer", "effort"], "value": "medium" }
           ]
         },
         {
@@ -1908,16 +1908,16 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "reviewer", "model"], "value": "gpt-6.2-sol" }
+            { "op": "set", "path": ["agent_profiles", "reviewer", "model"], "value": "gpt-6.2-sol" }
           ]
         },
-        { "step": "open_models", "runner": "reviewer" },
+        { "step": "open_models", "agent_profile": "reviewer" },
         { "step": "search_models", "text": "gpt-7-sol" },
         { "step": "enter_in_search" },
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "reviewer", "model"], "value": "gpt-7-sol" }
+            { "op": "set", "path": ["agent_profiles", "reviewer", "model"], "value": "gpt-7-sol" }
           ]
         }
       ]
@@ -1928,7 +1928,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -1939,7 +1939,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "pick_model", "provider": "Antigravity", "model": "Gemini Carbon" },
         {
           "step": "models_show",
@@ -1988,8 +1988,8 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "antigravity" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "gemini-carbon" }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "antigravity" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "gemini-carbon" }
           ]
         },
         { "step": "show_tab", "tab": "Fixed version" },
@@ -2009,11 +2009,11 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": { "builder": { "provider": "claude", "model": "haiku" } }
+          "agent_profiles": { "builder": { "provider": "claude", "model": "haiku" } }
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "next_model" },
         { "step": "picked_model_is", "provider": "Codex", "model": "Default" },
         { "step": "previous_model" },
@@ -2025,31 +2025,31 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "codex" },
-            { "op": "unset", "path": ["runners", "builder", "model"] },
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "claude" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "haiku" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "sonnet" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "opus" },
-            { "op": "unset", "path": ["runners", "builder", "model"] }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "codex" },
+            { "op": "unset", "path": ["agent_profiles", "builder", "model"] },
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "claude" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "haiku" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "sonnet" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "opus" },
+            { "op": "unset", "path": ["agent_profiles", "builder", "model"] }
           ]
         }
       ]
     },
     {
-      "name": "adding_a_runner",
-      "rule": "A runner needs a good name and a model before the draft can be saved, and nothing of it is written until then.",
+      "name": "adding_an_agent_profile",
+      "rule": "An agent profile needs a good name and a model before the draft can be saved, and nothing of it is written until then.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": { "builder": { "provider": "claude", "model": "opus" } }
+          "agent_profiles": { "builder": { "provider": "claude", "model": "opus" } }
         }
       },
       "steps": [
-        { "step": "add_runner" },
+        { "step": "add_agent_profile" },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
@@ -2061,16 +2061,16 @@
           ]
         },
         { "step": "can_save", "can": false },
-        { "step": "name_runner", "name": "My Docs" },
+        { "step": "name_agent_profile", "name": "My Docs" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "My Docs",
           "problem": "Use lowercase letters, numbers and hyphens."
         },
-        { "step": "name_runner", "name": "builder" },
+        { "step": "name_agent_profile", "name": "builder" },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
@@ -2078,48 +2078,48 @@
               "today": "5.6",
               "fallbacks": "Stop the run"
             },
-            { "name": "builder", "problem": "There is already a runner called builder." }
+            { "name": "builder", "problem": "There is already an agent profile called builder." }
           ]
         },
-        { "step": "name_runner", "name": "2nd" },
+        { "step": "name_agent_profile", "name": "2nd" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "2nd",
           "problem": "Must start with a lowercase ASCII letter."
         },
-        { "step": "name_runner", "name": "docs" },
-        { "step": "runner_shows", "name": "docs" },
+        { "step": "name_agent_profile", "name": "docs" },
+        { "step": "agent_profile_shows", "name": "docs" },
         { "step": "can_save", "can": false },
-        { "step": "create_runner" },
+        { "step": "create_agent_profile" },
         { "step": "edits_made", "edits": [] },
         { "step": "open_models" },
         { "step": "rule_shows", "title": "Model", "tab": "Latest version" },
-        { "step": "dock_shows", "about": "Pick what this runner should use." },
+        { "step": "dock_shows", "about": "Pick what this agent profile should use." },
         { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet" },
         { "step": "take_effort", "level": "Low" },
         { "step": "edits_made", "edits": [] },
         { "step": "close_models" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "docs",
           "model": "Latest Sonnet · Low",
           "provider": "Claude Code",
           "today": "5.6"
         },
         { "step": "can_save", "can": true },
-        { "step": "create_runner" },
+        { "step": "create_agent_profile" },
         {
           "step": "edits_made",
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "docs"],
+              "path": ["agent_profiles", "docs"],
               "value": { "provider": "claude", "model": "sonnet", "effort": "low" }
             }
           ]
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "docs",
           "model": "Latest Sonnet · Low",
           "provider": "Claude Code",
@@ -2130,26 +2130,26 @@
       ]
     },
     {
-      "name": "a_runner_that_is_not_added_after_all",
+      "name": "an_agent_profile_that_is_not_added_after_all",
       "rule": "Cancelling leaves the draft as it was.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": { "builder": { "provider": "claude", "model": "opus" } }
+          "agent_profiles": { "builder": { "provider": "claude", "model": "opus" } }
         }
       },
       "steps": [
-        { "step": "add_runner" },
-        { "step": "name_runner", "name": "docs" },
+        { "step": "add_agent_profile" },
+        { "step": "name_agent_profile", "name": "docs" },
         { "step": "open_models" },
         { "step": "pick_model", "provider": "Codex", "model": "GPT Sol" },
-        { "step": "cancel_runner" },
+        { "step": "cancel_agent_profile" },
         { "step": "models_open", "open": false },
         { "step": "can_save", "can": true },
         { "step": "edits_made", "edits": [] },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
@@ -2162,8 +2162,8 @@
       ]
     },
     {
-      "name": "a_runner_of_another_layer",
-      "rule": "Editing a runner another layer defines writes it whole here. Removing it here brings the other back.",
+      "name": "an_agent_profile_of_another_layer",
+      "rule": "Editing an agent profile another layer defines writes it whole here. Removing it here brings the other back.",
       "place": {
         "settings": {
           "project": "payments-api",
@@ -2182,7 +2182,7 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code",
@@ -2190,14 +2190,14 @@
           "fallbacks": "reviewer",
           "inherited": true
         },
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet" },
         {
           "step": "edits_made",
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder"],
+              "path": ["agent_profiles", "builder"],
               "value": {
                 "provider": "claude",
                 "model": "sonnet",
@@ -2211,17 +2211,17 @@
         },
         { "step": "close_models" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Sonnet · High",
           "provider": "Claude Code",
           "today": "5.6",
           "fallbacks": "reviewer"
         },
-        { "step": "remove_runner", "runner": "builder" },
-        { "step": "edits_made", "edits": [{ "op": "unset", "path": ["runners", "builder"] }] },
+        { "step": "remove_agent_profile", "agent_profile": "builder" },
+        { "step": "edits_made", "edits": [{ "op": "unset", "path": ["agent_profiles", "builder"] }] },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code",
@@ -2232,12 +2232,12 @@
       ]
     },
     {
-      "name": "what_takes_over_from_a_runner",
-      "rule": "The fallbacks run in order, each with its rule, and only a runner that is not there yet can be added.",
+      "name": "what_takes_over_from_an_agent_profile",
+      "rule": "The fallbacks run in order, each with its rule, and only an agent profile that is not there yet can be added.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2257,7 +2257,7 @@
         }
       },
       "steps": [
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2270,7 +2270,7 @@
           ],
           "foot": "In order, also when a request is flagged."
         },
-        { "step": "add_fallback", "runner": "triage" },
+        { "step": "add_fallback", "agent_profile": "triage" },
         { "step": "move_fallback_up", "entry": "triage" },
         { "step": "move_fallback_up", "entry": "triage" },
         {
@@ -2278,12 +2278,12 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["reviewer", "triage"]
             },
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["triage", "reviewer"]
             }
           ]
@@ -2296,11 +2296,11 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["reviewer", "triage"]
             },
-            { "op": "set", "path": ["runners", "builder", "fallback"], "value": ["reviewer"] },
-            { "op": "unset", "path": ["runners", "builder", "fallback"] }
+            { "op": "set", "path": ["agent_profiles", "builder", "fallback"], "value": ["reviewer"] },
+            { "op": "unset", "path": ["agent_profiles", "builder", "fallback"] }
           ]
         },
         {
@@ -2318,7 +2318,7 @@
         },
         { "step": "close_fallbacks" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code",
@@ -2329,12 +2329,12 @@
       ]
     },
     {
-      "name": "a_runner_others_fall_back_to",
-      "rule": "Before it is removed, a runner says which ones fall back to it. They say it is gone after.",
+      "name": "an_agent_profile_others_fall_back_to",
+      "rule": "Before it is removed, an agent profile says which ones fall back to it. They say it is gone after.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": { "provider": "claude", "model": "opus", "fallback": ["triage"] },
             "fixer": { "provider": "claude", "model": "opus", "fallback": ["triage", "codex"] },
             "triage": { "provider": "claude", "model": "haiku" }
@@ -2343,7 +2343,7 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "triage",
           "model": "Latest Haiku · Medium",
           "provider": "Claude Code",
@@ -2351,18 +2351,18 @@
           "fallbacks": "Stop the run",
           "named_by": "builder and fixer fall back to it."
         },
-        { "step": "remove_runner", "runner": "triage" },
-        { "step": "edits_made", "edits": [{ "op": "unset", "path": ["runners", "triage"] }] },
+        { "step": "remove_agent_profile", "agent_profile": "triage" },
+        { "step": "edits_made", "edits": [{ "op": "unset", "path": ["agent_profiles", "triage"] }] },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
               "provider": "Claude Code",
               "today": "5.6",
               "fallbacks": "triage",
-              "problem": "There is no runner called triage."
+              "problem": "There is no agent profile called triage."
             },
             {
               "name": "fixer",
@@ -2370,16 +2370,16 @@
               "provider": "Claude Code",
               "today": "5.6",
               "fallbacks": "triage, Codex default",
-              "problem": "There is no runner called triage."
+              "problem": "There is no agent profile called triage."
             }
           ]
         },
-        { "step": "open_fallbacks", "runner": "fixer" },
+        { "step": "open_fallbacks", "agent_profile": "fixer" },
         {
           "step": "fallbacks_show",
           "title": "If fixer can't run",
           "entries": [
-            { "name": "triage", "problem": "There is no runner called triage." },
+            { "name": "triage", "problem": "There is no agent profile called triage." },
             { "model": "Codex default · Medium" }
           ],
           "moves": true,
@@ -2390,12 +2390,12 @@
       ]
     },
     {
-      "name": "a_model_takes_over_from_a_runner",
-      "rule": "A list has models of any provider beside runners. One that writes no level is at the runner's when it has it, and at its own when it does not.",
+      "name": "a_model_takes_over_from_an_agent_profile",
+      "rule": "A list has models of any provider beside agent profiles. One that writes no level is at the agent profile's when it has it, and at its own when it does not.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2420,7 +2420,7 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · Extra high",
           "provider": "Claude Code",
@@ -2428,7 +2428,7 @@
           "fallbacks": "reviewer, GPT 6.3 Astra, Gemini Carbon, Latest Haiku, Opus 5.5"
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "reviewer",
           "model": "Latest GPT Sol · Medium",
           "provider": "Codex",
@@ -2436,7 +2436,7 @@
           "fallbacks": "Haiku 4.5",
           "named_by": "builder falls back to it."
         },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2459,7 +2459,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": [
                 "codex/gpt-6.3-astra",
                 "reviewer",
@@ -2470,7 +2470,7 @@
             },
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": [
                 "codex/gpt-6.3-astra",
                 "reviewer",
@@ -2490,7 +2490,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": [
                 "codex/gpt-6.3-astra",
                 "reviewer",
@@ -2500,7 +2500,7 @@
             },
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": [
                 "codex/gpt-6.3-astra",
                 "agy/gemini-carbon",
@@ -2509,12 +2509,12 @@
             },
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["codex/gpt-6.3-astra", "agy/gemini-carbon"]
             },
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["codex/gpt-6.3-astra"]
             }
           ]
@@ -2532,7 +2532,7 @@
         },
         { "step": "close_fallbacks" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · Extra high",
           "provider": "Claude Code",
@@ -2547,7 +2547,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": { "provider": "claude", "model": "opus" },
             "fixer": { "provider": "codex" },
             "scout": { "provider": "antigravity", "model": "gemini-neon" }
@@ -2555,7 +2555,7 @@
         }
       },
       "steps": [
-        { "step": "open_fallbacks", "runner": "fixer" },
+        { "step": "open_fallbacks", "agent_profile": "fixer" },
         {
           "step": "fallbacks_show",
           "title": "If fixer can't run",
@@ -2568,7 +2568,7 @@
           "foot": "In order, also when a request is flagged."
         },
         { "step": "close_fallbacks" },
-        { "step": "open_fallbacks", "runner": "scout" },
+        { "step": "open_fallbacks", "agent_profile": "scout" },
         {
           "step": "fallbacks_show",
           "title": "If scout can't run",
@@ -2588,7 +2588,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2608,7 +2608,7 @@
       "lists": { "changes": { "codex": { "refused": ["gpt-6.2-sol"] } } },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code",
@@ -2616,7 +2616,7 @@
           "fallbacks": "GPT 6.3 Astra, Latest GPT Astra, Opus 5.6, GPT 6.2 Sol, some-model",
           "problem": "Latest GPT Astra is in the list twice."
         },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2642,11 +2642,11 @@
     },
     {
       "name": "a_level_a_model_does_not_have",
-      "rule": "A runner and a model of a list show the level they run at, which is the model's own when it does not have the one the file writes.",
+      "rule": "An agent profile and a model of a list show the level they run at, which is the model's own when it does not have the one the file writes.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "haiku",
@@ -2659,14 +2659,14 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Haiku · Medium",
           "provider": "Claude Code",
           "today": "5.5",
           "fallbacks": "Gemini Carbon, Haiku 4.5, GPT 6.4 Astra"
         },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2684,11 +2684,11 @@
     },
     {
       "name": "a_provider_in_a_list_is_the_model_it_runs",
-      "rule": "The name of a provider that no runner has is the model that provider runs by default. It says what is wrong with it as any other model of the list does, and stays in the file as it was written.",
+      "rule": "The name of a provider that no agent profile has is the model that provider runs by default. It says what is wrong with it as any other model of the list does, and stays in the file as it was written.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2702,7 +2702,7 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "scout",
           "model": "Codex default · Medium",
           "provider": "Codex",
@@ -2710,7 +2710,7 @@
           "fallbacks": "Codex default",
           "problem": "scout already runs Codex default."
         },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2731,7 +2731,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["codex", "codex/auto:default", "codex/auto"]
             }
           ]
@@ -2739,12 +2739,12 @@
       ]
     },
     {
-      "name": "a_level_a_list_takes_from_its_runner",
-      "rule": "A model of a list that writes no level takes the one of its runner when its CLI knows it, also while no list has the model.",
+      "name": "a_level_a_list_takes_from_its_agent_profile",
+      "rule": "A model of a list that writes no level takes the one of its agent profile when its CLI knows it, also while no list has the model.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2763,7 +2763,7 @@
       "lists": { "by_step": true },
       "steps": [
         { "step": "models_asked", "refresh": "never" },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2786,7 +2786,7 @@
           "foot": "In order, also when a request is flagged."
         },
         { "step": "close_fallbacks" },
-        { "step": "open_fallbacks", "runner": "triage" },
+        { "step": "open_fallbacks", "agent_profile": "triage" },
         {
           "step": "fallbacks_show",
           "title": "If triage can't run",
@@ -2803,7 +2803,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "codex",
               "model": "gpt-5.2-2025-12-11",
@@ -2815,7 +2815,7 @@
       },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "GPT 5.2 · High",
           "provider": "Codex",
@@ -2824,12 +2824,12 @@
       ]
     },
     {
-      "name": "a_runner_that_starts_like_another",
-      "rule": "What refused a model refuses the same one again, so a runner that starts with what its list already tried takes over from nobody, and says it as a model does.",
+      "name": "an_agent_profile_that_starts_like_another",
+      "rule": "What refused a model refuses the same one again, so an agent profile that starts with what its list already tried takes over from nobody, and says it as a model does.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2843,7 +2843,7 @@
         }
       },
       "steps": [
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -2869,11 +2869,11 @@
     },
     {
       "name": "another_model_takes_over",
-      "rule": "Another model opens the models of every provider, without the one of the runner and the ones its list has. Picking one adds it at the level of the runner and closes them.",
+      "rule": "Another model opens the models of every provider, without the one of the agent profile and the ones its list has. Picking one adds it at the level of the agent profile and closes them.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -2885,7 +2885,7 @@
       },
       "lists": { "changes": { "codex": { "refused": ["gpt-6.2-astra"] } } },
       "steps": [
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         { "step": "models_open", "open": false },
         { "step": "another_model" },
         { "step": "models_open", "open": true },
@@ -2918,7 +2918,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5"]
             }
           ]
@@ -2953,7 +2953,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5", "codex/gpt-6.2-sol"]
             }
           ]
@@ -2992,7 +2992,7 @@
         { "step": "models_open", "open": false },
         { "step": "close_fallbacks" },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code",
@@ -3002,12 +3002,12 @@
       ]
     },
     {
-      "name": "another_model_that_a_runner_of_the_list_starts_with",
-      "rule": "Another model leaves out what a runner of the list already starts with. A runner at another level starts with something else.",
+      "name": "another_model_that_an_agent_profile_of_the_list_starts_with",
+      "rule": "Another model leaves out what an agent profile of the list already starts with. An agent profile at another level starts with something else.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -3020,7 +3020,7 @@
         }
       },
       "steps": [
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         { "step": "another_model" },
         {
           "step": "models_show",
@@ -3047,11 +3047,11 @@
     },
     {
       "name": "a_list_that_has_every_model_of_a_provider",
-      "rule": "A provider with nothing left to add is not there. One a runner has under the name of its profile is added under the name of its CLI.",
+      "rule": "A provider with nothing left to add is not there. One an agent profile has under the name of its profile is added under the name of its CLI.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "codex",
               "model": "gpt-sol",
@@ -3067,7 +3067,7 @@
         }
       },
       "steps": [
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         { "step": "another_model" },
         {
           "step": "models_show",
@@ -3102,7 +3102,7 @@
           "edits": [
             {
               "op": "set",
-              "path": ["runners", "builder", "fallback"],
+              "path": ["agent_profiles", "builder", "fallback"],
               "value": [
                 "codex/gpt-6.3-astra",
                 "codex/gpt-6.2-astra",
@@ -3119,7 +3119,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": { "builder": { "provider": "claude", "model": "opus" } },
+          "agent_profiles": { "builder": { "provider": "claude", "model": "opus" } },
           "stops": {
             "codex": {
               "code": "provider_binary_not_found",
@@ -3130,7 +3130,7 @@
         }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         {
           "step": "models_show",
           "sections": [
@@ -3167,19 +3167,19 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "codex" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "gpt-sol" }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "codex" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "gpt-sol" }
           ]
         }
       ]
     },
     {
       "name": "a_profile_in_the_place_of_a_cli",
-      "rule": "A profile that binds a CLI runs what asks for that CLI. Each runner keeps the name it came with, and one that comes from another provider writes the name of the CLI, which means the same on a machine without the profile.",
+      "rule": "A profile that binds a CLI runs what asks for that CLI. Each agent profile keeps the name it came with, and one that comes from another provider writes the name of the CLI, which means the same on a machine without the profile.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -3194,7 +3194,7 @@
       "lists": { "changes": { "claude": { "profile": "claude-corp" } } },
       "steps": [
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "builder",
           "model": "Latest Opus · High",
           "provider": "Claude Code (claude-corp)",
@@ -3203,7 +3203,7 @@
           "problem": "builder already runs Claude Code (claude-corp) default."
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "corp",
           "model": "Opus 5.5 · High",
           "provider": "Claude Code (claude-corp)",
@@ -3211,14 +3211,14 @@
           "fallbacks": "Stop the run"
         },
         {
-          "step": "runner_shows",
+          "step": "agent_profile_shows",
           "name": "scout",
           "model": "Latest Gemini Neon · High",
           "provider": "Antigravity",
           "today": "4",
           "fallbacks": "Stop the run"
         },
-        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "open_fallbacks", "agent_profile": "builder" },
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
@@ -3236,7 +3236,7 @@
           "foot": "In order, also when a request is flagged."
         },
         { "step": "close_fallbacks" },
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         {
           "step": "models_show",
           "sections": [
@@ -3271,7 +3271,7 @@
         { "step": "pick_model", "provider": "Claude Code (claude-corp)", "model": "Sonnet" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "builder", "model"], "value": "sonnet" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "sonnet" }]
         },
         {
           "step": "rule_shows",
@@ -3284,19 +3284,19 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "codex" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "gpt-sol" },
-            { "op": "set", "path": ["runners", "builder", "provider"], "value": "claude" },
-            { "op": "set", "path": ["runners", "builder", "model"], "value": "opus" }
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "codex" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "gpt-sol" },
+            { "op": "set", "path": ["agent_profiles", "builder", "provider"], "value": "claude" },
+            { "op": "set", "path": ["agent_profiles", "builder", "model"], "value": "opus" }
           ]
         },
         { "step": "close_models" },
-        { "step": "open_models", "runner": "corp" },
+        { "step": "open_models", "agent_profile": "corp" },
         { "step": "show_tab", "tab": "Latest version" },
         { "step": "pick_model", "provider": "Claude Code (claude-corp)", "model": "Opus" },
         {
           "step": "edits_made",
-          "edits": [{ "op": "set", "path": ["runners", "corp", "model"], "value": "opus" }]
+          "edits": [{ "op": "set", "path": ["agent_profiles", "corp", "model"], "value": "opus" }]
         },
         {
           "step": "rule_shows",
@@ -3309,19 +3309,19 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "corp", "provider"], "value": "codex" },
-            { "op": "set", "path": ["runners", "corp", "model"], "value": "gpt-sol" },
-            { "op": "set", "path": ["runners", "corp", "provider"], "value": "claude-corp" },
-            { "op": "set", "path": ["runners", "corp", "model"], "value": "opus" }
+            { "op": "set", "path": ["agent_profiles", "corp", "provider"], "value": "codex" },
+            { "op": "set", "path": ["agent_profiles", "corp", "model"], "value": "gpt-sol" },
+            { "op": "set", "path": ["agent_profiles", "corp", "provider"], "value": "claude-corp" },
+            { "op": "set", "path": ["agent_profiles", "corp", "model"], "value": "opus" }
           ]
         },
         { "step": "close_models" },
-        { "step": "open_models", "runner": "scout" },
+        { "step": "open_models", "agent_profile": "scout" },
         { "step": "pick_model", "provider": "Antigravity", "model": "Gemini Carbon" },
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "scout", "model"], "value": "gemini-carbon" }
+            { "op": "set", "path": ["agent_profiles", "scout", "model"], "value": "gemini-carbon" }
           ]
         },
         { "step": "pick_model", "provider": "Claude Code (claude-corp)", "model": "Opus" },
@@ -3329,10 +3329,10 @@
         {
           "step": "edits_made",
           "edits": [
-            { "op": "set", "path": ["runners", "scout", "provider"], "value": "claude" },
-            { "op": "set", "path": ["runners", "scout", "model"], "value": "opus" },
-            { "op": "set", "path": ["runners", "scout", "provider"], "value": "agy" },
-            { "op": "set", "path": ["runners", "scout", "model"], "value": "gemini-neon" }
+            { "op": "set", "path": ["agent_profiles", "scout", "provider"], "value": "claude" },
+            { "op": "set", "path": ["agent_profiles", "scout", "model"], "value": "opus" },
+            { "op": "set", "path": ["agent_profiles", "scout", "provider"], "value": "agy" },
+            { "op": "set", "path": ["agent_profiles", "scout", "model"], "value": "gemini-neon" }
           ]
         }
       ]
@@ -3343,14 +3343,14 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": { "builder": { "provider": "claude", "model": "sonnet" } }
+          "agent_profiles": { "builder": { "provider": "claude", "model": "sonnet" } }
         }
       },
       "lists": {
         "changes": { "claude": { "refused": ["claude-opus-5-6", "claude-opus-5-5"] } }
       },
       "steps": [
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         {
           "step": "models_show",
           "sections": [
@@ -3388,11 +3388,11 @@
     },
     {
       "name": "the_newest_version_the_organization_allows",
-      "rule": "The latest of a family is the newest version the organization allows, and so is the default of a provider. A runner that stays on a refused version is not told that an older one is out. The ID tells the family, because a CLI can name each version of one its own way.",
+      "rule": "The latest of a family is the newest version the organization allows, and so is the default of a provider. An agent profile that stays on a refused version is not told that an older one is out. The ID tells the family, because a CLI can name each version of one its own way.",
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": { "provider": "claude", "model": "opus" },
             "fixer": { "provider": "claude", "model": "claude-opus-5-6" },
             "triage": { "provider": "claude" }
@@ -3441,8 +3441,8 @@
       },
       "steps": [
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
@@ -3465,7 +3465,7 @@
             }
           ]
         },
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus" },
         {
           "step": "dock_shows",
@@ -3484,7 +3484,7 @@
         },
         {
           "step": "edits_made",
-          "edits": [{ "op": "unset", "path": ["runners", "builder", "model"] }]
+          "edits": [{ "op": "unset", "path": ["agent_profiles", "builder", "model"] }]
         },
         { "step": "show_tab", "tab": "Fixed version" },
         { "step": "search_models", "text": "opus" },
@@ -3514,7 +3514,7 @@
       "place": {
         "settings": {
           "project": "payments-api",
-          "runners": {
+          "agent_profiles": {
             "builder": {
               "provider": "claude",
               "model": "opus",
@@ -3529,14 +3529,14 @@
       "steps": [
         { "step": "models_asked", "refresh": "never" },
         {
-          "step": "runners_show",
-          "runners": [
+          "step": "agent_profiles_show",
+          "agent_profiles": [
             {
               "name": "builder",
               "model": "Latest Opus · High",
               "provider": "Claude Code",
               "fallbacks": "reviewer",
-              "problem": "There is no runner called reviewer."
+              "problem": "There is no agent profile called reviewer."
             },
             {
               "name": "reviewer-alt",
@@ -3546,7 +3546,7 @@
             }
           ]
         },
-        { "step": "open_models", "runner": "builder" },
+        { "step": "open_models", "agent_profile": "builder" },
         { "step": "dock_shows", "about": "Moves to each new Opus by itself." },
         { "step": "checked_says", "words": "Checking…" },
         { "step": "models_listed" },

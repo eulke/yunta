@@ -3,12 +3,12 @@ description: Fixes a bug or builds a feature across quick, direct, and thorough 
 inputs:
   request: { type: text, description: What do you want to build }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   sort:
     kind: agent
-    runner: triage
+    role: triage
     max_cost: $0.50
     prompt: { file: prompts/sort.md }
     outputs: { recommendation: recommendation, files: int }
@@ -62,7 +62,7 @@ nodes:
     on_failure: { criteria: ask, merge: { retry: 1 }, "*": ask }
   review-direct:
     kind: agent
-    runner: reviewer
+    role: reviewer
     when: 'gates.depth == "direct"'
     after: [implement]
     prompt: { file: prompts/review.md }
@@ -72,7 +72,7 @@ nodes:
     on_failure: { findings: { to: fix-findings, max: 2 }, "*": ask }
   review-thorough:
     kind: agent
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     when: 'gates.depth == "thorough"'
     after: [implement]
     prompt: { file: prompts/review.md }
@@ -82,7 +82,7 @@ nodes:
     on_failure: { findings: { to: fix-findings, max: 2 }, "*": ask }
   fix-findings:
     kind: agent
-    runner: fixer
+    role: fixer
     standby: true
     permissions: edit
     scope: tree

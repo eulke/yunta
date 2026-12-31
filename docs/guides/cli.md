@@ -33,13 +33,13 @@ In your own repository, preview setup with `yunta init --dry-run`. Choose a work
 
 ## Choose the models of one run
 
-For a workflow with agents, `--preflight` shows the model each step starts with, what each runner stands for and what takes over from it:
+For a workflow with agents, `--preflight` shows each step’s role, its starting model and the fallbacks available to it.
 
 ```sh
 yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --preflight
 ```
 
-The models come from the runners of your configuration. To use others in this run only, pick them with `--model`:
+Yunta [resolves each role](../reference/language.md#workflow-roles-and-agent-profiles) before launch. Use `--model` to change the model for this run alone.
 
 ```sh
 yunta provider models
@@ -51,7 +51,7 @@ The first pick is for every step and the second for the step `review-direct`. `o
 
 Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt. `yunta provider plans` shows how much of each plan is used. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
 
-To change what every run starts with, [edit the runner](#edit-one-setting) instead. To give a step another configured runner with its fallbacks, use `--runner implement=spare`.
+To use another configured agent profile and its fallbacks for one step, add `--agent-profile implement=spare`. To change the model for later runs, [edit the profile](#edit-one-setting).
 
 ## Limit what one run may cost
 
@@ -80,15 +80,15 @@ yunta config set limits.parallel_runs 2
 
 Use `yunta config unset limits.parallel_runs` to inherit again. Add `--scope person` to edit personal settings locally. If another writer changes the file, review it again before retrying. Use `yunta config show` to inspect the merged configuration.
 
-A runner's model is a rule. Use `yunta config options runners.builder.model` to see the choices, where `(not allowed)` marks what your organization refuses. Set a family to follow its newest version, an ID to stay on it, or unset the key for the CLI's default:
+An agent profile’s model is a rule. These examples assume a Claude Code profile named `builder`. Use `yunta config options agent_profiles.builder.model` to see the choices, where `(not allowed)` marks what your organization refuses. Set a family to follow its newest version, an ID to stay on it, or unset the key for the CLI's default:
 
 ```sh
-yunta config set runners.builder.model opus --dry-run
-yunta config set runners.builder.model claude-opus-5-5 --dry-run
-yunta config unset runners.builder.model --dry-run
+yunta config set agent_profiles.builder.model opus --dry-run
+yunta config set agent_profiles.builder.model claude-opus-5-5 --dry-run
+yunta config unset agent_profiles.builder.model --dry-run
 ```
 
-`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks, here and in a list. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list in order what takes over: runners, provider IDs, or models as `<provider>/<model>[:<effort>]`. `config options` offers all three, and marks a provider whose default your organization refuses. Preview the array with `yunta config set runners.builder.fallback '["codex/gpt-6.3-astra","review"]' --dry-run`. [What each entry runs](../reference/language.md#fallbacks-and-picks). Check unresolved names before launch.
+`yunta config options agent_profiles.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks, here and in a list. Replace `builder` with an agent profile in the selected layer. For `agent_profiles.builder.fallback`, list agent profiles, provider IDs or models in fallback order. Write models as `<provider>/<model>[:<effort>]`. `config options` offers all three, and marks a provider whose default your organization refuses. Preview the array with `yunta config set agent_profiles.builder.fallback '["codex/gpt-6.3-astra","auditor"]' --dry-run`. [What each entry runs](../reference/language.md#fallbacks-and-picks). Check unresolved names before launch.
 
 With `config options`, `--tsv` prints one candidate per line. `--json` includes the field rules, blocked reasons and whether choices are closed. An unavailable catalog leaves manual entry open. For a count, pass a whole number. Use units for durations such as `'1h 30m'`. A size accepts bytes or a value such as `16MiB`. Supply secret names only.
 

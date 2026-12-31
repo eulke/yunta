@@ -5,7 +5,7 @@ Find a guide or try a working example.
 1. [Run without an AI model](tutorial.md#practice-in-a-new-folder) — Start with a file check and a decision.
 2. [Connect my project](guides/configure.md#initialize-the-project) — Prepare a Git repository and check prerequisites.
 3. [Review a change](guides/web.md#answer-a-decision) — Read the plan or the changes, leave notes on their lines, and answer.
-4. [Answer a failure](guides/web.md#answer-a-failure-or-a-limit) — Retry a step, change its runner, raise a limit, or stop.
+4. [Answer a failure](guides/web.md#answer-a-failure-or-a-limit) — Retry a step, update its agent profile, raise a limit, or stop.
 5. [Recover from a failed file check](tutorial.md#recover-from-a-failed-command) — Retry after a command fails.
 6. [Verify a receipt](tutorial.md#verify-the-receipt) — Check the recorded outcome against the event log.
 

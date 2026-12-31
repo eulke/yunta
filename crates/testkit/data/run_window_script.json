@@ -1821,7 +1821,7 @@
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ]
     },
-    "failure_without_its_runner": {
+    "failure_without_its_agent_profile": {
       "id": "01J0000000000000000000FA1R",
       "run": "01J00000000000000000RETRY1",
       "kind": "failure",
@@ -1841,8 +1841,8 @@
           "offered": false,
           "next_nodes": ["tests"],
           "recommended": false,
-          "label": "Apply the new runner from here",
-          "not_offered_reason": "the configuration no longer defines runner `builder`; define it again, then apply it"
+          "label": "Apply the new agent profile from here",
+          "not_offered_reason": "the configuration no longer defines agent profile `builder`; define it again, then apply it"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ]
@@ -1867,15 +1867,15 @@
           "offered": true,
           "next_nodes": ["tests"],
           "recommended": false,
-          "label": "Apply the new runner from here"
+          "label": "Apply the new agent profile from here"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "config_drift": {
         "heading": "Your .yunta/config.yaml changed since this run started:",
-        "runners": [
+        "agent_profiles": [
           {
-            "runner": "builder",
+            "agent_profile": "builder",
             "from": "Latest Opus on Claude Code",
             "to": "GPT 6.2 Sol on Codex"
           }
@@ -1902,15 +1902,15 @@
           "offered": true,
           "next_nodes": ["tests"],
           "recommended": false,
-          "label": "Apply the new runner from here"
+          "label": "Apply the new agent profile from here"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "config_drift": {
         "heading": "Your .yunta/config.yaml changed since this run started:",
-        "runners": [
+        "agent_profiles": [
           {
-            "runner": "builder",
+            "agent_profile": "builder",
             "from": "Latest Opus on Claude Code",
             "to": "Gemini 4 Neon on Antigravity"
           }
@@ -1936,7 +1936,7 @@
       ],
       "stopped_on": {
         "step": "plan",
-        "runner": "builder",
+        "role": "builder",
         "provider": "claude",
         "model": {
           "provider": "claude",
@@ -1966,7 +1966,7 @@
       ],
       "stopped_on": {
         "step": "plan",
-        "runner": "builder",
+        "role": "builder",
         "provider": "claude",
         "model": {
           "provider": "claude",
@@ -1994,7 +1994,7 @@
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
-      "stopped_on": { "step": "plan", "runner": "builder", "provider": "claude" }
+      "stopped_on": { "step": "plan", "role": "builder", "provider": "claude" }
     },
     "reviewer_lost": {
       "id": "01J0000000000000REV1EWFA1R",
@@ -2015,8 +2015,8 @@
       ],
       "stopped_on": {
         "step": "review",
-        "runner": "reviewer",
-        "role": "security",
+        "role": "reviewer",
+        "review_role": "security",
         "distinct": {
           "by": "provider",
           "others": [
@@ -2451,7 +2451,7 @@
             "id": "01J00000000000000000S0P1AN",
             "node": "plan",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2477,7 +2477,7 @@
             "id": "01J00000000000000000S0P1AN",
             "node": "plan",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2634,6 +2634,26 @@
       "addressees": ["plan_gate"],
       "decisions": ["plan_with_a_floor"]
     },
+    "watching_a_pull_request": {
+      "run": {
+        "revision": 52,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000SH1P",
+            "kind": "pull_request",
+            "node": "ship-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": false
+          }
+        ]
+      },
+      "outlook": { "text": "Waits until CI passes" },
+      "says": "Watching the pull request",
+      "entries": ["request", "planned", "plan_approved"],
+      "addressees": []
+    },
     "plan_gate_for_another": {
       "run": {
         "revision": 10,
@@ -2663,7 +2683,7 @@
             "id": "01J00000000000000000S0P1AN",
             "node": "plan",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2741,7 +2761,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2755,7 +2775,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2834,7 +2854,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2848,7 +2868,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2884,7 +2904,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2898,7 +2918,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2941,7 +2961,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2955,7 +2975,7 @@
             "id": "01J00000000000000000S0CAP2",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -2969,7 +2989,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3005,7 +3025,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3020,7 +3040,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3056,7 +3076,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3073,7 +3093,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3109,7 +3129,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3123,7 +3143,7 @@
             "id": "01J00000000000000000S0CAP2",
             "node": "build",
             "visit": 1,
-            "runner": "second",
+            "agent_profile": "second",
             "provider": "codex",
             "cli": "codex",
             "model": "gpt-6.2-sol",
@@ -3139,7 +3159,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3175,7 +3195,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3190,7 +3210,7 @@
             "id": "01J00000000000000000S0CAP2",
             "node": "build",
             "visit": 2,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3206,7 +3226,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3249,7 +3269,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3263,7 +3283,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3325,7 +3345,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3370,7 +3390,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3384,7 +3404,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3446,7 +3466,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -3580,7 +3600,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -3615,7 +3635,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -3745,7 +3765,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -3777,7 +3797,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -3907,7 +3927,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -3942,7 +3962,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -4067,7 +4087,7 @@
             "id": "01J000000000000000000S0CAP",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -4101,7 +4121,7 @@
             "id": "01J000000000000000000S0VER",
             "node": "build",
             "visit": 1,
-            "runner": "fast",
+            "agent_profile": "fast",
             "provider": "antigravity",
             "cli": "antigravity",
             "model": "gemini-4-neon",
@@ -4633,7 +4653,7 @@
       "addressees": ["start_over", "failure"],
       "decisions": ["failure"]
     },
-    "failed_without_its_runner": {
+    "failed_without_its_agent_profile": {
       "run": {
         "revision": 30,
         "status": "waiting",
@@ -4660,7 +4680,7 @@
       "says": "tests failed",
       "entries": ["request", "planned", "plan_approved", "checks_failed", "failure"],
       "addressees": ["failure"],
-      "decisions": ["failure_without_its_runner"]
+      "decisions": ["failure_without_its_agent_profile"]
     },
     "checks_failed": {
       "run": {
@@ -5127,7 +5147,7 @@
         },
         "stopped_on": {
           "step": "build",
-          "runner": "builder",
+          "role": "builder",
           "provider": "claude",
           "model": {
             "provider": "claude",
@@ -5366,7 +5386,7 @@
         "stop_reason": { "kind": "provider_limit", "come_back_at": 1766570460000 },
         "stopped_on": {
           "step": "build",
-          "runner": "builder",
+          "role": "builder",
           "provider": "claude",
           "model": {
             "provider": "claude",
@@ -6050,9 +6070,9 @@
       "spent": { "cost": "0", "tokens": 0 },
       "mark": "m9",
       "unavailable": {
-        "code": "no_runner",
+        "code": "no_agent_profile",
         "message": "Nothing here answers questions.",
-        "fix": "Add a runner to side_chat in the configuration."
+        "fix": "Add an agent profile to side_chat in the configuration."
       }
     },
     "answered_within_the_day": {
@@ -7189,6 +7209,23 @@
           "heading": "Tell the customers?",
           "which": "2 of 2 decisions",
           "text": ""
+        }
+      ]
+    },
+    {
+      "name": "a_pull_request_wait_asks_nobody_to_approve",
+      "rule": "The run names the missing evidence and keeps the reader out of the decision.",
+      "at": "watching_a_pull_request",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "no_box",
+          "words": "Yunta checks the pull request automatically. No answer is needed here."
+        },
+        {
+          "step": "header_shows",
+          "standing": "Watching the pull request",
+          "calm": "Waits until CI passes"
         }
       ]
     },
@@ -8522,13 +8559,13 @@
       "steps": [
         { "step": "open" },
         { "step": "accept", "on": false },
-        { "step": "press", "button": "Apply the new runner from here" },
+        { "step": "press", "button": "Apply the new agent profile from here" },
         {
           "step": "confirmation_shows",
           "lines": [
             "Repeats tests with what the configuration says when you sign.",
             "Your .yunta/config.yaml changed since this run started:",
-            "runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex"
+            "agent_profiles.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex"
           ]
         },
         { "step": "run_moves", "to": "failed_and_drifted_again" },
@@ -9049,7 +9086,7 @@
     {
       "name": "a_withheld_option_is_asked_about_again",
       "rule": "It is off with its reason, and pressing it finds out whether it still is.",
-      "at": "failed_without_its_runner",
+      "at": "failed_without_its_agent_profile",
       "steps": [
         { "step": "open" },
         {
@@ -9059,29 +9096,29 @@
           "buttons": [
             { "label": "Stop run" },
             {
-              "label": "Apply the new runner from here",
-              "off": "the configuration no longer defines runner `builder`; define it again, then apply it"
+              "label": "Apply the new agent profile from here",
+              "off": "the configuration no longer defines agent profile `builder`; define it again, then apply it"
             },
             { "label": "Retry step", "main": true }
           ],
           "why_off": [
-            "Apply the new runner from here: the configuration no longer defines runner `builder`; define it again, then apply it"
+            "Apply the new agent profile from here: the configuration no longer defines agent profile `builder`; define it again, then apply it"
           ]
         },
-        { "step": "press", "button": "Apply the new runner from here" },
+        { "step": "press", "button": "Apply the new agent profile from here" },
         {
           "step": "box_shows",
           "done": [
-            "Apply the new runner from here is unavailable: the configuration no longer defines runner `builder`; define it again, then apply it"
+            "Apply the new agent profile from here is unavailable: the configuration no longer defines agent profile `builder`; define it again, then apply it"
           ]
         },
         { "step": "hold_reads" },
-        { "step": "press", "button": "Apply the new runner from here" },
+        { "step": "press", "button": "Apply the new agent profile from here" },
         { "step": "reads_sent", "methods": ["decision.get"] },
-        { "step": "late_answer", "of": "failed_without_its_runner" },
+        { "step": "late_answer", "of": "failed_without_its_agent_profile" },
         { "step": "run_moves", "to": "failed_and_drifted" },
         { "step": "answer_reads" },
-        { "step": "confirmation_shows", "title": "Confirm: Apply the new runner from here" },
+        { "step": "confirmation_shows", "title": "Confirm: Apply the new agent profile from here" },
         { "step": "nothing_sent" }
       ]
     },
@@ -10611,7 +10648,7 @@
           "step": "act_sent",
           "method": "run.resume",
           "model": {
-            "runner": "builder",
+            "role": "builder",
             "provider": "codex",
             "model": "gpt-6.2-sol",
             "effort": "high"
@@ -10677,7 +10714,7 @@
           "decision": "01J000000000000000P1ANFA1R",
           "option": "retry",
           "model": {
-            "runner": "builder",
+            "role": "builder",
             "provider": "codex",
             "model": "gpt-6.2-sol",
             "effort": "high"
@@ -10814,7 +10851,7 @@
           "option": "retry",
           "model": {
             "step": "review",
-            "runner": "security",
+            "role": "security",
             "provider": "claude",
             "model": "claude-haiku-5-5",
             "effort": "high"
@@ -12780,7 +12817,7 @@
       ]
     },
     {
-      "name": "another_runner_goes_on_with_the_work",
+      "name": "another_agent_profile_goes_on_with_the_work",
       "rule": "Two sessions of one step read as one conversation, and the relay is between them.",
       "at": "capping_on_sol",
       "steps": [
@@ -12847,7 +12884,7 @@
     },
     {
       "name": "who_takes_over_is_chosen_by_who_can",
-      "rule": "The relay of a flagged request leads to the list of its runner, for whoever can change it.",
+      "rule": "The relay of a flagged request leads to the list of its agent profile, for whoever can change it.",
       "at": "capping_on_opus_4_8",
       "role": "admin",
       "steps": [
@@ -14158,7 +14195,7 @@
         {
           "step": "chat_box_shows",
           "suggestions": [],
-          "off": "Nothing here answers questions. Add a runner to side_chat in the configuration.",
+          "off": "Nothing here answers questions. Add an agent profile to side_chat in the configuration.",
           "cost": { "answered_by": "" }
         },
         {

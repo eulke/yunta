@@ -8,6 +8,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 #[cfg(unix)]
+#[path = "parity/git.rs"]
+mod git;
+
+#[cfg(unix)]
 mod unix_parity {
     use std::sync::Arc;
 
@@ -32,7 +36,7 @@ mod unix_parity {
 version: 1
 description: Plan, approve, PR, external sync
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -78,7 +82,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nforge:\n  repo: acme/parity\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n  reviewer:\n    provider: claude\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n  reviewer:\n    provider: claude\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "parity repo\n").unwrap();
@@ -109,6 +113,7 @@ nodes:
             assert!(st.success());
         }
 
+        super::git::attach_origin(root, &proj, label);
         let fake_bin = root.join(format!("{label}-bin"));
         std::fs::create_dir_all(&fake_bin).unwrap();
         let fake_claude = fake_bin.join("claude");
@@ -909,7 +914,7 @@ nodes:
 
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, _forge) = setup_daemon(tmp.path(), "resume-grant").await;
-        // The step fails, so the runner of the second resume has it to take.
+        // The step fails, so the agent profile of the second resume has it to take.
         engine.set_provider_factory(ProtocolTestProvider::factory(
             ProtocolTestMode::AlwaysQuotaExhausted,
             TestProviderTrace::new(),
@@ -986,7 +991,7 @@ nodes:
             "expected exactly one Tokens grant, got: {grants1:?}"
         );
 
-        // Stop again, then resume with `--grant 3 --cap visits --runner reviewer`.
+        // Stop again, then resume with `--grant 3 --cap visits --agent-profile reviewer`.
         let stop2 = run_cli_with_transport(&argv(&["stop", &run_id_str]), &tx).await;
         assert_eq!(stop2.exit_code, 0, "stop2 failed: {}", stop2.stderr);
 
@@ -998,7 +1003,7 @@ nodes:
                 "3",
                 "--cap",
                 "visits",
-                "--runner",
+                "--agent-profile",
                 "reviewer",
             ]),
             &tx,
@@ -1023,11 +1028,14 @@ nodes:
             matches!(
                 &ev.body,
                 EventBody::RunResumed {
-                    runner_override: Some(r), ..
+                    agent_profile_override: Some(r), ..
                 } if r.as_str() == "reviewer"
             )
         });
-        assert!(resumed_with_reviewer, "expected runner_override=reviewer");
+        assert!(
+            resumed_with_reviewer,
+            "expected agent_profile_override=reviewer"
+        );
 
         let grant = |more: &'static [&'static str]| {
             let mut line = argv(&["--json", "grant", &run_id_str]);
@@ -1104,7 +1112,7 @@ nodes:
         let new_cfg = tmp.path().join("updated.yaml");
         std::fs::write(
             &new_cfg,
-            "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
         )
         .unwrap();
 
@@ -1159,7 +1167,7 @@ nodes:
         let force_cfg = tmp.path().join("forced.yaml");
         std::fs::write(
             &force_cfg,
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
         let ok_force = run_cli_with_transport(

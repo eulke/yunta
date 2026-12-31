@@ -11,11 +11,13 @@
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
 mod bridges;
+mod delivery;
 mod link;
 pub(crate) mod models;
 mod new_run;
 mod plans_and_prices;
 mod run_window;
+mod settings;
 mod workspaces_rpc;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +43,8 @@ use yunta_protocol::methods::{
     InitiativeListResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
     MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams,
-    PolicyStatusView, ProjectInitParams, ProjectParams, ProviderProbeParams, ProviderProbeResult,
-    Role, RunIdParams, RunListParams, WorkflowCheckParams, WorkflowGetParams, WorkflowListParams,
+    PolicyStatusView, ProjectInitParams, ProviderProbeParams, ProviderProbeResult, Role,
+    RunIdParams, RunListParams, WorkflowCheckParams, WorkflowGetParams, WorkflowListParams,
     WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
@@ -1639,9 +1641,12 @@ impl DaemonConnection {
                         None
                     };
                     let project_workflows = if let Some(project) = selected_project.filter(|id| {
-                        workspaces
-                            .as_ref()
-                            .is_some_and(|list| list.items.iter().any(|w| w.projects.contains(id)))
+                        projects
+                            .iter()
+                            .any(|raw| raw.split_once('=').is_some_and(|(name, _)| name == id))
+                            || workspaces.as_ref().is_some_and(|list| {
+                                list.items.iter().any(|w| w.projects.contains(id))
+                            })
                     }) {
                         let listed = transport
                             .invoke(
@@ -2538,7 +2543,7 @@ impl DaemonConnection {
 
     /// Registers a dropped local folder as a Yunta project via `project.add`.
     pub fn add_project_folder(&self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.reject_if_read_only("project.add", cx) {
+        if !self.require_admin("project.add", cx) || self.store.read(cx).active_daemon.is_remote {
             return;
         }
         let name = path
@@ -2565,6 +2570,10 @@ impl DaemonConnection {
         }
         let transport = Arc::clone(&self.transport);
         let transport_for_root = Arc::clone(&self.transport);
+        let s = self.store.read(cx);
+        let new_run =
+            (s.needs_project_picker && s.main_window_shows_new_run()).then(|| s.new_run_place());
+        let create_only = new_run.is_some();
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
@@ -2572,17 +2581,17 @@ impl DaemonConnection {
         let store = self.store.clone();
         let name_clone = name.clone();
         let path_clone = path_str.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
                         .invoke_for_generation(
                             expected_gen,
                             Method::ProjectAdd,
-                            json!(ProjectParams {
+                            json!(yunta_protocol::methods::ProjectAddParams {
                                 name: Some(name_clone),
                                 path: Some(path_clone),
-                                force: false,
+                                create_only,
                             }),
                         )
                         .await
@@ -2592,18 +2601,38 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let mut select = false;
                 store.update(cx, |s, cx| {
                     match res {
-                        Ok(Ok(_)) => {
-                            if !s.projects.iter().any(|p| p.path == path_str) {
+                        Ok(Ok(ack)) => {
+                            let path_str = ack
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .and_then(|row| row.strip_prefix(&format!("{name}=")))
+                                .map_or(path_str, str::to_owned);
+                            if let Some(entry) = s.projects.iter_mut().find(|p| p.name == name) {
+                                entry.path.clone_from(&path_str);
+                            } else {
                                 s.projects.push(crate::workspace::ProjectEntry {
                                     name: name.clone(),
                                     path: path_str.clone(),
                                 });
                             }
-                            let added_root = PathBuf::from(&path_str);
-                            s.record_last_project_root(&added_root);
-                            transport_for_root.set_project_root(Some(added_root));
+                            if let Some(place) = &new_run {
+                                // Changing the transport root would move the original draft, too.
+                                select = s.needs_project_picker
+                                    && s.main_window_shows_new_run()
+                                    && s.maintenance_reason.is_none()
+                                    && !s.init_submitting
+                                    && s.new_run_place() == *place;
+                                if select {
+                                    s.needs_project_picker = false;
+                                }
+                            } else {
+                                let added_root = PathBuf::from(&path_str);
+                                s.record_last_project_root(&added_root);
+                                transport_for_root.set_project_root(Some(added_root));
+                            }
                             s.status_notice = Some(StatusNotice {
                                 message: format!("Added project `{name}`"),
                                 is_error: false,
@@ -2616,6 +2645,11 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if select {
+                    // best-effort: a closed window needs no selection.
+                    let _ =
+                        entity.update(cx, |conn, cx| conn.select_workspace(None, Some(name), cx));
+                }
             });
         })
         .detach();
@@ -2640,8 +2674,9 @@ impl DaemonConnection {
                     detected_providers: vec!["claude".to_string(), "codex".to_string()],
                     test_command: "cargo test".to_string(),
                     read_allow: vec![".".to_string()],
-                    config_yaml: "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
-                        .to_string(),
+                    config_yaml:
+                        "agent_profiles:\n  builder:\n    provider: claude\n    effort: medium\n"
+                            .to_string(),
                     starter_pack: Some("fragua".to_string()),
                     detail: Some("Preview starter configuration ready.".to_string()),
                 });
@@ -2732,7 +2767,7 @@ impl DaemonConnection {
                     .as_ref()
                     .map(|p| p.config_yaml.clone())
                     .unwrap_or_else(|| {
-                        "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
+                        "agent_profiles:\n  builder:\n    provider: claude\n    effort: medium\n"
                             .to_string()
                     });
                 s.bump_config_scope_seq(ConfigScope::Project);
@@ -2848,7 +2883,7 @@ impl DaemonConnection {
                         ))) => {
                             if let Some(wfs) = workflows_opt.filter(|_| s.corrected_run().is_none())
                             {
-                                if s.workspace_picker.selected.is_some() {
+                                if s.workspace_picker.project.is_some() {
                                     s.workspace_picker.workflows = Some(wfs);
                                 } else {
                                     s.workflows = wfs;
@@ -2858,7 +2893,7 @@ impl DaemonConnection {
                                 s.apply_projects_list(projs);
                             }
                             if let Some(cfg) = project_cfg_opt.filter(|_| {
-                                s.config_project_available()
+                                s.config_is_launch_project()
                                     && s.config_editors
                                         .get(&ConfigScope::Project)
                                         .is_none_or(|ed| !ed.is_dirty() && !ed.saving)
@@ -3605,6 +3640,19 @@ impl DaemonConnection {
     /// Opens the settings of `scope` for a person to edit. What they left unsaved there stays.
     pub fn open_settings(&self, scope: ConfigScope, cx: &mut Context<Self>) {
         self.store.update(cx, |s, cx| {
+            if scope == ConfigScope::Project {
+                s.sync_config_project();
+                let name = s.config_project_name();
+                let group = s
+                    .owners
+                    .groups
+                    .iter()
+                    .find(|group| group.projects.iter().any(|p| Some(p.as_str()) == name));
+                if let Some(group) = group {
+                    s.select_owner(group.owner.clone());
+                }
+            }
+            s.owners.delivery.close();
             s.active_settings_scope = scope;
             if let Some(editor) = s.config_editors.get_mut(&scope) {
                 editor.show_diff_preview = false;
@@ -3868,29 +3916,44 @@ impl DaemonConnection {
     /// cannot replace the source, revision or unsaved values in the editor.
     pub(crate) fn preview_settings(&self, scope: ConfigScope, cx: &mut Context<Self>) {
         use yunta_protocol::methods::ConfigEditParams;
+        use yunta_protocol::settings::EditSettingsParams;
         let s = self.store.read(cx);
         let Some(editor) = s.config_editors.get(&scope) else {
             return;
+        };
+        let method = if scope == ConfigScope::Shared {
+            Method::SettingsEdit
+        } else {
+            Method::ConfigEdit
         };
         if editor.read_only
             || s.active_daemon.is_preview
             || s.maintenance_reason.is_some()
             || editor.fields.is_err()
             || scope == ConfigScope::Organization
-            || !s
-                .connected_role
-                .is_some_and(|role| role.can_invoke(Method::ConfigEdit))
+            || !s.connected_role.is_some_and(|role| role.can_invoke(method))
         {
             return;
         }
         let seq = s.config_scope_seq(scope);
-        let params = ConfigEditParams {
-            scope: scope.api_scope().into(),
-            // A person's layer counts as much as the one of the project they look at, and only
-            // beside it can the daemon say which of the two is stricter.
-            project: s.config_project.clone(),
-            source: editor.draft_source.clone(),
-            edits: Vec::new(),
+        let params = if scope == ConfigScope::Shared {
+            let Some(owner) = s.owners.managed().cloned() else {
+                return;
+            };
+            json!(EditSettingsParams {
+                owner,
+                source: editor.draft_source.clone(),
+                edits: Vec::new()
+            })
+        } else {
+            json!(ConfigEditParams {
+                scope: scope.api_scope().into(),
+                // A person's layer counts as much as the one of the project they look at, and only
+                // beside it can the daemon say which of the two is stricter.
+                project: s.config_project.clone(),
+                source: editor.draft_source.clone(),
+                edits: Vec::new(),
+            })
         };
         let store = self.store.clone();
         let epoch = self.epoch.clone();
@@ -3902,7 +3965,7 @@ impl DaemonConnection {
             let reply = runtime
                 .spawn(async move {
                     transport
-                        .invoke_for_generation(generation, Method::ConfigEdit, json!(params))
+                        .invoke_for_generation(generation, method, params)
                         .await
                 })
                 .await;
@@ -3912,6 +3975,15 @@ impl DaemonConnection {
             cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     if s.config_scope_seq(scope) != seq {
+                        return;
+                    }
+                    if scope == ConfigScope::Shared
+                        && matches!(&reply, Ok(Err(err)) if settings::access_denied(err))
+                    {
+                        if let Some(owner) = s.owners.key() {
+                            s.deny_defaults(&owner);
+                            cx.notify();
+                        }
                         return;
                     }
                     let Some(editor) = s.config_editors.get_mut(&scope) else {
@@ -3943,7 +4015,7 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads one configuration layer (`Person`, `Project`, or `Organization`).
+    /// Loads one configuration layer.
     ///
     /// `Organization` fetches authoritative signed policy status via `policy.status`
     /// rather than unscoped `config.get`.
@@ -3951,6 +4023,10 @@ impl DaemonConnection {
         if self.store.read(cx).active_daemon.is_preview
             || self.store.read(cx).maintenance_reason.is_some()
         {
+            return;
+        }
+        if scope == ConfigScope::Shared {
+            self.read_settings_directory(true, cx);
             return;
         }
         if scope == ConfigScope::Person && self.store.read(cx).active_daemon.is_remote {
@@ -3971,11 +4047,14 @@ impl DaemonConnection {
             });
             return;
         }
-        self.store.update(cx, |s, _| s.sync_config_project());
         let s = self.store.read(cx);
-        if (scope == ConfigScope::Project && !s.config_project_available())
-            || s.config_editors.get(&scope).is_some_and(|ed| ed.saving)
-        {
+        if scope == ConfigScope::Project && !s.config_project_available() {
+            if !s.owners.loading {
+                self.read_settings_directory(false, cx);
+            }
+            return;
+        }
+        if s.config_editors.get(&scope).is_some_and(|ed| ed.saving) {
             return;
         }
         let project = s.config_target(scope);
@@ -4028,6 +4107,7 @@ impl DaemonConnection {
                         Ok(Ok(view)) => {
                             loaded = true;
                             if scope == ConfigScope::Project
+                                && s.config_is_launch_project()
                                 && view.revision.is_none()
                                 && s.is_admin()
                                 && s.init_preview.is_none()
@@ -4062,7 +4142,7 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Saves an editable configuration layer (`Person` or `Project`) via CAS `config.save` (Admin-only).
+    /// Saves only the layer and revision the editor displays.
     pub fn save_config_scope(
         &self,
         scope: ConfigScope,
@@ -4070,7 +4150,9 @@ impl DaemonConnection {
         expected: ExpectedRevision,
         cx: &mut Context<Self>,
     ) {
-        if scope == ConfigScope::Organization || !self.require_admin("config.save", cx) {
+        if scope == ConfigScope::Organization
+            || (scope != ConfigScope::Shared && !self.require_admin("config.save", cx))
+        {
             return;
         }
         if self.store.read(cx).maintenance_reason.is_some() {
@@ -4106,6 +4188,33 @@ impl DaemonConnection {
         }
         let project = s.config_target(scope);
         let saved_project = project.clone();
+        let saved_notice = match (scope, s.owners.current()) {
+            (ConfigScope::Shared, Some(group)) => {
+                format!("Saved shared defaults for {}", group.label)
+            }
+            (ConfigScope::Project, _) => format!(
+                "Saved exceptions for {}",
+                s.config_project_name().unwrap_or("the current folder")
+            ),
+            _ => format!("Saved {} settings", scope.label()),
+        };
+        let defaults = if scope == ConfigScope::Shared {
+            let Some(owner) = s.owners.managed() else {
+                return;
+            };
+            let Some(editor) = s.config_editors.get(&scope) else {
+                return;
+            };
+            if editor.conflict_notice.is_some()
+                || !matches!(&expected,
+                ExpectedRevision::Revision { sha256 } if editor.revision.as_ref() == Some(sha256))
+            {
+                return;
+            }
+            Some((owner.clone(), editor.affected_projects.clone()))
+        } else {
+            None
+        };
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 s.bump_config_scope_seq(scope);
@@ -4140,6 +4249,17 @@ impl DaemonConnection {
         cx.spawn(async move |entity, cx| {
             let res: Result<Result<Option<String>, ProtocolError>, _> = runtime
                 .spawn(async move {
+                    if let Some((owner, projects)) = defaults {
+                        return settings::save_defaults(
+                            transport.as_ref(),
+                            expected_gen,
+                            owner,
+                            projects,
+                            source,
+                            expected,
+                        )
+                        .await;
+                    }
                     save_checked_layer(
                         transport.as_ref(),
                         expected_gen,
@@ -4171,13 +4291,13 @@ impl DaemonConnection {
                                     ed.revision = Some(rev);
                                     ed.conflict_notice = None;
                                 } else {
-                                    ed.conflict_notice = Some(
-                                        "Check the revision on disk before saving again.".into(),
-                                    );
+                                    ed.conflict_notice =
+                                        Some("Reload the settings before saving again.".into());
                                 }
                                 ed.conflict_found_revision = None;
                             }
-                            if scope == ConfigScope::Person
+                            if scope == ConfigScope::Shared
+                                || scope == ConfigScope::Person
                                 || s.config_target(scope) == saved_project
                             {
                                 s.recheck_new_runs();
@@ -4185,15 +4305,20 @@ impl DaemonConnection {
                             saved_ok = true;
                             s.status_notice = Some(StatusNotice {
                                 message: if verified {
-                                    format!("Saved {} settings", scope.label())
+                                    saved_notice
                                 } else {
-                                    "Save accepted. Unable to confirm the revision on disk.".into()
+                                    "Save accepted. Unable to confirm the saved revision.".into()
                                 },
                                 is_error: !verified,
                             });
                         }
                         Ok(Err(err)) => {
                             let msg = present_protocol_inline(&err);
+                            if scope == ConfigScope::Shared && settings::access_denied(&err) {
+                                if let Some(owner) = &saved_project {
+                                    s.deny_defaults(owner);
+                                }
+                            }
                             if err.code == ErrorCode::Conflict {
                                 let found = err
                                     .data
@@ -4202,7 +4327,8 @@ impl DaemonConnection {
                                     .map(str::to_string);
                                 if let Some(ed) = s.saving_editor(scope, &saved_project) {
                                     ed.conflict_notice = Some(msg.clone());
-                                    ed.conflict_found_revision = Some(found);
+                                    ed.conflict_found_revision =
+                                        (scope != ConfigScope::Shared).then_some(found);
                                 }
                             }
                             s.status_notice = Some(StatusNotice {
@@ -4223,7 +4349,7 @@ impl DaemonConnection {
                     // best-effort: refresh the advisory config migration plan.
                     let _ = entity.update(cx, |conn, cx| {
                         conn.load_migration_plan(cx);
-                        conn.read_project_runners(cx);
+                        conn.read_project_agent_profiles(cx);
                         if conn.store.read(cx).config_target(scope) == saved_project {
                             conn.preview_settings(scope, cx);
                         }
@@ -4273,10 +4399,14 @@ impl DaemonConnection {
                     });
                     (sc, keep)
                 };
-                if preserve_local_draft {
-                    self.preview_settings(active, cx);
-                } else {
-                    self.load_config_scope(active, cx);
+                self.read_settings_directory(false, cx);
+                // The directory decides whether the owner grants access to the shared source.
+                if active != ConfigScope::Shared {
+                    if preserve_local_draft {
+                        self.preview_settings(active, cx);
+                    } else {
+                        self.load_config_scope(active, cx);
+                    }
                 }
                 self.load_migration_plan(cx);
             }

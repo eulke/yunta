@@ -32,7 +32,7 @@
 //! - `meter`: What was used of a limit as every screen shows it: its words, its bar and how close it is (`Meter`).
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
-//! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
+//! - `model`: What a provider offers (`Model`, grouped into families by `models`), what an agent profile's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
 //! - `network`: What a step may reach ([`network::NetworkSpec`]): its hosts, and this machine's own ports.
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
@@ -45,6 +45,7 @@
 //! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
 //! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
 //! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
+//! - `pull_request`: What a connector observes at a revision and which gate conditions it satisfies.
 //! - `quota`: What is left of the plan a person has with a provider, by the windows its CLI names (`QuotaWindow`).
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
@@ -58,10 +59,11 @@
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
-//! - `drift`: What a person's configuration says now that differs from what a run froze, as `rebind` applies it (`runner_change`), as a decision names the rest (`frozen_keys`), and the sentences a decision shows about it (`heading`, `kept`).
+//! - `drift`: What a person's configuration says now that differs from what a run froze, as `rebind` applies it (`agent_profile_change`), as a decision names the rest (`frozen_keys`), and the sentences a decision shows about it (`heading`, `kept`).
 //! - `grant`: What a grant raises (`GrantScope`) and whether a run holds a limit for it to raise (`CapKind::limited`), how a person writes and reads an amount of a cap (`Notation`), what a cap decision proposes to grant (`GrantProposal`), and the words a cap stop, a grant offered outside a decision and a recorded grant read with.
 //! - `fold`: Pure event-log reducer (`RunState`, `fold`) with explicit handling of every event variant.
 //! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
+//! - `roles`: Which configured agent profile or workflow default a step's role selects.
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
 pub mod breakdown;
@@ -106,10 +108,12 @@ pub mod policy;
 pub mod prices;
 pub mod project_limit;
 pub mod protected;
+pub mod pull_request;
 pub mod quota;
 pub mod rag;
 pub mod relay;
 pub mod resolution;
+pub mod roles;
 pub mod routing;
 pub mod run_change;
 pub mod scheduler;

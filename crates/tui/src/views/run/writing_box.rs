@@ -462,7 +462,7 @@ impl Paints<'_> {
         };
         let opens = format!(" {}", theme.opens_glyph());
         let label =
-            crate::theme::with_runner(&model.label, None, model.runner.as_str(), model.icon);
+            crate::theme::with_agent_profile(&model.label, None, model.role.as_str(), model.icon);
         let space = self.pen.narrower(display_width(&opens));
         let mut label = space.short(&label);
         if let (Some(_), Some(provider)) = (model.icon, &model.provider) {

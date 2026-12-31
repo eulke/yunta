@@ -127,7 +127,7 @@ export function inboxFor(
       (canResume ? actionable : observing).push({ key: `${run.id}:stop:${run.revision}`, run });
       continue;
     }
-    const pending = run.decisions.filter((d) => d.open);
+    const pending = run.decisions.filter((d) => d.open && d.kind !== "pull_request");
     for (const decision of pending) {
       const item = { run, decision, key: `${run.id}:${decision.id}` };
       (canApprove && decision.can_resolve !== false ? actionable : observing).push(item);

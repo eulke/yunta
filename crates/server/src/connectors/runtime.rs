@@ -20,7 +20,9 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
+use yunta_domain::config::ForgeConfig;
 use yunta_domain::event::Surface;
+use yunta_protocol::connectors::manifest::ListenerPurpose;
 use yunta_protocol::connectors::{ConnectorDiscovery, ConnectorFieldKind, ConnectorListener};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
@@ -169,6 +171,16 @@ impl Program {
                     || source.facts.is_empty()
                     || echoes_secret(&source.id)
                     || echoes_secret(&source.title)
+                    || source.repository_host.as_deref().is_some_and(|host| {
+                        echoes_secret(host)
+                            || self
+                                .manifest
+                                .binding
+                                .as_ref()
+                                .and_then(|binding| source.facts.get(&binding.fact))
+                                .and_then(|repo| ForgeConfig::repository_id(host, repo))
+                                .is_none()
+                    })
                     || source
                         .facts
                         .iter()
@@ -198,8 +210,18 @@ impl Program {
         }
     }
 
-    pub(super) async fn stop(&self, id: &yunta_domain::id::BridgeName) {
-        let children = self.children.lock().await.remove(id);
+    /// An older supervisor pass cannot retire a listener started by a newer edit.
+    pub(super) async fn stop(&self, entry: &Connection) {
+        let children = {
+            let mut live = self.children.lock().await;
+            if live
+                .get(&entry.id)
+                .is_some_and(|c| c.revision > entry.revision)
+            {
+                return;
+            }
+            live.remove(&entry.id)
+        };
         if let Some(mut children) = children {
             children.stop().await;
         }
@@ -245,7 +267,7 @@ impl Program {
                     .is_ok_and(|r| r.get(&entry.id).is_ok_and(|c| c.revision == entry.revision))
         };
         if !service.permits(entry) || daemon.is_shutting_down() || !daemon.is_active_leader() {
-            self.stop(&entry.id).await;
+            self.stop(entry).await;
             return;
         }
         let (starting, retired) = {
@@ -314,7 +336,7 @@ impl Program {
             return;
         }
         let Ok(executable) = self.verified().await else {
-            self.stop(&entry.id).await;
+            self.stop(entry).await;
             tracing::warn!(connector = %self.name(), "Connector verification failed");
             return;
         };
@@ -327,7 +349,14 @@ impl Program {
                         if !current() {
                             return Err(unavailable());
                         }
-                        let scoped = self.scoped_access(&file, grant, &source).await?;
+                        let purpose = self
+                            .listener_purpose(entry, &source)
+                            .ok_or_else(unavailable)?;
+                        let scoped = if purpose.accepts_work() {
+                            self.scoped_access(&file, grant, &source, None).await?
+                        } else {
+                            None
+                        };
                         if !current() {
                             return Err(unavailable());
                         }
@@ -337,7 +366,7 @@ impl Program {
                             &source,
                             &binding,
                             file,
-                            (&grant.runtime, scoped),
+                            (&grant.runtime, scoped, purpose),
                         );
                         timeout(START_TIMEOUT, launch)
                             .await
@@ -371,7 +400,7 @@ impl Program {
         source: &str,
         binding: &Binding,
         program: Arc<tempfile::TempPath>,
-        (credentials, scoped): (&Fields, Option<ScopedAccess>),
+        (credentials, scoped, purpose): (&Fields, Option<ScopedAccess>, ListenerPurpose),
     ) -> Result<Listener, ProtocolError> {
         let files = self.files(entry, source);
         private_dir(&files)?;
@@ -391,6 +420,7 @@ impl Program {
         let mut cmd = self.command(&program, "run");
         cmd.stdout(Stdio::piped());
         cmd.env("YUNTA_SERVER", format!("http://{server}"))
+            .env(ListenerPurpose::VARIABLE, purpose.name())
             .env("YUNTA_DATA_DIR", files)
             .env("YUNTA_CONNECTOR_ACCOUNT", &entry.account)
             .env("YUNTA_CONNECTOR_RECEIPT", binding.since.to_string())
@@ -436,7 +466,9 @@ impl Program {
         }
         let router = relay(daemon, auth, format!("Bearer {token}"));
         let mut fields = credentials.clone();
-        if let Some(access) = &scoped {
+        if !purpose.accepts_work() {
+            fields.remove(&self.manifest.access_key);
+        } else if let Some(access) = &scoped {
             fields.insert(self.manifest.access_key.clone(), access.token.to_string());
         }
         fields.insert("YUNTA_TOKEN".into(), token);

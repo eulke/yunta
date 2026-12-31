@@ -1,4 +1,4 @@
-import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
@@ -13,9 +13,18 @@ import {
   Shield,
   Wrench,
 } from "lucide-react";
-import { Switch } from "radix-ui";
-import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { registeredProjects } from "../../components/projectTargets";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
@@ -39,16 +48,20 @@ import type {
   PendingMigrationView,
   PolicyStatusView,
   ResolvedWorkspaceNames,
+  SettingsGroup,
 } from "../../protocol/generated";
+import { ownerKey, useSharedSource } from "../../protocol/ownerSettings";
 import {
   useAdoptionStatus,
   useConfig,
+  useInitialize,
   useMaintenanceState,
   useMigrationApplyMutation,
   useMigrationPlan,
   usePolicyStatus,
   useProjectInitMutation,
   useProjectInitPreview,
+  useProjects,
   useSettingsMutations,
 } from "../../protocol/queries";
 import { Connectors } from "../connectors/Connectors";
@@ -56,6 +69,7 @@ import { AllowedModels, type ModelLimits } from "../models/allowedModels";
 import { Connected } from "../models/connected";
 import { LinkedAccounts } from "../organizations/LinkedAccounts";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
+import { useOrganizationAccess } from "../organizations/useOrganizationAccess";
 import { SetupReturnTarget, usePendingSettingsGuard } from "../work/SetupReturn";
 import { type ConnectorEdits, ConnectorPolicy, connectorLimits } from "./ConnectorPolicy";
 import {
@@ -65,19 +79,31 @@ import {
   type WrittenLimits,
 } from "./OrganizationLimits";
 import { OrganizationModels } from "./OrganizationModels";
-import { SettingsFields } from "./SettingsFields";
+import { ProjectDelivery } from "./ProjectDelivery";
+import { ProjectSources } from "./ProjectSources";
+import { PullRequestSettings } from "./PullRequestSettings";
+import {
+  NoSelection,
+  SettingsProjects,
+  scopeLabel,
+  useSettingsSelection,
+} from "./SettingsDirectory";
+import { SettingsFields, type SettingsSurface } from "./SettingsFields";
 import { SettingsNavigation } from "./SettingsNavigation";
 import { SettingsReview } from "./SettingsReview";
-import { ChoiceGroup, inputStyle } from "./SettingsValues";
+import { ChoiceGroup, inputStyle, SettingSwitch } from "./SettingsValues";
 import type { SettingsScope } from "./sections";
 import { adoptionLevels, adoptionLevelToNumber, formatAdoptionLevel } from "./settingsChoices";
-import { useRunnerSettings } from "./useRunnerSettings";
+import { useAgentProfileSettings } from "./useAgentProfileSettings";
 import { type Change, FieldValidation, samePath, useSettingsForm } from "./useSettingsForm";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 
 export interface SettingsSearchParams {
-  /** The runner whose list of who takes over opens with the page. */
+  /** The profile whose list of who takes over opens with the page. */
   takes_over_from?: string;
+  organization?: string;
+  project?: string;
+  owner?: string;
 }
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
@@ -207,33 +233,58 @@ function MigrationPreviewBlock({ preview }: { preview: string }) {
   );
 }
 
+/** The page identifies the task. This choice identifies the file an edit changes. */
 function ConfigurationEditor({
+  surface = "general",
+  overview,
   effectiveConfig,
-  scope,
+  scope: layer,
   project,
+  parent,
   canEdit,
   onDirtyChange,
 }: {
-  scope: "person" | "project";
+  scope: "person" | "project" | SettingsGroup;
+  parent?: SettingsGroup;
+  surface?: SettingsSurface;
+  overview?: ReactNode;
   effectiveConfig: Config | null;
   /** The project of the settings, or the one a person looks at, whose choice can be stricter. */
   project: string | null;
   canEdit: boolean;
   onDirtyChange: (dirty: boolean) => void;
 }) {
+  const focused = surface !== "general";
+  const local = !useInitialize().data?.capabilities.includes("remote");
+  const shared = typeof layer === "object" ? layer : undefined;
+  const scope = typeof layer === "object" ? "shared" : layer;
+  const { label: target, aliases, known } = useCheckout(project, scope === "project");
   const effectiveProject = scope === "project" ? project : null;
+  const { activeProject, activeWorkspace } = useActiveProject();
   const personal = scope === "person";
-  const configQuery = useConfig(scope, true, effectiveProject);
-  const migrationsApplyToTarget = effectiveProject === null;
+  const file = useConfig(scope === "shared" ? undefined : scope, !shared, effectiveProject);
+  const defaults = useSharedSource(shared?.owner);
+  const configQuery = shared ? defaults : file;
+  const impact = shared
+    ? scopeLabel(shared)
+    : personal
+      ? "Only on this computer"
+      : aliases.length
+        ? `Shared checkout · ${[target, ...aliases].join(", ")}`
+        : known && local
+          ? `Only ${target}`
+          : `Repository settings · ${target}`;
+  const migrationsApplyToTarget = !focused && (!effectiveProject || effectiveProject === "default");
   const migrationPlanQuery = useMigrationPlan("config_yaml", migrationsApplyToTarget);
-  const mutations = useSettingsMutations();
+  const mutations = useSettingsMutations(shared?.owner);
   const initProjectMutation = useProjectInitMutation();
   const applyMigrationMutation = useMigrationApplyMutation();
 
-  const sourceView = isConfigSourceView(configQuery.data) ? configQuery.data : null;
+  const sourceView = shared ? defaults.data : isConfigSourceView(file.data) ? file.data : null;
   const savedSource = sourceView?.source ?? "";
   const savedRevision = sourceView?.revision ?? null;
-  const showEmptyProjectInit = scope === "project" && sourceView !== null && savedRevision === null;
+  const showEmptyProjectInit =
+    !focused && scope === "project" && sourceView !== null && savedRevision === null;
   const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit, effectiveProject);
 
   const scopePrefix = scope === "project" ? "config.project." : "config.person.";
@@ -261,7 +312,13 @@ function ConfigurationEditor({
   const [discardOpen, setDiscardOpen] = useState(false);
   const [focusPath, setFocusPath] = useState<string[]>();
   const { form, values, pending, issue, incomplete, reject, resolve, change, reset } =
-    useSettingsForm(scope, project, draft, setDraft, Boolean(initializedFor && !advanced));
+    useSettingsForm(
+      typeof layer === "object" ? layer.owner : layer,
+      project,
+      draft,
+      setDraft,
+      Boolean(initializedFor && !advanced),
+    );
   const problem = incomplete[0] ?? issue;
   const issueField = form?.fields.find((field) => samePath(issue?.path, field.path));
   const problemLabel = incomplete[0]?.label ?? issueField?.label ?? issue?.path?.at(-1);
@@ -281,12 +338,8 @@ function ConfigurationEditor({
     changed();
     change(...edits);
   };
-  const runners = useRunnerSettings(
-    scope === "project" ? (project ?? "this project") : null,
-    form,
-    edit,
-  );
-  const unfinished = !runners.settings.model.canSave();
+  const profiles = useAgentProfileSettings(scope === "project" ? target : null, form, edit);
+  const unfinished = !profiles.settings.model.canSave();
   const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
     if (!sourceView || initializedFor === loadKey) return;
@@ -299,7 +352,7 @@ function ConfigurationEditor({
     const sameTarget = Boolean(
       initializedFor?.startsWith(`${scope}:${effectiveProject ?? "default"}:`),
     );
-    const hasLocalEdits = sameTarget && (pending || runners.adding || draft !== loadedSource);
+    const hasLocalEdits = sameTarget && (pending || profiles.adding || draft !== loadedSource);
     if (hasLocalEdits) {
       setConflictActive(true);
       setConflictSha(savedRevision);
@@ -325,10 +378,16 @@ function ConfigurationEditor({
     loadedSource,
     conflictActive,
     pending,
-    runners.adding,
+    profiles.adding,
   ]);
 
-  const isDirty = initializedFor !== null && (pending || runners.adding || draft !== loadedSource);
+  const isDirty = initializedFor !== null && (pending || profiles.adding || draft !== loadedSource);
+  useLayoutEffect(() => {
+    const control = document.activeElement;
+    if (isDirty && control?.closest("[data-setting-path]")) {
+      control.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [isDirty]);
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
   useEffect(() => {
@@ -337,7 +396,8 @@ function ConfigurationEditor({
   }, [isDirty, onDirtyChange]);
 
   const { mutate: checkYaml } = mutations.checkConfig;
-  const previewYaml = advanced && canEdit && isDirty && !busy && !mutations.saveConfig.isError;
+  const previewYaml =
+    !shared && advanced && canEdit && isDirty && !busy && !mutations.saveConfig.isError;
   useEffect(() => {
     if (!previewYaml) return;
     const timer = window.setTimeout(() => {
@@ -388,7 +448,7 @@ function ConfigurationEditor({
     );
   };
 
-  // What takes the whole draft waits until it holds the runner being added.
+  // What takes the whole draft waits until it holds the profile being added.
   const [waits, setWaits] = useState<keyof typeof steps | null>(null);
   const steps = {
     save: () => {
@@ -405,8 +465,8 @@ function ConfigurationEditor({
     yaml: () => setAdvanced(true),
   };
   const takeWhole = (step: keyof typeof steps) => {
-    if (!runners.adding) return steps[step]();
-    runners.act({ kind: "create_runner" });
+    if (!profiles.adding) return steps[step]();
+    profiles.act({ kind: "create_agent_profile" });
     setWaits(step);
   };
   useEffect(() => {
@@ -415,25 +475,32 @@ function ConfigurationEditor({
     if (!problem) steps[waits]();
   });
 
-  const saveDraft = canEdit ? (
-    <Button
-      variant="primary"
-      size="sm"
-      disabled={
-        !isDirty ||
-        busy ||
-        pending ||
-        invalidYaml ||
-        unfinished ||
-        conflictActive ||
-        (awaitingSavedRevision && configQuery.isFetching)
-      }
-      onClick={() => takeWhole("save")}
-    >
-      <Save className="hidden h-3.5 w-3.5 sm:block" />
-      <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
-    </Button>
-  ) : null;
+  const saveDraft =
+    canEdit && (advanced || isDirty) ? (
+      <Button
+        variant="primary"
+        size="sm"
+        disabled={
+          !isDirty ||
+          busy ||
+          pending ||
+          invalidYaml ||
+          unfinished ||
+          conflictActive ||
+          (awaitingSavedRevision && configQuery.isFetching)
+        }
+        onClick={() => takeWhole("save")}
+      >
+        <Save className="hidden h-3.5 w-3.5 sm:block" />
+        <span>
+          {mutations.saveConfig.isPending
+            ? "Saving…"
+            : shared
+              ? `Save for ${shared.label}`
+              : "Save"}
+        </span>
+      </Button>
+    ) : null;
 
   const handleInitProject = () => {
     if (isDirty) return;
@@ -499,60 +566,104 @@ function ConfigurationEditor({
     configQuery.error instanceof YuntaRpcError &&
     configQuery.error.rule === "remote_person_config_forbidden"
   )
-    return (
+    return focused ? (
+      <p className="text-body text-ink-muted">
+        Open Yunta locally to edit settings on this computer.
+      </p>
+    ) : (
       <section className="space-y-2 text-body text-ink-body">
-        <h1>Person</h1>
+        <h1>This computer</h1>
         <p>
-          Open Yunta locally to edit personal settings. For this repository, open{" "}
+          Open Yunta locally to edit settings on this computer. To edit a repository, open{" "}
           <Link
             className="text-tone-accent-fg underline"
             to="/settings/$scope"
-            params={{ scope: "project" }}
+            params={{ scope: "projects" }}
           >
-            Project settings
+            Projects
           </Link>
           .
         </p>
       </section>
     );
+  const projectAccess = scope === "project" && (
+    <div className="space-y-3">
+      <ProjectDelivery project={project ?? "default"} label={target} />
+      <ProjectSources
+        project={project ?? "default"}
+        workspace={activeProject === project ? activeWorkspace : null}
+      />
+    </div>
+  );
+  const actions =
+    isDirty || advanced || savedNotice || conflictActive || issue || mutations.saveConfig.isError;
   return (
     <section className="min-w-0 space-y-4">
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <h1>{personal ? "Person" : "Project"}</h1>
-          {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
+      {!focused && (
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <div className="min-w-0 flex-1 basis-40">
+              {parent && (
+                <Link
+                  to="/settings/$scope"
+                  params={{ scope: "projects" }}
+                  search={{ owner: ownerKey(parent.owner) }}
+                  aria-label="Back to projects"
+                  className="mb-1 inline-flex min-h-7 items-center gap-1 text-label text-ink-muted hover:text-ink-primary hover:underline"
+                >
+                  Projects <ChevronRight aria-hidden className="size-3.5" />
+                </Link>
+              )}
+              <h1>{personal ? "This computer" : target}</h1>
+            </div>
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={advanced ? "Fields" : "Advanced YAML"}
+                title={advanced ? "Show fields" : "Advanced YAML"}
+                disabled={pending || unfinished || busy}
+                onClick={() => (advanced ? setAdvanced(false) : takeWhole("yaml"))}
+              >
+                {advanced ? (
+                  <List className="size-4" aria-hidden />
+                ) : (
+                  <CodeXml className="size-4" aria-hidden />
+                )}
+                {advanced ? "Fields" : "YAML"}
+              </Button>
+            </div>
+          </div>
+          <p className="mt-1.5 text-body text-ink-muted">
+            {personal ? (
+              "Private settings for local work. Shared projects and connected apps use their own defaults."
+            ) : parent ? (
+              <>
+                Inherits from <strong className="font-medium text-ink-body">{parent.label}</strong>.{" "}
+                {aliases.length
+                  ? `This checkout also serves ${aliases.join(", ")}. Repository settings affect all of them.`
+                  : known && local
+                    ? `Changes apply only to ${target}.`
+                    : `Changes update the repository settings for ${target}.`}
+              </>
+            ) : (
+              impact
+            )}
+          </p>
         </div>
-        <p className="mt-1.5 text-body text-ink-muted">
-          {personal
-            ? "Your defaults on this machine."
-            : project
-              ? `Settings for ${project}.`
-              : "Settings for the active project."}
-        </p>
-      </div>
-      <div className="sticky top-[52px] lg:top-[58px] z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2">
-        <div className="flex flex-wrap items-center gap-1 sm:gap-2 max-sm:[&>button]:px-1.5">
-          <Button
-            className="mr-auto"
-            size="sm"
-            variant="ghost"
-            aria-label={advanced ? "Fields" : "Advanced YAML"}
-            disabled={pending || unfinished || busy}
-            onClick={() => (advanced ? setAdvanced(false) : takeWhole("yaml"))}
-          >
-            {advanced ? (
-              <List className="hidden size-4 sm:block" aria-hidden />
-            ) : (
-              <CodeXml className="hidden size-4 sm:block" aria-hidden />
-            )}
-            {advanced ? (
-              "Fields"
-            ) : (
-              <span>
-                <span className="max-[360px]:sr-only">Advanced </span>YAML
-              </span>
-            )}
-          </Button>
+      )}
+      {/* Wait for the form so a late preview cannot remount an open consent dialog. */}
+      {!advanced && !form && (issue || configQuery.isError) && projectAccess}
+      <div
+        data-idle={!actions}
+        className="settings-actions sticky top-[52px] lg:top-[58px] z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2"
+      >
+        <div className="flex flex-wrap items-center gap-1 empty:hidden sm:gap-2 max-sm:[&>button]:px-1.5">
+          {isDirty ? (
+            <span className="mr-auto text-label text-ink-muted">
+              <TonePill tone="warning">unsaved</TonePill> <span className="ml-1.5">{impact}</span>
+            </span>
+          ) : null}
           {isDirty ? (
             <>
               <Button
@@ -580,13 +691,19 @@ function ConfigurationEditor({
           ) : null}
           {saveDraft}
         </div>
-        <div ref={setupTarget} className="empty:hidden" />
+        <div
+          ref={surface === "delivery" ? undefined : setupTarget}
+          data-setup=""
+          className="empty:hidden"
+        />
         {conflictActive ? (
           <div
             className="flex flex-wrap items-center gap-2 text-label text-tone-warning-fg"
             role="status"
           >
-            File changed on disk. Your draft is safe.
+            {shared
+              ? "Shared settings or projects changed. Your draft is safe."
+              : "File changed on disk. Your draft is safe."}
             <Button
               size="sm"
               onClick={() => {
@@ -644,7 +761,7 @@ function ConfigurationEditor({
         ) : null}
         {unfinished ? (
           <p role="status" className="text-caption text-ink-muted">
-            The new runner needs a name and a model before you save.
+            The new profile needs a name and a model before you save.
           </p>
         ) : null}
         {pending && problem ? (
@@ -674,7 +791,7 @@ function ConfigurationEditor({
               size="sm"
               onClick={() => {
                 reset();
-                runners.forget(form);
+                profiles.forget(form);
               }}
             >
               Undo pending edits
@@ -692,7 +809,7 @@ function ConfigurationEditor({
         confirmTone="danger"
         onConfirm={() => {
           reset();
-          runners.forget(form);
+          profiles.forget(form);
           changed();
           setShowDiff(false);
           setDiscardOpen(false);
@@ -708,7 +825,11 @@ function ConfigurationEditor({
       {!canEdit ? (
         <div className="flex items-center gap-2 text-caption text-tone-info-fg">
           <Lock className="h-3.5 w-3.5 shrink-0" />
-          <span>Read-only access. An administrator can change these settings.</span>
+          <span>
+            {focused && personal
+              ? "Settings on this computer are unavailable. Review or discard your changes."
+              : "Read-only access. An administrator can change these settings."}
+          </span>
         </div>
       ) : null}
 
@@ -884,11 +1005,12 @@ function ConfigurationEditor({
               <div className="flex items-start gap-2 text-tone-warning-fg font-medium">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
-                  Configuration changed on disk while you were editing. Your draft text is preserved
-                  below.
+                  {shared
+                    ? "The scope or settings changed. Reload before editing this group again."
+                    : "Configuration changed on disk while you were editing. Your draft text is preserved below."}
                 </span>
               </div>
-              {conflictSha ? (
+              {conflictSha && !shared ? (
                 <p className="font-mono text-caption text-ink-muted">
                   Current disk revision: {conflictSha}
                 </p>
@@ -902,9 +1024,9 @@ function ConfigurationEditor({
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Reload disk version</span>
+                  <span>{shared ? "Reload shared settings" : "Reload disk version"}</span>
                 </Button>
-                {canEdit ? (
+                {canEdit && !shared ? (
                   <Button
                     variant="primary"
                     size="sm"
@@ -955,10 +1077,16 @@ function ConfigurationEditor({
               }}
             >
               <SettingsFields
+                projectAccess={projectAccess}
+                overview={overview}
+                surface={surface}
+                shared={Boolean(shared)}
+                ownerName={parent?.label}
+                showPersonal={local && parent?.owner.kind === "personal"}
                 form={form}
                 focusPath={focusPath}
                 values={values}
-                runners={runners}
+                profiles={profiles}
                 effective={effectiveConfig}
                 personal={scope === "person"}
                 canEdit={canEdit && !busy}
@@ -984,7 +1112,7 @@ function ConfigurationEditor({
                   {issue.message}
                 </details>
               ) : null}
-              <p>Use Advanced YAML to review the source. Your draft stays intact.</p>
+              {!focused && <p>Choose YAML to review the source. Your draft stays intact.</p>}
               <Button size="sm" onClick={reset}>
                 Retry fields
               </Button>
@@ -996,11 +1124,7 @@ function ConfigurationEditor({
             open={showDiff}
             onOpenChange={setShowDiff}
             title="Review changes"
-            description={
-              personal
-                ? "Changes to your personal settings."
-                : "Changes to this project’s settings."
-            }
+            description={impact}
             maxWidthClass="max-w-4xl"
             footer={
               <>
@@ -1042,7 +1166,7 @@ function ConfigurationEditor({
             {mutations.saveConfig.isError ? (
               <ErrorBanner error={mutations.saveConfig.error} />
             ) : null}
-            {conflictSha ? (
+            {conflictSha && !shared ? (
               <p className="font-mono text-caption text-ink-muted">Disk revision: {conflictSha}</p>
             ) : null}
           </ConfirmModal>
@@ -1137,7 +1261,7 @@ function WorkspaceNamingPreviewSection({
     <section className="space-y-3 pt-2">
       <div className="flex items-center gap-2">
         <GitBranch className="h-4 w-4 text-ink-muted" />
-        <h2 className="text-title3 text-ink-primary">Workspace naming preview</h2>
+        <h2 className="text-title3 text-ink-primary">Branch and worktree preview</h2>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="block space-y-1">
@@ -1217,16 +1341,13 @@ function ToggleRow({
         </p>
         {ceilingNote ? <p className="text-caption text-tone-warning-fg">{ceilingNote}</p> : null}
       </div>
-      <Switch.Root
+      <SettingSwitch
         id={id}
         aria-describedby={`${id}-description`}
         checked={checked}
         disabled={disabled}
         onCheckedChange={onCheckedChange}
-        className="relative h-6 w-11 shrink-0 rounded-full border border-border-strong bg-surface-raised transition-colors data-[state=checked]:border-ctrl-primary-bg data-[state=checked]:bg-ctrl-primary-bg disabled:opacity-50 cursor-pointer after:absolute after:-inset-y-2.5 after:inset-x-0"
-      >
-        <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-ink-primary shadow-sm transition-transform data-[state=checked]:translate-x-[22px] data-[state=checked]:bg-ctrl-primary-ink" />
-      </Switch.Root>
+      />
     </div>
   );
 }
@@ -1297,10 +1418,9 @@ function OrganizationPolicySection({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Shield className="h-4 w-4 text-ink-muted" />
-            <h2 className="text-title3 text-ink-primary">Organization policy ceilings</h2>
-            <TonePill tone={active ? "info" : "neutral"}>
-              {active ? "signed bundle active" : "default ceilings"}
-            </TonePill>
+            <h2 className="text-title3 text-ink-primary">
+              {active ? "Signed policy active" : "Default policy"}
+            </h2>
             {gatewayEnabled ? <TonePill tone="success">gateway enabled</TonePill> : null}
           </div>
           {keyId ? (
@@ -1369,11 +1489,12 @@ function OrganizationPolicySection({
         />
       </ConnectorPolicy>
 
-      <div className="divide-y divide-border-subtle border-y border-border-subtle">
+      <section className="divide-y divide-border-subtle border-b border-border-subtle">
+        <h3 className="pb-3 text-body font-medium text-ink-primary">Run permissions</h3>
         <ToggleRow
           id="policy-metrics-allowed"
           label="Allow telemetry collection"
-          description="Controls whether Health metrics and Prometheus endpoints may collect run statistics."
+          description="Let Health and Prometheus collect run statistics."
           checked={draft.metrics_allowed !== false}
           disabled={disabled}
           onCheckedChange={(v) => updatePolicy({ metrics_allowed: v })}
@@ -1381,7 +1502,7 @@ function OrganizationPolicySection({
         <ToggleRow
           id="policy-learning-allowed"
           label="Allow learning proposals"
-          description="Controls whether recurring failure clusters can open guarded Draft PRs."
+          description="Let Yunta propose a draft pull request for a recurring failure."
           checked={draft.learning_allowed !== false}
           disabled={disabled}
           onCheckedChange={(v) => updatePolicy({ learning_allowed: v })}
@@ -1410,7 +1531,7 @@ function OrganizationPolicySection({
           disabled={disabled}
           onCheckedChange={(v) => updatePolicy({ packs_require_signature: v })}
         />
-      </div>
+      </section>
 
       <OrganizationLimits
         policy={draft}
@@ -1458,8 +1579,8 @@ function OrganizationPolicySection({
       <ConfirmModal
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
-        title="Sign and activate organization policy?"
-        description="The signed policy takes effect immediately for all connected runners and projects. Connections outside its limits pause."
+        title="Sign and activate server policy?"
+        description="The signed policy takes effect immediately for all projects and agent profiles. Connections outside its limits pause."
         confirmLabel="Sign & apply policy"
         busy={mutations.savePolicy.isPending}
         disabled={disabled || invalid || !isDirty}
@@ -1476,7 +1597,7 @@ function OrganizationPolicySection({
                 allowed.change((model) => model.signedRead(limitsOf(signed)));
                 setWritten({});
                 setConfirmOpen(false);
-                setSavedNotice("Signed organization policy activated.");
+                setSavedNotice("Signed server policy activated.");
               },
             },
           );
@@ -1569,8 +1690,12 @@ type ConfigurationProps = {
   onDirtyChange: (dirty: boolean) => void;
 };
 
-function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
-  const { activeProject } = useActiveProject();
+function ProjectSettings({
+  isAdmin,
+  onDirtyChange,
+  project: activeProject,
+  group,
+}: ConfigurationProps & { project: string; group: SettingsGroup }) {
   const effectiveConfigQuery = useConfig(undefined, true, activeProject);
   const policyQuery = usePolicyStatus();
   const adoptionQuery = useAdoptionStatus(undefined, true, activeProject);
@@ -1592,11 +1717,133 @@ function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
       ? effectiveConfigQuery.data
       : null;
 
+  const overview = (
+    <details className="group/effective border-t border-border-subtle">
+      <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-2 text-body font-medium text-ink-primary [&::-webkit-details-marker]:hidden">
+        Effective settings and limits
+        <ChevronRight
+          className="size-4 text-ink-muted group-open/effective:rotate-90"
+          aria-hidden
+        />
+      </summary>
+      <div className="divide-y divide-border-subtle border-y border-border-subtle text-body">
+        <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div>
+            <p className="font-medium text-ink-primary">Telemetry collection</p>
+            <p className="text-caption text-ink-muted">
+              Project setting:{" "}
+              <span className="font-mono">
+                {effectiveConfig?.metrics_enabled === false ? "disabled" : "enabled"}
+              </span>
+            </p>
+          </div>
+          <TonePill tone={policy?.metrics_allowed === false ? "warning" : "neutral"}>
+            Org ceiling: {policy?.metrics_allowed === false ? "disabled" : "allowed"}
+          </TonePill>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div>
+            <p className="font-medium text-ink-primary">Adoption level</p>
+            <p className="text-caption text-ink-muted">
+              Effective:{" "}
+              <span className="font-mono text-ink-primary">
+                {formatAdoptionLevel(
+                  adoptionQuery.data?.effective_level ?? effectiveConfig?.adoption_level ?? 0,
+                )}
+              </span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <TonePill tone="neutral">
+              Org ceiling:{" "}
+              {formatAdoptionLevel(
+                adoptionQuery.data?.policy_max_level ?? policy?.adoption_max_level ?? 3,
+              )}
+            </TonePill>
+            {isAdmin && adoptionQuery.data
+              ? (() => {
+                  const currentNum = adoptionLevelToNumber(adoptionQuery.data.current_level);
+                  const maxNum = adoptionLevelToNumber(
+                    adoptionQuery.data.policy_max_level ?? policy?.adoption_max_level ?? 3,
+                  );
+                  const atCeiling = currentNum >= maxNum;
+                  return (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
+                      onClick={() => {
+                        if (!adoptionQuery.data) return;
+                        settingsMutations.promoteAdoption.reset();
+                        setPromoteConfirm({
+                          pack_ref: adoptionQuery.data.pack_ref,
+                          project_id: adoptionQuery.data.project_id,
+                          currentNum,
+                          targetNum: Math.min(maxNum, currentNum + 1),
+                        });
+                      }}
+                    >
+                      {atCeiling ? "At ceiling" : "Promote level…"}
+                    </Button>
+                  );
+                })()
+              : null}
+          </div>
+        </div>
+
+        {!promoteConfirm && settingsMutations.promoteAdoption.isError ? (
+          <div className="py-2">
+            <ErrorBanner error={settingsMutations.promoteAdoption.error} />
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div>
+            <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
+            <p className="text-caption text-ink-muted">
+              {counted(effectiveConfig?.knowledge_sources?.length ?? 0, "source", "sources")} ·{" "}
+              {counted(
+                effectiveConfig?.knowledge_rag_sources?.length ?? 0,
+                "search index",
+                "search indexes",
+              )}{" "}
+              ·{" "}
+              {counted(
+                effectiveConfig?.ingestion_routes?.length ?? 0,
+                "event trigger",
+                "event triggers",
+              )}
+            </p>
+          </div>
+          <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">
+            Inspect knowledge →
+          </Link>
+        </div>
+
+        {effectiveConfig ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+            <div>
+              <p className="font-medium text-ink-primary">Limit of each run</p>
+              <p className="text-caption tabular-nums text-ink-muted">
+                {formatLimit(effectiveConfig.limits.run ?? {}) ?? "No limit"}
+              </p>
+            </div>
+            {organizationLimit ? (
+              <TonePill tone="neutral">Organization: {organizationLimit} at most</TonePill>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
   return (
     <div className="space-y-6">
       <ConfigurationEditor
         key={`project:${activeProject ?? "default"}`}
         scope="project"
+        parent={group}
+        overview={overview}
         effectiveConfig={effectiveConfig}
         project={activeProject}
         canEdit={isAdmin}
@@ -1614,119 +1861,6 @@ function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
       {adoptionQuery.isError ? (
         <ErrorBanner error={adoptionQuery.error} onRetry={() => void adoptionQuery.refetch()} />
       ) : null}
-      {/* Active organization ceilings shown directly beside capped project settings */}
-      <section className="space-y-3">
-        <h2 className="text-title3 text-ink-primary">Project settings & active ceilings</h2>
-        <div className="divide-y divide-border-subtle border-y border-border-subtle text-body">
-          <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-            <div>
-              <p className="font-medium text-ink-primary">Telemetry collection</p>
-              <p className="text-caption text-ink-muted">
-                Project setting:{" "}
-                <span className="font-mono">
-                  {effectiveConfig?.metrics_enabled === false ? "disabled" : "enabled"}
-                </span>
-              </p>
-            </div>
-            <TonePill tone={policy?.metrics_allowed === false ? "warning" : "neutral"}>
-              Org ceiling: {policy?.metrics_allowed === false ? "disabled" : "allowed"}
-            </TonePill>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-            <div>
-              <p className="font-medium text-ink-primary">Adoption level</p>
-              <p className="text-caption text-ink-muted">
-                Effective:{" "}
-                <span className="font-mono text-ink-primary">
-                  {formatAdoptionLevel(
-                    adoptionQuery.data?.effective_level ?? effectiveConfig?.adoption_level ?? 0,
-                  )}
-                </span>
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <TonePill tone="neutral">
-                Org ceiling:{" "}
-                {formatAdoptionLevel(
-                  adoptionQuery.data?.policy_max_level ?? policy?.adoption_max_level ?? 3,
-                )}
-              </TonePill>
-              {isAdmin && adoptionQuery.data
-                ? (() => {
-                    const currentNum = adoptionLevelToNumber(adoptionQuery.data.current_level);
-                    const maxNum = adoptionLevelToNumber(
-                      adoptionQuery.data.policy_max_level ?? policy?.adoption_max_level ?? 3,
-                    );
-                    const atCeiling = currentNum >= maxNum;
-                    return (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
-                        onClick={() => {
-                          if (!adoptionQuery.data) return;
-                          settingsMutations.promoteAdoption.reset();
-                          setPromoteConfirm({
-                            pack_ref: adoptionQuery.data.pack_ref,
-                            project_id: adoptionQuery.data.project_id,
-                            currentNum,
-                            targetNum: Math.min(maxNum, currentNum + 1),
-                          });
-                        }}
-                      >
-                        {atCeiling ? "At ceiling" : "Promote level…"}
-                      </Button>
-                    );
-                  })()
-                : null}
-            </div>
-          </div>
-
-          {!promoteConfirm && settingsMutations.promoteAdoption.isError ? (
-            <div className="py-2">
-              <ErrorBanner error={settingsMutations.promoteAdoption.error} />
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-            <div>
-              <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
-              <p className="text-caption text-ink-muted">
-                {counted(effectiveConfig?.knowledge_sources?.length ?? 0, "source", "sources")} ·{" "}
-                {counted(
-                  effectiveConfig?.knowledge_rag_sources?.length ?? 0,
-                  "search index",
-                  "search indexes",
-                )}{" "}
-                ·{" "}
-                {counted(
-                  effectiveConfig?.ingestion_routes?.length ?? 0,
-                  "event trigger",
-                  "event triggers",
-                )}
-              </p>
-            </div>
-            <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">
-              Inspect knowledge →
-            </Link>
-          </div>
-
-          {effectiveConfig ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-              <div>
-                <p className="font-medium text-ink-primary">Limit of each run</p>
-                <p className="text-caption tabular-nums text-ink-muted">
-                  {formatLimit(effectiveConfig.limits.run ?? {}) ?? "No limit"}
-                </p>
-              </div>
-              {organizationLimit ? (
-                <TonePill tone="neutral">Organization: {organizationLimit} at most</TonePill>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      </section>
       <ConfirmModal
         open={Boolean(promoteConfirm)}
         onOpenChange={(open) => {
@@ -1764,17 +1898,18 @@ function ProjectSettings({ isAdmin, onDirtyChange }: ConfigurationProps) {
   );
 }
 
-function OrganizationSettings({
-  isAdmin,
-  onDirtyChange,
-  canLink,
-}: ConfigurationProps & { canLink: boolean }) {
+function ServerPolicy({ isAdmin, onDirtyChange }: ConfigurationProps) {
   const policyQuery = usePolicyStatus();
   return (
     <section className="space-y-8">
-      <h1>Organization</h1>
+      <div className="space-y-2">
+        <h1>Server policy</h1>
+        <p className="text-body text-ink-muted">
+          These rules apply to every project and agent profile on this server.
+        </p>
+      </div>
       {policyQuery.isLoading ? (
-        <LoadingSkeleton rows={3} label="Loading organization policy" />
+        <LoadingSkeleton rows={3} label="Loading server policy" />
       ) : policyQuery.isError ? (
         <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
       ) : policyQuery.data ? (
@@ -1784,6 +1919,13 @@ function OrganizationSettings({
           onDirtyChange={onDirtyChange}
         />
       ) : null}
+    </section>
+  );
+}
+
+function OrganizationSettings({ canLink }: { canLink: boolean }) {
+  return (
+    <section className="space-y-8">
       <OrganizationsAndTeamsSection workspaceReady />
       {canLink ? (
         <Link
@@ -1798,35 +1940,141 @@ function OrganizationSettings({
   );
 }
 
-export function SettingsPage({ scope }: { scope: SettingsScope }) {
-  const navigate = useNavigate();
-  const { activeProject, activeWorkspace } = useActiveProject();
-  const { initQuery, daemonStatusQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
-  const hostReady = workspaceReady && daemonStatusQuery.data !== undefined;
-  const canLink = hostReady && initQuery.data?.can_link_accounts === true;
+function useSettingsGuard(guardProject: boolean) {
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
   usePendingSettingsGuard(hasUnsavedDraft);
   useProjectSwitchGuard(
-    hasUnsavedDraft && (scope === "project" || scope === "person"),
+    hasUnsavedDraft && guardProject,
     "Switching projects discards your unsaved settings.",
   );
   const leave = useBlocker({
     disabled: !hasUnsavedDraft,
     enableBeforeUnload: true,
     withResolver: true,
-    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+    shouldBlockFn: ({ current, next }) =>
+      current.pathname !== next.pathname ||
+      (current.routeId === "/settings/$scope" &&
+        next.routeId === "/settings/$scope" &&
+        (current.search.organization !== next.search.organization ||
+          current.search.owner !== next.search.owner ||
+          current.search.project !== next.search.project)),
   });
   useEffect(() => {
     if (!hasUnsavedDraft && leave.status === "blocked") leave.proceed();
   }, [hasUnsavedDraft, leave]);
 
+  const leaveDialog = (
+    <ConfirmModal
+      open={leave.status === "blocked"}
+      onOpenChange={(open) => {
+        if (!open && leave.status === "blocked") leave.reset();
+      }}
+      title="Discard unsaved changes?"
+      description="Leaving this page discards your changes."
+      confirmLabel="Discard and leave"
+      confirmTone="danger"
+      onConfirm={() => {
+        if (leave.status === "blocked") leave.proceed();
+      }}
+    />
+  );
+  return { setHasUnsavedDraft, blocked: leave.status === "blocked", leaveDialog };
+}
+
+function useCheckout(project: string | null, enabled: boolean) {
+  const projects = useProjects(enabled);
+  const items = projects.data?.items;
+  const entries = Array.isArray(items) ? registeredProjects(items) : [];
+  const name = project === "default" ? null : project;
+  const entry = entries.find((row) => row.name === name);
+  return {
+    label: entry?.label ?? name ?? "Default project",
+    known: Boolean(entry?.path),
+    aliases: entry?.path
+      ? entries
+          .filter((row) => row.name !== name && row.path === entry.path)
+          .map((row) => row.label)
+      : [],
+  };
+}
+
+function SharedSettings({
+  group,
+  surface,
+  onDirtyChange,
+}: {
+  group: SettingsGroup;
+  surface: "execution" | "delivery";
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const agents = surface === "execution";
+  const search = { owner: ownerKey(group.owner) };
+  return (
+    <div className="min-w-0 space-y-6">
+      <header>
+        <h1>{agents ? "Agents" : "Delivery"}</h1>
+        <p className="mt-1.5 text-body text-ink-muted">
+          {scopeLabel(group)}.{" "}
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "projects" }}
+            search={search}
+            className="font-medium text-tone-accent-fg hover:underline"
+          >
+            View projects
+          </Link>
+        </p>
+      </header>
+      {group.can_manage ? (
+        <>
+          {!agents && <PullRequestSettings group={group} />}
+          {!agents && <h2 className="text-title2 text-ink-primary">Git and merge settings</h2>}
+          <ConfigurationEditor
+            scope={group}
+            surface={surface}
+            project={null}
+            effectiveConfig={null}
+            canEdit
+            onDirtyChange={onDirtyChange}
+          />
+        </>
+      ) : (
+        <p className="max-w-prose text-body text-ink-muted">
+          An administrator manages shared settings. Open a project to see the values it uses.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function SettingsPage({ scope }: { scope: SettingsScope }) {
+  const navigate = useNavigate();
+  const {
+    organization,
+    owner: requestedOwner,
+    project: namedProject,
+  } = useSearch({ strict: false });
+  const { activeProject, activeWorkspace } = useActiveProject();
+  const { initQuery, daemonStatusQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const hostReady = workspaceReady && daemonStatusQuery.data !== undefined;
+  const accessProject = useCheckout(activeProject, scope === "access" && hostReady).label;
+  const canLink = hostReady && initQuery.data?.can_link_accounts === true;
+  const { query: orgs, permissions, canManage } = useOrganizationAccess(hostReady);
+  const serverAdmin = isAdmin && permissions.canCreate;
+  const local = initQuery.data !== undefined && !initQuery.data.capabilities.includes("remote");
+  const selection = useSettingsSelection(scope, activeProject, initQuery.data?.actor_id, hostReady);
+  const { selected: group, registration } = selection;
+  const { setHasUnsavedDraft, blocked, leaveDialog } = useSettingsGuard(
+    scope === "project" && !namedProject,
+  );
   const page = useRef<HTMLDivElement>(null);
-  const previousScope = useRef(scope);
+  const destination = JSON.stringify([scope, selection.id, registration]);
+  const previousScope = useRef(destination);
   useEffect(() => {
-    if (previousScope.current !== scope) page.current?.focus({ preventScroll: true });
-    previousScope.current = scope;
-  }, [scope]);
+    if (previousScope.current !== destination) page.current?.focus({ preventScroll: true });
+    previousScope.current = destination;
+  }, [destination]);
 
   function section() {
     if (scope === "appearance") return <Appearance />;
@@ -1840,7 +2088,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
               ["Signed in as", initQuery.data?.actor_id],
               ["Role", initQuery.data?.role],
               ["Workspace", activeWorkspace],
-              ["Project", activeProject ?? "Default project"],
+              ["Project", accessProject],
             ].map(([key, value]) =>
               value ? (
                 <div key={key} className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3">
@@ -1874,80 +2122,142 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
       );
     }
     switch (scope) {
-      case "person":
-        return (
-          <div className="space-y-6">
-            <ConfigurationEditor
-              key={activeProject}
-              effectiveConfig={null}
-              scope="person"
-              project={activeProject}
-              canEdit={isAdmin}
-              onDirtyChange={setHasUnsavedDraft}
-            />
-            <section className="space-y-2 border-t border-border-subtle pt-5">
-              <h2 className="text-title3 text-ink-primary">Operations</h2>
-              <div className="flex flex-wrap gap-4 text-label">
-                <Link to="/packs" className="text-tone-accent-fg hover:underline">
-                  Packs
-                </Link>
-                <Link to="/providers" className="text-tone-accent-fg hover:underline">
-                  Providers
-                </Link>
-                <Link to="/daemon" className="text-tone-accent-fg hover:underline">
-                  Daemon
-                </Link>
-              </div>
-            </section>
-          </div>
-        );
-      case "project":
-        return <ProjectSettings isAdmin={isAdmin} onDirtyChange={setHasUnsavedDraft} />;
-      case "organization":
-        return (
-          <OrganizationSettings
-            isAdmin={isAdmin}
-            canLink={canLink}
+      case "execution":
+      case "delivery":
+        return group ? (
+          <SharedSettings
+            key={destination}
+            surface={scope}
+            group={group}
             onDirtyChange={setHasUnsavedDraft}
           />
+        ) : (
+          <NoSelection selection={selection} />
         );
-      case "connectors":
+      case "person":
+        return local ? (
+          <ConfigurationEditor
+            key="person"
+            effectiveConfig={null}
+            scope="person"
+            project={null}
+            canEdit={serverAdmin}
+            onDirtyChange={setHasUnsavedDraft}
+          />
+        ) : (
+          <p>Open Yunta locally to manage private settings.</p>
+        );
+      case "projects":
+        return group ? (
+          <SettingsProjects
+            key={destination}
+            group={group}
+            canAdd={serverAdmin}
+            refresh={selection.query.refetch}
+          />
+        ) : (
+          <NoSelection selection={selection} />
+        );
+      case "project":
+        return group && registration ? (
+          <ProjectSettings
+            key={destination}
+            group={group}
+            project={registration}
+            isAdmin={isAdmin}
+            onDirtyChange={setHasUnsavedDraft}
+          />
+        ) : (
+          <NoSelection selection={selection} />
+        );
+      case "policy":
+        return <ServerPolicy isAdmin={serverAdmin} onDirtyChange={setHasUnsavedDraft} />;
+      case "organization":
+        if (orgs.isError)
+          return <ErrorBanner error={orgs.error} onRetry={() => void orgs.refetch()} />;
+        if (!orgs.data) return <LoadingSkeleton rows={2} label="Checking organization access" />;
+        if (!canManage && !permissions.canCreate) {
+          return (
+            <section className="space-y-3">
+              <h1>Organization</h1>
+              <p className="text-body text-ink-muted">
+                You don’t manage any organizations on this server.
+              </p>
+              <Link to="/workspace" className="text-label text-tone-accent-fg hover:underline">
+                View workspaces
+              </Link>
+            </section>
+          );
+        }
+        return <OrganizationSettings canLink={canLink && canManage} />;
+      case "connectors": {
+        const standalone = local ? "personal" : "server";
+        const owner = requestedOwner ?? selection.id;
+        const id =
+          organization ??
+          (owner?.startsWith("organization:") ? owner.slice("organization:".length) : undefined);
+        const target = (org: string | undefined) => (org ? `organization:${org}` : standalone);
+        const settingsLink = (next: "projects" | "delivery", org: string | undefined) => {
+          const key = target(org);
+          if (!selection.groups.some((entry) => ownerKey(entry.owner) === key)) return null;
+          return (
+            <Link
+              to="/settings/$scope"
+              params={{ scope: next }}
+              search={{ owner: key }}
+              className="inline-flex min-h-11 items-center gap-1 text-label font-medium text-tone-accent-fg hover:underline"
+            >
+              {next === "projects" ? "View projects" : "Pull request settings"}
+              <ChevronRight className="size-4" aria-hidden />
+            </Link>
+          );
+        };
         return (
           <Connectors
+            key={id ?? ""}
+            projectsLink={(org) => settingsLink("projects", org)}
+            initialOrganization={id}
+            onOrganizationChange={(org) =>
+              void navigate({
+                to: "/settings/$scope",
+                params: { scope: "connectors" },
+                search: { owner: target(org) },
+                resetScroll: false,
+              })
+            }
+            pullRequestsLink={(org) => settingsLink("delivery", org)}
             onDirtyChange={setHasUnsavedDraft}
             onAccounts={() =>
               void navigate({ to: "/settings/$scope", params: { scope: "accounts" } })
             }
           />
         );
+      }
       case "accounts":
-        return (
-          <div className="space-y-5">
-            {canLink ? (
-              <LinkedAccounts />
-            ) : (
-              <section>
-                <h1>Linked accounts</h1>
-                <p className="mt-1.5 text-body text-ink-muted">
-                  A server admin can link an account for you.
-                </p>
-              </section>
-            )}
-            <Link
-              to="/settings/$scope"
-              params={{ scope: "connectors" }}
-              className="inline-block text-label text-tone-accent-fg hover:underline"
-            >
-              Connectors
-            </Link>
-          </div>
+        return canLink ? (
+          <LinkedAccounts />
+        ) : (
+          <section>
+            <h1>Linked accounts</h1>
+            <p className="mt-1.5 text-body text-ink-muted">
+              A server admin can link an account for you.
+            </p>
+          </section>
         );
     }
   }
 
   return (
     <main className="mx-auto grid w-full min-w-0 max-w-6xl grid-cols-1 gap-3 px-4 py-4 md:px-7 md:py-7 min-[841px]:grid-cols-[13.5rem_minmax(0,1fr)] min-[841px]:gap-10 min-[841px]:py-10 lg:gap-16 lg:px-9 lg:py-12 [overflow-wrap:anywhere] [&_:is(input,select,textarea,button,summary)]:scroll-mt-60 pointer-coarse:[&_button:not([role=switch])]:min-h-[44px]">
-      <SettingsNavigation scope={scope} canLink={canLink} blocked={leave.status === "blocked"} />
+      <SettingsNavigation
+        scope={scope}
+        selection={selection}
+        local={local}
+        serverAdmin={serverAdmin}
+        canLink={canLink}
+        canManageOrganization={canManage}
+        blocked={blocked}
+      />
       <div
         ref={page}
         tabIndex={-1}
@@ -1955,19 +2265,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
       >
         {section()}
       </div>
-      <ConfirmModal
-        open={leave.status === "blocked"}
-        onOpenChange={(open) => {
-          if (!open && leave.status === "blocked") leave.reset();
-        }}
-        title="Discard unsaved changes?"
-        description="Leaving this page discards your changes."
-        confirmLabel="Discard and leave"
-        confirmTone="danger"
-        onConfirm={() => {
-          if (leave.status === "blocked") leave.proceed();
-        }}
-      />
+      {leaveDialog}
     </main>
   );
 }

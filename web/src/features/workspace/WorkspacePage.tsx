@@ -36,12 +36,10 @@ import {
 import { yuntaClient } from "../../protocol/client";
 import type { Access, Role, Workspace } from "../../protocol/generated";
 import {
-  type OrganizationRecord,
   queryKeys,
   type TeamRecord,
   useKnownBridges,
   useMaintenanceState,
-  useOrganizations,
   useTeams,
   useWorkspaceSources,
   useWorkspaces,
@@ -49,6 +47,7 @@ import {
   type WorkspaceAutomation,
   type WorkspaceWorkflowItem,
 } from "../../protocol/queries";
+import { useOrganizationAccess } from "../organizations/useOrganizationAccess";
 import { WorkspaceEditor } from "../work/WorkspaceEditor";
 import {
   type AutomationRuleDraft,
@@ -131,7 +130,7 @@ function formatProjectAccessDisplay({
   canManageCatalog: boolean;
   canManageWorkspace: boolean;
   canConfigureWorkspace: boolean;
-}): { label: string; tone: SemanticTone; detail: string } {
+}): { label: string; tone: SemanticTone; detail: string; canOpen: boolean } {
   const decision = resolveProjectAccess(workspace, project, {
     actorId,
     role,
@@ -143,6 +142,7 @@ function formatProjectAccessDisplay({
     const adminSuffix = canManageWorkspace && !canConfigureWorkspace ? " · delegated admin" : "";
     return {
       label: decision.access,
+      canOpen: true,
       tone: accessTone(decision.access),
       detail: `Effective project access (${scopeNote})${adminSuffix}`,
     };
@@ -150,22 +150,26 @@ function formatProjectAccessDisplay({
   if (canManageWorkspace && !canConfigureWorkspace) {
     return {
       label: "No grant",
+      canOpen: false,
       tone: "neutral",
       detail: "Delegated admin without a run or read grant on this project",
     };
   }
-  return { label: "No grant", tone: "neutral", detail: "No project grant assigned" };
+  return {
+    label: "No grant",
+    tone: "neutral",
+    detail: "No project grant assigned",
+    canOpen: false,
+  };
 }
 
 export function WorkspacePage({ search }: { search: WorkspaceSearchParams }) {
   const { activeWorkspace, activeProject, setActiveProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const workspacesQuery = useWorkspaces(workspaceReady);
-  const organizationsQuery = useOrganizations(workspaceReady);
   const teamsQuery = useTeams(workspaceReady);
 
   const workspaces = workspacesQuery.data?.items ?? [];
-  const organizations = organizationsQuery.data?.items ?? [];
   const teams = teamsQuery.data?.items ?? [];
   const canManageCatalog = Boolean(workspacesQuery.data?.can_manage && !workspacesQuery.isError);
   const workspace = activeWorkspace
@@ -195,7 +199,6 @@ export function WorkspacePage({ search }: { search: WorkspaceSearchParams }) {
       workspacesLoading={workspacesQuery.isLoading}
       workspacesError={workspacesQuery.isError ? workspacesQuery.error : null}
       onRetryWorkspaces={() => void workspacesQuery.refetch()}
-      organizations={organizations}
       teams={teams}
       canManageCatalog={canManageCatalog}
     />
@@ -215,7 +218,6 @@ function WorkspaceHubContent({
   workspacesLoading,
   workspacesError,
   onRetryWorkspaces,
-  organizations,
   teams,
   canManageCatalog,
 }: {
@@ -231,13 +233,13 @@ function WorkspaceHubContent({
   workspacesLoading: boolean;
   workspacesError: unknown;
   onRetryWorkspaces: () => void;
-  organizations: OrganizationRecord[];
   teams: TeamRecord[];
   canManageCatalog: boolean;
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const tab: WorkspaceTab = search.tab ?? "overview";
+  const { organizations, permissions, workspaceAction } = useOrganizationAccess(workspaceReady);
 
   const [editorMode, setEditorMode] = useState<"edit" | "new" | null>(null);
   const [automationEditor, setAutomationEditor] = useState<
@@ -345,14 +347,16 @@ function WorkspaceHubContent({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Link
-              to="/settings/$scope"
-              params={{ scope: "organization" }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-default bg-surface-base px-3 text-label font-medium text-ink-primary hover:bg-ctrl-highlight"
-            >
-              <Building2 className="h-3.5 w-3.5 text-ink-muted" />
-              Organizations &amp; teams
-            </Link>
+            {workspaceAction ? (
+              <Link
+                to="/settings/$scope"
+                params={{ scope: "organization" }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-border-default bg-surface-base px-3 text-label font-medium text-ink-primary hover:bg-ctrl-highlight"
+              >
+                <Building2 className="h-3.5 w-3.5 text-ink-muted" />
+                {workspaceAction}
+              </Link>
+            ) : null}
             {canManageCatalog ? (
               <Button variant="primary" size="sm" onClick={() => setEditorMode("new")}>
                 <Plus className="h-3.5 w-3.5" />
@@ -468,6 +472,7 @@ function WorkspaceHubContent({
   }
 
   const linkedOrg = workspace.organization ? orgById.get(workspace.organization) : undefined;
+  const canManageOrganization = linkedOrg && permissions.canManageOrg(linkedOrg.id);
   const allWorkflows = workflowsQuery.data?.items ?? [];
   const workspaceAutomations = workspace.automations ?? [];
   const activeAutomationsCount = workspaceAutomations.filter((auto) => auto.enabled ?? true).length;
@@ -585,13 +590,15 @@ function WorkspaceHubContent({
             <div className="rounded-md border border-border-subtle bg-surface-base p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-title3 text-ink-primary">Organization &amp; governance</h2>
-                <Link
-                  to="/settings/$scope"
-                  params={{ scope: "organization" }}
-                  className="text-caption text-tone-accent-fg hover:underline"
-                >
-                  Manage →
-                </Link>
+                {canManageOrganization ? (
+                  <Link
+                    to="/settings/$scope"
+                    params={{ scope: "organization" }}
+                    className="text-caption text-tone-accent-fg hover:underline"
+                  >
+                    Manage →
+                  </Link>
+                ) : null}
               </div>
               <dl className="space-y-2 text-body">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -791,15 +798,26 @@ function WorkspaceHubContent({
                         )}
                       </div>
                     </div>
-                    {activeProject !== project ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => setActiveProject(project, workspace.id)}
-                      >
-                        Switch active project
-                      </Button>
-                    ) : null}
+                    {myAccess.canOpen && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {activeProject !== project ? (
+                          <Button size="sm" onClick={() => setActiveProject(project, workspace.id)}>
+                            Switch active project
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Project settings for ${project}`}
+                          onClick={() => {
+                            setActiveProject(project, workspace.id);
+                            void navigate({ to: "/settings/$scope", params: { scope: "project" } });
+                          }}
+                        >
+                          Project settings
+                        </Button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="border-t border-border-subtle pt-3 space-y-2">
@@ -1284,13 +1302,15 @@ function WorkspaceHubContent({
                     : (workspace.organization ?? "Standalone workspace")}
                 </p>
               </div>
-              <Link
-                to="/settings/$scope"
-                params={{ scope: "organization" }}
-                className="text-label text-tone-accent-fg hover:underline"
-              >
-                Organizations &amp; policy →
-              </Link>
+              {canManageOrganization ? (
+                <Link
+                  to="/settings/$scope"
+                  params={{ scope: "organization" }}
+                  className="text-label text-tone-accent-fg hover:underline"
+                >
+                  Organizations &amp; teams
+                </Link>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 py-3">
@@ -1347,6 +1367,7 @@ function WorkspaceHubContent({
 
       {automationEditor && canManageWorkspace ? (
         <AutomationEditorModal
+          workspace={workspace}
           mode={automationEditor.mode}
           initial={automationEditor.mode === "edit" ? automationEditor.value : null}
           existingIds={workspaceAutomations
@@ -1428,6 +1449,7 @@ function StatTile({
 }
 
 function AutomationEditorModal({
+  workspace,
   mode,
   initial,
   existingIds,
@@ -1439,6 +1461,7 @@ function AutomationEditorModal({
   onCancel,
   onSave,
 }: {
+  workspace: Pick<Workspace, "id" | "organization">;
   mode: "new" | "edit";
   initial: WorkspaceAutomation | null;
   existingIds: string[];
@@ -1466,7 +1489,7 @@ function AutomationEditorModal({
       onOpenChange={onCancel}
       maxWidthClass="max-w-[38rem]"
       title={mode === "edit" ? `Edit ${what}` : `New ${what}`}
-      description="Say which requests this holds for and where they go."
+      description="Choose which requests to match and where to send them."
       dismissDisabled={busy}
       footer={
         <>
@@ -1496,6 +1519,8 @@ function AutomationEditorModal({
         <div className="grid gap-3 sm:grid-cols-2">
           <AutomationRuleFields
             draft={draft}
+            workspace={workspace.id}
+            organization={workspace.organization}
             projects={projects}
             workflows={workflows}
             datalistId="automation-modal-workflows"

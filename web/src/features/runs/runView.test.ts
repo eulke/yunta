@@ -36,6 +36,19 @@ it("names the first to expire of the decisions its reader may answer, then the o
   expect(namedDecision(run({}))).toBeUndefined();
 });
 
+it("keeps a pull request wait out of the reader's and approvers' work", () => {
+  const watch = decision("watch", { kind: "pull_request", expires_at: 1 });
+  const watching = run({ decisions: [watch] });
+  expect(runGroup(watching)).toBe("running");
+  expect(runStands(watching)).toEqual({ mark: "running", word: "watching the pull request" });
+  expect(stepStands(watching, "ship", { kind: "waiting", on: "pull_request" })).toEqual(
+    runStands(watching),
+  );
+  const both = run({ decisions: [watch, decision("approve", someoneElses)] });
+  expect(namedDecision(both)?.id).toBe("approve");
+  expect(runGroup(both)).toBe("waiting_for_approver");
+});
+
 it.each<[string, Partial<RunView>, string, string]>([
   ["asks its reader", { decisions: [decision("a")] }, "Needs you", "needs you"],
   [

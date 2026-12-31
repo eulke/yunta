@@ -97,12 +97,15 @@ impl Person {
             }
             BridgeCommand::Stop => self.send("run.stop", &RunIdParams { run_id }).await,
             BridgeCommand::Close => self.send("run.close", &RunIdParams { run_id }).await,
-            BridgeCommand::Resume { runner, model } => {
+            BridgeCommand::Resume {
+                agent_profile,
+                model,
+            } => {
                 let resume = ResumeSubmission {
                     resume: RunResumeParams {
                         run_id,
                         grant: None,
-                        runner_override: runner,
+                        agent_profile_override: agent_profile,
                         model,
                     },
                     return_after_commit: true,
@@ -166,7 +169,7 @@ impl Person {
         }
         let of_run = self.run(run).await?.decisions.into_iter();
         let open: Vec<_> = of_run
-            .filter(|held| held.open)
+            .filter(|held| held.asks_person())
             .map(|held| held.id)
             .collect();
         match open.as_slice() {

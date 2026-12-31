@@ -15,7 +15,7 @@ use super::piece::Does;
 use super::RunWindowView;
 use crate::run_window::{Evidence, RecordSection};
 use crate::theme::DesktopTheme;
-use crate::views::components::{Icon, RunnerMark};
+use crate::views::components::{AgentProfileMark, Icon};
 use crate::views::picker::{beside, select_list, select_option, Room, Select};
 
 /// The width a select may take. Two reviewers of one step differ in the end of their names, which
@@ -27,7 +27,7 @@ pub(super) const OPEN_RECORD: Does = Does::Show(Evidence::Record(RecordSection::
 #[derive(Debug, Clone)]
 pub(super) struct Value {
     pub(super) label: SharedString,
-    pub(super) runner: Option<RunnerMark>,
+    pub(super) agent_profile: Option<AgentProfileMark>,
     pub(super) picked: bool,
     pub(super) does: Does,
 }
@@ -141,9 +141,9 @@ impl RunWindowView {
                     )
                 } else {
                     value
-                        .runner
+                        .agent_profile
                         .as_ref()
-                        .map(|runner| runner.draw(&id, &t, 18.).into_any_element())
+                        .map(|agent_profile| agent_profile.draw(&id, &t, 18.).into_any_element())
                 };
                 select_option(
                     id.into(),

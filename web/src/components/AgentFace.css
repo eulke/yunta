@@ -1,0 +1,54 @@
+.agent-face {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  background-color: var(--face-ink);
+  mask: var(--face) center / contain no-repeat;
+}
+
+.agent-face[data-face="helmet"] {
+  --face: url("../brand/profiles/helmet.svg");
+  --face-ink: var(--s-dataviz-0);
+}
+
+.agent-face[data-face="robot"] {
+  --face: url("../brand/profiles/robot.svg");
+  --face-ink: var(--s-dataviz-1);
+}
+
+.agent-face[data-face="cat"] {
+  --face: url("../brand/profiles/cat.svg");
+  --face-ink: var(--s-dataviz-7);
+}
+
+.agent-face[data-face="owl"] {
+  --face: url("../brand/profiles/owl.svg");
+  --face-ink: var(--s-dataviz-4);
+}
+
+.agent-face[data-face="fox"] {
+  --face: url("../brand/profiles/fox.svg");
+  --face-ink: var(--s-dataviz-2);
+}
+
+.agent-face[data-face="wizard"] {
+  --face: url("../brand/profiles/wizard.svg");
+  --face-ink: var(--s-dataviz-6);
+}
+
+.agent-face[data-face="sprout"] {
+  --face: url("../brand/profiles/sprout.svg");
+  --face-ink: var(--s-dataviz-5);
+}
+
+.agent-face[data-face="astronaut"] {
+  --face: url("../brand/profiles/astronaut.svg");
+  --face-ink: var(--s-dataviz-3);
+}
+
+@media (forced-colors: active) {
+  .agent-face {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+}

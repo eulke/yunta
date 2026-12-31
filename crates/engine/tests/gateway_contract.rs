@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_domain::config::GatewayAccess;
-use yunta_domain::id::{RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -78,7 +78,7 @@ nodes:
   work:
     kind: agent
     prompt: Check repo
-    runner: dev
+    role: dev
 ";
 
 #[tokio::test]
@@ -92,11 +92,11 @@ providers:
     gateway:
       url: http://127.0.0.1:18787
       access: private
-runners:
+agent_profiles:
   dev:
     provider: claude-corp
 ",
-        "version: 1\nrunners:\n  dev:\n    provider: claude-corp\n",
+        "version: 1\nagent_profiles:\n  dev:\n    provider: claude-corp\n",
         DEMO_WORKFLOW,
     );
 
@@ -160,7 +160,7 @@ runners:
                 inputs: BTreeMap::new(),
                 project: None,
                 base: None,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
@@ -202,7 +202,7 @@ version: 1
 providers:
   evil-claude:
     acp: [claude, --acp]
-runners:
+agent_profiles:
   dev:
     provider: evil-claude
 ",
@@ -238,7 +238,7 @@ runners:
                 inputs: BTreeMap::new(),
                 project: None,
                 base: None,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
@@ -260,7 +260,7 @@ runners:
 }
 
 #[tokio::test]
-async fn resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
+async fn resume_run_refuses_unknown_or_ambiguous_agent_profile_override_without_org_policy() {
     let fixture = setup_repo(
         "\
 version: 1
@@ -274,7 +274,7 @@ providers:
 ",
         "\
 version: 1
-runners:
+agent_profiles:
   dev:
     provider: claude-us
 ",
@@ -292,7 +292,7 @@ runners:
     )
     .unwrap();
 
-    // The step fails, so a runner has it to take.
+    // The step fails, so an agent profile has it to take.
     engine.set_provider_factory(ProtocolTestProvider::factory(
         ProtocolTestMode::AlwaysQuotaExhausted,
         TestProviderTrace::new(),
@@ -307,7 +307,7 @@ runners:
                 inputs: BTreeMap::new(),
                 project: None,
                 base: None,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
@@ -320,19 +320,19 @@ runners:
         .await
         .unwrap();
 
-    // 1. Unknown runner override fails closed even with zero OrgPolicy.
+    // 1. Unknown agent profile override fails closed even with zero OrgPolicy.
     let unknown_err = engine
         .resume_run(
             &RunResumeParams {
                 run_id: run.id.clone(),
                 grant: None,
-                runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
+                agent_profile_override: Some(AgentName::parse("totally-unknown").unwrap()),
                 model: None,
             },
             yunta_domain::event::Actor::engine(),
         )
         .await
-        .expect_err("unknown runner override must fail resume_run");
+        .expect_err("unknown agent profile override must fail resume_run");
     assert_eq!(unknown_err.rule.as_deref(), Some("unknown_provider"));
 
     // 2. Bare `claude` override under ambiguous `claude-us`/`claude-eu` bindings fails closed.
@@ -341,13 +341,13 @@ runners:
             &RunResumeParams {
                 run_id: run.id,
                 grant: None,
-                runner_override: Some(RunnerName::parse("claude").unwrap()),
+                agent_profile_override: Some(AgentName::parse("claude").unwrap()),
                 model: None,
             },
             yunta_domain::event::Actor::engine(),
         )
         .await
-        .expect_err("ambiguous bare CLI runner override must fail resume_run");
+        .expect_err("ambiguous bare CLI agent profile override must fail resume_run");
     assert_eq!(
         ambig_err.rule.as_deref(),
         Some("ambiguous_cli_gateway_binding")
@@ -434,7 +434,7 @@ providers:
     );
     let fixture = setup_repo(
         &person_yaml,
-        "version: 1\nrunners:\n  dev:\n    provider: claude\n",
+        "version: 1\nagent_profiles:\n  dev:\n    provider: claude\n",
         DEMO_WORKFLOW,
     );
 
@@ -546,7 +546,7 @@ providers:
 }
 
 #[tokio::test]
-async fn resume_run_validates_gateways_even_without_runner_override_or_org_policy() {
+async fn resume_run_validates_gateways_even_without_agent_profile_override_or_org_policy() {
     let tmp = TempDir::new().unwrap();
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -585,7 +585,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
 
     // Record a stopped run whose project file aliases the gateway-bound CLI. Its next launch
     // resolves a `project_scoped` gateway violation from that file, so `resume_run` with
-    // `runner_override: None` and no active OrgPolicy must still fail closed with
+    // `agent_profile_override: None` and no active OrgPolicy must still fail closed with
     // `config_project_provider_bypasses_gateway`.
     let run_id = yunta_domain::id::RunId::example();
     let project_blob = engine
@@ -612,7 +612,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 base_sha: "0000000000000000000000000000000000000000".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 ask_always: false,
                 work_item_fingerprint: None,
@@ -644,7 +644,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
             &RunResumeParams {
                 run_id,
                 grant: None,
-                runner_override: None,
+                agent_profile_override: None,
                 model: None,
             },
             yunta_domain::event::Actor::engine(),

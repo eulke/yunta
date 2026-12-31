@@ -7,7 +7,7 @@
 //! 2. Presentation crates never depend on execution/core runtime crates (`exec`,
 //!    `engine`, `store`, `providers`, `sandbox`, `environments`, `workspace`, `forge`), except `yunta`
 //!    (composition root).
-//! 3. The domain and provider catalog never depend on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
+//! 3. The domain, forge port and provider catalog never depend on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
 //!    `reqwest`, `axum`, `sqlx`).
 //! 4. `yunta-client` depends only on `yunta-protocol` unconditionally; every transport
 //!    dependency must be optional and owned by a transport feature (`socket`, `https`).
@@ -26,9 +26,9 @@
 //!    permitted only in `yunta-tui`; `crossterm` is forbidden across all workspace crates;
 //!    `yunta-tui` and `yunta-desktop` never depend on each other or on `yunta-domain-wasm`.
 //! 9. A bridge, `yunta-bridge-<name>`, is a program of its own. No crate depends on one, and only
-//!    they depend on their toolkit, `yunta-bridge`, tests included. Of Yunta's crates a bridge uses
-//!    the toolkit alone, as somebody else's does. `yunta-bridge-github` also uses `yunta-forge`,
-//!    which knows the API of GitHub.
+//!    bridges depend on the toolkit, `yunta-bridge`, tests included. Only the matching bridge
+//!    can use a connector. Its only links to Yunta are the forge port,
+//!    domain types and the blocking helper.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -70,6 +70,9 @@ const BRIDGE_TOOLKIT: &str = "yunta-bridge";
 
 /// How the name of every bridge starts.
 const BRIDGES: &str = "yunta-bridge-";
+
+/// A provider implementation shared by a bridge and the daemon.
+const CONNECTORS: &str = "yunta-connector-";
 
 const RUNTIME_CORE_FORBIDDEN_IN_UI: &[&str] = &[
     "yunta-exec",
@@ -193,7 +196,7 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             .collect();
 
         // Rule 1: core and worker isolation.
-        if CORE_CRATES.contains(&pkg_name) {
+        if CORE_CRATES.contains(&pkg_name) || pkg_name.starts_with(CONNECTORS) {
             for dep in &normal_deps {
                 if dep.name.starts_with("surco-")
                     || PRESENTATION_CRATES.contains(&dep.name.as_str())
@@ -232,11 +235,14 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         }
 
         // Rule 3: Configuration and workflow checks stay free of async runtime and I/O.
-        if matches!(pkg_name, "yunta-domain" | "yunta-provider-catalog") {
+        if matches!(
+            pkg_name,
+            "yunta-domain" | "yunta-provider-catalog" | "yunta-forge"
+        ) {
             for dep in &normal_deps {
                 if DOMAIN_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 3] `{pkg_name}` depends on `{}`: domain types, fold, and scheduler must stay pure without async or I/O crates",
+                        "[rule 3] `{pkg_name}` depends on `{}`: keep async and I/O dependencies in runtime adapters",
                         dep.name
                     ));
                 }
@@ -353,20 +359,28 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             }
         }
 
-        // Rule 9: Yunta knows no bridge, and a bridge has nothing that somebody else's would not.
-        let is_bridge = pkg_name.starts_with(BRIDGES);
+        let bridge = pkg_name.strip_prefix(BRIDGES);
         for dep in &pkg.dependencies {
             let name = dep.name.as_str();
-            let allowed = name == BRIDGE_TOOLKIT
-                || (pkg_name == "yunta-bridge-github" && name == "yunta-forge");
-            let why = if name.starts_with(BRIDGES) || (name == BRIDGE_TOOLKIT && !is_bridge) {
-                "Yunta knows no bridge; what a bridge needs of it is a method of the protocol"
-            } else if is_bridge
+            let why = if name.starts_with(BRIDGES) || (name == BRIDGE_TOOLKIT && bridge.is_none()) {
+                "Yunta knows no bridge. Use the protocol for calls from a bridge."
+            } else if let Some(provider) = name.strip_prefix(CONNECTORS) {
+                if bridge == Some(provider) {
+                    continue;
+                }
+                "only the matching bridge can use this connector"
+            } else if pkg_name.starts_with(CONNECTORS)
+                && name.starts_with("yunta-")
+                && !matches!(name, "yunta-blocking" | "yunta-domain" | "yunta-forge")
+            {
+                "a connector implements the forge port independently of the engine"
+            } else if bridge.is_some()
                 && dep.kind == DependencyKind::Normal
                 && name.starts_with("yunta-")
-                && !allowed
+                && name != BRIDGE_TOOLKIT
+                && name != "yunta-forge"
             {
-                "a bridge uses `yunta-bridge` alone; add there what is missing, so that every bridge has it"
+                "a bridge uses its toolkit, the forge port and its own connector"
             } else {
                 continue;
             };
@@ -401,7 +415,7 @@ pub(crate) fn check_windows_cli_graph(meta: &Metadata) -> Vec<String> {
             continue;
         }
         if let Some(&name) = id_to_name.get(curr) {
-            if WINDOWS_FORBIDDEN_ENGINE_CRATES.contains(&name) {
+            if WINDOWS_FORBIDDEN_ENGINE_CRATES.contains(&name) || name.starts_with(CONNECTORS) {
                 violations.push(format!(
                     "[rule 7] Windows dependency graph of `yunta` includes `{name}`: gate daemon/engine dependencies under `cfg(unix)`"
                 ));
@@ -510,11 +524,12 @@ mod tests {
             vec![
                 pkg("yunta-engine", vec![dep("surco-core")]),
                 pkg("yunta-worker", vec![dep("yunta-store")]),
+                pkg("yunta-connector-any", vec![dep("surco-core")]),
             ],
             None,
         );
         let v = check_metadata(&m);
-        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v.len(), 3, "{v:?}");
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 1]") && s.contains("surco-core")));
@@ -539,12 +554,12 @@ mod tests {
             dep["kind"] = json!("dev");
             dep
         };
-        let github = ["yunta-bridge", "yunta-forge", "tokio"].map(dep);
+        let forge = ["yunta-bridge", "yunta-forge", "tokio"].map(dep);
         let bridge = vec![dep("yunta-bridge"), for_tests("yunta-testkit")];
         let toolkit = ["yunta-client", "yunta-domain", "yunta-render"].map(dep);
         let sound = vec![
             pkg("yunta-bridge", toolkit.into()),
-            pkg("yunta-bridge-github", github.into()),
+            pkg("yunta-bridge-forest", forge.into()),
             pkg("yunta-bridge-pager", bridge),
         ];
         let found = check_metadata(&metadata_from_packages(sound, None));
@@ -555,7 +570,6 @@ mod tests {
             ("yunta-mcp", dep("yunta-bridge")),
             ("yunta-tui", for_tests("yunta-bridge-pager")),
             ("yunta-bridge", dep("yunta-bridge-pager")),
-            ("yunta-bridge-pager", dep("yunta-forge")),
             ("yunta-bridge-pager", dep("yunta-domain")),
         ] {
             let planted = vec![pkg(package, vec![dependency.clone()])];
@@ -565,12 +579,49 @@ mod tests {
         }
     }
 
+    /// Only a connector's own bridge links its implementation.
     #[test]
-    fn planted_rule_3_domain_depending_on_tokio_fails() {
-        let m = metadata_from_packages(vec![pkg("yunta-domain", vec![dep("tokio")])], None);
-        let v = check_metadata(&m);
-        assert_eq!(v.len(), 1, "{v:?}");
-        assert!(v[0].contains("[rule 3]") && v[0].contains("tokio"));
+    fn planted_rule_9_a_connector_cannot_reach_the_engine_in_either_direction() {
+        let connector = "yunta-connector-forest";
+        let sound = vec![
+            pkg("yunta-bridge-forest", vec![dep(connector)]),
+            pkg(
+                connector,
+                ["yunta-forge", "yunta-blocking", "yunta-domain", "reqwest"]
+                    .map(dep)
+                    .into(),
+            ),
+        ];
+        let found = check_metadata(&metadata_from_packages(sound, None));
+        assert!(found.is_empty(), "{found:?}");
+
+        for (package, dependency) in [
+            ("yunta", dep(connector)),
+            ("yunta", dep_json(connector, false, Some("cfg(unix)"))),
+            ("yunta", dep_json(connector, false, Some("cfg(windows)"))),
+            ("yunta-bridge-pager", dep(connector)),
+            ("yunta-engine", dep(connector)),
+            ("yunta-forge", dep(connector)),
+            ("yunta-worker", dep(connector)),
+            ("yunta-engine", dep("yunta-connector-other")),
+            (connector, dep("yunta-engine")),
+            (connector, dep("yunta-store")),
+        ] {
+            let planted = vec![pkg(package, vec![dependency.clone()])];
+            let found = check_metadata(&metadata_from_packages(planted, None));
+            assert_eq!(found.len(), 1, "{package} with {dependency}: {found:?}");
+            assert!(found[0].contains("[rule 9]"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn planted_rule_3_io_in_domain_or_forge_port_fails() {
+        for (owner, dependency) in [("yunta-domain", "tokio"), ("yunta-forge", "reqwest")] {
+            let m = metadata_from_packages(vec![pkg(owner, vec![dep(dependency)])], None);
+            let v = check_metadata(&m);
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert!(v[0].contains("[rule 3]") && v[0].contains(dependency));
+        }
     }
 
     #[test]

@@ -58,6 +58,8 @@ struct Sender {
 /// An envelope and what all of its destinations have in common.
 struct Submission<'a> {
     auth: &'a AuthContext,
+    /// A local bridge has no access to the daemon user’s private settings.
+    remote_or_bridge: bool,
     /// A managed source needs a fresh link and destination check at admission.
     connector: Option<BridgeName>,
     at_ms: i64,
@@ -248,7 +250,9 @@ impl Dispatcher {
             }
         }
         let said = asked_project.or(target).is_some();
-        let local = !auth.remote && scope.is_none() && local_ctx.is_some() && !said;
+        let remote_or_bridge = bridge.is_some()
+            || !yunta_engine::engine::caller_allows_person(&sender.actor, !auth.remote);
+        let local = !remote_or_bridge && scope.is_none() && local_ctx.is_some() && !said;
         let (base, engine) = match scope {
             Some(scope) => (scope.to_owned(), self.engine_for_project(scope)?),
             None if local => self.resolve_request_project_engine(auth, local_ctx, true)?,
@@ -287,13 +291,13 @@ impl Dispatcher {
             }
             managed_destinations(&catalog, &sender.auth, &sought, installed, rules_only)?
         } else if only_project {
-            let config = config_for_start(&engine, auth.remote).await?;
-            let routes = &config.config.run.ingestion_routes;
+            let config = config_for_start(&engine, remote_or_bridge).await?;
+            let routes = &config.effective.run.ingestion_routes;
             let places = plain(routes);
             checked = Some(config);
             places
         } else {
-            let loaded = engine.shared_config_report(!auth.remote).await;
+            let loaded = engine.shared_config_report(!remote_or_bridge).await;
             let routes = &loaded.effective.run.ingestion_routes;
             plain(routes)
         };
@@ -316,6 +320,7 @@ impl Dispatcher {
         }
         let sent = Submission {
             auth,
+            remote_or_bridge,
             connector: bridge.filter(|_| targets.is_some()),
             at_ms,
             sender,
@@ -448,7 +453,7 @@ impl Dispatcher {
         sent: &Submission<'_>,
         to: &Destination,
     ) -> Result<IngestedRun, ProtocolError> {
-        let remote = sent.auth.remote;
+        let remote = sent.remote_or_bridge;
         if let Some(scope) = &sent.auth.project {
             in_scope(scope, &to.project_id)?;
         }
@@ -468,7 +473,7 @@ impl Dispatcher {
                 self.check_unattended_start(
                     &to.project_id,
                     &engine,
-                    &config.config,
+                    &config.effective,
                     &request,
                     !remote,
                     remote,
@@ -556,11 +561,7 @@ async fn config_for_start(
 ) -> Result<PreloadedStartConfig, ProtocolError> {
     let loaded = engine.shared_config_report(!remote).await;
     loaded.check_for_start(remote)?;
-    Ok(PreloadedStartConfig {
-        config: loaded.effective,
-        revision: loaded.revision,
-        project_raw_bytes: loaded.project_raw_bytes,
-    })
+    Ok(loaded)
 }
 
 /// Refuses an item that `bridge` brings as somebody else's.

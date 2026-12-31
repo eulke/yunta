@@ -119,7 +119,8 @@ pub async fn execute_run_tasks(
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let loads = crate::reach::loads(wf_node, &checked.workflow.defaults, &state.config);
-    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
+    let agent_profiles =
+        line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp
@@ -162,7 +163,7 @@ pub async fn execute_run_tasks(
                     spec_from: None,
                     bound_at,
                     run_tree: &run_tree,
-                    runners: &runners,
+                    agent_profiles: &agent_profiles,
                     launch_config: &launch_config,
                     loads,
                     secrets: &node_secrets,
@@ -239,7 +240,7 @@ pub async fn execute_run_tasks(
                 task: None,
                 role: None,
             };
-            let cut = CutSession::find(events, work, &runners);
+            let cut = CutSession::find(events, work, &agent_profiles);
             let outcome = Box::pin(run_confined_session(
                 engine,
                 SessionInvocation {
@@ -255,7 +256,7 @@ pub async fn execute_run_tasks(
                     tree: run_tree.clone(),
                     base_commit: state.head_commit.clone(),
                     prior_proof_base: None,
-                    runners: runners.clone(),
+                    agent_profiles: agent_profiles.clone(),
                     prompt_body,
                     context_sections,
                     decision_resolutions,
@@ -445,7 +446,7 @@ pub async fn execute_run_tasks(
                 spec_from: spec_from.as_ref().map(|(_, from)| from),
                 bound_at: sequence,
                 run_tree: &run_tree,
-                runners: &runners,
+                agent_profiles: &agent_profiles,
                 launch_config: &launch_config,
                 loads,
                 secrets: &node_secrets,
@@ -656,7 +657,7 @@ pub(super) async fn work_on_step(
         visit,
         tasks_node,
         plan,
-        runners,
+        agent_profiles,
         launch_config,
         ..
     } = *of;
@@ -814,7 +815,7 @@ pub(super) async fn work_on_step(
         task: Some(&task.id),
         role: None,
     };
-    let cut = CutSession::find(plan_events, work, runners);
+    let cut = CutSession::find(plan_events, work, agent_profiles);
     let checkout = if !restored_tree && cut.is_none() {
         ProofCheckout::Fresh
     } else if cut.is_some()
@@ -947,7 +948,7 @@ pub(super) async fn work_on_step(
         tree: tree.clone(),
         base_commit: base_commit.clone(),
         prior_proof_base: prior_base.map(str::to_owned),
-        runners: runners.to_vec(),
+        agent_profiles: agent_profiles.to_vec(),
         prompt_body,
         context_sections,
         decision_resolutions,
@@ -2426,13 +2427,13 @@ mod tests {
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let wf = yunta_domain::workflow::parse_workflow(
             r#"
 version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   proofs: {kind: agent, prompt: Prove, after: [plan], outputs: {checks: spec}}
@@ -2744,12 +2745,12 @@ nodes:
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let wf = yunta_domain::workflow::parse_workflow(r#"
 version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   proofs: {kind: agent, when: 'count(run.changed) == 0', prompt: Prove, context: [nodes.plan.tasks], outputs: {checks: spec}}
@@ -2837,12 +2838,12 @@ nodes:
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let wf=yunta_domain::workflow::parse_workflow(r#"
 version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, shows: [nodes.plan.tasks, changes], options: [{id: ok, label: Approve}]}
@@ -2930,13 +2931,13 @@ nodes:
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let wf = yunta_domain::workflow::parse_workflow(
             r#"
 version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0 && open("major") == 0', outputs: {tasks: tasks}}
   approve: {kind: gate, shows: ["nodes.plan.tasks?"], options: [{id: ok, label: Approve}]}
@@ -2992,7 +2993,7 @@ nodes:
         let other_wf = yunta_domain::workflow::parse_workflow(
             r#"
 version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, shows: [nodes.plan.tasks], options: [{id: ok, label: Approve}]}
@@ -3131,13 +3132,13 @@ nodes:
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners:\n  worker: {provider: claude}\n",
+            "version: 1\nagent_profiles:\n  worker: {provider: claude}\n",
         )
         .unwrap();
         let source = r#"
 version: 1
 defaults:
-  runner: worker
+  role: worker
   on_failure: { "*": ask }
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}

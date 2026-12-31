@@ -35,14 +35,14 @@ const test = testOver({
     [...FILES, "tests/retry.rs", OUTSIDE].map((file: string) => [file, "// A line.\n".repeat(40)]),
   ),
   config: `project: { base: main }
-runners:
+agent_profiles:
   planner: { provider: claude, model: haiku }
   builder: { provider: claude, model: opus, effort: high }
 `,
   workflows: {
     build: `  plan:
     kind: agent
-    runner: planner
+    role: planner
     permissions: read
     network: none
     prompt: Plan it. \${inputs.request}

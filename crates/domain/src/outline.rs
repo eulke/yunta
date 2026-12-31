@@ -47,12 +47,13 @@ use crate::event::{
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{NodeVisitState, OpenDecision, RunState, Work};
 use crate::grant::who_reached;
-use crate::id::{DecisionId, NodeId, NodePath, RunnerName, SessionId, Timestamp};
+use crate::id::{AgentName, DecisionId, NodeId, NodePath, SessionId, Timestamp};
 use crate::mark::{Mark, Marked};
 use crate::model::capital;
 #[cfg(feature = "full")]
 use crate::plan::telling;
 use crate::plan::work::PlanStepsNow;
+use crate::pull_request::{PullRequestFacts, PullRequestSettings, PullRequestSignal};
 use crate::scheduler::{
     asks_always, expiry_option, foreseen_walk, next, next_for_call, nodes_inputs_rule_out,
     prefix_step, project_call_state, standing_given_answer, walk_progress, Step, Visit, Walk,
@@ -97,19 +98,19 @@ pub struct RouteStop {
     /// Its visits, once the run had to come back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign: Option<VisitsSign>,
-    /// The runners the sessions of an agent start on, before their fallbacks: one for each of
+    /// The roles the sessions of an agent start on, before their fallbacks: one for each of
     /// its reviewers. Empty for every other kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runners: Vec<RunnerName>,
+    pub roles: Vec<AgentName>,
 }
 
 impl RouteStop {
-    /// Whom a person talks to at the stop, known before anybody is there: its one runner. Which
+    /// Whom a person talks to at the stop, known before anybody is there: its one role. Which
     /// of several reviewers answers is known once one of them is at work.
     #[must_use]
-    pub fn only_runner(&self) -> Option<&RunnerName> {
-        match self.runners.as_slice() {
-            [runner] => Some(runner),
+    pub fn only_role(&self) -> Option<&AgentName> {
+        match self.roles.as_slice() {
+            [role] => Some(role),
             _ => None,
         }
     }
@@ -344,6 +345,9 @@ pub fn gate_question(gate: Option<&GateNode>, node: &NodePath, shows_a_plan: boo
     let shows_the_work = gate.is_some_and(shows_changes);
     match gate.and_then(GateNode::says) {
         Some(message) => message.to_owned(),
+        None if gate.is_some_and(GateNode::observes_pull_request) => {
+            "Watching the pull request".to_owned()
+        }
         None if shows_a_plan && !shows_the_work => "Approve the plan?".to_owned(),
         None => format!("Decision on {node}"),
     }
@@ -366,7 +370,7 @@ struct RouteStep<'a> {
     answer: Option<&'a GateOption>,
     /// The step this one waits on to know whether it runs.
     decided_by: Option<&'a NodeId>,
-    runners: Vec<RunnerName>,
+    roles: Vec<AgentName>,
 }
 
 impl RouteStep<'_> {
@@ -386,7 +390,7 @@ impl RouteStep<'_> {
             },
             standing: self.standing,
             sign: self.sign.clone(),
-            runners: self.runners.clone(),
+            roles: self.roles.clone(),
         }
     }
 }
@@ -589,8 +593,8 @@ impl<'a> Route<'a> {
                     sign: route.visits().sign_of_node(&NodePath::from_node(id)),
                     answer: given.filter(|_| standing == StepStanding::Answered),
                     decided_by: deciders.get(id).copied().filter(|_| !on_the_way),
-                    runners: (node.seats(&plan.workflow.defaults).into_iter())
-                        .map(|seat| seat.runner)
+                    roles: (node.seats(&plan.workflow.defaults).into_iter())
+                        .map(|seat| seat.agent_profile)
                         .collect(),
                 })
             })
@@ -682,7 +686,7 @@ impl<'a> Route<'a> {
             node: Some(node),
             standing: standing.filter(|_| !is_a_step)?,
             sign: self.visits().sign(&judged),
-            runners: Vec::new(),
+            roles: Vec::new(),
         })
     }
 
@@ -754,7 +758,7 @@ impl<'a> Route<'a> {
                     label: format!("steps depend on {decider}"),
                     standing: *standing,
                     sign: None,
-                    runners: Vec::new(),
+                    roles: Vec::new(),
                 }],
                 _ => steps.iter().map(RouteStep::stop).collect(),
             })
@@ -935,6 +939,22 @@ impl<'a> Route<'a> {
         if !asks.says_the_pull_request {
             parts.extend(pull_request.map(|pull_request| pull_request.outcome));
         }
+        for step in self.steps.iter().filter(|step| self.runs_for_certain(step)) {
+            match &step.node.kind {
+                NodeKind::Gate(gate) if gate.observes_pull_request() => {
+                    parts.push(format!(
+                        "waits until {}",
+                        pull_request_conditions(gate, None, |_| true)
+                    ));
+                }
+                NodeKind::PullRequest(pr) => {
+                    if let Some(settings) = pr.set {
+                        parts.extend(pull_request_changes(settings));
+                    }
+                }
+                _ => {}
+            }
+        }
         format!("{}.", capital(&enumeration(&parts, "and")))
     }
 
@@ -1110,7 +1130,7 @@ impl<'a> Route<'a> {
             .nodes
             .iter()
             .filter_map(|(id, node)| match &node.kind {
-                NodeKind::PullRequest(pull_request) => Some((id, node, pull_request)),
+                NodeKind::PullRequest(pr) if pr.publishes() => Some((id, node, pr)),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1186,6 +1206,120 @@ fn pull_request_name(pull_request: &PullRequestNode, project_base: Option<&str>)
         .map(str::trim)
         .find(|base| !base.is_empty());
     base.map_or_else(|| kind.to_owned(), |base| format!("{kind} to {base}"))
+}
+
+/// Actions a settings step takes on the existing pull request, as clauses after “it”.
+pub fn pull_request_changes(settings: PullRequestSettings) -> impl Iterator<Item = String> {
+    [
+        settings.draft.map(|draft| {
+            if draft {
+                "returns the PR to draft"
+            } else {
+                "takes the PR out of draft"
+            }
+        }),
+        settings.wip.map(|wip| {
+            if wip {
+                "marks the PR as work in progress"
+            } else {
+                "clears the WIP marker"
+            }
+        }),
+        settings.auto_merge.map(|enable| {
+            if enable {
+                "enables automatic merge"
+            } else {
+                "disables automatic merge"
+            }
+        }),
+        settings
+            .queued
+            .map(|_| "removes the PR from the merge queue"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+}
+
+/// What a signal gate still waits for. An observation of another decision or revision
+/// cannot shorten this list, even if both waits use the same option names.
+#[must_use]
+pub fn pull_request_wait(state: &RunState, open: &OpenDecision, gate: &GateNode) -> Option<String> {
+    if !matches!(open.kind, DecisionKind::Gate | DecisionKind::PullRequest)
+        || !gate.observes_pull_request()
+    {
+        return None;
+    }
+    let observed = state
+        .pull_request
+        .as_ref()
+        .filter(|pr| {
+            pr.head_sha == state.head_commit && pr.observed_for.as_ref() == Some(&open.decision)
+        })
+        .and_then(|pr| pr.facts.as_deref());
+    let conditions = pull_request_conditions(gate, observed, |option| {
+        open.menu
+            .iter()
+            .any(|entry| entry.offered && entry.id == option.id)
+    });
+    Some(format!("Waits until {conditions}"))
+}
+
+/// Each route names conditions that hold together. Any offered route can end the wait.
+fn pull_request_conditions(
+    gate: &GateNode,
+    observed: Option<&PullRequestFacts>,
+    offered: impl Fn(&GateOption) -> bool,
+) -> String {
+    let alternatives = gate
+        .options
+        .iter()
+        .filter(|option| offered(option))
+        .filter_map(|option| {
+            let conditions = option.pull_request_signals();
+            (!conditions.is_empty()).then(|| outstanding_signals(conditions, observed))
+        })
+        .collect::<Vec<_>>();
+    if alternatives.is_empty() {
+        return "the pull request merges or closes".to_owned();
+    }
+    enumeration(&alternatives, "or")
+}
+
+fn outstanding_signals(
+    signals: &[PullRequestSignal],
+    observed: Option<&PullRequestFacts>,
+) -> String {
+    let mut pending = Vec::new();
+    if let Some(facts) = observed {
+        for signal in signals {
+            for &condition in signal.conditions() {
+                if !facts.matches(condition) && !pending.contains(&condition) {
+                    pending.push(condition);
+                }
+            }
+        }
+    }
+    let needed = if pending.is_empty() {
+        signals
+    } else {
+        &pending
+    };
+    if let [first, second, rest @ ..] = needed {
+        if rest.len() > 1 {
+            return format!(
+                "{}, {} and {} more conditions hold",
+                first.label(),
+                second.label(),
+                rest.len()
+            );
+        }
+    }
+    let together = needed
+        .iter()
+        .map(|signal| signal.label().to_owned())
+        .collect::<Vec<_>>();
+    enumeration(&together, "and")
 }
 
 fn gates_deciding<'a>(node: &Node, plan: &'a CheckedWorkflow) -> BTreeSet<&'a NodeId> {
@@ -1522,6 +1656,9 @@ impl<'a> Progress<'a> {
         };
         let sends_back = |option: &DecisionOption| option.offered && option.to.is_some();
         match self.gate_of(open) {
+            Some((_, gate)) if gate.observes_pull_request() => {
+                Moment::at(Stage::Asks, "Watching the pull request")
+            }
             Some((_, gate)) if gate.external.is_some() => {
                 Moment::at(Stage::Asks, "Waiting for the pull request")
             }
@@ -1551,7 +1688,11 @@ impl<'a> Progress<'a> {
     fn gate_of(&self, open: &OpenDecision) -> Option<(&'a CheckedWorkflow, &'a GateNode)> {
         let plan = self.plan_of(&open.node)?;
         match &plan.workflow.nodes.get(&open.node.leaf())?.kind {
-            NodeKind::Gate(gate) if open.kind == DecisionKind::Gate => Some((plan, gate)),
+            NodeKind::Gate(gate)
+                if matches!(open.kind, DecisionKind::Gate | DecisionKind::PullRequest) =>
+            {
+                Some((plan, gate))
+            }
             _ => None,
         }
     }
@@ -1693,6 +1834,15 @@ impl<'a> Progress<'a> {
             return asks.line().into();
         }
         let gate = self.gate_of(open).map(|(_, gate)| gate);
+        if let Some(mut text) = gate.and_then(|gate| pull_request_wait(self.state, open, gate)) {
+            let at = open
+                .expires_at
+                .filter(|_| self.answers_itself(open).is_some());
+            if at.is_some() {
+                text.push_str(". Times out");
+            }
+            return Outlook { text, at };
+        }
         if gate.is_some_and(|gate| gate.external.is_some()) {
             let becomes = open.menu.iter().filter(|option| option.offered);
             let becomes = becomes.map(|option| match option.id.as_str() {
@@ -2116,7 +2266,7 @@ nodes:
 
     /// A workflow another one calls: it edits.
     const CALLED: &str = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   write: {kind: agent, permissions: edit, scope: tree, prompt: Write it.}
 "#;
@@ -2338,7 +2488,7 @@ nodes:
                 effective_level: None,
                 spend_project: None,
                 ask_always: request.ask_always,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -2548,7 +2698,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 goes_on_from: None,
                 launch: SessionLaunch::example(),
             });
@@ -2609,7 +2759,7 @@ nodes:
 
         fn resumes(&mut self) {
             self.log(EventBody::RunResumed {
-                runner_override: None,
+                agent_profile_override: None,
                 step: None,
                 versions: BTreeMap::new(),
             });
@@ -3346,7 +3496,7 @@ nodes:
                 label: "tests".into(),
                 standing: *standing,
                 sign: None,
-                runners: Vec::new(),
+                roles: Vec::new(),
             };
             current_stop(&standings.iter().map(stop).collect::<Vec<_>>())
         };
@@ -3420,7 +3570,7 @@ nodes:
     /// A workflow of these nodes, with a builder that runs its agents.
     fn of(nodes: &str) -> String {
         format!(
-            "version: 1\ndefaults: {{runner: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}"
+            "version: 1\ndefaults: {{role: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}"
         )
     }
 
@@ -3661,7 +3811,7 @@ nodes:
     #[test]
     fn a_gate_the_inputs_rule_out_is_no_decision() {
         let source = format!(
-            "version: 1\ninputs: {{consult: {{type: bool, default: true}}}}\ndefaults: {{runner: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{}",
+            "version: 1\ninputs: {{consult: {{type: bool, default: true}}}}\ndefaults: {{role: builder, on_failure: {{\"*\": ask}}}}\nnodes:\n{}",
             gate("plan", ", when: 'inputs.consult'")
         );
         let decisions = |given: &str| {
@@ -4077,6 +4227,118 @@ nodes:
         );
     }
 
+    /// Reached by: `crates/domain/src/workflow.rs`, `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_wait_names_the_evidence_and_the_expiry() {
+        let source = of(r#"  publish: {kind: pull_request, draft: true}
+  submit: {kind: pull_request, after: [publish], set: {draft: false}}
+  watch:
+    kind: gate
+    external: pull_request
+    after: [submit]
+    expires: 2h
+    on_expiry: timeout
+    options:
+      - {id: ship, on: [ci_passed, approved]}
+      - {id: discuss, on: new_comment}
+      - {id: timeout}
+      - {id: merged}
+      - {id: closed}
+"#);
+        let summary = sentence(&source, "");
+        assert!(summary.contains("opens a draft PR to main"), "{summary}");
+        assert!(summary.contains("takes the PR out of draft"), "{summary}");
+        assert!(summary.contains("waits until CI passes and a reviewer approves this commit or a new comment arrives"), "{summary}");
+        let mut run = Run::start(&source, "");
+        run.does("publish");
+        run.does("submit");
+        run.due = Some(Timestamp::example());
+        run.asks_at("watch");
+        assert_eq!(run.outlook(), Outlook {
+            text: "Waits until CI passes and a reviewer approves this commit or a new comment arrives. Times out".into(),
+            at: run.due,
+        });
+        let open = run.state.open_decisions.values_mut().next().unwrap();
+        open.menu
+            .iter_mut()
+            .find(|option| option.id.as_str() == "ship")
+            .unwrap()
+            .offered = false;
+        assert_eq!(
+            run.outlook().text,
+            "Waits until a new comment arrives. Times out"
+        );
+    }
+
+    /// Only the observation for this wait can shorten the list of outstanding conditions.
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_ready_names_what_remains_on_this_revision() {
+        use crate::pull_request::{CiState, PullRequestCi, PullRequestFacts, ReviewState};
+        let mut run = Run::start(
+            &of(r#"  publish: {kind: pull_request}
+  watch: {kind: gate, after: [publish], external: pull_request, options: [{id: handoff, on: ready}, {id: merged}, {id: closed}]}
+"#),
+            "",
+        );
+        run.log(EventBody::PullRequestOpened {
+            number: 7,
+            url: "https://forge.example/pr/7".into(),
+            receipt: Digest::example(),
+            head_branch: "work".into(),
+            base_branch: "main".into(),
+        });
+        run.does("publish");
+        run.asks_at("watch");
+        let head = run.state.head_commit.clone();
+        let observed = |decision| EventBody::PullRequestObserved {
+            number: 7,
+            decision,
+            facts: Box::new(PullRequestFacts {
+                head_sha: head.clone(),
+                base_sha: Some("main".into()),
+                ci: Some(PullRequestCi {
+                    head_sha: head.clone(),
+                    evaluated_sha: head.clone(),
+                    state: CiState::Passed,
+                    checks: vec![crate::pull_request::PullRequestCheck {
+                        name: "Test".into(),
+                        state: CiState::Passed,
+                        url: None,
+                    }],
+                }),
+                review: Some(ReviewState::Approved {
+                    head_sha: head.clone(),
+                    by: "lee".into(),
+                }),
+                unresolved_threads: Some(1),
+                mergeable: Some(true),
+                up_to_date: Some(true),
+                draft: Some(false),
+                wip: Some(false),
+                auto_merge: Some(false),
+                queued: Some(false),
+                ..Default::default()
+            }),
+        };
+        run.log(observed(None));
+        assert_eq!(
+            run.outlook().text,
+            "Waits until the pull request is ready to hand off"
+        );
+        run.log(observed(Some(DecisionId::example())));
+        says(
+            &run,
+            "Watching the pull request",
+            "Waits until all review threads are resolved",
+        );
+        run.commits();
+        assert_eq!(
+            run.outlook().text,
+            "Waits until the pull request is ready to hand off"
+        );
+    }
+
     #[test]
     fn any_other_decision_waits_for_the_answer() {
         for kind in [DecisionKind::Questions, DecisionKind::OutsidePlan] {
@@ -4331,7 +4593,7 @@ nodes:
 ";
         let called = "version: 1
 inputs: {plan: {type: tasks}}
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   work: {kind: tasks, plan: inputs.plan, prompt: Build.}
   look: {kind: command, after: [work], script: 'true'}
@@ -4414,7 +4676,7 @@ nodes:
             "  plan: {kind: agent, permissions: read, prompt: Plan., outputs: {tasks: tasks}}\n";
         let looks = format!(
             "version: 1
-defaults: {{runner: builder, on_failure: {{\"*\": ask}}}}
+defaults: {{role: builder, on_failure: {{\"*\": ask}}}}
 nodes:
   look: {{kind: agent, permissions: read, context: [changes], prompt: Look.}}
 {}",
@@ -4433,7 +4695,7 @@ nodes:
 
         let builds = "version: 1
 inputs: {plan: {type: tasks}}
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   work: {kind: tasks, plan: inputs.plan, prompt: Build.}
 ";
@@ -4540,26 +4802,26 @@ nodes:
 
     #[test]
     fn each_agent_says_whom_a_person_talks_to_there() {
-        let nodes = "  own: {kind: agent, runner: triage, prompt: Sort it.}
+        let nodes = "  own: {kind: agent, role: triage, prompt: Sort it.}
   default: {kind: agent, prompt: Do it.}
-  both: {kind: agent, runners: [reviewer, reviewer-alt], prompt: Read it.}
+  both: {kind: agent, roles: [reviewer, reviewer-alt], prompt: Read it.}
   tests: {kind: command, run: test}
   called: {kind: call, workflow: audit}
 ";
         let settled = gate("accept", ", after: [own, default, both], shows: [findings]");
-        let runners = |source: &str| -> Vec<String> {
+        let agent_profiles = |source: &str| -> Vec<String> {
             let (state, plan) = request(source, "");
             let route = Route::of(&state, &plan, &BTreeMap::new());
             let stops = route.stops().into_iter();
             stops
                 .map(|stop| {
-                    let runners: Vec<_> = stop.runners.iter().map(RunnerName::as_str).collect();
-                    format!("{}: {}", stop.label, runners.join(", "))
+                    let agent_profiles: Vec<_> = stop.roles.iter().map(AgentName::as_str).collect();
+                    format!("{}: {}", stop.label, agent_profiles.join(", "))
                 })
                 .collect()
         };
         assert_eq!(
-            runners(&of(&format!("{nodes}{settled}"))),
+            agent_profiles(&of(&format!("{nodes}{settled}"))),
             [
                 "own: triage",
                 "default: builder",

@@ -1,40 +1,159 @@
-//! Routes, public options, access grants and suspension are metadata changes. A revocation
-//! first fences the listener and then retries provider and store cleanup in order.
+//! Access and project grants take effect only after any required second review.
+//! Revocation first fences the account, then retries provider and store cleanup in order.
 
 use std::collections::BTreeMap;
 
 use yunta_domain::id::BridgeName;
+use yunta_domain::settings::SettingsOwner;
 use yunta_protocol::connectors::exchange::Grant;
 use yunta_protocol::connectors::{
-    ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorMode,
-    ConnectorOptions, ConnectorPermissions, ConnectorScope, ConnectorSettings, ConnectorState,
+    ConnectorAccess, ConnectorAction, ConnectorAudit, ConnectorCatalog, ConnectorListener,
+    ConnectorMode, ConnectorOptions, ConnectorPermissions, ConnectorScope, ConnectorSettings,
+    ConnectorState, ProposedDelivery,
 };
 use yunta_protocol::error::ProtocolError;
 
 use super::records::{Retirement, Stage};
-use super::{blocked, invalid, now_ms, Connection, Connectors, Review, Status};
+use super::selection::{DeliveryProposal, ProjectGrant};
+use super::{blocked, invalid, now_ms, Connection, Connectors, Registry, Review, Status};
 use crate::dispatch::connector_routes::resolve_scope;
 
+impl Connection {
+    fn withdraw_project(&mut self, owner: &SettingsOwner, project: &str) -> bool {
+        let mut changed = self.projects.for_owner_mut(owner).remove(project).is_some();
+        if let Review::Pending { delivery, .. } = &mut self.review {
+            if let Some(proposal) =
+                delivery.take_if(|p| p.project == project && p.owner.as_ref() == Some(owner))
+            {
+                if let Some(by) = proposal.previous_approval {
+                    self.review = Review::Approved { by };
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn enable_project(
+        &mut self,
+        actor: &str,
+        owner: &SettingsOwner,
+        project: &str,
+        grant: ProjectGrant,
+        requires_approval: bool,
+    ) -> Result<(), ProtocolError> {
+        if requires_approval {
+            let Review::Approved { by } = &self.review else {
+                return Err(blocked());
+            };
+            self.review = Review::Pending {
+                by: actor.to_owned(),
+                access: None,
+                delivery: Some(Box::new(DeliveryProposal {
+                    owner: Some(owner.clone()),
+                    project: project.to_owned(),
+                    grant,
+                    previous_approval: Some(by.clone()),
+                })),
+            };
+        } else {
+            self.projects
+                .for_owner_mut(owner)
+                .insert(project.to_owned(), grant);
+        }
+        Ok(())
+    }
+}
+
 impl Connectors {
-    pub(crate) async fn settings(
+    /// A replacement retires only this provider's previous grant. An explicit
+    /// withdrawal covers the owner's other providers, including dormant grants.
+    pub(crate) fn set_project_grant(
+        &self,
+        book: &mut Registry,
+        owner: &SettingsOwner,
+        project: &str,
+        actor: &str,
+        replacement: Option<(&BridgeName, ProjectGrant)>,
+    ) -> Result<Vec<BridgeName>, ProtocolError> {
+        let provider = match &replacement {
+            Some((id, _)) => {
+                let selected = book.get(id)?;
+                if selected.organization.as_deref() != owner.organization() {
+                    return Err(blocked());
+                }
+                Some(selected.provider.clone())
+            }
+            None => None,
+        };
+        let mut listeners = Vec::new();
+        for entry in book.entries.values_mut().filter(|entry| {
+            entry.organization.as_deref() == owner.organization()
+                && provider.as_ref().is_none_or(|name| name == &entry.provider)
+        }) {
+            let selected = replacement.as_ref().filter(|(id, _)| *id == &entry.id);
+            if selected.is_some_and(|(_, grant)| {
+                entry.projects.for_owner(owner).get(project) == Some(grant)
+            }) {
+                continue;
+            }
+            let removed = entry.withdraw_project(owner, project);
+            if let Some((_, grant)) = selected {
+                entry.enable_project(
+                    actor,
+                    owner,
+                    project,
+                    grant.clone(),
+                    self.limits().require_approval,
+                )?;
+            } else if !removed {
+                continue;
+            }
+            entry.bump()?;
+            // A missing package cannot block withdrawal. Keep only the ports still in use.
+            if selected.is_none() && !self.programs.contains_key(&entry.provider) {
+                entry.bindings.retain(|source, _| {
+                    entry.policy.routes.contains_key(source)
+                        || entry.projects.values().any(|grant| &grant.source == source)
+                });
+                continue;
+            }
+            self.rebind(entry)?;
+            if !entry.removing() {
+                listeners.push(entry.id.clone());
+            }
+        }
+        Ok(listeners)
+    }
+
+    /// Consent is already committed. Refresh live listeners outside the writer
+    /// lock, even when a different account in the same edit is unavailable.
+    pub(crate) async fn refresh_delivery_listeners(&self, ids: Vec<BridgeName>) {
+        if ids.is_empty() {
+            return;
+        }
+        let (Ok(daemon), Ok(book)) = (self.require_leader(), self.registry()) else {
+            return;
+        };
+        for id in ids {
+            let Ok(entry) = book.get(&id) else { continue };
+            if let Ok(program) = self.program(&entry.provider) {
+                program.reconcile(&daemon, entry).await;
+            }
+        }
+    }
+
+    pub(crate) async fn state_and_listeners(
         &self,
         entry: &Connection,
-        permissions: ConnectorPermissions,
-    ) -> Result<ConnectorSettings, ProtocolError> {
+    ) -> Result<(ConnectorState, Vec<ConnectorListener>), ProtocolError> {
         let program = self.program(&entry.provider)?;
         let (listeners, locked) = program.listeners(entry).await;
         let now = now_ms();
         let limits = self.limits();
-        let requested_by = entry.requester().map(str::to_owned);
-        let proposed_access = match &entry.review {
-            Review::Pending { access, .. } if permissions.delegate || permissions.approve => {
-                access.as_deref().cloned()
-            }
-            _ => None,
-        };
         let state = match &entry.status {
             Status::Revoking | Status::Retiring => ConnectorState::Revoking,
-            _ if requested_by.is_some() => ConnectorState::AwaitingApproval,
+            _ if entry.requester().is_some() => ConnectorState::AwaitingApproval,
             Status::Suspended => ConnectorState::Suspended,
             Status::Reconnect => ConnectorState::Reconnect,
             Status::Active
@@ -52,14 +171,52 @@ impl Connectors {
             }
             Status::Active => ConnectorState::Stopped,
         };
+        Ok((state, listeners))
+    }
+
+    /// A pending proposal can outlive a project move or a change of host mode.
+    /// Its destination belongs only to the owner that requested approval.
+    fn proposal_owner<'a>(
+        &self,
+        proposal: &'a DeliveryProposal,
+        organization: Option<&str>,
+    ) -> Result<&'a SettingsOwner, ProtocolError> {
+        let owner = proposal.owner.as_ref().ok_or_else(blocked)?;
+        if owner.organization() != organization
+            || self.require_leader()?.delivery_owner(&proposal.project)? != *owner
+        {
+            return Err(blocked());
+        }
+        Ok(owner)
+    }
+
+    pub(crate) async fn settings(
+        &self,
+        entry: &Connection,
+        permissions: ConnectorPermissions,
+    ) -> Result<ConnectorSettings, ProtocolError> {
+        let (state, listeners) = self.state_and_listeners(entry).await?;
+        let proposed_access = match &entry.review {
+            Review::Pending { access, .. } if permissions.delegate || permissions.approve => {
+                access.as_deref().cloned()
+            }
+            _ => None,
+        };
+        let proposed_delivery = entry
+            .proposed_delivery()
+            .filter(|_| permissions.delegate || permissions.approve)
+            .filter(|p| {
+                self.proposal_owner(p, entry.organization.as_deref())
+                    .is_ok()
+            })
+            .map(|proposal| ProposedDelivery {
+                project: proposal.project.clone(),
+                repository: proposal.grant.repository.name.clone(),
+            });
         Ok(ConnectorSettings {
             id: entry.id.clone(),
             revision: entry.revision,
-            account: entry
-                .account_label
-                .as_ref()
-                .unwrap_or(&entry.account)
-                .clone(),
+            account: entry.display_account().to_owned(),
             state,
             policy: entry.policy.clone(),
             options: entry.options.clone(),
@@ -67,11 +224,12 @@ impl Connectors {
             access: (permissions.delegate || proposed_access.is_some())
                 .then(|| entry.access.clone()),
             proposed_access,
+            proposed_delivery,
             permissions,
             authentication: entry.authentication,
             authorized_at_ms: entry.authorized_at_ms,
             expires_at_ms: entry.expires_at_ms,
-            requested_by,
+            requested_by: entry.requester().map(str::to_owned),
         })
     }
 
@@ -133,7 +291,6 @@ impl Connectors {
         entry.bump()?;
         if let Some(routes) = routes {
             entry.policy.routes = routes;
-            entry.bindings = program.bindings(entry, &entry.policy, false)?;
         }
         if let Some(values) = options {
             entry.options = values;
@@ -201,7 +358,12 @@ impl Connectors {
                         "Update this connection to meet organization policy.",
                     ));
                 }
-                let Review::Pending { by, access } = &mut entry.review else {
+                let Review::Pending {
+                    by,
+                    access,
+                    delivery,
+                } = &mut entry.review
+                else {
                     return Err(blocked());
                 };
                 if by == actor {
@@ -209,6 +371,13 @@ impl Connectors {
                 }
                 if let Some(proposed) = access.take() {
                     entry.access = *proposed;
+                }
+                if let Some(proposed) = delivery.take() {
+                    let owner = self.proposal_owner(&proposed, entry.organization.as_deref())?;
+                    entry
+                        .projects
+                        .for_owner_mut(owner)
+                        .insert(proposed.project, proposed.grant);
                 }
                 entry.review = Review::Approved {
                     by: actor.to_owned(),
@@ -256,7 +425,7 @@ impl Connectors {
         let entry = book.get(id)?;
         let program = self.program(&entry.provider)?;
         if entry.removing() {
-            program.stop(id).await;
+            program.stop(entry).await;
             self.finish_removal(entry).await?;
         } else {
             program.reconcile(&daemon, entry).await;

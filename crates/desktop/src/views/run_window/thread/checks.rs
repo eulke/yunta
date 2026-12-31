@@ -57,7 +57,7 @@ fn line(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
     let open = opens.then(|| tell.screen.is_entry_open(entry));
     let line = Piece::Work(WorkLine {
         label: label.clone().into(),
-        runner: None,
+        agent_profile: None,
         mark: state.mark(),
         word: SharedString::default(),
         visits: sign.clone(),

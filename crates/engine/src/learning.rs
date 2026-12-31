@@ -380,8 +380,11 @@ pub fn trigger_learning_proposals(
             vec![(target_path.clone(), markdown)]
         };
 
+        let remote = engine.load_config().run.forge.remote;
+        engine.check_forge_publication_to(&remote)?;
         let head_sha = commit_learning_branch(
             engine,
+            &remote,
             &base_branch,
             &head_branch,
             &title,
@@ -462,6 +465,7 @@ fn validate_safe_proposal_path(raw: &str) -> Result<(), ProtocolError> {
 /// `engine.project_root()` is not a Git repository (unit tests without a repo).
 fn commit_learning_branch(
     engine: &Engine,
+    remote: &str,
     base_branch: &str,
     head_branch: &str,
     title: &str,
@@ -516,14 +520,20 @@ fn commit_learning_branch(
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?
             .unwrap_or_else(|| base_sha.clone());
         // Push the branch if a configured remote exists.
-        let remote = engine.load_config().run.forge.remote;
         if git
-            .run(&wt_path, &["remote", "get-url", "--", &remote])
+            .run(project_root, &["remote", "get-url", "--", remote])
             .is_ok()
         {
             let remote_auth = engine.remote_git_auth();
             // best-effort: fast-forward push learning proposal branch when configured remote is reachable.
-            let _ = git.push_branch_with_auth(&wt_path, &remote, head_branch, None, &remote_auth);
+            let _ = git.push_commit_with_auth(
+                project_root,
+                remote,
+                &sha,
+                head_branch,
+                None,
+                &remote_auth,
+            );
         }
         Ok(sha)
     })();

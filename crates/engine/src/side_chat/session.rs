@@ -169,7 +169,7 @@ impl Engine {
             LaunchFailure::Engine(_) => broken("Its sandbox"),
         };
         let Answerer {
-            runner,
+            agent_profile,
             config,
             policy,
             ..
@@ -200,8 +200,8 @@ impl Engine {
             .then(|| {
                 self.mint_gateway_session_token(&GatewayTokenRequest {
                     run: &ask.ledger,
-                    provider: &runner.provider_id,
-                    cli: runner.declaration.builtin,
+                    provider: &agent_profile.provider_id,
+                    cli: agent_profile.declaration.builtin,
                     project: project_of(&state),
                     actor: ask.person.name(),
                     max_tokens: ask.tokens_left,
@@ -297,11 +297,11 @@ impl Engine {
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
             .with_reads_only_in(std::iter::once(desk.clone()).chain(tree.clone()));
         let asked = asked_model(
-            &runner.provider_id,
-            runner.declaration.builtin,
-            runner.model.as_deref().unwrap_or(UNSAID),
-            self.name_of_asked_model(config, runner).as_deref(),
-            runner.effort.clone(),
+            &agent_profile.provider_id,
+            agent_profile.declaration.builtin,
+            agent_profile.model.as_deref().unwrap_or(UNSAID),
+            self.name_of_asked_model(config, agent_profile).as_deref(),
+            agent_profile.effort.clone(),
         );
         // Nobody comes next in a side chat, so its CLI chooses who goes on with a flagged
         // question, among the models the organization allows.
@@ -311,20 +311,20 @@ impl Engine {
             Arc::new(broker),
             gate,
             asked.clone(),
-            offered.of(&config.host, &runner.provider_id),
+            offered.of(&config.host, &agent_profile.provider_id),
             self.runtime_handle().active_policy,
             when_flagged,
         ));
         let payer = self.payer_of(&config.host, &resolved);
-        let session = (self.provider_factory())(runner.kind)
+        let session = (self.provider_factory())(agent_profile.kind)
             .open(SessionSpec {
                 when_flagged,
                 process_mark,
                 step_id: Some(STEP.to_string()),
                 provider: resolved,
                 launch,
-                model: runner.model.clone(),
-                effort: runner.effort.clone(),
+                model: agent_profile.model.clone(),
+                effort: agent_profile.effort.clone(),
                 system_prompt: Some(ANSWERING.to_string()),
                 tree: desk,
                 session_dir: scratch.session(),
@@ -760,10 +760,10 @@ fn too_much() -> Failure {
     )
 }
 
-/// What to do when no model may answer a question, though the runner of the side chat works: the
+/// What to do when no model may answer a question, though the agent profile of the side chat works: the
 /// next question can go well, and another model can take this one.
 const ANOTHER_MODEL: &str =
-    "Ask it another way, or name a runner on another model in `side_chat.runner`.";
+    "Ask it another way, or name an agent profile on another model in `side_chat.agent_profile`.";
 
 /// The CLI had no other model to answer with.
 fn flagged() -> Failure {

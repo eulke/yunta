@@ -1,7 +1,7 @@
 import { yuntaClient } from "../../protocol/client";
 import type { ProviderModelsView, Refresh } from "../../protocol/generated";
 
-/** The state of a place that offers models, and asks for their lists: `RunnerSettings`. */
+/** The state of a place that offers models, and asks for their lists: `AgentProfileSettings`. */
 interface AsksForLists {
   modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null;
   modelsUnlisted(refresh: Refresh): void;

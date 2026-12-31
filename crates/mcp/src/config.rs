@@ -1,6 +1,7 @@
 //! Guard writes and paid checks separately from decision confirmations. The
 //! session keeps a digest of the exact request so it retains no settings source.
-//! Only config.save owns the final compare-and-swap, including after a preview.
+//! The daemon checks the reviewed revision at save time, including any change
+//! to the projects that inherit an owner's defaults.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,11 +10,15 @@ use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
 use yunta_domain::model::{Fallback, Model, ModelRule, ProviderModels};
-use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
+use yunta_domain::settings::{form, ConfigAgentProfileChoice, ConfigForm, ConfigProviderChoice};
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigSaveParams, Method, ProviderModelsParams, ProviderProbeParams, Refresh,
 };
+use yunta_protocol::settings::{
+    EditSettingsParams, SaveSettingsParams, SettingsParams, SharedSettingsSource,
+};
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
+use yunta_render::method_views::{settings_owner, settings_projects};
 
 use super::{
     map_protocol_error, reject_unknown_keys, JsonRpcErrorCode, McpError, McpTransport,
@@ -46,7 +51,7 @@ impl ActionConfirmations {
                 }
                 Some(probe)
             }
-            Method::ConfigSave => None,
+            Method::ConfigSave | Method::SettingsSave => None,
             _ => return Err(McpError::internal_error("Unknown guarded action.", None)),
         };
         request.sort_all_objects();
@@ -65,6 +70,8 @@ impl ActionConfirmations {
         }
         let summary = if let Some(probe) = paid {
             format!("Send one turn to {} in {}. This spends tokens and does not establish the remaining balance. No turn sent.", probe.provider, probe.project.as_deref().unwrap_or("the current project"))
+        } else if method == Method::SettingsSave {
+            preview_shared(transport, &request).await?
         } else {
             preview_settings(transport, &request).await?
         };
@@ -79,6 +86,60 @@ impl ActionConfirmations {
         pending.insert(token.clone(), binding);
         Err(McpError::new(code, format!("{summary}\nWait for explicit approval. Repeat the same request with confirmation_token: {token}"), Some(json!({"code":"confirmation_required", "confirmation_token":token, "preview":summary}))))
     }
+}
+
+async fn preview_shared<T: McpTransport>(
+    transport: &T,
+    request: &Value,
+) -> Result<String, McpError> {
+    let save: SaveSettingsParams = serde_json::from_value(request.clone()).map_err(|_| {
+        McpError::invalid_params(
+            "Provide an owner, draft and revision from settings_get.",
+            None,
+        )
+    })?;
+    let read = SettingsParams {
+        owner: save.owner.clone(),
+    };
+    let current = transport
+        .invoke(Method::SettingsGet, json!(read))
+        .await
+        .map_err(|error| map_protocol_error(Method::SettingsGet, &error))?;
+    let layer: SharedSettingsSource = serde_json::from_value(current)
+        .map_err(|_| McpError::internal_error("Cannot verify the settings owner.", None))?;
+    if layer.owner != save.owner || layer.revision != save.expected {
+        return Err(McpError::new(
+            JsonRpcErrorCode(super::JSONRPC_UNAVAILABLE_ACTION),
+            "The owner, settings or affected projects changed. Reread settings_get before saving.",
+            None,
+        ));
+    }
+    let request = EditSettingsParams {
+        owner: save.owner,
+        source: save.source.clone(),
+        edits: Vec::new(),
+    };
+    let preview = transport
+        .invoke(Method::SettingsEdit, json!(request))
+        .await
+        .map_err(|_| {
+            McpError::invalid_params("Review the draft with settings_edit before saving.", None)
+        })?;
+    let summary = format!(
+        "Save {} defaults for all projects, including new ones. {}. Revision {}",
+        settings_owner(&layer.owner),
+        settings_projects(&layer.projects),
+        save.expected
+    );
+    review_preview(
+        transport,
+        ConfigScope::Shared,
+        &layer.source,
+        &save.source,
+        preview,
+        summary,
+    )
+    .await
 }
 
 async fn preview_settings<T: McpTransport>(
@@ -144,15 +205,40 @@ async fn preview_settings<T: McpTransport>(
         .map_err(|_| {
             McpError::invalid_params("Review the draft with config_edit before saving.", None)
         })?;
+    let target = if matches!(scope, ConfigScope::Person) {
+        "personal settings"
+    } else {
+        save.project.as_deref().unwrap_or("the current project")
+    };
+    let summary = format!("Save {} settings for {target}", save.scope);
+    review_preview(
+        transport,
+        scope,
+        &layer.source,
+        &save.source,
+        preview,
+        summary,
+    )
+    .await
+}
+
+async fn review_preview<T: McpTransport>(
+    transport: &T,
+    scope: ConfigScope,
+    source: &str,
+    expected_draft: &str,
+    preview: Value,
+    target: String,
+) -> Result<String, McpError> {
     let draft = serde_json::from_value::<ConfigForm>(preview)
         .ok()
-        .filter(|form| form.source == save.source)
+        .filter(|form| form.source == expected_draft)
         .ok_or_else(|| {
             McpError::internal_error("Cannot verify this exact draft. Nothing saved.", None)
         })?;
-    let original = form(&layer.source, scope, &[], None).ok();
+    let original = form(source, scope, &[], None).ok();
     let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
-    let lists = if touches_runners(&draft, before) {
+    let lists = if touches_agent_profiles(&draft, before) {
         let known = json!(ProviderModelsParams {
             refresh: Refresh::Never
         });
@@ -165,13 +251,18 @@ async fn preview_settings<T: McpTransport>(
     } else {
         Vec::new()
     };
-    let warnings = review_settings(&draft, before, &lists)
-        .map_err(|reason| McpError::invalid_params(reason, None))?;
-    let target = if matches!(scope, ConfigScope::Person) {
-        "personal settings"
-    } else {
-        save.project.as_deref().unwrap_or("the current project")
-    };
+    // A model warning can quote a private field value. The owner can inspect
+    // the complete rules and choices in the structured settings_edit response.
+    let warnings = review_settings(&draft, before, &lists).map_err(|reason| {
+        if scope == ConfigScope::Shared {
+            McpError::invalid_params(
+                "Review field rules and model choices privately with settings_edit.",
+                None,
+            )
+        } else {
+            McpError::invalid_params(reason, None)
+        }
+    })?;
     let summary = match original {
         None => "replace unreadable settings".to_owned(),
         Some(original) => {
@@ -184,13 +275,15 @@ async fn preview_settings<T: McpTransport>(
             }
         }
     };
-    let mut message = format!(
-        "Save {} settings for {target} · {summary}. Nothing saved.",
-        save.scope
-    );
-    for warning in warnings {
-        message.push(' ');
-        message.push_str(&warning);
+    let mut message = format!("{target} · {summary}. Nothing saved.");
+    if scope == ConfigScope::Shared && !warnings.is_empty() {
+        message
+            .push_str(" Review field constraints and agent profiles privately before confirming.");
+    } else {
+        for warning in warnings {
+            message.push(' ');
+            message.push_str(&warning);
+        }
     }
     Ok(message)
 }
@@ -210,6 +303,11 @@ fn changed_keys(prefix: &str, before: &Value, after: &Value, changes: &mut Vec<S
                 };
                 match (old.get(key), new.get(key)) {
                     (Some(a), Some(b)) => changed_keys(&path, a, b, changes),
+                    (Some(value), None) | (None, Some(value))
+                        if value.as_object().is_some_and(|fields| !fields.is_empty()) =>
+                    {
+                        changed_keys(&path, &Value::Object(Map::new()), value, changes);
+                    }
                     _ => changes.push(path),
                 }
             }
@@ -222,38 +320,38 @@ fn nested<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(root, |v, k| v.get(k))
 }
 
-/// Whether an edit of `before` changes a runner, whose review reads the lists of the providers.
+/// Whether an edit of `before` changes an agent profile, whose review reads the lists of the providers.
 #[must_use]
-pub fn touches_runners(draft: &ConfigForm, before: &Value) -> bool {
-    draft.values.get("runners") != before.get("runners")
+pub fn touches_agent_profiles(draft: &ConfigForm, before: &Value) -> bool {
+    draft.values.get("agent_profiles") != before.get("agent_profiles")
 }
 
-/// The model a runner stands for today, when `lists` say it: `runner` is what the edited layer
+/// The model an agent profile stands for today, when `lists` say it: `agent_profile` is what the edited layer
 /// writes, and `resolved` what every layer says together.
 fn stands_for(
-    runner: &Value,
-    resolved: Option<&ConfigRunnerChoice>,
+    agent_profile: &Value,
+    resolved: Option<&ConfigAgentProfileChoice>,
     lists: &[ProviderModelsView],
 ) -> Option<Model> {
-    let written = |key: &str| runner.get(key).and_then(Value::as_str);
+    let written = |key: &str| agent_profile.get(key).and_then(Value::as_str);
     let provider = written("provider").or(resolved.map(|it| it.provider.as_str()))?;
     let model = written("model").or(resolved.and_then(|it| it.model.as_deref()));
     today(provider, model, lists)
 }
 
-/// What `lists` say that `provider`, by the name a runner writes, offers.
+/// What `lists` say that `provider`, by the name an agent profile writes, offers.
 fn offered_by(provider: &str, lists: &[ProviderModelsView]) -> Option<ProviderModels> {
     let list = lists.iter().find(|list| list.answers_to(provider));
     list.map(ProviderModelsView::offered)
 }
 
-/// The model that `text`, as a runner of `provider` writes it, is today, when `lists` say it.
+/// The model that `text`, as an agent profile of `provider` writes it, is today, when `lists` say it.
 fn today(provider: &str, text: Option<&str>, lists: &[ProviderModelsView]) -> Option<Model> {
     let offered = offered_by(provider, lists)?;
     offered.today(&ModelRule::read(text, &offered)).cloned()
 }
 
-/// Why `effort` cannot be the one of `whose`, a runner or a model in the list of one: the model
+/// Why `effort` cannot be the one of `whose`, an agent profile or a model in the list of one: the model
 /// it stands for today says which levels it takes, and the CLI answers while nothing says the
 /// model.
 fn wrong_effort(
@@ -324,24 +422,28 @@ pub fn review_settings(
         }
     }
     let catalog = draft.catalog.as_ref();
-    if let Some(runners) = draft.values.get("runners").and_then(Value::as_object) {
-        for (name, runner) in runners {
-            let previous = before.get("runners").and_then(|r| r.get(name));
-            let changed = |key: &str| previous.and_then(|r| r.get(key)) != runner.get(key);
+    if let Some(agent_profiles) = draft
+        .values
+        .get("agent_profiles")
+        .and_then(Value::as_object)
+    {
+        for (name, agent_profile) in agent_profiles {
+            let previous = before.get("agent_profiles").and_then(|r| r.get(name));
+            let changed = |key: &str| previous.and_then(|r| r.get(key)) != agent_profile.get(key);
             if changed("provider") || changed("model") || changed("effort") {
-                let id = runner.get("provider").and_then(Value::as_str);
+                let id = agent_profile.get("provider").and_then(Value::as_str);
                 let provider = catalog
                     .zip(id)
                     .and_then(|(catalog, id)| catalog.provider(id));
                 if catalog.is_some() && provider.is_none() {
-                    warnings.insert("The runner provider is unresolved.".into());
+                    warnings.insert("The agent profile provider is unresolved.".into());
                 }
-                let effort = runner.get("effort").and_then(Value::as_str);
+                let effort = agent_profile.get("effort").and_then(Value::as_str);
                 if let (Some(provider), Some(effort)) = (provider, effort) {
-                    let mut resolved = catalog.iter().flat_map(|catalog| &catalog.runners);
+                    let mut resolved = catalog.iter().flat_map(|catalog| &catalog.agent_profiles);
                     let resolved = resolved.find(|choice| choice.name == *name);
-                    let model = stands_for(runner, resolved, lists);
-                    let whose = format!("runner {name}");
+                    let model = stands_for(agent_profile, resolved, lists);
+                    let whose = format!("agent profile {name}");
                     let wrong = wrong_effort(&whose, effort, model.as_ref(), provider);
                     // Another model does not ask for the effort again: the run goes on at the
                     // model's own level, and the next edit can set one.
@@ -356,7 +458,7 @@ pub fn review_settings(
                 if changed("provider")
                     && previous.is_some()
                     && !changed("model")
-                    && runner.get("model").is_some()
+                    && agent_profile.get("model").is_some()
                 {
                     warnings.insert(
                         "The provider changes. Verify the existing model ID with the new provider."
@@ -365,37 +467,39 @@ pub fn review_settings(
                 }
             }
             if changed("fallback") {
-                let list_of = |runner: Option<&Value>| {
-                    let list = runner.and_then(|runner| runner.get("fallback")?.as_array());
+                let list_of = |agent_profile: Option<&Value>| {
+                    let list = agent_profile
+                        .and_then(|agent_profile| agent_profile.get("fallback")?.as_array());
                     let entries = list.into_iter().flatten().filter_map(Value::as_str);
                     entries.map(str::parse::<Fallback>).collect::<Vec<_>>()
                 };
                 let had = list_of(previous);
                 let mut seen = BTreeSet::new();
-                for read in list_of(Some(runner)) {
+                for read in list_of(Some(agent_profile)) {
                     let no_form = format!(
-                        "Write each fallback of runner {name} as a runner, a provider or {FALLBACK_MODEL}."
+                        "Write each fallback of agent profile {name} as an agent profile, a provider or {FALLBACK_MODEL}."
                     );
                     let Ok(entry) = read.clone() else {
                         return Err(no_form);
                     };
-                    let is_itself =
-                        matches!(&entry, Fallback::Runner(runner) if runner.as_str() == name);
+                    let is_itself = matches!(&entry, Fallback::AgentProfile(agent_profile) if agent_profile.as_str() == name);
                     if is_itself || !seen.insert(entry.clone()) {
                         return Err(format!(
-                            "Remove self references and duplicate fallbacks from runner {name}."
+                            "Remove self references and duplicate fallbacks from agent profile {name}."
                         ));
                     }
                     let Some(catalog) = catalog else {
                         continue;
                     };
                     let provider = match &entry {
-                        Fallback::Runner(runner) => catalog.provider(runner.as_str()),
+                        Fallback::AgentProfile(agent_profile) => {
+                            catalog.provider(agent_profile.as_str())
+                        }
                         Fallback::Model(model) => catalog.provider(model.provider.as_str()),
                     };
-                    let is_runner = matches!(&entry, Fallback::Runner(runner)
-                        if catalog.runners.iter().any(|known| known.name == runner.as_str()));
-                    if provider.is_none() && !is_runner {
+                    let is_agent_profile = matches!(&entry, Fallback::AgentProfile(agent_profile)
+                        if catalog.agent_profiles.iter().any(|known| known.name == agent_profile.as_str()));
+                    if provider.is_none() && !is_agent_profile {
                         warnings.insert("A fallback is unresolved. Check before launch.".into());
                     }
                     // A level that was there stays while the user repairs another setting.
@@ -405,7 +509,7 @@ pub fn review_settings(
                     let Some(provider) = provider.filter(|_| !had.contains(&read)) else {
                         continue;
                     };
-                    let whose = format!("the fallback `{model}` of runner {name}");
+                    let whose = format!("the fallback `{model}` of agent profile {name}");
                     let offered = offered_by(model.provider.as_str(), lists).unwrap_or_default();
                     if let Some(meant) = offered.meant_as_level(&model.model) {
                         let why = wrong_effort(&whose, &meant.level, Some(meant.model), provider);
@@ -464,13 +568,13 @@ mod tests {
 
     const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "adaptive"];
 
-    /// The effort a person writes is refused when the model the runner stands for lacks it, and
-    /// a new model that lacks the effort of its runner is a warning: the run goes on at the
+    /// The effort a person writes is refused when the model the agent profile stands for lacks it, and
+    /// a new model that lacks the effort of its agent profile is a warning: the run goes on at the
     /// model's own level. A model of another layer counts, and the levels of the CLI answer
-    /// while nothing says the model. A runner can write any name its provider answers to.
+    /// while nothing says the model. An agent profile can write any name its provider answers to.
     /// Reached by: `crates/domain/src/settings/controls.rs`, `crates/protocol/src/views.rs`
     #[test]
-    fn an_effort_is_reviewed_against_the_model_of_its_runner() {
+    fn an_effort_is_reviewed_against_the_model_of_its_agent_profile() {
         for (written, choice, listed) in [
             ("claude", "claude", "claude"),
             ("claude", "claude", "claude-corp"),
@@ -496,16 +600,16 @@ mod tests {
             ],
         }]))
         .unwrap();
-        let lacks = "Opus 5.6 does not have that effort. Choose low, high for runner build, or remove its effort.";
-        let none = "Haiku 5.5 takes no effort level. Remove the effort of runner build.";
-        let unknown = "Choose a supported effort for runner build or remove its override.";
+        let lacks = "Opus 5.6 does not have that effort. Choose low, high for agent profile build, or remove its effort.";
+        let none = "Haiku 5.5 takes no effort level. Remove the effort of agent profile build.";
+        let unknown = "Choose a supported effort for agent profile build or remove its override.";
         let lacks_in_a_list = |level: &str| {
-            format!("Opus 5.6 does not have that effort. Choose low, high for the fallback `{written}/opus:{level}` of runner build, or remove its effort.")
+            format!("Opus 5.6 does not have that effort. Choose low, high for the fallback `{written}/opus:{level}` of agent profile build, or remove its effort.")
         };
         let (max, hgih) = (lacks_in_a_list("max"), lacks_in_a_list("hgih"));
         let unresolved = "A fallback is unresolved. Check before launch.";
-        let twice = "Remove self references and duplicate fallbacks from runner build.";
-        let no_model = "Write each fallback of runner build as a runner, a provider or <provider>/<model>[:<effort>], as codex/gpt-6.3-astra:high.";
+        let twice = "Remove self references and duplicate fallbacks from agent profile build.";
+        let no_model = "Write each fallback of agent profile build as an agent profile, a provider or <provider>/<model>[:<effort>], as codex/gpt-6.3-astra:high.";
         for (before, after, inherited, said) in [
             (json!({}), json!({ "fallback": [written] }), None, Ok(None)),
             (
@@ -588,9 +692,9 @@ mod tests {
                 Err(unknown),
             ),
         ] {
-            let layer = |mut runner: Value| {
-                runner["provider"] = json!(written);
-                json!({ "runners": { "build": runner } })
+            let layer = |mut agent_profile: Value| {
+                agent_profile["provider"] = json!(written);
+                json!({ "agent_profiles": { "build": agent_profile } })
             };
             let case = format!("{written} of {listed}, {before} to {after} over {inherited:?}");
             let resolved = after["model"].as_str().or(inherited);
@@ -598,7 +702,7 @@ mod tests {
                 "source": "", "fields": [],
                 "catalog": {
                     "providers": [{ "id": choice, "cli": choice, "efforts": EFFORTS }],
-                    "runners": [{
+                    "agent_profiles": [{
                         "name": "build", "provider": written, "model": resolved,
                         "effort": after["effort"], "fallback": [],
                     }],

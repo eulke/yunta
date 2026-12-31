@@ -23,7 +23,7 @@ use yunta_domain::cluster::{WorkerCapabilities, WorkerNodeRecord};
 use yunta_domain::config::KnownCli;
 use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::event::{Actor, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, Digest, SessionId, Timestamp};
+use yunta_domain::id::{BridgeName, DecisionId, Digest, SessionId, Timestamp};
 use yunta_domain::ingestion::{
     ContentTrust, Destination, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemTarget,
     WorkItemTriggerActor,
@@ -83,7 +83,7 @@ nodes:
 struct MemoryForgeFactory;
 
 impl ForgeFactory for MemoryForgeFactory {
-    fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+    fn build_for_project(&self, _: &str, _project_root: &Path) -> Arc<dyn ForgePort> {
         let forge = InMemoryForge::new();
         forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
             number: 99,
@@ -193,8 +193,6 @@ fn build_engine(root: &Path, person: &Path, data: &Path) -> Arc<Engine> {
 
 #[tokio::test]
 async fn hostile_repo_config_and_remote_config_isolation_contract() {
-    // 1. Project scope forbids ALL secrets source bindings (Exec, File, Env) and forge.token,
-    //    while permitting Exec/File/Env/forge.token in Person/Machine layers.
     let exec_err = parse_config(
         "version: 1\nsecrets:\n  PWN:\n    exec:\n      - sh\n      - -c\n      - id\n",
         ConfigScope::Project,
@@ -216,18 +214,47 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     .expect_err("Project scope must reject SecretSource::Env");
     assert_eq!(env_err.rule, "config_project_secret_source");
 
-    let forge_tok_err = parse_config(
-        "version: 1\nforge:\n  repo: org/repo\n  token:\n    env: GH_TOKEN\n",
+    let forge_err = parse_config(
+        "version: 1\nforge: {connector: team}\n",
         ConfigScope::Project,
     )
-    .expect_err("Project scope must reject forge.token");
-    assert_eq!(forge_tok_err.rule, "config_project_forge_token");
+    .expect_err("a project must not select a connector");
+    assert_eq!(forge_err.rule, "config_untrusted_forge_connector");
 
-    assert!(parse_config(
-        "version: 1\nsecrets:\n  CREDS:\n    file: ~/.aws/credentials\n  EXEC_KEY:\n    exec:\n      - printenv\n      - MY_KEY\n  ENV_KEY:\n    env: SAFE_TOKEN\nforge:\n  token:\n    env: GH_TOKEN\n",
+    let trusted = parse_config(
+        "version: 1\nsecrets:\n  CREDS:\n    file: ~/.aws/credentials\n  EXEC_KEY:\n    exec:\n      - printenv\n      - MY_KEY\n  ENV_KEY:\n    env: SAFE_TOKEN\nforge: {connector: team}\n",
         ConfigScope::Person,
     )
-    .is_ok());
+    .unwrap();
+    let project = parse_config(
+        "version: 1\nforge: {remote: upstream}\n",
+        ConfigScope::Project,
+    )
+    .unwrap();
+    let inherited = resolve_layers(&[trusted.clone(), project]).run.forge;
+    assert_eq!(
+        inherited.connector,
+        Some(BridgeName::parse("team").unwrap())
+    );
+    assert_eq!(inherited.remote, "upstream");
+    for scope in [
+        ConfigScope::Project,
+        ConfigScope::Person,
+        ConfigScope::Organization,
+        ConfigScope::Machine,
+    ] {
+        parse_config("version: 1\nforge: {repo: org/repo}\n", scope)
+            .expect_err("only Git identifies a project's repository");
+    }
+    let opt_out = parse_config(
+        "version: 1\nforge: {connector: null}\n",
+        ConfigScope::Project,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_layers(&[trusted, opt_out]).run.forge.connector,
+        None
+    );
 
     // 2. resolve_layers monotonically intersects env.pass, refuses to let Project alone
     //    establish a fresh env.pass ceiling when no upper trusted layer set one, and locks

@@ -6,8 +6,8 @@
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::check::{check_workflow, CheckContext};
-use yunta_domain::config::{CommandReportFormat, CommandSpec, Config, RunnerConfig};
-use yunta_domain::id::{CommandName, ProviderId, RunnerName};
+use yunta_domain::config::{AgentProfile, CommandReportFormat, CommandSpec, Config};
+use yunta_domain::id::{AgentName, CommandName, ProviderId};
 use yunta_domain::workflow::parse_workflow;
 
 use crate::workspace_root;
@@ -21,10 +21,12 @@ pub fn run() -> Result<(), String> {
 
     let mut cfg = Config::default();
     cfg.run.workspace.test_paths.push("tests/**".to_string());
-    for runner in ["builder", "triage", "reviewer", "reviewer-alt", "fixer"] {
-        let name = RunnerName::parse(runner).map_err(|e| e.to_string())?;
+    for agent_profile in ["builder", "triage", "reviewer", "reviewer-alt", "fixer"] {
+        let name = AgentName::parse(agent_profile).map_err(|e| e.to_string())?;
         let provider = ProviderId::parse("codex").map_err(|e| e.to_string())?;
-        cfg.run.runners.insert(name, RunnerConfig::new(provider));
+        cfg.run
+            .agent_profiles
+            .insert(name, AgentProfile::new(provider));
     }
     let test_cmd = CommandName::parse("test").map_err(|e| e.to_string())?;
     cfg.run.commands.insert(

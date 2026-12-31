@@ -427,10 +427,10 @@ impl View<'_> {
                 ]));
             }
         }
-        let buttons = ways_out.into_iter().map(|way_out| {
-            let label = TuiApp::way_out_label(&way_out);
+        let buttons = ways_out.iter().map(|way_out| {
+            let label = TuiApp::way_out_label(way_out, &ways_out);
             let words = format!("[ {} ]", theme.words(&label));
-            let place = Place::WayOut(way_out);
+            let place = Place::WayOut(way_out.clone());
             let style = self.pick_style(&place, theme.tone(Tone::Accent));
             (vec![Span::styled(words, style)], self.on(&place))
         });

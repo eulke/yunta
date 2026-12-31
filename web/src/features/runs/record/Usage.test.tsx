@@ -169,7 +169,7 @@ it("says of each session the model it ran and the one that answered there, and w
     const stand_in = { model_name: "Opus 4.8", from: "Opus 5.6", because: "flagged" } as const;
     run.sessions = run.sessions.map((session, at) => ({
       ...sessionOf(session, at, `${9 - at}.00`),
-      icon: session.runner === "second" ? "owl" : "fox",
+      icon: session.agent_profile === "second" ? "owl" : "fox",
       ...(at === 0 ? { stand_in } : {}),
     }));
   });

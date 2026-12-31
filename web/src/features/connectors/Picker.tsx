@@ -1,12 +1,15 @@
 import { ChevronRight, Search } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../components/ui";
-import { counted } from "../../lib/words";
+import { counted, grouped } from "../../lib/words";
 import type { ConnectorCatalog, ConnectorTarget } from "../../protocol/generated";
 import { targetKey, targetLabel } from "./routes";
 
 export type Choice = { id: string; label: string; detail?: string; unavailable?: boolean };
 export type ProjectChoice = Choice & { target: ConnectorTarget };
+
+/** Several screens of choices keep the list responsive even for large installations. */
+const PAGE_SIZE = 50;
 
 export function projectChoices(targets: ConnectorTarget[], catalog: ConnectorCatalog) {
   const owners = new Map<string, string[]>();
@@ -74,6 +77,7 @@ type PickerProps = {
 export function Picker(props: PickerProps) {
   const { choices, label } = props;
   const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(PAGE_SIZE);
   const [onlySelected, setOnlySelected] = useState(false);
   const [active, setActive] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
@@ -90,11 +94,13 @@ export function Picker(props: PickerProps) {
       (!onlySelected || selected?.has(item.id)) &&
       matches(query, `${item.label} ${item.detail ?? ""}`),
   );
-  const focusable = visible.filter((item) => !item.unavailable || selected?.has(item.id));
+  const shown = visible.slice(0, limit);
+  const focusable = shown.filter((item) => !item.unavailable || selected?.has(item.id));
   const current = focusable.some((item) => item.id === active) ? active : focusable[0]?.id;
 
   function filter(value: string) {
     setQuery(value);
+    setLimit(PAGE_SIZE);
     setActive(undefined);
     if (list.current) list.current.scrollTop = 0;
   }
@@ -133,7 +139,7 @@ export function Picker(props: PickerProps) {
             {onlySelected
               ? "Show all"
               : selected.size
-                ? `Show selected (${selected.size})`
+                ? `Show selected (${grouped(selected.size)})`
                 : "None selected"}
           </Button>
         ) : null}
@@ -147,10 +153,11 @@ export function Picker(props: PickerProps) {
         aria-describedby={hint}
         className="max-h-[min(32dvh,16rem)] min-h-28 overflow-y-auto overscroll-contain border-y border-border-subtle [scrollbar-gutter:stable]"
       >
-        {visible.map(({ id, label, detail, unavailable }) => {
+        {shown.map(({ id, label, detail, unavailable }) => {
           const checked = selected?.has(id);
           const attrs = {
             "aria-label": label,
+            "aria-description": unavailable ? "Unavailable" : detail || undefined,
             tabIndex: id === current ? 0 : -1,
             onFocus: () => setActive(id),
             onKeyDown: navigate,
@@ -204,6 +211,24 @@ export function Picker(props: PickerProps) {
             </label>
           );
         })}
+        {shown.length < visible.length ? (
+          <div className="flex items-center justify-center py-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setLimit(limit + PAGE_SIZE);
+                requestAnimationFrame(() => {
+                  const next =
+                    list.current?.querySelectorAll<HTMLElement>("input, button")[shown.length];
+                  next?.focus();
+                });
+              }}
+            >
+              Show more ({grouped(shown.length)} of {grouped(visible.length)})
+            </Button>
+          </div>
+        ) : null}
         {!visible.length ? (
           <div className="grid min-h-28 place-content-center justify-items-center">
             <p>{query ? "No matches. Try another name." : "No choices available."}</p>

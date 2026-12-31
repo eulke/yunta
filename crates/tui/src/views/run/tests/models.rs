@@ -5,14 +5,14 @@
 //!
 //! - The run is the recorded one that a person stopped, with the session of the case.
 //! - `goes_on_with` reads the model on the pill. The picker always shows the provider, and a
-//!   marked runner also has it on the pill where it fits. The open picker can cover the pill, so
+//!   marked agent profile also has it on the pill where it fits. The open picker can cover the pill, so
 //!   it is read from a copy of the terminal that closes the picker.
 //! - `pick_sent` presses the button after the pill and signs, on a copy too, and reads the model of
 //!   the `run.resume` it sends.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::event::{RunStatus, StopReason};
 use yunta_domain::id::SessionId;
 use yunta_domain::model::ModelPick;
@@ -231,7 +231,9 @@ impl<'a> Stopped<'a> {
             return Ok(());
         }
         match step {
-            Step::OpenModels { runner: None } => self.open(),
+            Step::OpenModels {
+                agent_profile: None,
+            } => self.open(),
             Step::CloseModels {} => {
                 same(&self.is_open(), &true)?;
                 *self = self.closed();
@@ -587,19 +589,19 @@ fn seen_glyph(seen: &Seen) -> bool {
     seen.the_box().contains(seen.theme.opens_glyph())
 }
 
-/// What the retry offers is the runner that owns the choice, even after a fallback.
+/// What the retry offers is the agent profile that owns the choice, even after a fallback.
 ///
 /// Reached by: `crates/render/src/next_model.rs`, `crates/render/src/run_window/writing.rs`
 #[test]
-fn runner_icons_tell_the_stopped_run_from_its_retry() {
+fn agent_profile_icons_tell_the_stopped_run_from_its_retry() {
     let mut run = RecordedRun::in_state("stopped").unwrap();
-    run.run.stopped_on.as_mut().unwrap().icon = Some(RunnerIcon::Owl);
+    run.run.stopped_on.as_mut().unwrap().icon = Some(AgentProfileIcon::Owl);
     let previous = run.run.sessions.last_mut().unwrap();
     let mut start = previous.clone();
     start.id = SessionId::from_parts(1_900_000_000_000, 1);
     previous.goes_on_from = Some(start.id.clone());
-    previous.runner = "rescue".into();
-    previous.icon = Some(RunnerIcon::Fox);
+    previous.agent_profile = "rescue".into();
+    previous.icon = Some(AgentProfileIcon::Fox);
     run.run.sessions.insert(0, start);
     let mut watched = Watched::open_run(run, SMALL, &TuiTheme::plain_ascii());
     let grid = watched.at.look().grid();

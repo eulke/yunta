@@ -159,6 +159,7 @@ impl Program {
         program: &Arc<TempPath>,
         grant: &Grant,
         source: &str,
+        forge: Option<yunta_protocol::connectors::exchange::ForgeAccess>,
     ) -> Result<Option<ScopedAccess>, ProtocolError> {
         if !self.manifest.per_source {
             return Ok(None);
@@ -166,6 +167,7 @@ impl Program {
         let request = Request::Scope {
             fields: grant.fields.clone(),
             source: source.to_owned(),
+            forge,
             now_ms: now_ms(),
         };
         let Reply::Scoped { token } = exchange(self.command(program, "exchange"), request).await?

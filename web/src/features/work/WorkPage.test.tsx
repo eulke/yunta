@@ -250,7 +250,7 @@ describe("the menu of a stopped run on the work page", () => {
   it("goes to the run when a session of it can go on with another model", async () => {
     const item = await itemsOf({
       ...STOPPED_RUN,
-      stopped_on: { step: "sort", runner: "triage", provider: "claude" },
+      stopped_on: { step: "sort", role: "triage", provider: "claude" },
     });
     expect(item?.getAttribute("href")).toBe(`/runs/${STOPPED_RUN.id}`);
   });
@@ -309,6 +309,32 @@ describe("raising a limit from the work page", () => {
     const limit = within(await openRaise()).getByLabelText<HTMLSelectElement>("Limit");
     const ofTheRun = [...limit.options].filter(({ text }) => text.endsWith("of the run"));
     expect(ofTheRun.map(({ value }) => value)).toEqual([...RUN_ONLY_CAP_KINDS]);
+  });
+
+  it("keeps an empty amount under the caret when a proposal arrives late", async () => {
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    });
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const answer = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      if (method === "run.grant_preview") await wait;
+      return answer?.(method, params) as never;
+    });
+    const dialog = await openRaise();
+    const amount = within(dialog).getByLabelText<HTMLInputElement>("Amount to add");
+    fireEvent.focus(amount);
+    release();
+    const choice = await within(dialog).findByRole("button", { name: "$10" });
+    expect(amount.value).toBe("");
+    expect(
+      within(dialog).getByRole<HTMLButtonElement>("button", { name: "Raise the limit" }).disabled,
+    ).toBe(true);
+    fireEvent.click(choice);
+    expect(amount.value).toBe("$10");
   });
 
   it("starts at the amount the daemon proposes and says what each one leaves", async () => {

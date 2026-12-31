@@ -4,11 +4,13 @@
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow, WrapMode};
 use surco_tokens::{Tone, TypeRole};
 use yunta_domain::mark::Marked;
+use yunta_domain::settings::SettingsOwner;
 use yunta_protocol::methods::{
     AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView, ProbeStep,
     ProjectUsageView, ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
     TokenView, WebhookEntry,
 };
+use yunta_protocol::settings::{SettingsDirectory, SharedSettingsSource};
 
 use super::labels::{
     role_label, schedule_catchup_label, schedule_overlap_label, token_purpose_label,
@@ -21,6 +23,66 @@ use crate::blocks::{
 use crate::mark::tone_of;
 use crate::usage;
 use crate::views::icon_of;
+
+/// An organization name can change or coincide with a standalone label.
+#[must_use]
+pub fn settings_owner(owner: &SettingsOwner) -> String {
+    match owner {
+        SettingsOwner::Personal {} => "Personal".to_owned(),
+        SettingsOwner::Server {} => "Server".to_owned(),
+        SettingsOwner::Organization { id } => format!("Organization {id}"),
+    }
+}
+
+/// A manager's project list can be filtered by workspace access.
+#[must_use]
+pub fn settings_projects(projects: &[String]) -> String {
+    if projects.is_empty() {
+        "No visible projects".to_owned()
+    } else {
+        format!("Visible projects · {}", projects.join(", "))
+    }
+}
+
+pub(super) fn render_settings_list(directory: &SettingsDirectory) -> Document {
+    let mut doc = titled_doc("Shared defaults");
+    if directory.items.is_empty() {
+        return doc.with(note("No settings owners are visible."));
+    }
+    for group in &directory.items {
+        let owner = settings_owner(&group.owner);
+        let label = if group.label == owner {
+            owner
+        } else {
+            format!("{} ({owner})", group.label)
+        };
+        let access = if group.can_manage {
+            "Can manage"
+        } else {
+            "Project access only"
+        };
+        doc = doc.with(section(
+            label,
+            vec![prose(format!(
+                "{access} · {}",
+                settings_projects(&group.projects)
+            ))],
+        ));
+    }
+    doc
+}
+
+pub(super) fn render_settings_source(layer: &SharedSettingsSource) -> Document {
+    let mut doc = titled_doc(format!("{} defaults", settings_owner(&layer.owner)))
+        .with(prose(settings_projects(&layer.projects)))
+        .with(kv_block(vec![kv_code("rev", layer.revision.to_string())]));
+    if layer.source.trim().is_empty() {
+        doc = doc.with(note("No defaults set. Projects inherit the host settings."));
+    } else {
+        doc = doc.with(code_block("Defaults", Some("yaml".into()), &layer.source));
+    }
+    doc
+}
 
 /// Maximum log lines displayed inline in a diagnostic bundle view.
 const DIAGNOSE_LOG_PREVIEW_LINES: usize = 20;

@@ -129,7 +129,9 @@ pub fn expiry_option<'a>(
     open: &crate::fold::OpenDecision,
     plan: &'a CheckedWorkflow,
 ) -> Option<&'a OptionId> {
-    if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
+    if !open.notes.is_empty()
+        || !matches!(open.kind, DecisionKind::Gate | DecisionKind::PullRequest)
+    {
         return None;
     }
     let id = open.node.leaf();
@@ -216,7 +218,7 @@ fn judgment_before(
     plan: &CheckedWorkflow,
     is_subworkflow: bool,
 ) -> Option<Step> {
-    let publishing = matches!(kind, NodeKind::PullRequest(_));
+    let publishing = matches!(kind, NodeKind::PullRequest(pr) if pr.publishes());
     let delivery = publishing
         || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
     if !delivery || !needs_delivery_judgment(state, plan, publishing) {
@@ -384,6 +386,7 @@ pub fn project_call_state(
         receipt: root_state.receipt.clone(),
         base_sha: root_state.base_sha.clone(),
         head_commit: root_state.head_commit.clone(),
+        pull_request: root_state.pull_request.clone(),
         last_seq: root_state.last_seq,
         last_at: root_state.last_at,
         has_unknown_event: root_state.has_unknown_event,
@@ -421,7 +424,7 @@ pub fn project_call_state(
         spend_project: root_state.spend_project.clone(),
         changed_paths: root_state.changed_paths.clone(),
         ask_always: root_state.ask_always,
-        runner_overrides: root_state.runner_overrides.clone(),
+        agent_profile_overrides: root_state.agent_profile_overrides.clone(),
         models: root_state.models.clone(),
         taken_seats: root_state.taken_seats.clone(),
         merge_repair_item_id: root_state.merge_repair_item_id.clone(),
@@ -1623,9 +1626,9 @@ fn route_failed_node(
 /// The menu a failed node's decision opens with: the decision the scheduler opens for a node
 /// whose visit failed and for a cap it stops a node at. A cap offers `grant` with the amount its
 /// proposal names; any other failure offers `retry`, and, for a node that runs a session,
-/// `rebind`. A step that starts from a runner fails as its node, so this is the one place that
+/// `rebind`. A step that starts from an agent profile fails as its node, so this is the one place that
 /// lists `rebind`. Two failure decisions build their own menu and list no `rebind`, because
-/// neither starts from a runner: a delivery judgment runs confined commands and no model, and a
+/// neither starts from a role: a delivery judgment runs confined commands and no model, and a
 /// worker interruption asks whether the command a lost worker ran may run again, and a worker
 /// runs commands, never a session. The decision stores only that `rebind` is listed: whether the
 /// configuration holds a change to apply is read each time the decision is shown and again
@@ -1944,7 +1947,11 @@ fn given_answer<'a>(
     state: &'a RunState,
     plan: &CheckedWorkflow,
 ) -> Option<&'a OptionId> {
-    if plan.ignore_given_gates {
+    if plan.ignore_given_gates
+        || plan.workflow.nodes.get(gate).is_some_and(
+            |node| matches!(&node.kind, NodeKind::Gate(g) if g.observes_pull_request()),
+        )
+    {
         return None;
     }
     state.given_gates.get(&GateId::parse(gate.as_str()).ok()?)
@@ -2252,7 +2259,7 @@ pub fn run_pure_driver(
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -2585,7 +2592,7 @@ mod tests {
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -2600,7 +2607,7 @@ mod tests {
     fn settled_findings_reactivate_delivery_checks_on_the_same_commit() {
         let workflow = parse_workflow(
             r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve:
@@ -2674,11 +2681,11 @@ nodes:
 
     fn test_cfg() -> Config {
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            crate::id::RunnerName::parse("builder").unwrap(),
-            crate::config::RunnerConfig {
+        cfg.run.agent_profiles.insert(
+            crate::id::AgentName::parse("builder").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".to_string()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg
@@ -2949,9 +2956,9 @@ nodes:
         }
     }
 
-    /// An account that refuses the runner is no failure a workflow route can fix: neither a
+    /// An account that refuses the agent profile is no failure a workflow route can fix: neither a
     /// `session` route nor `*` takes it, at the node or in the defaults, and the node's failure
-    /// decision offers to retry once the account is back or to apply another runner. A session
+    /// decision offers to retry once the account is back or to apply another agent profile. A session
     /// that died still takes the route.
     ///
     /// Reached by: `crates/domain/src/event.rs`
@@ -3024,7 +3031,7 @@ nodes:
     /// the defaults have these routes.
     fn after_failing(node_route: &str, default_route: &str, failure: Failure) -> Vec<Step> {
         let workflow = parse_workflow(&format!(
-            "version: 1\ndefaults: {{runner: builder, on_failure: {default_route}}}\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs: {{summary: text}}\n    {node_route}\n"
+            "version: 1\ndefaults: {{role: builder, on_failure: {default_route}}}\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs: {{summary: text}}\n    {node_route}\n"
         ))
         .unwrap();
         let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
@@ -3060,7 +3067,7 @@ nodes:
         let workflow = parse_workflow(
             r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   implement:
     kind: tasks
@@ -3135,7 +3142,7 @@ nodes:
         let workflow = parse_workflow(
             r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   review:
     kind: agent
@@ -3284,7 +3291,7 @@ nodes:
         let yaml = r#"
 version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -3504,7 +3511,7 @@ nodes:
         let yaml = r#"
 version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -4064,7 +4071,7 @@ nodes:
         let workflow = parse_workflow(
             r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   mode:
     kind: gate
@@ -4219,7 +4226,7 @@ nodes:
         let workflow = parse_workflow(
             r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   suggest:
     kind: agent
@@ -4261,7 +4268,7 @@ nodes:
         let workflow = parse_workflow(
             r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   review:
     kind: agent
@@ -4337,7 +4344,7 @@ nodes:
         let yaml = r#"
 version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   sort:
@@ -4422,7 +4429,7 @@ nodes:
 version: 1
 description: Forward-only gate reopening with requires and defaults.ask always
 defaults:
-  runner: builder
+  role: builder
   ask: always
   on_failure: { "*": ask }
 nodes:

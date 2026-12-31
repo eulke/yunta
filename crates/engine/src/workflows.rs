@@ -329,7 +329,8 @@ impl WorkflowStore {
     }
 
     /// Initializes `.yunta/workflows/` and `.yunta/config.yaml` in `project_root`,
-    /// probing installed local providers and project test toolchains.
+    /// probing installed local providers and project test toolchains. Detected
+    /// providers supply starter profiles so later owner assignments still apply.
     ///
     /// When `dry_run` is `true`, performs zero disk writes (skips directory creation and
     /// writing `.yunta/config.yaml`) and returns the full preview [`ProjectInitView`].
@@ -708,10 +709,11 @@ impl WorkflowStore {
             current_workflow,
             call_stack: Vec::new(),
             called_workflows: BTreeMap::new(),
+            called_revisions: BTreeMap::new(),
             called_workflow_prompts: BTreeMap::new(),
             called_workflow_errors: BTreeMap::new(),
             call_path_prefix: None,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             called_workflows_by_path: BTreeMap::new(),
             called_workflow_prompts_by_path: BTreeMap::new(),
         };
@@ -856,7 +858,8 @@ impl WorkflowStore {
                 continue;
             }
             match self.get_with_path_scoped(&target, None, allow_person) {
-                Ok((_, sub_wf, sub_path)) => {
+                Ok((view, sub_wf, sub_path)) => {
+                    ctx.called_revisions.insert(target.clone(), view.revision);
                     if next_depth <= max_call_depth {
                         for node in sub_wf.nodes.values() {
                             if let NodeKind::Call(c) = &node.kind {
@@ -1530,19 +1533,19 @@ fn render_starter_config(
     read_allow: &[String],
 ) -> String {
     #[derive(serde::Serialize)]
-    struct StarterRunner<'a> {
+    struct StarterAgentProfile<'a> {
         provider: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<&'a str>,
     }
     #[derive(serde::Serialize)]
-    struct StarterRunners<'a> {
-        builder: StarterRunner<'a>,
-        reviewer: StarterRunner<'a>,
+    struct StarterAgentProfiles<'a> {
+        builder: StarterAgentProfile<'a>,
+        reviewer: StarterAgentProfile<'a>,
         #[serde(rename = "reviewer-alt")]
-        reviewer_alt: StarterRunner<'a>,
-        triage: StarterRunner<'a>,
-        fixer: StarterRunner<'a>,
+        reviewer_alt: StarterAgentProfile<'a>,
+        triage: StarterAgentProfile<'a>,
+        fixer: StarterAgentProfile<'a>,
     }
     #[derive(serde::Serialize)]
     struct StarterCommand<'a> {
@@ -1567,7 +1570,7 @@ fn render_starter_config(
     #[derive(serde::Serialize)]
     struct StarterConfig<'a> {
         version: u32,
-        runners: StarterRunners<'a>,
+        starter_agent_profiles: StarterAgentProfiles<'a>,
         commands: StarterCommands<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace: Option<StarterWorkspace>,
@@ -1582,24 +1585,24 @@ fn render_starter_config(
     };
     let doc = StarterConfig {
         version: 1,
-        runners: StarterRunners {
-            builder: StarterRunner {
+        starter_agent_profiles: StarterAgentProfiles {
+            builder: StarterAgentProfile {
                 provider: primary_provider,
                 effort: None,
             },
-            reviewer: StarterRunner {
+            reviewer: StarterAgentProfile {
                 provider: primary_provider,
                 effort: None,
             },
-            reviewer_alt: StarterRunner {
+            reviewer_alt: StarterAgentProfile {
                 provider: secondary_provider,
                 effort: None,
             },
-            triage: StarterRunner {
+            triage: StarterAgentProfile {
                 provider: primary_provider,
                 effort: effort("low"),
             },
-            fixer: StarterRunner {
+            fixer: StarterAgentProfile {
                 provider: primary_provider,
                 effort: effort("medium"),
             },
@@ -1862,10 +1865,23 @@ mod tests {
             yunta_domain::config::ConfigScope::Project,
         )
         .expect("generated config.yaml must parse cleanly");
-        assert!(parsed
-            .config
+        assert!(parsed.config.run.agent_profiles.is_empty());
+        let effective = yunta_domain::config::resolve_layers(&[parsed]);
+        let provider = |name: &str| {
+            let name = yunta_domain::id::AgentName::parse(name).unwrap();
+            effective.run.agent_profiles[&name].provider.as_str()
+        };
+        assert_eq!(provider("builder"), preview.primary_provider);
+        assert_eq!(
+            provider("reviewer-alt"),
+            preview
+                .secondary_provider
+                .as_deref()
+                .unwrap_or(&preview.primary_provider)
+        );
+        assert!(effective
             .run
-            .runners
+            .agent_profiles
             .values()
             .all(|r| r.model.is_none()));
 

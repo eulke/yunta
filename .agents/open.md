@@ -80,16 +80,6 @@ Paths: `crates/domain/src/workflow.rs`
 
 `parse_on_failure` takes any key, so a misspelled failure kind routes nothing and no check says so. The parser refuses a key that is neither a failure kind nor `*`.
 
-### The forge token loader skips the organization layer
-Paths: `crates/cli/src/main.rs`, `crates/engine/src/engine.rs`
-
-`forge.token` is read from the machine and person layers only (`load_trusted_machine_person_config`), so an organization that sets it is ignored. It reads every trusted layer as the daemon does.
-
-### A fallback whose name sorts first takes the default seat
-Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
-
-The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
-
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 

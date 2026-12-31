@@ -39,14 +39,14 @@ const ALICE: Who = ("acct-alice", "atlassian");
 /// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
 const CONFIG: &str = "version: 1
 workspace: {test_paths: [READY.md]}
-runners:
+agent_profiles:
   builder: {provider: claude, model: sonnet}
 ";
 
 const FIX_WF: &str = r#"version: 1
 description: Fix what the ticket says
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:

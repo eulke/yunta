@@ -140,10 +140,59 @@ pub enum ProviderAction {
     },
 }
 
+/// A settings command names one owner, regardless of the transport or checkout.
+#[derive(Debug, Clone, Args)]
+#[group(required = true, multiple = false)]
+pub struct SettingsTarget {
+    /// Defaults for personal projects on this computer.
+    #[arg(long)]
+    pub personal: bool,
+    /// Defaults for the server's projects outside organizations.
+    #[arg(long)]
+    pub server_defaults: bool,
+    /// Defaults for one organization.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub organization: Option<String>,
+}
+
+/// Subcommands under `yunta settings`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum SettingsAction {
+    /// List available owners, access, and visible projects.
+    List,
+    /// Show the owner's defaults and the projects they apply to.
+    Show(SettingsTarget),
+    /// Change one default for all of the owner's projects, including new ones.
+    Set {
+        #[command(flatten)]
+        target: SettingsTarget,
+        /// Dotted setting path.
+        key: String,
+        /// JSON value or plain text.
+        value: String,
+        /// Treat the value literally even if it parses as JSON.
+        #[arg(long)]
+        literal: bool,
+        /// Preview the change and affected projects without saving.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a default so the owner's projects inherit it again.
+    Unset {
+        #[command(flatten)]
+        target: SettingsTarget,
+        /// Dotted setting path.
+        key: String,
+        /// Preview the change and affected projects without saving.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 /// A field in one writable configuration layer.
 #[derive(Debug, Clone, Args)]
 pub struct ConfigKey {
-    /// Dotted setting path, for example `runners.builder.model`.
+    /// Dotted setting path, for example `agent_profiles.builder.model`.
     pub key: String,
     /// Layer to read or change. Unset fields inherit from the other layers.
     #[arg(long, value_enum, default_value_t = ConfigScopeArg::Project)]

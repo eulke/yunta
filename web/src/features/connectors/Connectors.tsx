@@ -4,14 +4,13 @@ import {
   CircleCheck,
   Laptop,
   Link2,
-  Plug,
   Plus,
   RefreshCw,
   Server,
   Settings,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog } from "../../components/ui";
 import { counted } from "../../lib/words";
@@ -19,44 +18,10 @@ import { yuntaClient } from "../../protocol/client";
 import type { ConnectorListResult, ConnectorView } from "../../protocol/generated";
 import { FORM_FIELD_CLASS, FORM_LABEL_CLASS } from "../workspace/workspaceForms";
 import { ConnectorDetails } from "./ConnectorDetails";
+import { ConnectorMark } from "./ConnectorMark";
 import { CopyLine, disclosureClass, OperatorGuide } from "./Delivery";
 import { routeSummary } from "./routes";
 import { actionFor, pendingDelivery, Status } from "./Status";
-
-const marks = import.meta.glob<string>("../../../../crates/bridge-*/mark.svg", {
-  eager: true,
-  query: "?url",
-  import: "default",
-});
-
-// An SVG loaded through an image cannot inherit the surrounding text color.
-const drawings = import.meta.glob<string>("../../../../crates/bridge-*/mark.svg", {
-  eager: true,
-  query: "?raw",
-  import: "default",
-});
-
-function Mark({ item, large = false }: { item: ConnectorView; large?: boolean }) {
-  const [failed, setFailed] = useState<string>();
-  const { name, icon_png } = item.description;
-  const native = item.publisher == null ? `../../../../crates/bridge-${name}/mark.svg` : undefined;
-  const src = native ? marks[native] : icon_png && `data:image/png;base64,${icon_png}`;
-  const ink =
-    native && drawings[native]?.includes("currentColor")
-      ? "[[data-theme=dark]_&]:invert dark:[:root:not([data-theme])_&]:invert"
-      : "";
-  const size = large ? "size-10 sm:size-11.5" : "size-8 sm:size-10";
-  return src && src !== failed ? (
-    <img
-      src={src}
-      className={`${size} ${ink} shrink-0 object-contain`}
-      alt=""
-      onError={() => setFailed(src)}
-    />
-  ) : (
-    <Plug className={`${size} shrink-0 text-ink-muted`} aria-hidden />
-  );
-}
 
 function publisherId(item: ConnectorView) {
   return item.publisher ? `connector-publisher-${item.description.name}` : undefined;
@@ -97,18 +62,32 @@ async function list(organization: string | undefined, signal: AbortSignal) {
 }
 
 type Selection = { name: string; connection?: string | undefined };
-type Props = { onDirtyChange: (dirty: boolean) => void; onAccounts: () => void };
+type Props = {
+  projectsLink?: (organization: string | undefined) => ReactNode;
+  pullRequestsLink?: (organization: string | undefined) => ReactNode;
+  initialOrganization?: string | undefined;
+  onOrganizationChange?: (organization: string | undefined) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onAccounts: () => void;
+};
 
 type Notice = string | { installed: string };
 
-export function Connectors({ onDirtyChange, onAccounts }: Props) {
+export function Connectors({
+  projectsLink,
+  onDirtyChange,
+  onAccounts,
+  pullRequestsLink,
+  initialOrganization,
+  onOrganizationChange,
+}: Props) {
   const [host, setHost] = useState<ConnectorListResult>();
   const [error, setError] = useState<unknown>();
   const loading = !host && !error;
   const install = useRef<AbortController | null>(null);
   const [selected, setSelected] = useState<Selection>();
-  const [organization, setOrganization] = useState<string>();
-  const [standalone, setStandalone] = useState(false);
+  const [organization, setOrganization] = useState(initialOrganization);
+  const [standalone, setStandalone] = useState<boolean>();
   const [installing, setInstalling] = useState<string>();
   const [asking, setAsking] = useState<string>();
   const [notice, setNotice] = useState<Notice>("");
@@ -123,7 +102,12 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     list(organization, signal).then(
       (data) => {
         if (signal.aborted) return;
+        if (organization && data.organization !== organization) {
+          setError(new Error("This organization’s connectors are unavailable."));
+          return;
+        }
         if (!organization) setStandalone(!data.organization);
+        else if (data.can_install) setStandalone(true);
         setHost(data);
       },
       (failure) => {
@@ -132,6 +116,24 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     );
     return () => controller.abort();
   }, [loading, organization]);
+
+  // A delegate can have both organization and standalone connections. Only the default
+  // catalog tells which one opens without an organization in the URL.
+  const checkDefault = Boolean(host) && standalone === undefined;
+  useEffect(() => {
+    if (!checkDefault) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void list(undefined, signal).then(
+      (data) => {
+        if (!signal.aborted) setStandalone(!data.organization);
+      },
+      () => {
+        if (!signal.aborted) setStandalone(false);
+      },
+    );
+    return () => controller.abort();
+  }, [checkDefault]);
 
   const current = host?.items.find(
     (item) =>
@@ -187,6 +189,10 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     setSelected(name ? { name, connection } : undefined);
     setNotice(message);
     setError(undefined);
+  }
+  function changeOrganization(id?: string) {
+    if (onOrganizationChange) onOrganizationChange(id || undefined);
+    else reload(undefined, "", undefined, id || null);
   }
   function back() {
     setNotice("");
@@ -260,10 +266,16 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         {error ? (
           <>
             {message}
+            {pullRequestsLink?.(organization)}
             <ErrorBanner
               error={error}
               onRetry={() => reload(selected?.name, notice, selected?.connection)}
             />
+            {organization ? (
+              <Button size="sm" variant="ghost" onClick={() => changeOrganization()}>
+                Back to available connectors
+              </Button>
+            ) : null}
           </>
         ) : (
           <LoadingSkeleton label="Loading connectors" />
@@ -279,7 +291,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
     const header = (
       <>
         <div className="flex items-center gap-3 border-b border-border-subtle pb-5 sm:gap-4 sm:pb-6">
-          <Mark item={current} large />
+          <ConnectorMark {...current.description} publisher={current.publisher} size="large" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <h1
@@ -314,6 +326,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
             host={host}
             account={account}
             connectionId={connectionId}
+            projectLink={host.catalog.targets.length ? projectsLink?.(scope) : null}
             onSelect={(connection) => {
               setNotice("");
               setSelected({ name: description.name, connection });
@@ -380,6 +393,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
         <HostIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
         {hostCaption(host)}
       </p>
+      {pullRequestsLink?.(scope)}
       {chooseOrganization ? (
         <label className={`${FORM_LABEL_CLASS} mt-4 max-w-[24rem]`}>
           <span className="block">Organization</span>
@@ -387,7 +401,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
             className={`${FORM_FIELD_CLASS} min-h-10 pointer-coarse:min-h-11 pointer-coarse:text-base`}
             value={scope ?? ""}
             disabled={!!installing}
-            onChange={(event) => reload(undefined, "", undefined, event.target.value)}
+            onChange={(event) => changeOrganization(event.target.value)}
           >
             {standalone ? <option value="">Standalone projects</option> : null}
             {host.organizations.map(({ id, name }) => (
@@ -436,7 +450,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                     key={name}
                     className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 py-4 min-[541px]:gap-x-4 min-[541px]:py-5"
                   >
-                    <Mark item={item} />
+                    <ConnectorMark {...item.description} publisher={item.publisher} />
                     <div className="min-w-0 [overflow-wrap:anywhere] max-[540px]:contents">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 max-[540px]:flex-col max-[540px]:items-start">
                         <h3 className="text-base font-semibold leading-snug tracking-tight text-ink-primary">
@@ -458,7 +472,7 @@ export function Connectors({ onDirtyChange, onAccounts }: Props) {
                                 : ""}
                               {single.listeners.length &&
                               single.listeners.every((listener) => listener.received)
-                                ? " · Delivery verified"
+                                ? " · Webhook verified"
                                 : ""}
                             </>
                           ) : (

@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::{provider_name, KnownCli, RunnerIcon};
+use yunta_domain::config::{provider_name, AgentProfileIcon, KnownCli};
 use yunta_domain::id::{ProviderId, SessionId};
 use yunta_domain::relay::{conversations, label_of_session, Conversation, Figure, Turn};
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
@@ -83,9 +83,9 @@ pub enum ThreadLine {
 pub struct Relay {
     /// The session where it answers.
     pub session: SessionId,
-    /// The runner answering now. Its fallback list can belong to another runner.
-    pub runner: Option<String>,
-    pub icon: Option<RunnerIcon>,
+    /// The agent profile answering now. Its fallback list can belong to another agent profile.
+    pub agent_profile: Option<String>,
+    pub icon: Option<AgentProfileIcon>,
     /// How many relays that session had before it. With the session it says which one this is,
     /// while more comes in.
     pub nth: usize,
@@ -93,7 +93,7 @@ pub struct Relay {
     pub figure: Figure,
     /// What happened, in whole sentences.
     pub sentence: String,
-    /// The runner whose list says who takes over the next time, where that list changes anything.
+    /// The agent profile whose list says who takes over the next time, where that list changes anything.
     /// Only for a flagged request that the CLI gave to a model of its own: no list of Yunta comes
     /// before a chain that the person wrote in the CLI. Never for a reviewer that must differ from
     /// the others, which nobody takes over from.
@@ -198,9 +198,9 @@ impl Shown {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Author {
-    /// A CLI can replace the model while the session keeps its runner.
-    pub runner: Option<String>,
-    pub icon: Option<RunnerIcon>,
+    /// A CLI can replace the model while the session keeps its agent profile.
+    pub agent_profile: Option<String>,
+    pub icon: Option<AgentProfileIcon>,
     /// `Opus 4.8`.
     pub name: String,
     pub cli: Option<KnownCli>,
@@ -276,11 +276,11 @@ impl Thread {
                 Writer::StandIn(stand_in) if next != now => {
                     let after = steps.iter().skip(place + 1);
                     let is_back = gives_back(after, next);
-                    let runner = leads(conversation, turn);
+                    let agent_profile = leads(conversation, turn);
                     began_at.push((next, lines.len()));
                     lines.push(ThreadLine::Relay(swap(
                         turn.session,
-                        runner,
+                        agent_profile,
                         stand_in,
                         is_back,
                     )));
@@ -403,12 +403,14 @@ where
     matches!(after.next(), Some(Some(Writer::OwnModel)))
 }
 
-/// The runner as the session opened, even after a rebind.
-pub(crate) fn runner_of(session: &SessionView) -> (Option<String>, Option<RunnerIcon>) {
-    if session.runner.is_empty() {
+/// The agent profile as the session opened, even after a rebind.
+pub(crate) fn agent_profile_of(
+    session: &SessionView,
+) -> (Option<String>, Option<AgentProfileIcon>) {
+    if session.agent_profile.is_empty() {
         return (None, None);
     }
-    (Some(session.runner.clone()), session.icon)
+    (Some(session.agent_profile.clone()), session.icon)
 }
 
 fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
@@ -416,9 +418,9 @@ fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
         Writer::OwnModel => (&turn.session.model_name, turn.is_pick),
         Writer::StandIn(stand_in) => (&stand_in.model_name, false),
     };
-    let (runner, icon) = runner_of(turn.session);
+    let (agent_profile, icon) = agent_profile_of(turn.session);
     Author {
-        runner,
+        agent_profile,
         icon,
         name: name.clone(),
         cli: turn.session.cli,
@@ -426,30 +428,33 @@ fn author(turn: &Turn<'_, SessionView>, writer: Writer<'_>) -> Author {
     }
 }
 
-/// The runner whose list says who takes over from the session of `turn`: the one its step names, or
-/// the one a person has named since. One that took over does so in the place of that runner, and a
+/// The agent profile whose list says who takes over from the session of `turn`: the one its step names, or
+/// the one a person has named since. One that took over does so in the place of that agent profile, and a
 /// session after a restart is where the one before it was.
 fn leads<'a>(
     conversation: &Conversation<'a, SessionView>,
     turn: &Turn<'a, SessionView>,
 ) -> &'a str {
     let is_named = |turn: &Turn<'a, SessionView>| {
-        let runner = &turn.session.runner;
-        turn.session.took_over.is_none() && turn.before.is_none_or(|it| it.runner != *runner)
+        let agent_profile = &turn.session.agent_profile;
+        turn.session.took_over.is_none()
+            && turn
+                .before
+                .is_none_or(|it| it.agent_profile != *agent_profile)
     };
     let named = conversation.back_from(turn).find(is_named);
     &named
         .map_or(conversation.first(), |turn| turn.session)
-        .runner
+        .agent_profile
 }
 
 /// The CLI of `session`, which `leader` leads, went on with `stand_in`.
 fn swap(session: &SessionView, leader: &str, stand_in: &StandInView, is_back: bool) -> Relay {
     let is_flagged = stand_in.because == Some(RelayCause::Flagged);
-    let (runner, icon) = runner_of(session);
+    let (agent_profile, icon) = agent_profile_of(session);
     Relay {
         session: session.id.clone(),
-        runner,
+        agent_profile,
         icon,
         nth: 0,
         figure: Figure::of_stand_in(stand_in, session.cli),
@@ -483,16 +488,16 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
         (None, None) => "A person changed the model.".to_owned(),
     };
     let label = label_of_session(took_over, from);
-    let (runner, icon) = runner_of(next);
-    let handoff = match runner.as_deref() {
-        Some(name) if name != role && name != before.runner => {
+    let (agent_profile, icon) = agent_profile_of(next);
+    let handoff = match agent_profile.as_deref() {
+        Some(name) if name != role && name != before.agent_profile => {
             format!("{name} takes over as {role}")
         }
         _ => format!("{role} goes on"),
     };
     Relay {
         session: next.id.clone(),
-        runner,
+        agent_profile,
         icon,
         nth: 0,
         figure: Figure::relay((from, before.cli), (to, next.cli), label),
@@ -512,14 +517,14 @@ fn cli_name(session: &SessionView) -> String {
     )
 }
 
-/// The role that `conversation` is of: which reviewer it is, or the runner its step names. A
-/// session that took over can run another runner, and is still of that role.
+/// The role that `conversation` is of: which reviewer it is, or the agent profile its step names. A
+/// session that took over can run another agent profile, and is still of that role.
 #[must_use]
 pub fn role_of<'a>(conversation: &Conversation<'a, SessionView>) -> &'a str {
     let first = conversation.first();
     let accounting = first.accounting.as_ref();
     let reviewer = accounting.and_then(|it| it.review_role.as_deref());
-    reviewer.unwrap_or(&first.runner)
+    reviewer.unwrap_or(&first.agent_profile)
 }
 
 /// The conversation of `sessions` that the session `id` is of.
@@ -537,9 +542,9 @@ pub fn conversation_of<'a>(
 pub struct StepAgent {
     /// Which reviewer it is, or which task it is at. Absent where the whole step reads the same.
     pub role: Option<String>,
-    /// Who actually works, or the configured runner until the first session opens.
-    pub runner: Option<String>,
-    pub icon: Option<RunnerIcon>,
+    /// Who actually works, or the configured agent profile until the first session opens.
+    pub agent_profile: Option<String>,
+    pub icon: Option<AgentProfileIcon>,
     pub figure: Figure,
 }
 
@@ -557,15 +562,15 @@ pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAg
     let is_of_this_visit = |it: &Conversation<'_, SessionView>| it.last().visit == node.visits;
     let starts = |seat: &SeatView| StepAgent {
         role: None,
-        runner: Some(seat.runner.to_string()),
+        agent_profile: Some(seat.agent_profile.to_string()),
         icon: seat.icon,
         figure: Figure::model(&seat.model, seat.cli),
     };
     let worked = |it: &Conversation<'_, SessionView>| {
-        let (runner, icon) = runner_of(it.last());
+        let (agent_profile, icon) = agent_profile_of(it.last());
         StepAgent {
             role: None,
-            runner,
+            agent_profile,
             icon,
             figure: it.figure(),
         }
@@ -724,7 +729,7 @@ mod tests {
             "goes_on_from": number("goes_on_from").map(id),
             "node": text("node", "build"),
             "visit": of["visit"].as_u64().unwrap_or(1),
-            "runner": text("runner", "builder"),
+            "agent_profile": text("agent_profile", "builder"),
             "cli": of.get("cli").cloned().unwrap_or_else(|| provider.clone().into()),
             "provider": provider,
             "model": text("model", &model_name),
@@ -760,15 +765,17 @@ mod tests {
 
     /// Reached by: `crates/domain/src/relay.rs`, `crates/protocol/src/views.rs`
     #[test]
-    fn each_answer_keeps_its_runner_through_a_fallback_a_cli_swap_and_a_rebind() {
+    fn each_answer_keeps_its_agent_profile_through_a_fallback_a_cli_swap_and_a_rebind() {
         let stand_in = json!({"model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged"});
         let sessions = [
-            session(&json!({"id": 1, "runner": "builder", "icon": "cat"})),
+            session(&json!({"id": 1, "agent_profile": "builder", "icon": "cat"})),
             session(&json!({
-                "id": 2, "goes_on_from": 1, "runner": "reserve", "icon": "owl",
+                "id": 2, "goes_on_from": 1, "agent_profile": "reserve", "icon": "owl",
                 "took_over": {"from": "Opus 5.6", "because": "down"}, "stand_in": stand_in
             })),
-            session(&json!({"id": 3, "goes_on_from": 2, "runner": "reserve", "icon": "fox"})),
+            session(
+                &json!({"id": 3, "goes_on_from": 2, "agent_profile": "reserve", "icon": "fox"}),
+            ),
         ];
         let heard: Vec<Heard> = serde_json::from_value(json!([
             {"session": 3, "seq": 1}, {"session": 1, "seq": 1},
@@ -779,19 +786,21 @@ mod tests {
         let conversation = conversation_of(&sessions, &id(2)).expect("one conversation");
         let thread = Thread::of(&conversation, &entries_of(&heard, &ids));
         let lines = thread.lines.iter().map(|line| match line {
-            ThreadLine::Relay(relay) => ("relay", relay.runner.as_deref(), relay.icon),
-            ThreadLine::Said(Said { author, .. }) => {
-                (author.name.as_str(), author.runner.as_deref(), author.icon)
-            }
+            ThreadLine::Relay(relay) => ("relay", relay.agent_profile.as_deref(), relay.icon),
+            ThreadLine::Said(Said { author, .. }) => (
+                author.name.as_str(),
+                author.agent_profile.as_deref(),
+                author.icon,
+            ),
         });
         assert_eq!(
             lines.collect::<Vec<_>>(),
             [
-                ("Opus 5.6", Some("builder"), Some(RunnerIcon::Cat)),
-                ("relay", Some("reserve"), Some(RunnerIcon::Owl)),
-                ("relay", Some("reserve"), Some(RunnerIcon::Owl)),
-                ("Opus 4.8", Some("reserve"), Some(RunnerIcon::Owl)),
-                ("Opus 5.6", Some("reserve"), Some(RunnerIcon::Fox)),
+                ("Opus 5.6", Some("builder"), Some(AgentProfileIcon::Cat)),
+                ("relay", Some("reserve"), Some(AgentProfileIcon::Owl)),
+                ("relay", Some("reserve"), Some(AgentProfileIcon::Owl)),
+                ("Opus 4.8", Some("reserve"), Some(AgentProfileIcon::Owl)),
+                ("Opus 5.6", Some("reserve"), Some(AgentProfileIcon::Fox)),
             ]
         );
     }
@@ -930,8 +939,8 @@ mod tests {
     fn a_step_says_who_runs_each_of_its_seats() {
         for of in cases().steps {
             let seats = of.seats.into_iter().map(|mut seat| {
-                if seat["runner"].is_null() {
-                    seat["runner"] = seat["role"].clone();
+                if seat["agent_profile"].is_null() {
+                    seat["agent_profile"] = seat["role"].clone();
                 }
                 if seat["picked"].is_null() {
                     seat["picked"] = json!(false);
@@ -953,7 +962,7 @@ mod tests {
             let sessions: Vec<_> = of.sessions.iter().map(session).collect();
             let agents = step_agents(&sessions, &node).into_iter().map(|agent| {
                 let mut shown =
-                    json!({ "runner": agent.runner, "figure": agent.figure.to_string() });
+                    json!({ "agent_profile": agent.agent_profile, "figure": agent.figure.to_string() });
                 if let Some(role) = agent.role {
                     shown["role"] = role.into();
                 }

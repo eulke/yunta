@@ -2842,7 +2842,7 @@ mod tests {
                         effective_level: None,
                         spend_project: Some("payments".into()),
                         ask_always: false,
-                        runner_overrides: std::collections::BTreeMap::new(),
+                        agent_profile_overrides: std::collections::BTreeMap::new(),
                         models: Default::default(),
                         merge_repair_item_id: None,
                         workflow_pack: None,

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 
 use jiff::tz::TimeZone;
-use yunta_domain::config::RunnerIcon;
+use yunta_domain::config::AgentProfileIcon;
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{SessionId, Timestamp};
 use yunta_domain::mark::Marked;
@@ -63,10 +63,12 @@ fn the_model_runs_the_whole_script() {
     );
 }
 
-fn chosen_runner(screen: &Screen<'_>) -> Result<(Option<String>, Option<RunnerIcon>), String> {
+fn chosen_agent_profile(
+    screen: &Screen<'_>,
+) -> Result<(Option<String>, Option<AgentProfileIcon>), String> {
     let mut listed = screen.writing()?.recipients.into_iter();
     let chosen = listed.find(|it| it.chosen).ok_or("a chosen recipient")?;
-    Ok((chosen.runner, chosen.icon))
+    Ok((chosen.agent_profile, chosen.icon))
 }
 
 /// The labels name the work. Each recipient follows the session that receives the message.
@@ -85,9 +87,9 @@ fn recipients_follow_their_sessions_through_a_handoff_on_a_shared_model() -> Out
         return Err("two tasks are at work".into());
     };
     let first = cap.id.clone();
-    cap.icon = Some(RunnerIcon::Cat);
-    overflow.runner = "reserve".into();
-    overflow.icon = Some(RunnerIcon::Owl);
+    cap.icon = Some(AgentProfileIcon::Cat);
+    overflow.agent_profile = "reserve".into();
+    overflow.icon = Some(AgentProfileIcon::Owl);
     let addressees = &mut screen.at.thread.addressees;
     let to = addressees.first().ok_or("a recipient")?.to.clone();
     addressees.reverse();
@@ -96,12 +98,12 @@ fn recipients_follow_their_sessions_through_a_handoff_on_a_shared_model() -> Out
     let recipients = screen.writing()?.recipients;
     let shown = recipients
         .iter()
-        .map(|it| (it.runner.as_deref(), it.icon, it.chosen));
+        .map(|it| (it.agent_profile.as_deref(), it.icon, it.chosen));
     assert_eq!(
         shown.collect::<Vec<_>>(),
         [
-            (Some("reserve"), Some(RunnerIcon::Owl), false),
-            (Some("builder"), Some(RunnerIcon::Cat), true),
+            (Some("reserve"), Some(AgentProfileIcon::Owl), false),
+            (Some("builder"), Some(AgentProfileIcon::Cat), true),
         ]
     );
 
@@ -112,20 +114,20 @@ fn recipients_follow_their_sessions_through_a_handoff_on_a_shared_model() -> Out
         .sessions
         .iter_mut()
         .find(|it| it.goes_on_from.as_ref() == Some(&first));
-    fallback.ok_or("a fallback takes over")?.icon = Some(RunnerIcon::Fox);
+    fallback.ok_or("a fallback takes over")?.icon = Some(AgentProfileIcon::Fox);
     screen.model.thread_read(after.thread);
-    assert_eq!(chosen_runner(&screen)?, (None, None));
+    assert_eq!(chosen_agent_profile(&screen)?, (None, None));
     screen.model.run_read(after.run, screen.now);
     assert_eq!(
-        chosen_runner(&screen)?,
-        (Some("second".into()), Some(RunnerIcon::Fox))
+        chosen_agent_profile(&screen)?,
+        (Some("second".into()), Some(AgentProfileIcon::Fox))
     );
     Ok(())
 }
 
 /// Reached by: `crates/render/src/run_window/writing.rs`, `crates/testkit/data/run_window_script.json`
 #[test]
-fn the_next_agent_has_a_runner_only_when_its_seat_is_known() -> Outcome {
+fn the_next_agent_has_an_agent_profile_only_when_its_seat_is_known() -> Outcome {
     let script = RunWindowScript::load().expect("the script parses");
     let case = script
         .cases
@@ -134,20 +136,21 @@ fn the_next_agent_has_a_runner_only_when_its_seat_is_known() -> Outcome {
         .ok_or("before building")?;
     let mut screen = Screen::new(&script, case)?;
     let seat = SeatView {
+        binding: None,
         role: "worker".parse().expect("a role"),
-        runner: "maker".parse().expect("a runner"),
-        icon: Some(RunnerIcon::Sprout),
+        agent_profile: "maker".parse().expect("an agent profile"),
+        icon: Some(AgentProfileIcon::Sprout),
         cli: None,
         model: "Opus 5.6".into(),
         picked: true,
     };
     let other = SeatView {
         role: "reader".parse().expect("a role"),
-        runner: "other".parse().expect("a runner"),
+        agent_profile: "other".parse().expect("an agent profile"),
         ..seat.clone()
     };
     screen.act(Action::Open)?;
-    let maker = (Some("maker".into()), Some(RunnerIcon::Sprout));
+    let maker = (Some("maker".into()), Some(AgentProfileIcon::Sprout));
     for (seats, expected) in [
         (vec![], (None, None)),
         (vec![seat.clone()], maker),
@@ -160,7 +163,7 @@ fn the_next_agent_has_a_runner_only_when_its_seat_is_known() -> Outcome {
             .ok_or("the build step")?;
         build.seats = seats;
         screen.model.run_read(run, screen.now);
-        assert_eq!(chosen_runner(&screen)?, expected);
+        assert_eq!(chosen_agent_profile(&screen)?, expected);
     }
     let stopped = script.moment("stopped_at_the_failure")?;
     screen.model.run_read(stopped.run, screen.now);
@@ -169,7 +172,7 @@ fn the_next_agent_has_a_runner_only_when_its_seat_is_known() -> Outcome {
     assert_eq!(others.len(), 2);
     assert!(others
         .iter()
-        .all(|it| it.runner.is_none() && it.icon.is_none()));
+        .all(|it| it.agent_profile.is_none() && it.icon.is_none()));
     Ok(())
 }
 

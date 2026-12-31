@@ -2,30 +2,36 @@
 //! input until Apply. Only a validated patch enters the shared YAML draft.
 //! The daemon supplies effective values for display and owns the checked save.
 
+mod agent_profiles;
 mod choices;
 mod controls;
+mod delivery;
 mod editor;
 mod leeway;
 mod lines;
-mod runners;
+mod owners;
+mod sections;
+mod switch;
 mod written;
 
 use super::*;
 use crate::workspace::{ConfigScopeEditorState, SettingsAt};
+use agent_profiles::Place;
+pub(in crate::views::factory_views) use agent_profiles::{AgentProfileEdits, AgentProfilesView};
 use choices::*;
 pub(in crate::views::factory_views) use leeway::{LeewayEdit, LeewayView};
 use lines::{empty_means, inherited, lines_of, AmountLine, LimitPart};
-use runners::Place;
-pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
-use yunta_domain::config::{KnownCli, RunnerConfig};
+use yunta_domain::config::{AgentProfile, KnownCli};
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 use yunta_protocol::methods::ProjectUsageView;
+use yunta_render::role_assignments;
+use yunta_render::settings_navigation::section;
 
 type Layer = (ConfigScope, Option<String>);
 
-/// The section of the table of runners.
-const RUNNERS: &str = "Runners";
+/// The section of the table of agent profiles.
+const AGENT_PROFILES: &str = "Agent profiles";
 
 /// The section of what runs may use of the machine and of the providers.
 const LIMITS: &str = "Limits";
@@ -39,6 +45,10 @@ pub(super) struct Panel {
     search: Entity<TextInput>,
     pub(super) scope_focus: FocusHandle,
     section: String,
+    section_focus: FocusHandle,
+    owner_focus: FocusHandle,
+    project_focus: FocusHandle,
+    sections: Option<sections::Open>,
     pub(super) advanced: bool,
     pending: BTreeMap<Layer, Editor>,
     error: Option<String>,
@@ -47,8 +57,8 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn new(theme: DesktopTheme, cx: &mut Context<FactoryWorkspaceView>) -> Self {
         let search = cx.new(|cx| {
-            TextInput::new("Find a setting or runner", false, theme, cx)
-                .into_form_field("Find a setting or runner")
+            TextInput::new("Find a setting or profile", false, theme, cx)
+                .into_form_field("Find a setting or profile")
         });
         cx.subscribe(&search, |_, field, event, cx| {
             if matches!(event, TextInputEvent::Cancelled) {
@@ -61,6 +71,10 @@ impl Panel {
             search,
             scope_focus: cx.focus_handle().tab_stop(true),
             section: "General".into(),
+            section_focus: cx.focus_handle().tab_stop(true),
+            owner_focus: cx.focus_handle().tab_stop(true),
+            project_focus: cx.focus_handle().tab_stop(true),
+            sections: None,
             advanced: false,
             pending: BTreeMap::new(),
             error: None,
@@ -84,6 +98,14 @@ impl Panel {
         cx: &mut Context<FactoryWorkspaceView>,
     ) {
         self.search.update(cx, |i, _| i.set_theme(t));
+        if key.0 == ConfigScope::Shared
+            && !matches!(
+                self.section.as_str(),
+                AGENT_PROFILES | role_assignments::SECTION | "Delivery" | "Side chat"
+            )
+        {
+            self.section = AGENT_PROFILES.into();
+        }
         if let Some(editor) = self.pending.get(&key) {
             for field in &editor.fields {
                 for input in std::iter::once(&field.input).chain(&field.arguments) {
@@ -98,6 +120,7 @@ impl Panel {
 
     pub(super) fn switch_scope(&mut self, cx: &mut Context<FactoryWorkspaceView>) {
         self.advanced = false;
+        self.sections = None;
         self.search.update(cx, |i, cx| i.clear(cx));
         self.error = None;
     }
@@ -173,6 +196,7 @@ impl Kind {
 
 #[derive(Clone, Copy)]
 enum Record {
+    Assignment,
     Command,
     Provider,
     Mcp,
@@ -181,6 +205,11 @@ enum Record {
 impl Record {
     fn id(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Self::Assignment => (
+                role_assignments::SECTION,
+                role_assignments::KEY,
+                "role assignment",
+            ),
             Self::Command => ("Commands", "commands", "command"),
             Self::Provider => ("Providers", "providers", "provider"),
             Self::Mcp => ("MCP", "mcp", "MCP server"),
@@ -189,6 +218,7 @@ impl Record {
 
     fn fields(self) -> &'static [(&'static str, &'static str, Kind)] {
         match self {
+            Self::Assignment => &[("agent_profile", "Agent profile", Kind::Text)],
             Self::Command => &[
                 ("cmd", "Command", Kind::Script),
                 ("environment", "Environment", Kind::Text),
@@ -198,6 +228,7 @@ impl Record {
                     "Secret names",
                     Kind::Reference(Reference::Secret),
                 ),
+                ("report", "Test report", Kind::Choice),
                 ("repeatable", "Repeatable", Kind::Toggle),
                 ("flake_sensitive", "Sensitive to flaky tests", Kind::Toggle),
             ],
@@ -206,6 +237,7 @@ impl Record {
                 ("acp", "ACP executable", Kind::Program),
                 ("command", "Override executable (optional)", Kind::Program),
                 ("hosts", "Network hosts", Kind::List),
+                ("loads", "Load settings from", Kind::Choice),
             ],
             Self::Mcp => &[
                 (
@@ -225,7 +257,12 @@ impl Record {
     }
 }
 
-const RECORDS: [Record; 3] = [Record::Provider, Record::Command, Record::Mcp];
+const RECORDS: [Record; 4] = [
+    Record::Assignment,
+    Record::Provider,
+    Record::Command,
+    Record::Mcp,
+];
 
 #[derive(Clone)]
 enum Editing {
@@ -279,6 +316,16 @@ fn hint(text: impl Into<SharedString>, t: &DesktopTheme) -> gpui::Div {
         .child(text.into())
 }
 
+fn field_heading(field: &ConfigField) -> Option<&'static str> {
+    match field.section.as_str() {
+        LIMITS => Some(LimitPart::of(field).title()),
+        "Workspace" => Some("Branches and files"),
+        "Environment" => Some("Network, variables and skills"),
+        "Prices" => Some("Prices"),
+        _ => None,
+    }
+}
+
 fn selected(
     btn: gpui::Stateful<gpui::Div>,
     selected: bool,
@@ -317,9 +364,9 @@ impl FactoryWorkspaceView {
             t,
             cx.listener(move |this, _, window, cx| {
                 if !this.settings.advanced
-                    && !this
-                        .runners
-                        .update(cx, |runners, cx| runners.apply_identity(window, cx))
+                    && !this.agent_profiles.update(cx, |agent_profiles, cx| {
+                        agent_profiles.apply_identity(window, cx)
+                    })
                 {
                     return;
                 }
@@ -336,13 +383,15 @@ impl FactoryWorkspaceView {
         .debug_selector(|| "settings-mode".into())
     }
 
-    /// Whether the runners of the layer are on the page: their section, or a search over all.
-    fn shows_runners(&self, store: &DesktopStore, cx: &App) -> bool {
+    /// Whether the agent profiles of the layer are on the page: their section, or a search over all.
+    fn shows_agent_profiles(&self, store: &DesktopStore, cx: &App) -> bool {
         self.active_section == FactorySection::Settings
             && store.active_settings_scope != ConfigScope::Organization
+            && (store.active_settings_scope != ConfigScope::Project
+                || store.config_project_available())
             && !self.settings.advanced
             && !self.settings.editing(store)
-            && (self.settings.section == RUNNERS || !self.settings.query(cx).is_empty())
+            && (self.settings.section == AGENT_PROFILES || !self.settings.query(cx).is_empty())
     }
 
     /// Whether the page is the section of how far a step goes by itself.
@@ -352,19 +401,24 @@ impl FactoryWorkspaceView {
         let mut fields = form.into_iter().flat_map(|form| &form.fields);
         let of_it = fields.find(|field| field.leeway.is_some());
         self.settings.query(cx).is_empty()
-            && of_it.is_some_and(|field| field.section == self.settings.section)
+            && of_it.is_some_and(|field| section(&field.section) == self.settings.section)
     }
 
-    /// Tells the runners and the leeway where they are before the page paints.
-    pub(super) fn place_runners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Tells the agent profiles and the leeway where they are before the page paints.
+    pub(super) fn place_agent_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.active_section == FactorySection::Settings;
+        if !is_open || !self.settings.menu_focused(window) {
+            self.settings.sections = None;
+        }
         let at = is_open.then(|| self.store.update(cx, |s, _| s.settings_at.take()));
         if let Some(at) = at.flatten() {
-            if let SettingsAt::FallbacksOf(runner) = at {
-                self.runners
-                    .update(cx, |runners, _| runners.opens_fallbacks_of(runner));
+            if let SettingsAt::FallbacksOf(agent_profile) = at {
+                self.agent_profiles.update(cx, |agent_profiles, _| {
+                    agent_profiles.opens_fallbacks_of(agent_profile)
+                });
             }
-            self.settings.section = RUNNERS.into();
+            self.settings.section = AGENT_PROFILES.into();
+            self.settings.sections = None;
             self.settings.advanced = false;
             self.settings
                 .search
@@ -373,22 +427,28 @@ impl FactoryWorkspaceView {
         let store = self.store.read(cx);
         let width = super::super::components::pane_width(store, self.origin, window);
         let place = Place {
-            shows: self.shows_runners(store, cx),
+            shows: self.shows_agent_profiles(store, cx),
             width,
             query: self.settings.query(cx),
         };
         let on_its_page = self.is_on_the_leeway(store, cx);
         self.leeway
             .update(cx, |leeway, cx| leeway.paints_in(width, on_its_page, cx));
-        self.runners
-            .update(cx, |runners, cx| runners.paints_at(place, window, cx));
+        self.agent_profiles.update(cx, |agent_profiles, cx| {
+            agent_profiles.paints_at(place, window, cx)
+        });
     }
 
-    pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {
+    pub(super) fn edit_agent_profiles(
+        &mut self,
+        edits: &AgentProfileEdits,
+        cx: &mut Context<Self>,
+    ) {
         self.patch_settings(edits.edits.clone(), cx);
         if self.settings.error.is_some() {
-            self.runners
-                .update(cx, |runners, cx| runners.read_again(edits, cx));
+            self.agent_profiles.update(cx, |agent_profiles, cx| {
+                agent_profiles.read_again(edits, cx)
+            });
         }
     }
 
@@ -402,20 +462,23 @@ impl FactoryWorkspaceView {
         }
     }
 
-    /// The draft of `scope` with any open identity and new runner. Keep both if the patch fails.
+    /// The draft of `scope` with any open identity and new agent profile. Keep both if the patch fails.
     pub(super) fn draft_to_save(
         &mut self,
         scope: ConfigScope,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx))?;
+        let edits = self
+            .agent_profiles
+            .update(cx, |agent_profiles, cx| agent_profiles.finish(cx))?;
         if !edits.is_empty() {
             self.patch_settings(edits, cx);
         }
         if self.settings.error.is_some() {
             return None;
         }
-        self.runners.update(cx, |runners, cx| runners.accepted(cx));
+        self.agent_profiles
+            .update(cx, |agent_profiles, cx| agent_profiles.accepted(cx));
         let editor = self.store.read(cx).config_editors.get(&scope)?;
         Some(editor.draft_source.clone())
     }
@@ -460,9 +523,17 @@ impl FactoryWorkspaceView {
                     .as_ref()
                     .and_then(|name| form.values.get(group)?.get(name));
                 if name.is_none() {
-                    specs.push(("name".into(), "Name".into(), Kind::Text, None));
+                    let label = if matches!(record, Record::Assignment) {
+                        "Workflow role"
+                    } else {
+                        "Name"
+                    };
+                    specs.push(("name".into(), label.into(), Kind::Text, None));
                 }
                 for (field, label, kind) in record.fields() {
+                    if *field == "loads" && key.0 != ConfigScope::Person {
+                        continue;
+                    }
                     let initial = old
                         .and_then(|v| {
                             if *field == "cmd" && v.is_string() {
@@ -650,7 +721,7 @@ impl FactoryWorkspaceView {
         label: &str,
         t: &DesktopTheme,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let id = format!("settings-reset-{}", path.join("."));
         small_btn(
             &id,
@@ -670,14 +741,21 @@ impl FactoryWorkspaceView {
     fn field_row(
         &self,
         field: &ConfigField,
-        value: Option<&Value>,
+        form: &ConfigForm,
         editable: bool,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let key = field.path.join(".");
-        // Effective values arrive after the source. Putting them beside the
-        // label keeps the controls in place as the daemon answers.
+        let value = value_at(&form.values, &field.path);
+        let kind = Kind::of(field);
+        let profile = field.path == ["side_chat", "agent_profile"];
+        let options = if profile && form.catalog.is_some() {
+            role_assignments::profiles(form)
+        } else {
+            field.options.clone()
+        };
+        let selectable = kind == Kind::Toggle || !options.is_empty();
         let mut title = row(t).child(
             div()
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -687,24 +765,21 @@ impl FactoryWorkspaceView {
         let inherited = rules.and_then(|r| r.inherited.as_deref());
         let origin = rules.and_then(|r| r.origin.as_deref());
         let effective = field.effective.as_deref();
-        if value.is_none() {
-            let mut status = origin.map_or_else(
-                || "Inherited".into(),
-                |from| format!("Inherited from {from}"),
-            );
-            if let Some(v) = inherited.or(effective) {
-                status.push_str(&format!(" · {}", format_choice(field, v)));
+        if !selectable && value.is_none() {
+            if let Some(raw) = effective.or(inherited) {
+                title = title.child(hint(format_choice(field, raw), t));
             }
-            title = title.child(hint(status, t));
-        } else if let Some(raw) = inherited {
-            let source = origin.unwrap_or("Inherited");
-            title = title.child(hint(format!("{source} · {}", format_choice(field, raw)), t));
+        }
+        if kind != Kind::Toggle && value.is_none() {
+            if let Some(from) = origin.filter(|from| !field.description.contains(*from)) {
+                title = title.child(hint(format!("From {from}"), t));
+            }
         }
         if let Some(resolved) = effective {
-            if value.is_some_and(|v| !matches_effective(field, v, resolved))
-                || (value.is_none() && inherited.is_some_and(|v| v != resolved))
-            {
-                let label = if resolved.is_empty() && field.path == ["env", "pass"] {
+            if let Some(local) = value.filter(|v| !matches_effective(field, v, resolved)) {
+                let label = if selectable {
+                    format!("Requested · {}", format_choice(field, &as_text(local)))
+                } else if resolved.is_empty() && field.path == ["env", "pass"] {
                     "No environment variables pass through".to_string()
                 } else {
                     format!("Effective · {}", format_choice(field, resolved))
@@ -720,15 +795,9 @@ impl FactoryWorkspaceView {
             .child(title)
             .children(guidance(field).into_iter().map(|text| hint(text, t)));
         let mut controls = row(t);
-        let kind = Kind::of(field);
-        let options = if !editable {
-            Vec::new()
-        } else if kind == Kind::Toggle {
-            vec!["true".to_string(), "false".to_string()]
-        } else {
-            field.options.clone()
-        };
-        if options.is_empty() {
+        if kind == Kind::Toggle {
+            controls = switch::controls(field, value, editable, t, cx);
+        } else if options.is_empty() {
             if let Some(value) = value {
                 let display = if field
                     .path
@@ -746,7 +815,9 @@ impl FactoryWorkspaceView {
                 };
                 controls = controls.child(display);
             }
-            if editable {
+            if (profile || field.section == role_assignments::SECTION) && form.catalog.is_some() {
+                controls = controls.child(hint("No agent profiles available.", t));
+            } else if editable {
                 let id = format!("settings-edit-{key}");
                 let spec = field.clone();
                 controls = controls.child(
@@ -763,22 +834,24 @@ impl FactoryWorkspaceView {
                 );
             }
         } else {
-            if let Some(current) = value.filter(|v| !options.contains(&as_text(v))) {
-                controls = controls.child(hint(format!("Set here · {}", as_text(current)), t));
+            let current = current_choice(field, value);
+            if let Some(raw) = current.as_ref().filter(|raw| !options.contains(raw)) {
+                controls = controls
+                    .child(hint(format!("Unavailable · {raw}"), t).text_color(t.tone_warning_fg()));
             }
-            for option in options {
+            for option in distinct(options).filter(|option| !option.is_empty()) {
                 let path = field.path.clone();
                 let label = format_choice(field, &option);
                 let id = format!("settings-set-{key}-{option}");
                 let Ok(choice) = kind.parse(&option) else {
                     continue;
                 };
-                let active = value == Some(&choice);
-                let reason = rules.and_then(|r| r.blocked.get(&option));
+                let active = current.as_ref() == Some(&option);
+                let reason = restriction(field, &choice, choice.as_u64());
                 let button = small_btn(
                     &id,
                     &label,
-                    reason.is_none(),
+                    editable && reason.is_none(),
                     t,
                     cx.listener(move |this, _, _, cx| {
                         this.patch_settings(
@@ -791,34 +864,18 @@ impl FactoryWorkspaceView {
                     }),
                 )
                 .aria_label(format!("{} · {label}", field.label))
-                .when_some(reason, |btn, message| btn.aria_description(message.clone()))
+                .when_some(reason, |btn, message| {
+                    btn.aria_description(message.to_owned())
+                })
                 .debug_selector(move || id.clone());
                 controls = controls.child(selected(button, active, t));
             }
         }
-        if editable && (value.is_some() || kind == Kind::Toggle) {
-            if kind == Kind::Toggle {
-                let label = inherited.map_or_else(
-                    || "Inherit".into(),
-                    |v| format!("Inherit · {}", format_choice(field, v)),
-                );
-                let path = field.path.clone();
-                let id = format!("settings-reset-{key}");
-                let button = small_btn(
-                    &id,
-                    &label,
-                    true,
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.patch_settings(vec![ConfigEdit::Unset { path: path.clone() }], cx);
-                    }),
-                )
-                .aria_label(format!("{} · {label}", field.label))
-                .debug_selector(move || id.clone());
-                controls = controls.child(selected(button, value.is_none(), t));
-            } else {
-                controls = controls.child(self.reset_button(field.path.clone(), "Reset", t, cx));
-            }
+        if editable && value.is_some() && has_reset_button(field) {
+            controls = controls.child(
+                self.reset_button(field.path.clone(), "Reset", t, cx)
+                    .aria_label(format!("Reset {}", field.label)),
+            );
         }
         row(t)
             .border_t_1()
@@ -842,6 +899,8 @@ impl FactoryWorkspaceView {
         let mut body = col(t);
         let mut shown = false;
         let show_group = query.is_empty()
+            || section.to_lowercase().contains(query)
+            || label.contains(query)
             || group.contains(query)
             || record
                 .fields()
@@ -864,8 +923,12 @@ impl FactoryWorkspaceView {
             );
         }
         body = body.child(top);
+        if matches!(record, Record::Assignment) {
+            return show_group.then(|| body.child(hint(role_assignments::GUIDE, t)));
+        }
         for (name, value) in values[group].as_object().into_iter().flatten() {
             let summary = match record {
+                Record::Assignment => String::new(),
                 Record::Command => value["environment"]
                     .as_str()
                     .map(|name| format!("Environment · {name}"))
@@ -957,8 +1020,8 @@ impl FactoryWorkspaceView {
             .min_h_0()
             .overflow_y_scroll()
             .debug_selector(|| "settings-body".into())
-            .when(self.shows_runners(store, cx), |page| {
-                page.track_scroll(self.runners.read(cx).page())
+            .when(self.shows_agent_profiles(store, cx), |page| {
+                page.track_scroll(self.agent_profiles.read(cx).page())
             })
             .when_some(self.leeway.read(cx).page(), |page, scroll| {
                 page.track_scroll(scroll)
@@ -967,18 +1030,22 @@ impl FactoryWorkspaceView {
         let mut body = col(t).p(t.space(Space::Lg));
         let mut head = row(t);
         let title = match scope {
+            ConfigScope::Shared => "Shared defaults".into(),
             ConfigScope::Project => format!(
-                "Project · {}",
-                key.1.as_deref().unwrap_or("Default repository")
+                "Project exceptions · {}",
+                store.config_project_name().unwrap_or("Current folder")
             ),
             ConfigScope::Person => "Personal settings on this host".into(),
             ConfigScope::Organization => "Organization policy".into(),
         };
         head = head.child(super::super::components::heading(title, 16., t));
-        if ed.is_dirty() || self.runners.read(cx).has_identity_edit(cx) {
+        if ed.is_dirty() || self.agent_profiles.read(cx).has_identity_edit(cx) {
             head = head.child(hint("Unsaved changes", t));
         }
-        if store.new_run().is_some() && scope == ConfigScope::Project {
+        if store.new_run().is_some()
+            && scope == ConfigScope::Project
+            && store.config_is_launch_project()
+        {
             head = head.child(
                 small_btn(
                     "settings-return-run",
@@ -1019,85 +1086,19 @@ impl FactoryWorkspaceView {
         if let Some(error) = &self.settings.error {
             body = body.child(div().text_color(t.tone_danger_fg()).child(error.clone()));
         }
-        body = body.child(
-            div()
-                .debug_selector(|| "settings-search".into())
-                .child(self.settings.search.clone()),
-        );
         let is_policy = scope == ConfigScope::Organization;
-        if !is_policy {
-            let mut tabs = row(t).gap(t.space(Space::Xxs));
-            let of_the_leeway = form.fields.iter().find(|field| field.leeway.is_some());
-            let of_the_leeway = of_the_leeway.map(|field| field.section.as_str());
-            let mut sections = Vec::new();
-            for section in form
-                .fields
-                .iter()
-                .take(1)
-                .map(|field| field.section.as_str())
-                .chain([RUNNERS])
-                .chain(RECORDS.iter().map(|record| record.id().0))
-                .chain(
-                    form.fields
-                        .iter()
-                        .skip(1)
-                        .map(|field| field.section.as_str()),
-                )
-                .chain(["Other"])
-            {
-                if !sections.contains(&section) {
-                    sections.push(section);
-                }
-            }
-            for section in sections {
-                let id = format!("settings-section-{section}");
-                let current = query.is_empty() && self.settings.section == section;
-                let name = section.to_string();
-                let is_unfinished = (section == RUNNERS && self.runners.read(cx).is_unfinished(cx))
-                    || (Some(section) == of_the_leeway && self.leeway.read(cx).is_unfinished(cx));
-                let label = if is_unfinished {
-                    format!("{section} · unfinished")
-                } else {
-                    section.to_string()
-                };
-                let tab = small_btn(
-                    &id,
-                    &label,
-                    true,
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.section = name.clone();
-                        this.settings.switch_scope(cx);
-                        cx.notify();
-                    }),
-                )
-                .debug_selector(move || id.clone());
-                tabs = tabs.child(
-                    tab.border_0()
-                        .rounded(t.radius(RadiusStep::Sm))
-                        .py(t.space(Space::Xs))
-                        .bg(if current {
-                            t.control_selected()
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .text_color(if current {
-                            t.tone_accent_fg()
-                        } else {
-                            t.ink_body()
-                        })
-                        .when(current, |tab| tab.font_weight(gpui::FontWeight::SEMIBOLD)),
-                );
-            }
-            body = body.child(tabs);
-        }
+        body = body.child(self.settings_navigation(form, !query.is_empty(), t, cx));
         let mut results = 0;
-        let mut last_part = None;
-        let other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
+        let mut other = if scope != ConfigScope::Shared
+            && (is_policy || !query.is_empty() || self.settings.section == "Other")
+        {
             other_fields(form)
         } else {
             Vec::new()
         };
+        if !is_policy && (!query.is_empty() || self.settings.section == role_assignments::SECTION) {
+            other.extend(role_assignments::fields(form));
+        }
         let is_limits = query.is_empty() && !is_policy && self.settings.section == LIMITS;
         let mut fields: Vec<&ConfigField> = form.fields.iter().chain(&other).collect();
         if is_limits {
@@ -1105,9 +1106,8 @@ impl FactoryWorkspaceView {
         }
         let is_shown = |field: &&ConfigField| {
             if query.is_empty() {
-                return is_policy || field.section == self.settings.section;
+                return is_policy || section(&field.section) == self.settings.section;
             }
-            let part = (field.section == LIMITS).then(|| LimitPart::of(field).title());
             let options = field.leeway.iter().flat_map(|leeway| &leeway.options);
             let path = field.path.join(".");
             let words = [
@@ -1116,7 +1116,8 @@ impl FactoryWorkspaceView {
                 &path,
                 &field.description,
                 &field.section,
-                part.unwrap_or_default(),
+                section(&field.section),
+                field_heading(field).unwrap_or_default(),
             ];
             let words = words
                 .into_iter()
@@ -1124,15 +1125,34 @@ impl FactoryWorkspaceView {
             let words: Vec<&str> = words.collect();
             words.join(" ").to_lowercase().contains(&query)
         };
+        if !is_policy {
+            for record in RECORDS {
+                if scope == ConfigScope::Shared && !matches!(record, Record::Assignment) {
+                    continue;
+                }
+                if query.is_empty() && self.settings.section != record.id().0 {
+                    continue;
+                }
+                if let Some(list) = self.record_list(record, &form.values, &query, editable, t, cx)
+                {
+                    body = body.child(list);
+                    results += 1;
+                }
+            }
+        }
+        let mut last_heading = None;
+        let mut has_prices = false;
         for line in lines_of(fields) {
             let Some(first) = line.first().filter(|_| line.iter().any(is_shown)) else {
                 continue;
             };
-            let part = is_limits.then(|| LimitPart::of(first));
-            if part != last_part {
-                let title = part.map(LimitPart::title).unwrap_or_default();
-                body = body.child(super::super::components::heading(title, 15., t));
-                last_part = part;
+            if !is_policy && query.is_empty() {
+                let heading = field_heading(first);
+                if let Some(title) = heading.filter(|_| heading != last_heading) {
+                    body = body.child(super::super::components::heading(title, 15., t));
+                }
+                last_heading = heading;
+                has_prices |= first.section == "Prices";
             }
             body = body.child(match &first.row {
                 Some(name) => {
@@ -1140,14 +1160,11 @@ impl FactoryWorkspaceView {
                     self.amount_line(AmountLine { name, fields }, ed, form, editable, t, cx)
                 }
                 None if first.leeway.is_some() => div().child(self.leeway.clone()),
-                None => {
-                    let value = value_at(&form.values, &first.path);
-                    self.field_row(first, value, editable, t, cx)
-                }
+                None => self.field_row(first, form, editable, t, cx),
             });
             results += 1;
         }
-        if query.is_empty() && self.settings.section == "Prices" && !is_policy {
+        if has_prices {
             body = body.child(
                 row(t)
                     .child(hint("To set the price of a model that has none, open", t))
@@ -1165,21 +1182,9 @@ impl FactoryWorkspaceView {
                     ),
             );
         }
-        if self.shows_runners(store, cx) && self.runners.read(cx).is_found(cx) {
-            body = body.child(self.runners.clone());
+        if self.shows_agent_profiles(store, cx) && self.agent_profiles.read(cx).is_found(cx) {
+            body = body.child(self.agent_profiles.clone());
             results += 1;
-        }
-        if !is_policy {
-            for record in RECORDS {
-                if query.is_empty() && self.settings.section != record.id().0 {
-                    continue;
-                }
-                if let Some(list) = self.record_list(record, &form.values, &query, editable, t, cx)
-                {
-                    body = body.child(list);
-                    results += 1;
-                }
-            }
         }
         if results == 0 {
             body = body.child(hint(
@@ -1203,7 +1208,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             return;
         }
         let is_in_table =
-            |group: &str, key: &str| group == "runners" && RunnerConfig::KEYS.contains(&key);
+            |group: &str, key: &str| group == "agent_profiles" && AgentProfile::KEYS.contains(&key);
         if matches!(path.as_slice(), [key] if key == "version")
             || matches!(path.as_slice(), [group, _, key] if is_in_table(group, key))
         {
@@ -1240,7 +1245,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             Value::Bool(_) => "toggle",
             _ => "json",
         };
-        let (kind, options, description) = match path.as_slice() {
+        let (kind, options, description, effective) = match path.as_slice() {
             [group, _, gateway, property]
                 if group == "providers" && gateway == "gateway" && property == "access" =>
             {
@@ -1248,9 +1253,10 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
                     "select",
                     vec!["public".into(), "private".into()],
                     "Public uses internet hosts. Private allows private networks and loopback.",
+                    node.as_str().map(str::to_owned),
                 )
             }
-            _ => (kind, Vec::new(), ""),
+            _ => (kind, Vec::new(), "", None),
         };
         out.push(ConfigField {
             path: path.clone(),
@@ -1259,7 +1265,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             kind: kind.into(),
             section: "Other".into(),
             description: description.into(),
-            effective: None,
+            effective,
             options,
             rules: None,
             leeway: None,

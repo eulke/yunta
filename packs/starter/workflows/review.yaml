@@ -3,7 +3,7 @@ description: Reviews changes and reports findings for a person to settle.
 inputs:
   request: { type: text, description: What should be reviewed }
 defaults:
-  runner: reviewer
+  role: reviewer
   on_failure: { "*": ask }
 nodes:
   review:

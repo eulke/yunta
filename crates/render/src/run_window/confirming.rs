@@ -1007,7 +1007,7 @@ impl RunWindow {
             resume: RunResumeParams {
                 run_id: run_id.clone(),
                 grant: None,
-                runner_override: None,
+                agent_profile_override: None,
                 model,
             },
             return_after_commit: true,

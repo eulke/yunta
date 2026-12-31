@@ -22,12 +22,23 @@ afterEach(() => {
 
 const RUN = "/runs/run-1";
 
-it("keeps the named runner when opening project settings", () => {
+it("opens the personal defaults for pull requests under Delivery", () => {
   const match = router
-    .matchRoutes("/settings/project", router.options.parseSearch("?takes_over_from=code.review"))
+    .matchRoutes("/settings/delivery", router.options.parseSearch("?owner=personal"))
+    .at(-1);
+  expect(match?.params).toEqual({ scope: "delivery" });
+  expect(match?.search).toEqual({ owner: "personal" });
+});
+
+it("keeps the project layer and the named agent profile when opening its fallbacks", () => {
+  const match = router
+    .matchRoutes(
+      "/settings/project",
+      router.options.parseSearch("?project=api&takes_over_from=code.review"),
+    )
     .at(-1);
   expect(match?.params).toEqual({ scope: "project" });
-  expect(match?.search).toEqual({ takes_over_from: "code.review" });
+  expect(match?.search).toEqual({ project: "api", takes_over_from: "code.review" });
 });
 
 it.each([

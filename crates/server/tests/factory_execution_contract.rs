@@ -105,7 +105,7 @@ commands:
   check-env:
     cmd: "test -n \"$YUNTA_ENV_POSTGRES_HOST\" && test -n \"$YUNTA_ENV_POSTGRES_PORT\""
     environment: pg-test
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -148,7 +148,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -350,7 +350,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -627,7 +627,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
             "unsafe git URL `{bad_url}` must be rejected"
         );
     }
-    assert!(validate_git_knowledge_url("https://github.com/org/rules.git").is_ok());
+    assert!(validate_git_knowledge_url("https://git.example/org/rules.git").is_ok());
 }
 
 #[tokio::test]
@@ -679,7 +679,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -839,6 +839,8 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
     }
 }
 
+/// Invalid settings pause delivery before sync. Only a failed guard can spend a repair.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/engine/config_layers.rs`, `crates/engine/src/merge_queue.rs`
 #[tokio::test]
 async fn real_junit_report_and_merge_queue_delivery_judge_with_repair_and_learning_signal() {
     let tmp = TempDir::new().unwrap();
@@ -1075,12 +1077,19 @@ commands:
     assert!(paused.rejudgment_receipt.is_some());
     assert_eq!(engine.list_runs().unwrap().len(), before);
     // A bad deadline or missing command must not silently remove the guard on resume.
-    for invalid in [
-        format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
-        config.replace("guards: [junit-guard]", "guards: [missing]"),
+    for (invalid, fails_to_parse) in [
+        (
+            format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
+            true,
+        ),
+        (
+            config.replace("guards: [junit-guard]", "guards: [missing]"),
+            false,
+        ),
     ] {
         commit_guards(invalid);
         engine.merge_queue_resume(&paused.item_id).unwrap();
+        let lookups = forge.get_pull_request_calls(pr2.number);
         let retry = engine
             .merge_queue_reconcile_next(Some("default"))
             .await
@@ -1088,6 +1097,9 @@ commands:
             .unwrap();
         assert_eq!(retry.state, MergeQueueItemState::Paused);
         assert_eq!(retry.repair_count, 0);
+        if fails_to_parse {
+            assert_eq!(forge.get_pull_request_calls(pr2.number), lookups);
+        }
         assert_eq!(engine.list_runs().unwrap().len(), before);
     }
     commit_guards(config);
@@ -1217,7 +1229,7 @@ server:
 commands:
   ok:
     cmd: "true"
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -1253,7 +1265,7 @@ defaults:
 nodes:
   code:
     kind: agent
-    runner: builder
+    role: builder
     permissions: edit
     scope: ["src/**"]
     prompt: "Edit src"
@@ -1287,7 +1299,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -1382,7 +1394,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 gates: pre_gates,
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -1448,7 +1460,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -1475,7 +1487,7 @@ nodes:
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -1638,7 +1650,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
             "unsafe git location `{bad}` must be rejected"
         );
     }
-    assert!(validate_git_knowledge_url("git@github.com:org/rules.git").is_ok());
+    assert!(validate_git_knowledge_url("git@git.example:org/rules.git").is_ok());
 
     // 3. `RagAuthMode::ActorOidc` fails closed without an actor OIDC token even if a stored credential exists.
     engine
@@ -1968,12 +1980,12 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
     //    provider MUST be refused on both `run.start` and `initiative.start`!
     std::fs::write(
         project_b.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  disallowed:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        "version: 1\nagent_profiles:\n  disallowed:\n    provider: codex\n    model: gpt-5.3-codex\n",
     )
     .unwrap();
     std::fs::write(
         project_b.join(".yunta/workflows/simple.yaml"),
-        "version: 1\ndescription: Disallowed provider in repo-b\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  p:\n    kind: agent\n    runner: disallowed\n    permissions: read\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: \"clean\"\n    prompt: \"Run\"\n",
+        "version: 1\ndescription: Disallowed provider in repo-b\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  p:\n    kind: agent\n    role: disallowed\n    permissions: read\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: \"clean\"\n    prompt: \"Run\"\n",
     )
     .unwrap();
     let now_ms = i64::try_from(
@@ -2026,7 +2038,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
                 inputs: BTreeMap::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 base: None,
                 with_changes: false,
@@ -2255,7 +2267,7 @@ async fn session_rag_enforces_network_none_and_declared_knowledge_rag_sources() 
     std::fs::write(
         project.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   reader:
     provider: codex
     model: gpt-5.3-codex
@@ -2271,7 +2283,7 @@ defaults:
 nodes:
   plan:
     kind: agent
-    runner: reader
+    role: reader
     permissions: read
     knowledge_rag: [corp-rag]
     criteria:
@@ -2290,7 +2302,7 @@ defaults:
 nodes:
   plan:
     kind: agent
-    runner: reader
+    role: reader
     permissions: read
     network: none
     knowledge_rag: [corp-rag]
@@ -2359,7 +2371,7 @@ nodes:
                     inputs: BTreeMap::new(),
                     gates: BTreeMap::new(),
                     ask_always: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     base: None,
                     with_changes: false,

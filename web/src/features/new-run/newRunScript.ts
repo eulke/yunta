@@ -9,8 +9,8 @@
 import { YuntaRpcError } from "../../protocol/client";
 import {
   type ExactModel,
+  type ExecutionAgentProfile,
   type ExecutionProvider,
-  type ExecutionRunner,
   type ExecutionStep,
   type KnownCli,
   type LimitOrigin,
@@ -59,13 +59,13 @@ export interface Verdict {
   /** What stops it: none when it can start. */
   issues?: PreflightIssue[];
   /**
-   * The providers no session starts on, each with why under the `loads` of a step. The runners of
+   * The providers no session starts on, each with why under the `loads` of a step. The profiles of
    * one, and the ones that fall back to those, do not launch either.
    */
   cannot_launch?: Record<string, Blocked>;
-  /** The runners the configuration does not declare, which the report leaves out. */
+  /** The profiles the configuration does not declare, which the report leaves out. */
   not_declared?: string[];
-  /** The model a runner stands for, where it is not the script's: none when no list says it. */
+  /** The model an agent profile stands for, where it is not the script's: none when no list says it. */
   stands_for?: Record<string, ExactModel | null>;
   /** The providers whose account ran out of quota lately, each with how long ago. */
   ran_out_ms_ago?: Record<string, number>;
@@ -219,8 +219,8 @@ interface Script {
   now: number;
   /** What `provider.models` answers, in the order the daemon gives the providers. */
   lists: ProviderModelsView[];
-  /** The runners every report lists, all of which launch unless a `Verdict` says otherwise. */
-  runners: ExecutionRunner[];
+  /** The profiles every report lists, all of which launch unless a `Verdict` says otherwise. */
+  agent_profiles: ExecutionAgentProfile[];
   /** What `run.list` answers. */
   recent_runs: RunView[];
   /** In the order `workflow.list` gives them; the first is the one a screen opens on. */
@@ -289,7 +289,7 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
     inputs: workflow?.listed.inputs ?? [],
     execution: {
       steps,
-      runners: steps.length > 0 ? reportedRunners(verdict) : [],
+      agent_profiles: steps.length > 0 ? reportedAgentProfiles(verdict) : [],
       providers: steps.length > 0 ? reportedProviders(verdict) : [],
       truncated: verdict.truncated ?? false,
       limit: verdict.limit ?? {},
@@ -301,19 +301,21 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
 }
 
 /**
- * The runners a report lists. One on a provider that cannot launch cannot either, and neither does
+ * The profiles a report lists. One on a provider that cannot launch cannot either, and neither does
  * one that falls back to it, which says so with the code of its own.
  */
-function reportedRunners(verdict: Verdict): ExecutionRunner[] {
+function reportedAgentProfiles(verdict: Verdict): ExecutionAgentProfile[] {
   const blocked = (on?: { provider: string }): Blocked =>
     (on && verdict.cannot_launch?.[on.provider]) ?? {};
-  return SCRIPT.runners
-    .filter((runner) => !verdict.not_declared?.includes(runner.name))
-    .map((runner) => {
-      const stops: Blocked = { ...blocked(runner) };
-      for (const entry of runner.fallback) {
+  return SCRIPT.agent_profiles
+    .filter((profile) => !verdict.not_declared?.includes(profile.name))
+    .map((profile) => {
+      const stops: Blocked = { ...blocked(profile) };
+      for (const entry of profile.fallback) {
         const next = blocked(
-          entry.kind === "runner" ? SCRIPT.runners.find((each) => each.name === entry.name) : entry,
+          entry.kind === "agent_profile"
+            ? SCRIPT.agent_profiles.find((each) => each.name === entry.name)
+            : entry,
         );
         for (const loads of ["run", "person"] as const) {
           const issue = next[loads];
@@ -327,8 +329,8 @@ function reportedRunners(verdict: Verdict): ExecutionRunner[] {
         }
       }
       const { stands_for = {} } = verdict;
-      const model = runner.name in stands_for ? stands_for[runner.name] : runner.model;
-      return { ...runner, model, blocked: stops };
+      const model = profile.name in stands_for ? stands_for[profile.name] : profile.model;
+      return { ...profile, model, blocked: stops };
     });
 }
 

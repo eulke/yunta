@@ -16,7 +16,7 @@
 // wrote and did not send (`written`) and takes it back (`restore`).
 
 import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
-import { formatRunnerChange, isLive, partKey, resumes, shortRunId } from "../../lib/format";
+import { formatAgentProfileChange, isLive, partKey, resumes, shortRunId } from "../../lib/format";
 import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
 import { inlineText, presentInline } from "../../lib/presentError";
 import { counted } from "../../lib/words";
@@ -107,6 +107,7 @@ import { modelWords } from "../models/model";
 import type { ModelsView, PickerAction } from "../models/modelPicker";
 import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
 import {
+  type AgentProfileIdentity,
   type Along,
   conversationOf,
   type Entry,
@@ -114,15 +115,14 @@ import {
   inARow,
   isSameModel,
   plainFigure,
+  profileOf,
   type Relay,
-  type RunnerIdentity,
-  runnerOf,
   type Writer,
 } from "../models/relay";
 import { capital } from "../models/words";
 import { presentStartError } from "../new-run/newRun";
 import { startsAgain } from "./limitWords";
-import { closestLimit, limitToRaise } from "./runView";
+import { closestLimit, limitToRaise, watchingPullRequest } from "./runView";
 import { about, due, span } from "./timeWords";
 import {
   byModel,
@@ -539,24 +539,24 @@ export interface Button {
   readonly model: ModelPill | null;
 }
 
-export interface Recipient extends RunnerIdentity {
+export interface Recipient extends AgentProfileIdentity {
   readonly id: string;
   readonly to: AddresseeKind;
   readonly label: string;
   readonly chosen: boolean;
 }
 
-function recipientRunner(run: RunView, to: AddresseeKind): RunnerIdentity {
+function recipientAgentProfile(run: RunView, to: AddresseeKind): AgentProfileIdentity {
   switch (to.kind) {
     case "session":
-      return runnerOf(run.sessions.find(({ id }) => id === to.session));
+      return profileOf(run.sessions.find(({ id }) => id === to.session));
     case "next_agent": {
       const seats = run.route.nodes.find(({ path }) => path === to.node)?.seats;
-      return runnerOf(seats?.length === 1 ? seats[0] : undefined);
+      return profileOf(seats?.length === 1 ? seats[0] : undefined);
     }
     case "decision":
     case "next_run":
-      return { runner: null, icon: null };
+      return { agent_profile: null, icon: null };
   }
 }
 
@@ -2079,7 +2079,11 @@ function openMajorFindings(view: DecisionView): readonly FindingView[] {
 function driftLines(drift: ConfigDriftView | null | undefined): TonedLine[] {
   if (!drift) return [];
   const kept = drift.kept ? [drift.kept] : [];
-  return [drift.heading, ...(drift.runners ?? []).map(formatRunnerChange), ...kept].map(plain);
+  return [
+    drift.heading,
+    ...(drift.agent_profiles ?? []).map(formatAgentProfileChange),
+    ...kept,
+  ].map(plain);
 }
 
 function planFitOf({ line, meter, expected }: PlanFitView): PlanFit {
@@ -2271,9 +2275,9 @@ interface NextPick {
 /** How far a pick reaches, as a person reads it before they sign. */
 function reaches({ stoppedOn, name }: NextPick): TonedLine {
   return plain(
-    stoppedOn.role == null
+    stoppedOn.review_role == null
       ? `This run uses ${name} from this step on.`
-      : `Only the reviewer ${stoppedOn.role} uses ${name}, in this run.`,
+      : `Only the reviewer ${stoppedOn.review_role} uses ${name}, in this run.`,
   );
 }
 
@@ -2996,6 +3000,7 @@ export class RunWindow {
       case "running":
       case "waiting":
       case "held":
+        if (watchingPullRequest(run)) return "watching_pull_request";
         if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "needs_you";
         // by hand: a standing of the window, whose word is in its table
         if (status === "held") return "resumes_later";
@@ -3345,6 +3350,9 @@ export class RunWindow {
   /** Why what the reader writes has nobody to go to. */
   private nobodyListens(run: RunView): string {
     const isAhead = this.isAheadOfItsThread(run);
+    if (watchingPullRequest(run)) {
+      return "Yunta checks the pull request automatically. No answer is needed here.";
+    }
     if (!isAhead && run.decisions.some((decision) => decision.open)) {
       return "You can read this run. An approver answers it.";
     }
@@ -3365,7 +3373,7 @@ export class RunWindow {
       to: listed.to,
       label: listed.label,
       chosen: keyOf(listed.to) === keyOf(to.to),
-      ...recipientRunner(run, listed.to),
+      ...recipientAgentProfile(run, listed.to),
     }));
     return {
       kind: "writing",
@@ -4614,7 +4622,7 @@ export class RunWindow {
   private waysOn(same: Button): readonly Button[] {
     const next = this.nextModel();
     if (!next) return [same];
-    const model = next.pill();
+    const model = next.pill(this.held);
     if (next.keepsItsModel()) return [{ ...same, model }];
     // Another one leads when a person picked it, or when the one it had cannot run. Nobody knows that
     // of a session whose model nobody knows.
@@ -5154,7 +5162,7 @@ export class RunWindow {
     const decision = this.answeredWith(ticket);
     if (decision === null) return this.runRead(result.run, now);
     const applied: TonedLine[] = [
-      ...(result.rebound ?? []).map((change) => `Applied ${formatRunnerChange(change)}`),
+      ...(result.rebound ?? []).map((change) => `Applied ${formatAgentProfileChange(change)}`),
       ...(result.granted ? [result.granted] : []),
       ...goesOnWith(result.picked),
     ].map(good);

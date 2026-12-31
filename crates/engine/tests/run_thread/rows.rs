@@ -24,7 +24,7 @@ use crate::project::{ana, asks, ids, lines, takes, within, Project};
 use crate::stories::{small, webhooks, ASKED_BEFORE, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
 
 const HEADER: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 inputs: { request: { type: text } }
 nodes:
 ";
@@ -1518,7 +1518,7 @@ async fn a_stopped_run_takes_the_answer_it_waited_for() {
     let resume = RunResumeParams {
         run_id: run.clone(),
         grant: None,
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
@@ -1550,7 +1550,7 @@ async fn a_run_that_stops_and_goes_on_says_who_did_it() {
     let resume = RunResumeParams {
         run_id: run.clone(),
         grant: None,
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
@@ -1706,7 +1706,7 @@ async fn a_run_resumed_after_its_worker_was_lost_goes_to_another_worker() {
     let resume = RunResumeParams {
         run_id: run.clone(),
         grant: None,
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();

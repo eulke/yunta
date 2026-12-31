@@ -60,6 +60,7 @@ esac
     JSON.stringify({
       deployment: "browser-test",
       standalone: { kind: "secret_service", executable },
+      organizations: { acme: { kind: "secret_service", executable } },
     }),
     { mode: 0o600 },
   );
@@ -235,7 +236,7 @@ function checkCustody(home: string, log: string, privateKey: string) {
   }
 }
 
-interface ConnectorHost {
+export interface ConnectorHost {
   tools: Awaited<ReturnType<typeof providers>>;
   home: string;
   mobile: string;
@@ -271,6 +272,8 @@ export const test = base.extend<{ host: ConnectorHost }>({
       daemon = ready.handle;
       await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
       await page.goto(new URL("/settings/connectors", page.url()).href);
+      // A missing connector also looks absent while the catalog is still loading.
+      await expect(page.getByRole("button", { name: "Refresh connectors" })).toBeVisible();
     };
     try {
       project(repoDir);

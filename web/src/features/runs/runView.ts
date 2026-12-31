@@ -25,10 +25,15 @@ type Visit = Pick<Step, "node" | "task" | "state">;
 /** The open decision a list names for the run: of the ones its reader may answer, the first to
  *  expire, and one that somebody else must answer when there is no other. */
 export function namedDecision(run: RunView): DecisionSummaryView | undefined {
-  const others = ({ can_resolve }: DecisionSummaryView) => Number(can_resolve === false);
+  const others = ({ can_resolve, kind }: DecisionSummaryView) =>
+    kind === "pull_request" ? 2 : Number(can_resolve === false);
   const expires = ({ expires_at }: DecisionSummaryView) => expires_at ?? Number.MAX_SAFE_INTEGER;
   const open = run.decisions.filter((held) => held.open);
   return open.sort((a, b) => others(a) - others(b) || expires(a) - expires(b))[0];
+}
+
+export function watchingPullRequest(run: RunView): boolean {
+  return run.status === "waiting" && namedDecision(run)?.kind === "pull_request";
 }
 
 /** Where a run goes in a list of them, for whoever reads it. Not its status, which does not say who
@@ -58,6 +63,7 @@ export function runGroup(run: RunView): RunGroup {
     case "running":
     case "held":
     case "waiting":
+      if (asked?.kind === "pull_request") return "running";
       if (asked ? answererOf(asked.can_resolve) === "reader" : isWaiting) return "needs_you";
       return isWaiting ? "waiting_for_approver" : "running";
   }
@@ -81,6 +87,7 @@ export function groupedRuns(
 /** How a run stands in a list: as the decision it is named by while it waits for one, and as it
  *  ended once it is over. */
 export function runStands(run: RunView): Marked {
+  if (watchingPullRequest(run)) return marked("DecisionKind", "pull_request");
   const group = runGroup(run);
   if (group === "over" && run.outcome) return marked("RunOutcome", run.outcome);
   if (group !== "needs_you" && group !== "waiting_for_approver") {

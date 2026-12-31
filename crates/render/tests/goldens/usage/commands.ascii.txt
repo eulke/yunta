@@ -1604,9 +1604,9 @@ Published prices, updated 2026-12-27 12:00 UTC.
 Prices
 ---------------------------------------------
 
-The models of your runners show here once
-Yunta has listed them, and the ones your runs
-use.
+The models of your agent profiles show here
+once Yunta has listed them, and the ones your
+runs use.
 
 Published prices, updated 2026-12-27 12:00
 UTC.
@@ -1614,15 +1614,15 @@ UTC.
 Prices
 --------------------------------------------------------------------------------
 
-The models of your runners show here once Yunta has listed them, and the ones
-your runs use.
+The models of your agent profiles show here once Yunta has listed them, and the
+ones your runs use.
 
 Published prices, updated 2026-12-27 12:00 UTC.
 === yunta provider prices, before any model is known · 120 columns
 Prices
 ------------------------------------------------------------------------------------------------------------------------
 
-The models of your runners show here once Yunta has listed them, and the ones your runs use.
+The models of your agent profiles show here once Yunta has listed them, and the ones your runs use.
 
 Published prices, updated 2026-12-27 12:00 UTC.
 === yunta provider prices, with prices hidden and an old list · 45 columns

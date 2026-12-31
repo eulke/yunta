@@ -140,13 +140,13 @@ nodes:
 "#;
 
 const AGENT_WORKFLOW: &str = r#"version: 1
-description: One agent step of a permitted runner
+description: One agent step of a permitted agent profile
 defaults:
   on_failure: { "*": ask }
 nodes:
   work:
     kind: agent
-    runner: allowed-r
+    role: allowed-r
     prompt: Do the work.
     outputs: { summary: text }
 "#;
@@ -386,7 +386,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 ask_always: false,
                 base: None,
                 with_changes: false,
-                runners: BTreeMap::new(),
+                agent_profiles: BTreeMap::new(),
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
@@ -684,7 +684,7 @@ nodes:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -719,7 +719,7 @@ nodes:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -747,7 +747,7 @@ nodes:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -780,7 +780,7 @@ nodes:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -847,7 +847,7 @@ nodes:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -888,7 +888,7 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -1739,7 +1739,7 @@ async fn policy_signature_gc_roots_redaction_egress_and_restore_security_contrac
     use yunta_domain::event::{
         CriterionJudgment, CriterionPhase, CriterionVerdict, Event, EventBody,
     };
-    use yunta_domain::id::{NodePath, RunnerName, StepId};
+    use yunta_domain::id::{AgentName, NodePath, StepId};
     use yunta_domain::policy::{verify_policy_bundle, PolicyVerifyError};
     use yunta_protocol::methods::{
         DiagnoseBundle, DiagnoseParams, MergeQueueEnqueueParams, MergeQueueEvictParams,
@@ -1756,12 +1756,12 @@ async fn policy_signature_gc_roots_redaction_egress_and_restore_security_contrac
     let data = tmp.path().join("data");
     let sock = tmp.path().join("daemon.sock");
     init_project_dir(&project, &[("agent-flow.yaml", AGENT_WORKFLOW)]);
-    // Configure two runners (one permitted, one disallowed) plus a loud command producing output.
+    // Configure two agent profiles (one permitted, one disallowed) plus a loud command producing output.
     std::fs::write(
         project.join(".yunta/config.yaml"),
         r#"commands:
   build: "echo delivered-proof-output"
-runners:
+agent_profiles:
   allowed-r:
     provider: claude
     model: claude-sonnet-4-6
@@ -1773,7 +1773,7 @@ runners:
     .unwrap();
     for args in [
         &["add", ".yunta/config.yaml"][..],
-        &["commit", "-m", "add runners"][..],
+        &["commit", "-m", "add agent profiles"][..],
     ] {
         let status = std::process::Command::new("git")
             .current_dir(&project)
@@ -1819,7 +1819,7 @@ runners:
     );
 
     // 2. Verify `run.start` on a command-only workflow is not blocked by an unrelated disallowed
-    //    runner in config.yaml, and `daemon.gc` preserves receipt + judgment output blobs so
+    //    agent profile in config.yaml, and `daemon.gc` preserves receipt + judgment output blobs so
     //    `run.verify` stays green.
     let run: RunView = rpc_ok(
         &disp,
@@ -1835,7 +1835,7 @@ runners:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -1860,7 +1860,7 @@ runners:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -1915,7 +1915,7 @@ runners:
         verified.reasons
     );
 
-    // 3. `run.resume` enforces `providers_allow` on `runner_override`, for a run whose step failed
+    // 3. `run.resume` enforces `providers_allow` on `agent_profile_override`, for a run whose step failed
     //    and is there to take, and `project_limit`.
     disp.engine()
         .set_provider_factory(ProtocolTestProvider::factory(
@@ -1935,7 +1935,7 @@ runners:
         "run.resume",
         json!(RunResumeParams {
             run_id: failed.id,
-            runner_override: Some(RunnerName::parse("denied-r").unwrap()),
+            agent_profile_override: Some(AgentName::parse("denied-r").unwrap()),
             model: None,
             grant: None,
         }),
@@ -1956,7 +1956,7 @@ runners:
         "run.resume",
         json!(RunResumeParams {
             run_id: gated.id.clone(),
-            runner_override: None,
+            agent_profile_override: None,
             model: None,
             grant: None,
         }),
@@ -2456,7 +2456,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -2586,7 +2586,7 @@ limits:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -2630,7 +2630,7 @@ limits:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -2694,7 +2694,7 @@ limits:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -2713,7 +2713,7 @@ limits:
         "run.resume",
         json!(RunResumeParams {
             run_id: acme_run.id.clone(),
-            runner_override: None,
+            agent_profile_override: None,
             model: None,
             grant: None,
         }),
@@ -2736,7 +2736,7 @@ limits:
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,

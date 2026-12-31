@@ -29,6 +29,7 @@ pub(crate) fn under_the_organization(scope: ConfigScope, form: &mut ConfigForm) 
     let scope = match scope {
         ConfigScope::Person => Scope::Person,
         ConfigScope::Project => Scope::Project,
+        ConfigScope::Shared => Scope::Shared,
         ConfigScope::Organization => return,
     };
     let above = parse_config(ORGANIZATION, Scope::Organization).ok();
@@ -38,8 +39,10 @@ pub(crate) fn under_the_organization(scope: ConfigScope, form: &mut ConfigForm) 
         return;
     };
     for (field, layered) in form.fields.iter_mut().zip(layered.fields) {
-        if field.path == layered.path {
-            field.leeway = layered.leeway;
+        if field.path == layered.path
+            && (field.leeway.is_some() || field.kind == "toggle" || !field.options.is_empty())
+        {
+            *field = layered;
         }
     }
 }

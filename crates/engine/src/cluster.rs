@@ -817,7 +817,7 @@ mod tests {
         services.insert(
             "postgres".to_string(),
             EnvServiceSpec {
-                image: format!("ghcr.io/org/postgres@sha256:{digest}"),
+                image: format!("registry.example/org/postgres@sha256:{digest}"),
                 port: 5432,
                 env: BTreeMap::from([("POSTGRES_DB".to_string(), "test".to_string())]),
                 readiness: None,
@@ -832,7 +832,7 @@ mod tests {
             services,
         };
         let (typed, manifests) =
-            build_typed_k8s_resources("run_01", &spec, &["ghcr.io".to_string()]).unwrap();
+            build_typed_k8s_resources("run_01", &spec, &["registry.example".to_string()]).unwrap();
         assert_eq!(
             typed
                 .namespace
@@ -866,7 +866,7 @@ mod tests {
         services.insert(
             "postgres".to_string(),
             EnvServiceSpec {
-                image: format!("ghcr.io/org/postgres@sha256:{digest}"),
+                image: format!("registry.example/org/postgres@sha256:{digest}"),
                 port: 5432,
                 env: BTreeMap::new(),
                 readiness: None,
@@ -883,7 +883,7 @@ mod tests {
         let mgr = K8sEnvManager::new(2);
         assert!(!mgr.is_cluster_connected());
         let prov = mgr
-            .provision_async("run_01", &spec, &["ghcr.io".to_string()])
+            .provision_async("run_01", &spec, &["registry.example".to_string()])
             .await
             .unwrap();
         assert!(prov.manifests.namespace.starts_with("yunta-env-"));

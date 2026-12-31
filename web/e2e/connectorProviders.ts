@@ -1,6 +1,7 @@
 import { generateKeyPairSync, verify } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isDeepStrictEqual } from "node:util";
+import { GitHubForge } from "./connectorForge";
 
 export const publicURL = "https://local.yunta.example";
 export const consentRedirect = `${publicURL}/connectors/callback`;
@@ -33,7 +34,11 @@ const installations = [
 type Installation = (typeof installations)[number];
 type GitHubGrant =
   | { kind: "discovery"; installation: Installation }
-  | { kind: "repository"; repository: Installation["repositories"][number] };
+  | {
+      kind: "repository";
+      repository: Installation["repositories"][number];
+      permissions: Record<string, string>;
+    };
 
 function scope(grant: GitHubGrant) {
   return grant.kind === "discovery" ? grant.installation.login : grant.repository.full_name;
@@ -54,6 +59,7 @@ export function providerApis() {
     GITHUB_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     YUNTA_GITHUB_WEBHOOK_SECRET: "sample-signing",
   };
+  const forge = new GitHubForge();
   const tokens = new Map<string, GitHubGrant>();
   const githubScopes = () => Array.from(tokens.values(), scope).sort();
   const botTokens = new Map<string, "active" | "revoked">();
@@ -104,19 +110,28 @@ export function providerApis() {
             target_type: "Organization",
             account: { login: installation.login, type: "Organization" },
             suspended_at: null,
-            permissions: { ...replyPermissions, ...discoveryPermissions, contents: "read" },
+            permissions: {
+              ...replyPermissions,
+              ...discoveryPermissions,
+              contents: "read",
+              checks: "write",
+              statuses: "read",
+            },
           });
         if (route === `POST ${prefix}/access_tokens`) {
           const request: unknown = JSON.parse(body);
+          const permissions = forge.permissions(request) ?? replyPermissions;
           const repository = installation.repositories.find(({ id }) =>
-            isDeepStrictEqual(request, { repository_ids: [id], permissions: replyPermissions }),
+            isDeepStrictEqual(request, { repository_ids: [id], permissions }),
           );
           if (!repository && !isDeepStrictEqual(request, { permissions: discoveryPermissions }))
             return denied();
           const token = `fixture-installation-token-${++issued}`;
           tokens.set(
             `Bearer ${token}`,
-            repository ? { kind: "repository", repository } : { kind: "discovery", installation },
+            repository
+              ? { kind: "repository", repository, permissions }
+              : { kind: "discovery", installation },
           );
           return reply(
             {
@@ -124,7 +139,7 @@ export function providerApis() {
               expires_at: new Date(Date.now() + 3_600_000).toISOString(),
               ...(repository
                 ? {
-                    permissions: { ...replyPermissions, ...discoveryPermissions },
+                    permissions: { ...permissions, ...discoveryPermissions },
                     repository_selection: "selected",
                     repositories: [repository],
                   }
@@ -149,6 +164,10 @@ export function providerApis() {
       }
       const prefix = `/github/repos/${grant.repository.full_name}`;
       if (route === `GET ${prefix}`) return reply(grant.repository);
+      if (!isDeepStrictEqual(grant.permissions, replyPermissions)) {
+        const response = forge.reply(route, body, grant.permissions);
+        return response === undefined ? denied() : reply(response);
+      }
       if (resource.startsWith(`${prefix}/`) && resource.endsWith("/comments")) {
         if (req.method === "GET") return reply([]);
         if (req.method !== "POST") return denied();
@@ -254,6 +273,7 @@ export function providerApis() {
   }
   return {
     github,
+    forge,
     githubScopes,
     commentRepositories,
     deniedRoutes,

@@ -8,6 +8,9 @@
 //! Both the main window and every torn-off window observe the same
 //! `Entity<DesktopStore>`, keeping all views synchronized within one frame.
 
+pub(crate) mod delivery;
+mod settings;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -37,7 +40,7 @@ use yunta_protocol::views::{
     WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::model_picker::ModelLists;
-use yunta_render::project_runners::ProjectRunners;
+use yunta_render::project_agent_profiles::ProjectAgentProfiles;
 use yunta_render::provider_probe::ProviderProbe;
 use yunta_render::views::{run_mark, run_word};
 
@@ -185,19 +188,26 @@ pub enum WorkSubtab {
 /// Configuration layer scope selectable inside the `Settings` view (`Cmd+,`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConfigScope {
+    Shared,
     Person,
     Project,
     Organization,
 }
 
 impl ConfigScope {
-    /// Ordered list of all three configuration scopes.
-    pub const ALL: [Self; 3] = [Self::Person, Self::Project, Self::Organization];
+    /// The defaults come first. A project is only needed to edit an exception.
+    pub const ALL: [Self; 4] = [
+        Self::Shared,
+        Self::Project,
+        Self::Person,
+        Self::Organization,
+    ];
 
-    /// Protocol scope string accepted by `config.get` and `config.save`.
+    /// The layer identifier. Shared settings have their own owner-scoped protocol.
     #[must_use]
     pub const fn api_scope(self) -> &'static str {
         match self {
+            Self::Shared => "shared",
             Self::Person => "person",
             Self::Project => "project",
             Self::Organization => "org",
@@ -208,15 +218,17 @@ impl ConfigScope {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Person => "Person",
-            Self::Project => "Project",
-            Self::Organization => "Organization",
+            Self::Shared => "Agents & Delivery",
+            Self::Person => "Personal host",
+            Self::Project => "Projects",
+            Self::Organization => "Policy",
         }
     }
 
     /// The scope a daemon calls `name`.
     pub(crate) fn named(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "shared" => Some(Self::Shared),
             "person" | "user" => Some(Self::Person),
             "project" => Some(Self::Project),
             "org" | "organization" => Some(Self::Organization),
@@ -533,6 +545,8 @@ pub struct ConfigScopeEditorState {
     pub(crate) saving: bool,
     pub(crate) fields: Result<yunta_domain::settings::ConfigForm, String>,
     pub(crate) preview_error: Option<String>,
+    /// Every project covered by the shared revision, including those outside navigation.
+    pub(crate) affected_projects: Vec<String>,
 }
 
 impl ConfigScope {
@@ -543,6 +557,7 @@ impl ConfigScope {
     ) -> Result<yunta_domain::settings::ConfigForm, String> {
         use yunta_domain::config::ConfigScope as Scope;
         let layer = match self {
+            Self::Shared => Scope::Shared,
             Self::Project => Scope::Project,
             Self::Person => Scope::Person,
             Self::Organization => {
@@ -589,7 +604,9 @@ impl ConfigScopeEditorState {
     pub fn from_source_view(scope: ConfigScope, mut view: ConfigSourceView) -> Self {
         let closest = match scope {
             ConfigScope::Organization => ClosestProjects::taken_from(&mut view),
-            ConfigScope::Person | ConfigScope::Project => ClosestProjects::default(),
+            ConfigScope::Shared | ConfigScope::Person | ConfigScope::Project => {
+                ClosestProjects::default()
+            }
         };
         Self {
             scope,
@@ -597,6 +614,7 @@ impl ConfigScopeEditorState {
             saving: false,
             fields: scope.form(&view.source, &[]),
             preview_error: None,
+            affected_projects: Vec::new(),
             saved_source: view.source.clone(),
             draft_source: view.source,
             revision: view.revision,
@@ -717,11 +735,6 @@ impl WorkspacePicker {
             Some(true) => WorkspaceCreationNotice::ManagedEmpty,
             None => WorkspaceCreationNotice::PossibleFirstWorkspace,
         }
-    }
-
-    /// Whether a run can start somewhere else than in the project the daemon serves on its own.
-    pub(crate) fn offers_a_choice(&self) -> bool {
-        (self.items.iter()).any(|workspace| !workspace.projects.is_empty())
     }
 
     pub fn active(&self) -> Option<&Workspace> {
@@ -1301,6 +1314,7 @@ pub struct DesktopStore {
     /// Recent names only affect ordering inside this daemon's current catalog.
     pub(crate) recent_workflows: Vec<String>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
+    pub(crate) owners: settings::Owners,
     /// The active project layer and drafts kept when the launch target changes.
     pub(crate) config_project: Option<String>,
     project_drafts: BTreeMap<Option<String>, ConfigScopeEditorState>,
@@ -1322,9 +1336,9 @@ pub struct DesktopStore {
     /// The models the Providers page shows, and which question about them is on its way.
     pub provider_models: ModelLists,
     pub(crate) plans_and_prices: PlansAndPrices,
-    /// The runners of the project the app is on, as its configuration resolves. `None` until the
+    /// The agent profiles of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
-    pub(crate) project_runners: Option<ProjectRunners>,
+    pub(crate) project_agent_profiles: Option<ProjectAgentProfiles>,
     /// Where Settings opens, the next time it paints.
     pub(crate) settings_at: Option<SettingsAt>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
@@ -1336,8 +1350,8 @@ pub struct DesktopStore {
 /// A part of Settings that something outside it leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsAt {
-    Runners,
-    /// The list of who takes over from this runner, open.
+    AgentProfiles,
+    /// The list of who takes over from this agent profile, open.
     FallbacksOf(String),
 }
 
@@ -1438,10 +1452,11 @@ impl DesktopStore {
             workflow_editors: BTreeMap::new(),
             recent_workflows: Vec::new(),
             config_editors: BTreeMap::new(),
+            owners: settings::Owners::default(),
             config_project: None,
             project_drafts: BTreeMap::new(),
             config_scope_seq: BTreeMap::new(),
-            active_settings_scope: ConfigScope::Project,
+            active_settings_scope: ConfigScope::Shared,
             metrics_summary: None,
             health_table_mode: false,
             knowledge_sources: Vec::new(),
@@ -1457,7 +1472,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: ModelLists::default(),
             plans_and_prices: PlansAndPrices::default(),
-            project_runners: None,
+            project_agent_profiles: None,
             settings_at: None,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
@@ -1545,17 +1560,14 @@ impl DesktopStore {
             .into_iter()
             .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
             .collect();
+        self.config_project = Some(crate::preview::new_run::PROJECT.to_owned());
+        self.preview_settings_owners();
         for (scope, editor) in &mut self.config_editors {
             if let Ok(form) = &mut editor.fields {
                 crate::preview::leeway::under_the_organization(*scope, form);
             }
         }
-        self.config_project = Some(crate::preview::new_run::PROJECT.to_owned());
-        for scope in [
-            ConfigScope::Person,
-            ConfigScope::Project,
-            ConfigScope::Organization,
-        ] {
+        for scope in ConfigScope::ALL {
             self.bump_config_scope_seq(scope);
         }
         self.metrics_summary = Some(data.metrics_summary);
@@ -1587,27 +1599,34 @@ impl DesktopStore {
         self.config_scope_seq.get(&scope).copied().unwrap_or(0)
     }
 
-    /// Project settings follow the current launch target. Personal settings are host-wide.
+    /// Identity of a draft in this daemon. Shared drafts follow the owner even without a project.
     pub(crate) fn config_target(&self, scope: ConfigScope) -> Option<String> {
-        (scope == ConfigScope::Project)
-            .then(|| self.config_project.clone())
-            .flatten()
+        match scope {
+            ConfigScope::Shared => self.owners.key(),
+            ConfigScope::Project => self.config_project.clone(),
+            ConfigScope::Person | ConfigScope::Organization => None,
+        }
     }
 
-    /// The project of the settings on screen, by name. `None` for a layer of every project.
+    /// The project for an exception. A shared layer can apply to several projects.
     pub(crate) fn settings_project(&self) -> Option<String> {
-        let of_project = self.active_settings_scope == ConfigScope::Project;
-        of_project.then(|| {
-            let project = self.config_project.clone();
-            project.unwrap_or_else(|| "this project".to_owned())
+        (self.active_settings_scope == ConfigScope::Project).then(|| {
+            self.config_project_name()
+                .unwrap_or("this project")
+                .to_owned()
         })
     }
 
     pub(crate) fn sync_config_project(&mut self) {
         let project = self.new_run_place().project;
+        self.set_config_project(project);
+    }
+
+    pub(crate) fn set_config_project(&mut self, project: Option<String>) {
         if project == self.config_project || self.active_daemon.is_preview {
             return;
         }
+        self.owners.delivery.close();
         self.bump_config_scope_seq(ConfigScope::Project);
         if let Some(editor) = self.config_editors.remove(&ConfigScope::Project) {
             if editor.is_dirty() || editor.saving || editor.conflict_notice.is_some() {
@@ -1621,7 +1640,7 @@ impl DesktopStore {
         self.config_project = project;
     }
 
-    /// A completed save still belongs to its own project after a workspace switch.
+    /// A completed save belongs to its own project or owner after a switch.
     pub(crate) fn saving_editor(
         &mut self,
         scope: ConfigScope,
@@ -1629,6 +1648,8 @@ impl DesktopStore {
     ) -> Option<&mut ConfigScopeEditorState> {
         if scope == ConfigScope::Project && &self.config_project != project {
             self.project_drafts.get_mut(project)
+        } else if scope == ConfigScope::Shared && &self.owners.key() != project {
+            self.owners.drafts.get_mut(project.as_ref()?)
         } else {
             self.config_editors.get_mut(&scope)
         }
@@ -1709,9 +1730,17 @@ impl DesktopStore {
         self.is_admin() && self.project_allows(id, Access::Approve)
     }
 
-    /// Returns `true` when the active actor can edit and save `scope` via `config.save`.
+    /// Shared defaults follow the owner's grants. Host and project files require daemon administration.
     #[must_use]
     pub fn can_edit_config(&self, scope: ConfigScope) -> bool {
+        if scope == ConfigScope::Shared {
+            return self.maintenance_reason.is_none()
+                && self.owners.error.is_none()
+                && self.owners.managed().is_some()
+                && self
+                    .connected_role
+                    .is_some_and(|role| role.can_invoke(Method::SettingsSave));
+        }
         scope != ConfigScope::Organization
             && (scope != ConfigScope::Project
                 || self.active_daemon.is_preview
@@ -1722,8 +1751,28 @@ impl DesktopStore {
     }
 
     pub(crate) fn config_project_available(&self) -> bool {
+        if let Some(group) = self.owners.current() {
+            return self
+                .config_project_name()
+                .is_some_and(|name| group.projects.iter().any(|project| project == name));
+        }
+        if self.owners.loaded {
+            return false;
+        }
+        self.config_is_launch_project()
+    }
+
+    pub(crate) fn config_project_name(&self) -> Option<&str> {
+        self.config_project
+            .as_deref()
+            .or_else(|| self.launch_folder())
+    }
+
+    pub(crate) fn config_is_launch_project(&self) -> bool {
         let place = self.new_run_place();
-        place.project == self.config_project
+        (place.project == self.config_project
+            || place.project.as_deref().or_else(|| self.launch_folder())
+                == self.config_project.as_deref())
             && (place.workspace.is_none() || place.project.is_some())
             && (place.follows.is_none() || self.corrected_source().is_some())
     }
@@ -1737,7 +1786,9 @@ impl DesktopStore {
         let prefix = match scope {
             ConfigScope::Project => "config.project.",
             ConfigScope::Person if !self.active_daemon.is_remote => "config.person.",
-            ConfigScope::Person | ConfigScope::Organization => return Vec::new(),
+            ConfigScope::Shared | ConfigScope::Person | ConfigScope::Organization => {
+                return Vec::new()
+            }
         };
         self.migration_plan
             .as_ref()
@@ -2365,8 +2416,12 @@ impl DesktopStore {
         let torn_off = self.runs_torn_off();
         let mut stale_ids: Vec<DecisionId> = Vec::new();
         for run in &self.runs {
-            let open: Vec<DecisionSummaryView> =
-                run.decisions.iter().filter(|d| d.open).cloned().collect();
+            let open: Vec<DecisionSummaryView> = run
+                .decisions
+                .iter()
+                .filter(|d| d.asks_person())
+                .cloned()
+                .collect();
             let prev_open = prev_open_map.get(&run.id).cloned().unwrap_or_default();
             if open.is_empty() {
                 self.open_decisions.remove(&run.id);
@@ -2467,8 +2522,12 @@ impl DesktopStore {
             .get(&run.id)
             .cloned()
             .unwrap_or_default();
-        let open: Vec<DecisionSummaryView> =
-            run.decisions.iter().filter(|d| d.open).cloned().collect();
+        let open: Vec<DecisionSummaryView> = run
+            .decisions
+            .iter()
+            .filter(|d| d.asks_person())
+            .cloned()
+            .collect();
         if open.is_empty() {
             self.open_decisions.remove(&run.id);
         } else {
@@ -2730,7 +2789,7 @@ impl DesktopStore {
                     self.mark_decision_stale(id);
                 }
                 let open: Vec<DecisionSummaryView> =
-                    decisions.into_iter().filter(|d| d.open).collect();
+                    decisions.into_iter().filter(|d| d.asks_person()).collect();
                 if open.is_empty() {
                     self.open_decisions.remove(&run_id);
                 } else {
@@ -2795,6 +2854,8 @@ impl DesktopStore {
         self.workflow_editors.clear();
         self.recent_workflows.clear();
         self.config_editors.clear();
+        self.owners = settings::Owners::default();
+        self.active_settings_scope = ConfigScope::Shared;
         self.config_project = None;
         self.project_drafts.clear();
         self.config_scope_seq.clear();
@@ -2819,7 +2880,7 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models = ModelLists::default();
         self.plans_and_prices = PlansAndPrices::default();
-        self.project_runners = None;
+        self.project_agent_profiles = None;
         self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;
@@ -2853,7 +2914,13 @@ impl DesktopStore {
             return false;
         }
         let project = match &id {
-            None => None,
+            None => match project {
+                Some(name) if self.standalone_projects().any(|item| item.name == name) => {
+                    Some(name)
+                }
+                Some(_) => return false,
+                None => None,
+            },
             Some(id) => {
                 let Some(item) = self.workspace_picker.items.iter().find(|w| &w.id == id) else {
                     return false;

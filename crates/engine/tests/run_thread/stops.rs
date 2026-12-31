@@ -234,7 +234,7 @@ async fn a_plan_of_steps_for_other_people_is_a_list_of_questions() {
 
 /// One agent plans for itself, and a command comes after it.
 const OWN: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   work: { kind: tasks, plan: self, prompt: "Plan and build it." }
   tell: { kind: command, after: [work], script: "true" }
@@ -375,7 +375,7 @@ async fn the_steps_of_an_own_plan_are_closed_at_once() {
 
 /// The same agent, and one that edits beside it while its plan waits for a person.
 const OWN_AND_ANOTHER: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   work: { kind: tasks, plan: self, prompt: "Plan and build it." }
   beside: { kind: agent, permissions: edit, scope: tree, prompt: "Write the guide." }
@@ -418,7 +418,7 @@ async fn what_an_own_plan_closed_holds_for_who_edits_while_it_waits() {
 
 /// The same agent, and a person who looks at its change and can send it back.
 const OWN_LOOKED_AT: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   work: { kind: tasks, plan: self, prompt: "Plan and build it." }
   look:
@@ -535,7 +535,7 @@ async fn a_question_of_the_run_goes_before_one_about_a_step() {
 
 /// What a person ships shows what it is without.
 const SHIPPED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Build one step. }
@@ -624,7 +624,7 @@ async fn what_a_person_left_out_is_said_until_the_change_is_delivered() {
 
 /// The plan, and then a step that writes anywhere.
 const THEN_FIXES: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Build one step. }

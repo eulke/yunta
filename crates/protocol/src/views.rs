@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, ConfigScope, KnownCli, LoadsPolicy};
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
@@ -16,7 +16,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::grant::{GrantMoment, GrantProposal};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
+    AgentName, DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, SessionId, Timestamp,
 };
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
@@ -164,9 +164,37 @@ impl RunView {
         let open = self.decisions.iter().filter(|held| held.open);
         open.min_by_key(|held| {
             let somebody_else = held.can_resolve == Some(false);
-            (somebody_else, held.expires_at.is_none(), held.expires_at)
+            (
+                held.kind == DecisionKind::PullRequest,
+                somebody_else,
+                held.expires_at.is_none(),
+                held.expires_at,
+            )
         })
     }
+    /// Whether the run waits solely for the forge. A person's open decision takes precedence.
+    #[must_use]
+    pub fn watching_pull_request(&self) -> bool {
+        self.status == RunStatus::Waiting
+            && self
+                .named_decision()
+                .is_some_and(|held| held.kind == DecisionKind::PullRequest)
+    }
+
+    /// Each open step waiting on the forge and the conditions it still needs.
+    pub fn pull_request_waits(&self) -> impl Iterator<Item = (&NodePath, &str)> {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.open)
+            .filter_map(|decision| Some((&decision.node, decision.pull_request_wait.as_deref()?)))
+    }
+
+    /// Whether a follower waits for the run to continue without a human decision.
+    #[must_use]
+    pub fn goes_on_by_itself(&self) -> bool {
+        self.status.goes_on_by_itself() || self.watching_pull_request()
+    }
+
     /// Counts reports on the current candidate separately from task completion.
     pub fn review_progress(&self) -> (usize, usize) {
         self.route
@@ -281,11 +309,13 @@ pub struct NodeRouteView {
 /// [`SessionView`], which a session has once it opens, and which can run a fallback's model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SeatView {
-    /// Which reviewer it is, or its runner when the step has one session.
-    pub role: RunnerName,
-    pub runner: RunnerName,
+    /// Which reviewer it is, or its agent profile when the step has one session.
+    pub role: AgentName,
+    pub agent_profile: AgentName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub binding: Option<yunta_domain::roles::RoleBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<AgentProfileIcon>,
     /// The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
@@ -316,6 +346,9 @@ pub struct DecisionSummaryView {
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,
+    /// What remains for the forge to confirm on this visit, in the words of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_wait: Option<String>,
     /// Whether the checks of a delivery failed and not the step at `node`, as
     /// [`DecisionView::about_the_checks`] says it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -331,6 +364,12 @@ pub struct DecisionSummaryView {
 }
 
 impl DecisionSummaryView {
+    /// A human decision belongs in the inbox even if only someone else may answer it.
+    #[must_use]
+    pub fn asks_person(&self) -> bool {
+        self.open && self.kind != DecisionKind::PullRequest
+    }
+
     /// The same for who may not see prices.
     #[must_use]
     pub fn without_prices(self) -> Self {
@@ -424,14 +463,14 @@ pub struct DecisionView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StoppedSessionView {
     pub step: NodePath,
-    /// The runner the workflow asks for, whose sessions the pick is for.
-    pub runner: RunnerName,
+    /// The role the workflow asks for, whose sessions the pick is for.
+    pub role: AgentName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
-    /// The one reviewer the pick is for, when it cannot be for every session of `runner`: the step
+    pub icon: Option<AgentProfileIcon>,
+    /// The one reviewer the pick is for, when it cannot be for every session of `role`: the step
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<RunnerName>,
+    pub review_role: Option<AgentName>,
     /// The provider of `model`.
     pub provider: ProviderId,
     /// The model a plain retry starts on, when the run knows it: the first one of the step's line,
@@ -468,28 +507,28 @@ pub enum Distinct {
 /// shown. Nothing here changes the run until `rebind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigDriftView {
-    /// The first line: the file that defines the changed runners now, as the project names it,
+    /// The first line: the file that defines the changed agent profiles now, as the project names it,
     /// or the configuration (`Your .yunta/config.yaml changed since this run started:`). Never a
     /// path of this machine.
     pub heading: String,
-    /// The runner definitions `rebind` would apply.
+    /// The agent profile definitions `rebind` would apply.
     #[serde(default)]
-    pub runners: Vec<RunnerChangeView>,
+    pub agent_profiles: Vec<AgentProfileChangeView>,
     /// The sentence that names what else the configuration changed, which a live run keeps
-    /// until a new run takes it. Absent when nothing else changed. Not a runner change: `rebind`
+    /// until a new run takes it. Absent when nothing else changed. Not an agent profile change: `rebind`
     /// applies those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
 }
 
-/// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
+/// One agent profile `rebind` would apply, or applied: the definition the run has, or had, and the one
 /// it gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too
 /// (`Latest Opus on Claude Code`), and with what takes over from it when its list changes
 /// (`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunnerChangeView {
-    pub runner: RunnerName,
-    /// Absent when the run has no definition of the runner.
+pub struct AgentProfileChangeView {
+    pub agent_profile: AgentName,
+    /// Absent when the run has no definition of the agent profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     pub to: String,
@@ -745,7 +784,7 @@ pub struct DocumentDelivererView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<String>,
+    pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -804,6 +843,12 @@ pub struct DecisionMenuEntry {
 }
 
 impl DecisionView {
+    /// Whether a bridge can ask a person to answer this decision.
+    #[must_use]
+    pub fn asks_person(&self) -> bool {
+        self.open && self.kind != DecisionKind::PullRequest
+    }
+
     /// The same for who may not see prices. The engine words `question`, and the reasons an option
     /// is not offered and an amount is refused, for their reader: this takes the dollars out of
     /// what the options grant and of what was granted.
@@ -989,10 +1034,10 @@ pub struct SessionView {
     pub id: SessionId,
     pub node: NodePath,
     pub visit: u32,
-    pub runner: String,
-    /// The runner's icon when this session opens. A rebind leaves earlier sessions alone.
+    pub agent_profile: String,
+    /// The agent profile's icon when this session opens. A rebind leaves earlier sessions alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub icon: Option<AgentProfileIcon>,
     pub provider: String,
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1789,9 +1834,9 @@ pub struct ProviderStatusView {
     pub available: bool,
     pub hosts: Vec<String>,
     pub loopback_ipc: bool,
-    /// What each runner of this provider says about its model.
+    /// What each agent profile of this provider says about its model.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub runner_models: BTreeMap<String, RunnerModelView>,
+    pub agent_profile_models: BTreeMap<String, AgentProfileModelView>,
     /// Static gateway binding summary when this provider routes through a gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<ProviderGatewayStatusView>,
@@ -1802,11 +1847,11 @@ pub struct ProviderStatusView {
     pub issues: Vec<LaunchIssueView>,
 }
 
-/// The model of one runner: what its configuration says and what that is today.
+/// The model of one role: what its configuration says and what that is today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunnerModelView {
+pub struct AgentProfileModelView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub icon: Option<AgentProfileIcon>,
     pub rule: ModelRule,
     /// The rule in words: `Latest Opus`.
     pub label: String,
@@ -1839,7 +1884,7 @@ pub struct ProviderModelsView {
     pub provider: ProviderId,
     /// What people call the provider: `Claude Code`.
     pub provider_name: String,
-    /// The other names a runner can write for it: that of the CLI, when a profile takes its
+    /// The other names an agent profile can write for it: that of the CLI, when a profile takes its
     /// place, and that of the CLI's program.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<ProviderId>,
@@ -1868,14 +1913,14 @@ pub struct ProviderModelsView {
 }
 
 impl ProviderModelsView {
-    /// Whether a runner that writes `name` runs on it.
+    /// Whether an agent profile that writes `name` runs on it.
     #[must_use]
     pub fn answers_to(&self, name: &str) -> bool {
         let mut names = std::iter::once(&self.provider).chain(&self.aliases);
         names.any(|own| own.as_str() == name)
     }
 
-    /// What it offers, to read a runner's rule against.
+    /// What it offers, to read an agent profile's rule against.
     #[must_use]
     pub fn offered(&self) -> ProviderModels {
         ProviderModels {
@@ -1892,6 +1937,7 @@ impl ProviderModelsView {
 pub enum RemediationAction {
     InitProject,
     EditConfig { scope: String },
+    EditExecution { scope: String },
     CheckProviders,
     RunMigrate,
     InspectWorkflow { workflow: String },
@@ -1910,15 +1956,15 @@ pub enum PreflightIssueKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         column: Option<usize>,
     },
-    MissingRunners {
-        runners: Vec<String>,
+    MissingAgentProfiles {
+        agent_profiles: Vec<String>,
     },
     MissingCommands {
         commands: Vec<String>,
     },
     /// A provider a session of this run may start cannot launch on this machine: `issue` is the
     /// launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.
-    /// Also a provider whose gateway the configuration gets wrong for a runner that only a node
+    /// Also a provider whose gateway the configuration gets wrong for an agent profile that only a node
     /// the request's inputs rule out names: `issue` is then the rule the start's gateway check
     /// refuses with. Not a launch issue the organization's policy states, which is a
     /// `PolicyDenied`.
@@ -1950,8 +1996,8 @@ pub enum PreflightIssueKind {
         input: String,
         expected: String,
     },
-    /// The request's own choices are wrong: a gate it answers, an option it picks, a runner it
-    /// overrides, a runner it overrides with that no node uses and whose provider's gateway a
+    /// The request's own choices are wrong: a gate it answers, an option it picks, an agent profile it
+    /// overrides, an agent profile it overrides with that no node uses and whose provider's gateway a
     /// start refuses, or an input or idempotency key the engine keeps for the runs it starts
     /// itself. `rule` is the rule the request breaks.
     OverrideInvalid {
@@ -1991,7 +2037,7 @@ impl PreflightIssueKind {
             | Self::LimitInvalid { .. } => true,
             Self::ProjectNotInitialized
             | Self::ConfigInvalid { .. }
-            | Self::MissingRunners { .. }
+            | Self::MissingAgentProfiles { .. }
             | Self::MissingCommands { .. }
             | Self::Provider { .. }
             | Self::WorkflowInvalid { .. }
@@ -2014,7 +2060,7 @@ impl PreflightIssueKind {
             Self::Provider { issue, .. } => issue,
             Self::ProjectNotInitialized => "project_not_initialized",
             Self::ConfigInvalid { .. } => "config_invalid",
-            Self::MissingRunners { .. } => "missing_runners",
+            Self::MissingAgentProfiles { .. } => "missing_agent_profiles",
             Self::MissingCommands { .. } => "missing_commands",
             Self::WorkflowNotFound { .. } => "workflow_not_found",
             Self::InputMissing { .. } => "input_missing",
@@ -2176,8 +2222,8 @@ impl WorkflowInputView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionPlan {
     pub steps: Vec<ExecutionStep>,
-    /// The runners the project defines.
-    pub runners: Vec<ExecutionRunner>,
+    /// The agent profiles the project defines.
+    pub agent_profiles: Vec<ExecutionAgentProfile>,
     /// The providers a person can pick a model of.
     pub providers: Vec<ExecutionProvider>,
     pub truncated: bool,
@@ -2206,8 +2252,11 @@ impl ExecutionPlan {
         let started = seats.filter_map(|seat| match &seat.picked {
             Some(picked) => Some((&picked.provider, Some(picked))),
             None => {
-                let runner = self.runners.iter().find(|it| it.name == seat.runner)?;
-                Some((&runner.provider, runner.model.as_ref()))
+                let agent_profile = self
+                    .agent_profiles
+                    .iter()
+                    .find(|it| it.name == seat.agent_profile)?;
+                Some((&agent_profile.provider, agent_profile.model.as_ref()))
             }
         });
         started.collect()
@@ -2235,28 +2284,44 @@ pub struct ExecutionStep {
     /// What its reviewers must not share. Absent when they can run the same model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distinct: Option<Distinct>,
-    /// Whose settings the step's sessions load. A runner can launch under one and not the other.
+    /// Whose settings the step's sessions load. An agent profile can launch under one and not the other.
     pub loads: LoadsPolicy,
 }
 
 /// One session of a step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionSeat {
-    /// Which reviewer it is, or its runner when the step has one session.
-    pub role: RunnerName,
-    /// The runner the workflow asks for.
-    pub runner: RunnerName,
-    /// The model this request picks for it, instead of what the runner stands for.
+    /// Which reviewer it is, or its agent profile when the step has one session.
+    pub role: AgentName,
+    /// The key of the matching agent profile in [`ExecutionPlan::agent_profiles`].
+    pub agent_profile: AgentName,
+    /// The workflow name and who selected its agent profile. Absent for a direct choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<yunta_domain::roles::RoleBinding>,
+    /// The model this request picks for it, instead of what the agent profile stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<ExactModel>,
 }
 
-/// One runner of the project and what it stands for today.
+impl ExecutionSeat {
+    /// The name a model pick can use to select the sessions of this role.
+    #[must_use]
+    pub fn requested(&self) -> &AgentName {
+        self.binding
+            .as_ref()
+            .map_or(&self.agent_profile, |binding| &binding.role)
+    }
+}
+
+/// One agent profile of the project and what it stands for today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ExecutionRunner {
-    pub name: RunnerName,
+pub struct ExecutionAgentProfile {
+    pub name: AgentName,
+    /// A workflow's own default is displayed under this role and cannot be picked by key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub workflow_role: Option<AgentName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<AgentProfileIcon>,
     pub provider: ProviderId,
     /// What its configuration says, in words: `Latest Opus`.
     pub rule: String,
@@ -2269,28 +2334,28 @@ pub struct ExecutionRunner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Who takes over when this one cannot go on, as a session tries them: its list, then the
-    /// lists of the runners in it. One that would launch what an earlier one does is not there.
+    /// lists of the agent profiles in it. One that would launch what an earlier one does is not there.
     pub fallback: Vec<ExecutionFallback>,
-    /// Why no session of this runner starts, by what the step `loads`: the organization's policy
-    /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
+    /// Why no session of this agent profile starts, by what the step `loads`: the organization's policy
+    /// refuses the agent profile, or this machine cannot launch its provider or one it falls back to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
 }
 
-/// What takes over from an [`ExecutionRunner`].
+/// What takes over from an [`ExecutionAgentProfile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecutionFallback {
-    /// Another runner, or the provider of that name.
-    Runner { name: RunnerName },
-    /// One model in the runner's place. Its fields say what those of an [`ExecutionRunner`] do.
+    /// Another agent profile, or the provider of that name.
+    AgentProfile { name: AgentName },
+    /// One model in the agent profile's place. Its fields say what those of an [`ExecutionAgentProfile`] do.
     Model {
         provider: ProviderId,
         /// What the list says, in words: `Latest GPT Astra`.
         rule: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ExactModel>,
-        /// The level the list asks for, or the runner's when it asks for none.
+        /// The level the list asks for, or the agent profile's when it asks for none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
@@ -2314,14 +2379,14 @@ pub struct ExecutionProvider {
     pub out_of_quota_at: Option<Timestamp>,
 }
 
-impl ExecutionRunner {
-    /// Why no session of `step` starts on this runner, or `None` when one can.
+impl ExecutionAgentProfile {
+    /// Why no session of `step` starts on this agent profile, or `None` when one can.
     #[must_use]
     pub fn cannot_launch_in(&self, step: &ExecutionStep) -> Option<&LaunchIssueView> {
         self.blocked.get(&step.loads)
     }
 
-    /// Why none of `steps` can start on this runner, or `None` when one can.
+    /// Why none of `steps` can start on this agent profile, or `None` when one can.
     #[must_use]
     pub fn cannot_launch_in_any<'a>(
         &self,
@@ -3043,7 +3108,7 @@ mod tests {
             id: SessionId::example(),
             node: NodePath::parse("sort").unwrap(),
             visit: 1,
-            runner: "builder".to_string(),
+            agent_profile: "builder".to_string(),
             icon: None,
             provider: "claude".to_string(),
             cli: None,
@@ -3157,8 +3222,8 @@ mod tests {
                 line: None,
                 column: None,
             },
-            PreflightIssueKind::MissingRunners {
-                runners: vec!["builder".into()],
+            PreflightIssueKind::MissingAgentProfiles {
+                agent_profiles: vec!["builder".into()],
             },
             PreflightIssueKind::MissingCommands {
                 commands: vec!["test".into()],

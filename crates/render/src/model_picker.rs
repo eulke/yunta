@@ -1,6 +1,6 @@
 //! What a model picker shows and does, for every screen that has one: a row of New run
 //! ([`crate::new_run`]), the model a stopped run goes on with ([`crate::next_model`]) and the
-//! rule of a runner in Settings ([`crate::runner_settings`]). No I/O, no clock, no painting and
+//! rule of an agent profile in Settings ([`crate::agent_profile_settings`]). No I/O, no clock, no painting and
 //! no key names: a screen gives the time in and paints what comes out.
 //!
 //! A screen never builds one of these. It sends a [`PickerAction`] to the state of its own place
@@ -28,7 +28,7 @@ use std::fmt;
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::config::{provider_name, KnownCli};
-use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, ProviderId, Timestamp};
 use yunta_domain::model::{
     adapts, at_effort, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
 };
@@ -48,7 +48,7 @@ pub(crate) const NOT_ALLOWED: &str = "Not allowed by your organization";
 /// The heading over the levels of [`EffortView`].
 pub const EFFORT: &str = "Effort";
 
-/// The code of a runner stopped by one it falls back to.
+/// The code of an agent profile stopped by one it falls back to.
 pub(crate) const FALLBACK_CANNOT_LAUNCH: &str = "fallback_cannot_launch";
 const CHECKING: &str = "Checking…";
 /// What a provider reads that starts in some of the steps a model is picked for.
@@ -350,7 +350,7 @@ impl ModelLists {
         self.lists.as_deref().unwrap_or_default()
     }
 
-    /// The list of the provider that a runner which writes `provider` runs on.
+    /// The list of the provider that an agent profile which writes `provider` runs on.
     pub(crate) fn of(&self, provider: &ProviderId) -> Option<&ProviderModelsView> {
         let mut lists = self.providers().iter();
         lists.find(|list| list.answers_to(provider.as_str()))
@@ -362,7 +362,7 @@ impl ModelLists {
         list.map_or(provider, |list| &list.provider).clone()
     }
 
-    /// The name that takes a runner to the listed `provider`: that of the CLI whose place it
+    /// The name that takes an agent profile to the listed `provider`: that of the CLI whose place it
     /// takes, which means the same on a machine without that profile.
     pub(crate) fn to_write(&self, provider: &ProviderId) -> ProviderId {
         let aliases = self.of(provider).into_iter().flat_map(|list| &list.aliases);
@@ -521,7 +521,7 @@ pub(crate) struct Provider {
 /// Another reviewer of a step, whose model limits what this one can take.
 #[derive(Debug, Clone)]
 pub(crate) struct OtherReviewer {
-    pub(crate) role: Option<RunnerName>,
+    pub(crate) role: Option<AgentName>,
     pub(crate) model: ModelChoice,
     pub(crate) must_differ_in: Distinct,
 }

@@ -188,7 +188,7 @@ async fn desktop_stores_support_large_private_keys_without_cleartext_files() {
         let fixture = Fixture::new();
         let vault = fixture.standalone(kind);
         let value = GRANT.repeat(1024);
-        let saved = vault.put(None, "github", FIRST, &value).await.unwrap();
+        let saved = vault.put(None, "office", FIRST, &value).await.unwrap();
         let file = fixture
             .root
             .path()
@@ -198,21 +198,21 @@ async fn desktop_stores_support_large_private_keys_without_cleartext_files() {
         assert!(!data.contains("fixture-marker"));
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(
-            *fixture.reopen().read(None, "github", &saved).await.unwrap(),
+            *fixture.reopen().read(None, "office", &saved).await.unwrap(),
             value
         );
         fs::remove_file(&file).unwrap();
-        assert!(vault.put(None, "github", FIRST, &value).await.unwrap() == saved);
-        vault.retire(None, "github", &saved).await.unwrap();
+        assert!(vault.put(None, "office", FIRST, &value).await.unwrap() == saved);
+        vault.retire(None, "office", &saved).await.unwrap();
         assert!(!file.exists());
         write(&file, data, 0o600);
         let unavailable = fixture
             .reopen()
-            .read(None, "github", &saved)
+            .read(None, "office", &saved)
             .await
             .unwrap_err();
         assert_eq!(unavailable.rule.as_deref(), Some("connector_vault"));
-        vault.retire(None, "github", &saved).await.unwrap();
+        vault.retire(None, "office", &saved).await.unwrap();
         assert!(!file.exists());
     }
 }
@@ -235,7 +235,7 @@ async fn a_foreign_or_modified_reference_cannot_read_or_retire_another_grant() {
     for (host, owner, connection, record) in [
         (&vault, Some("b"), "chat", &saved),
         (&vault, None, "chat", &saved),
-        (&vault, Some("a"), "github", &saved),
+        (&vault, Some("a"), "office", &saved),
         (&other, Some("a"), "chat", &saved),
         (&vault, Some("a"), "chat", &changed),
     ] {
@@ -350,7 +350,7 @@ async fn vault_rechecks_the_ca_file_without_changing_the_secret_reference() {
 async fn the_same_key_cannot_open_ciphertext_from_another_connection() {
     let fixture = Fixture::new();
     let vault = fixture.standalone("aws_kms");
-    let a = vault.put(None, "github", FIRST, GRANT).await.unwrap();
+    let a = vault.put(None, "office", FIRST, GRANT).await.unwrap();
     let b = vault
         .put(None, "chat", FIRST, b"another grant")
         .await
@@ -382,15 +382,15 @@ async fn the_same_key_cannot_open_ciphertext_from_another_connection() {
 async fn copied_managed_secrets_are_rejected_even_if_both_names_belong_to_the_owner() {
     let fixture = Fixture::new();
     let vault = fixture.standalone("vault");
-    let a = vault.put(None, "github", FIRST, GRANT).await.unwrap();
-    let b = vault.put(None, "github", NEXT, b"rotated").await.unwrap();
+    let a = vault.put(None, "office", FIRST, GRANT).await.unwrap();
+    let b = vault.put(None, "office", NEXT, b"rotated").await.unwrap();
     {
         let mut values = fixture.items.lock().unwrap();
         let original = values.get(&a.binding).unwrap().clone();
         values.insert(b.binding.clone(), original);
     }
-    assert!(vault.read(None, "github", &b).await.is_err());
-    assert_eq!(&*vault.read(None, "github", &a).await.unwrap(), GRANT);
+    assert!(vault.read(None, "office", &b).await.is_err());
+    assert_eq!(&*vault.read(None, "office", &a).await.unwrap(), GRANT);
 }
 
 #[tokio::test]
@@ -404,7 +404,7 @@ async fn tool_failure_never_exposes_its_diagnostics_or_accepts_an_unbounded_repl
         "head -c 300000 /dev/zero >&2; exit 1",
     ] {
         write(&program, format!("#!/bin/sh\n{failure}\n"), 0o700);
-        let err = vault.put(None, "github", FIRST, GRANT).await.err().unwrap();
+        let err = vault.put(None, "office", FIRST, GRANT).await.err().unwrap();
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert_eq!(err.rule.as_deref(), Some("connector_vault"));
         assert!(!serde_json::to_string(&err)
@@ -429,7 +429,7 @@ async fn an_omitted_standalone_store_and_duplicate_owners_fail_closed() {
     assert_eq!(only_org.label(Some("a")), "Linux Secret Service");
     assert_eq!(only_org.label(Some("b")), "Unavailable");
     let error = only_org
-        .reference(Some("b"), "github", FIRST)
+        .reference(Some("b"), "office", FIRST)
         .err()
         .unwrap();
     assert_eq!(error.rule.as_deref(), Some("connector_vault_config"));
@@ -479,12 +479,12 @@ async fn a_hung_store_releases_the_writer_after_the_command_deadline() {
         0o700,
     );
     let start = tokio::time::Instant::now();
-    let error = vault.put(None, "github", FIRST, GRANT).await.err().unwrap();
+    let error = vault.put(None, "office", FIRST, GRANT).await.err().unwrap();
     assert_eq!(error.code, ErrorCode::Unavailable);
     assert!(start.elapsed() >= std::time::Duration::from_secs(30));
     tokio::time::resume();
     write(&vendor, include_str!("fixture.py"), 0o700);
-    assert!(vault.put(None, "github", FIRST, GRANT).await.is_ok());
+    assert!(vault.put(None, "office", FIRST, GRANT).await.is_ok());
 }
 
 #[tokio::test]
@@ -497,11 +497,11 @@ async fn a_lost_key_write_does_not_leave_unrecoverable_ciphertext() {
         "#!/bin/sh\nif [ \"$1\" = store ]; then cat >/dev/null; else exit 1; fi\n",
         0o700,
     );
-    assert!(vault.put(None, "github", FIRST, GRANT).await.is_err());
+    assert!(vault.put(None, "office", FIRST, GRANT).await.is_err());
     write(&vendor, include_str!("fixture.py"), 0o700);
     assert!(fixture
         .reopen()
-        .put(None, "github", FIRST, GRANT)
+        .put(None, "office", FIRST, GRANT)
         .await
         .is_ok());
 }
@@ -543,7 +543,7 @@ print(key + "\t" + key)
 "#,
         0o700,
     );
-    assert!(vault.put(None, "github", FIRST, GRANT).await.is_err());
+    assert!(vault.put(None, "office", FIRST, GRANT).await.is_err());
     assert_eq!(
         fs::read_dir(fixture.root.path().join("envelopes"))
             .unwrap()
@@ -568,7 +568,7 @@ async fn a_managed_store_size_limit_never_falls_back_to_local_storage() {
     let vault = fixture.standalone("azure_key_vault");
     let bundle = GRANT.repeat(1024);
     let error = vault
-        .put(None, "github", FIRST, &bundle)
+        .put(None, "office", FIRST, &bundle)
         .await
         .err()
         .unwrap();

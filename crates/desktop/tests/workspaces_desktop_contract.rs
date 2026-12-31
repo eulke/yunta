@@ -2875,6 +2875,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         kind: DecisionKind::Gate,
                         node: NodePath::parse("external-data-gate").unwrap(),
                         open: true,
+                        pull_request_wait: None,
                         about_the_checks: false,
                         note_count: 0,
                         resolved_option: None,

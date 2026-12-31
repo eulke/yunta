@@ -39,6 +39,109 @@
       ],
       "type": "string"
     },
+    "AgentName": {
+      "description": "Name of a workflow role, a reviewer seat or a configured agent profile.",
+      "type": "string"
+    },
+    "AgentProfile": {
+      "description": "Who a step can run with: a provider, the rule for its model, how much effort it asks for, and\nwho takes over.",
+      "properties": {
+        "effort": {
+          "default": null,
+          "description": "A level of the model it stands for, or `adaptive` for a model that adapts its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fallback": {
+          "default": [],
+          "description": "What takes over, in order, when the account of this one is refused.",
+          "items": {
+            "$ref": "#/$defs/Fallback"
+          },
+          "type": "array"
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentProfileIcon"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The face of this agent profile, independent of the provider and model."
+        },
+        "model": {
+          "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "personality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentProfilePersonality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The working style applied to visits this agent profile starts."
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "AgentProfileIcon": {
+      "description": "A built-in drawing. The same key names the asset on every graphical client.",
+      "enum": [
+        "helmet",
+        "robot",
+        "cat",
+        "owl",
+        "fox",
+        "wizard",
+        "sprout",
+        "astronaut"
+      ],
+      "type": "string"
+    },
+    "AgentProfilePersonality": {
+      "description": "Literal guidance for one agent profile. The workflow and its permissions still govern the visit.",
+      "type": "string"
+    },
+    "AgentProfileVersions": {
+      "description": "The versions the definition of one agent profile stands for: a run fixes them together, and another\ndefinition replaces them together.",
+      "properties": {
+        "fallback": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExactModel"
+          },
+          "description": "Those of the models in its list, by how the list writes each one, at the level it runs in\nthis agent profile's place. One no list resolved is absent.",
+          "type": "object"
+        },
+        "own": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExactModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its own. Absent when no list resolved its rule, which launches as it is written."
+        }
+      },
+      "type": "object"
+    },
     "AnsweredBy": {
       "description": "Who answered a step.",
       "oneOf": [
@@ -193,6 +296,15 @@
         }
       ]
     },
+    "CiState": {
+      "description": "A required check without a result is pending. Only complete evidence establishes success.",
+      "enum": [
+        "pending",
+        "failed",
+        "passed"
+      ],
+      "type": "string"
+    },
     "CliHome": {
       "description": "Where the CLI finds its configuration, and how the person's own content stays out.",
       "oneOf": [
@@ -276,6 +388,26 @@
         "cmd"
       ],
       "type": "object"
+    },
+    "ConfigScope": {
+      "description": "Configuration layer precedence from most general to nearest.",
+      "oneOf": [
+        {
+          "enum": [
+            "machine",
+            "organization",
+            "person",
+            "project",
+            "run_flags"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "shared",
+          "description": "Defaults a person or organization shares with all callers, including bridges.",
+          "type": "string"
+        }
+      ]
     },
     "Cost": {
       "description": "Who puts a price on the tokens of a model.",
@@ -540,6 +672,11 @@
           "type": "string"
         },
         {
+          "const": "pull_request",
+          "description": "The forge supplies evidence for this gate. No reader can answer it.",
+          "type": "string"
+        },
+        {
           "const": "outside_plan",
           "description": "Whether a step takes a file its plan does not name.",
           "type": "string"
@@ -764,6 +901,13 @@
       "oneOf": [
         {
           "properties": {
+            "agent_profile_overrides": {
+              "additionalProperties": {
+                "$ref": "#/$defs/AgentName"
+              },
+              "description": "Per-node (`node_id -> agent profile`) or default (`*`) agent profile overrides applied at start.",
+              "type": "object"
+            },
             "ask_always": {
               "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
               "type": "boolean"
@@ -811,7 +955,7 @@
             },
             "models": {
               "$ref": "#/$defs/RunModels",
-              "description": "The version each runner's model stood for when the run started, and the models the\nperson picked. `config` keeps the rules as they were written."
+              "description": "The version each agent profile's model stood for when the run started, and the models the\nperson picked. `config` keeps the rules as they were written."
             },
             "project": {
               "$ref": "#/$defs/ProjectId"
@@ -830,13 +974,6 @@
             "remote_caller": {
               "description": "Whether a remote caller started the run. Such a run never reads the person\nconfiguration layer, neither at start nor at any later launch.",
               "type": "boolean"
-            },
-            "runner_overrides": {
-              "additionalProperties": {
-                "$ref": "#/$defs/RunnerName"
-              },
-              "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
-              "type": "object"
             },
             "spend_project": {
               "description": "Spend-accounting project key active when this run started.",
@@ -960,21 +1097,21 @@
         {
           "description": "The run goes on: a person started it again, or the engine did after a restart of its\ndaemon, which goes on with what that person left.",
           "properties": {
-            "kind": {
-              "const": "run_resumed",
-              "type": "string"
-            },
-            "runner_override": {
+            "agent_profile_override": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/AgentName"
                 },
                 {
                   "type": "null"
                 }
               ],
               "default": null,
-              "description": "The runner a person named to go on with."
+              "description": "The agent profile a person named to go on with."
+            },
+            "kind": {
+              "const": "run_resumed",
+              "type": "string"
             },
             "step": {
               "anyOf": [
@@ -985,13 +1122,13 @@
                   "type": "null"
                 }
               ],
-              "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+              "description": "The step whose seat that agent profile takes, which is the one the run goes back to. Absent\nwithout an agent profile, and for a run that goes back to no session."
             },
             "versions": {
               "additionalProperties": {
-                "$ref": "#/$defs/RunnerVersions"
+                "$ref": "#/$defs/AgentProfileVersions"
               },
-              "description": "The versions the run lacked of that runner and of everyone in its line.",
+              "description": "The versions the run lacked of that agent profile and of everyone in its line.",
               "type": "object"
             }
           },
@@ -1066,21 +1203,21 @@
           "type": "object"
         },
         {
-          "description": "A person applied, from a failure decision, the definition their configuration now gives\na runner. Later sessions of that runner launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
+          "description": "A person applied, from a failure decision, the definition their configuration now gives\nan agent profile. Later sessions of that agent profile launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
           "properties": {
+            "agent_profile": {
+              "$ref": "#/$defs/AgentName"
+            },
             "config": {
-              "$ref": "#/$defs/RunnerConfig"
+              "$ref": "#/$defs/AgentProfile"
             },
             "kind": {
-              "const": "runner_rebound",
+              "const": "agent_profile_rebound",
               "type": "string"
-            },
-            "runner": {
-              "$ref": "#/$defs/RunnerName"
             },
             "versions": {
               "additionalProperties": {
-                "$ref": "#/$defs/RunnerVersions"
+                "$ref": "#/$defs/AgentProfileVersions"
               },
               "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
               "type": "object"
@@ -1095,13 +1232,13 @@
           },
           "required": [
             "kind",
-            "runner",
+            "agent_profile",
             "config"
           ],
           "type": "object"
         },
         {
-          "description": "A person picked a model for the sessions a started run has yet to open. Not a rebind: the\nrunner keeps its definition and its fallbacks.",
+          "description": "A person picked a model for the sessions a started run has yet to open. Not a rebind: the\nagent profile keeps its definition and its fallbacks.",
           "properties": {
             "asked": {
               "$ref": "#/$defs/ModelPick",
@@ -1341,6 +1478,17 @@
         },
         {
           "properties": {
+            "agent_profile_name": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Agent profile name that opened this session when known."
+            },
             "cli": {
               "anyOf": [
                 {
@@ -1405,24 +1553,13 @@
             "review_role": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/RunnerName"
+                  "$ref": "#/$defs/AgentName"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "A review seat owns instructions even before the first turn starts.\nIts fallback runner can differ from this role."
-            },
-            "runner_name": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/RunnerName"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Runner name that opened this session when known."
+              "description": "A review seat owns instructions even before the first turn starts.\nIts fallback agent profile can differ from this role."
             },
             "session": {
               "$ref": "#/$defs/SessionId"
@@ -1631,7 +1768,7 @@
               "type": "object"
             },
             "role": {
-              "$ref": "#/$defs/RunnerName"
+              "$ref": "#/$defs/AgentName"
             },
             "session": {
               "$ref": "#/$defs/SessionId"
@@ -1705,7 +1842,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Why the provider's account refused the session, when that is what handed its work to\nthe next runner."
+              "description": "Why the provider's account refused the session, when that is what handed its work to\nthe next agent profile."
             },
             "session": {
               "$ref": "#/$defs/SessionId"
@@ -3282,6 +3419,39 @@
           "type": "object"
         },
         {
+          "description": "Facts behind a waiting or answered gate, or read back after a settings change.",
+          "properties": {
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "facts": {
+              "$ref": "#/$defs/PullRequestFacts"
+            },
+            "kind": {
+              "const": "pull_request_observed",
+              "type": "string"
+            },
+            "number": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "number",
+            "facts"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "pull_request_changed",
@@ -3906,7 +4076,7 @@
           "type": "object"
         },
         {
-          "description": "A launch of the step was refused before any process started: a configuration layer,\nthe trust store, a secret or the provider stopped it. The same for every launch kind (a\nsession, a command, a check, a proof, an environment seed), and not something the step\ndid, so a route for `session` or `command` never takes it. A person repairs each issue\nand retries; the fallback runners are not tried, because the cause is this machine's.",
+          "description": "A launch of the step was refused before any process started: a configuration layer,\nthe trust store, a secret or the provider stopped it. The same for every launch kind (a\nsession, a command, a check, a proof, an environment seed), and not something the step\ndid, so a route for `session` or `command` never takes it. A person repairs each issue\nand retries; the fallback agent profiles are not tried, because the cause is this machine's.",
           "properties": {
             "issues": {
               "items": {
@@ -3928,7 +4098,7 @@
       ]
     },
     "Fallback": {
-      "description": "What takes over from a runner that cannot run, as the runner's `fallback:` writes it.",
+      "description": "What takes over from an agent profile that cannot run, as the agent profile's `fallback:` writes it.",
       "type": "string"
     },
     "FindingId": {
@@ -4028,23 +4198,31 @@
       "type": "string"
     },
     "ForgeConfig": {
-      "description": "Forge connection settings (token never enters session `secrets`).",
+      "description": "Pull request settings. Only Git supplies the project's repository.",
       "properties": {
-        "kind": {
-          "type": "string"
+        "connector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BridgeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "organization": {
+          "description": "The host records the project owner with the selected connector. YAML cannot set it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "poll": {
           "$ref": "#/$defs/DurationSpec"
         },
         "remote": {
+          "description": "A Git remote alias in this checkout. URLs and paths belong to Git.",
           "type": "string"
-        },
-        "repo": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "title": {
           "default": null,
@@ -4052,24 +4230,36 @@
             "string",
             "null"
           ]
-        },
-        "token": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SecretSource"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
         }
       },
       "required": [
-        "kind",
         "remote",
         "poll"
       ],
+      "type": "object"
+    },
+    "FrozenRoles": {
+      "description": "Bindings private to one run. A workflow default has its own agent profile key so that a\nsame-name configured agent profile remains available for explicit requests and fallbacks.",
+      "properties": {
+        "calls": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "providers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProviderRoute"
+          },
+          "type": "object"
+        },
+        "workflow": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentName"
+          },
+          "type": "object"
+        }
+      },
       "type": "object"
     },
     "GatewayAccess": {
@@ -4470,7 +4660,7 @@
         {
           "properties": {
             "cause": {
-              "const": "runner_missing",
+              "const": "agent_profile_missing",
               "type": "string"
             }
           },
@@ -5039,10 +5229,10 @@
     },
     "ModelPick": {
       "additionalProperties": false,
-      "description": "A model a person asks for in one run, as a request writes it. The most specific pick of a\nrequest wins: one reviewer of a step, a step and its runner, a step, a runner, every step.",
+      "description": "A model a person asks for in one run, as a request writes it. The most specific pick of a\nrequest wins: one reviewer of a step, a step and its role, a step, a role, every step.",
       "properties": {
         "effort": {
-          "description": "One of the levels the model lists, or `default` for the model's own. Absent for the level\nthe runner asks for when the model has it, else the model's own.",
+          "description": "One of the levels the model lists, or `default` for the model's own. Absent for the level\nthe agent profile asks for when the model has it, else the model's own.",
           "type": [
             "string",
             "null"
@@ -5063,16 +5253,16 @@
           ],
           "description": "The provider that runs it, by its ID. It can be left out when only one provider lists the\nmodel."
         },
-        "runner": {
+        "role": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RunnerName"
+              "$ref": "#/$defs/AgentName"
             },
             {
               "type": "null"
             }
           ],
-          "description": "The runner whose sessions it is for, as the workflow names it, or one reviewer of `step`\nby its role. Absent for every one."
+          "description": "The role whose sessions it is for, as the workflow names it, or one reviewer of `step`\nby its role. Absent for every one."
         },
         "step": {
           "anyOf": [
@@ -5801,25 +5991,25 @@
       "type": "object"
     },
     "PickedModel": {
-      "description": "A [`ModelPick`] as a run keeps it: which runner it replaces, and the version it stood for when\nthe person made it. One pick of every step is one of these for each runner of the workflow,\nbecause each runner asks for its own effort.",
+      "description": "A [`ModelPick`] as a run keeps it: which agent profile it replaces, and the version it stood for when\nthe person made it. One pick of every step is one of these for each agent profile of the workflow,\nbecause each agent profile asks for its own effort.",
       "properties": {
+        "agent_profile": {
+          "$ref": "#/$defs/AgentName",
+          "description": "The agent profile the workflow asks for."
+        },
         "model": {
           "$ref": "#/$defs/ExactModel"
         },
         "role": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RunnerName"
+              "$ref": "#/$defs/AgentName"
             },
             {
               "type": "null"
             }
           ],
-          "description": "One of the reviewers a step takes from the same runner. Absent for every one."
-        },
-        "runner": {
-          "$ref": "#/$defs/RunnerName",
-          "description": "The runner the workflow asks for."
+          "description": "One of the reviewers a step takes from the same agent profile. Absent for every one."
         },
         "step": {
           "anyOf": [
@@ -5830,11 +6020,11 @@
               "type": "null"
             }
           ],
-          "description": "Absent for every step that asks for the runner."
+          "description": "Absent for every step that asks for the agent profile."
         }
       },
       "required": [
-        "runner",
+        "agent_profile",
         "model"
       ],
       "type": "object"
@@ -6531,6 +6721,226 @@
         }
       ]
     },
+    "ProviderRoute": {
+      "description": "The non-secret identity of a provider. A profile that disappears must not turn into an\nimplicit built-in with another login when work continues.",
+      "properties": {
+        "cli": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownCli"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "custom_command": {
+          "type": "boolean"
+        },
+        "gateway": {
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "profile": {
+          "type": "boolean"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "profile",
+        "gateway",
+        "custom_command"
+      ],
+      "type": "object"
+    },
+    "PullRequestCheck": {
+      "description": "A reported check or commit status. Its name and link are untrusted input.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CiState"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PullRequestCi": {
+      "description": "The forge can test a temporary merge commit instead of the source commit.",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          },
+          "type": "array"
+        },
+        "evaluated_sha": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CiState"
+        }
+      },
+      "required": [
+        "head_sha",
+        "evaluated_sha",
+        "state",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "PullRequestComment": {
+      "description": "A comment or reply, identified across deliveries and edits by its immutable id.",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "id": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "created_at",
+        "author",
+        "body"
+      ],
+      "type": "object"
+    },
+    "PullRequestFacts": {
+      "description": "Evidence at one head and base. An absent field means unknown, even for a negative condition.",
+      "properties": {
+        "auto_merge": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "base_sha": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestCi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "comments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PullRequestComment"
+          },
+          "type": "array"
+        },
+        "draft": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "default": "",
+          "type": "string"
+        },
+        "mergeable": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "queued": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unresolved_threads": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "up_to_date": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "wip": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Rate": {
       "description": "Dollars for a million tokens of each kind, as providers publish them.",
       "properties": {
@@ -6646,6 +7056,77 @@
         }
       ]
     },
+    "ReviewState": {
+      "description": "A review decision and, for approval, the commit the reviewer saw.",
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "changes_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "head_sha": {
+              "type": "string"
+            },
+            "state": {
+              "const": "approved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "head_sha",
+            "by"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RoleAssignment": {
+      "description": "An explicit choice of a configured agent profile. A broken choice stays visible and stops a step\nthat asks for it, even when that step has a working default.",
+      "properties": {
+        "agent_profile": {
+          "$ref": "#/$defs/AgentName"
+        },
+        "problem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/ConfigScope"
+        }
+      },
+      "required": [
+        "agent_profile",
+        "source"
+      ],
+      "type": "object"
+    },
     "RouteRule": {
       "description": "What took the run from one step to another. The log has it as text: `command` for a step that\nfailed that way and whose `on_failure` names the other, `gate:adjust` for the option of a\ndecision that leads to it.",
       "type": "string"
@@ -6662,6 +7143,20 @@
             "integer",
             "null"
           ]
+        },
+        "agent_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentProfile"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "assignments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RoleAssignment"
+          },
+          "description": "The assignments in force. Targets name actual agent profiles and never resolve through this map.",
+          "type": "object"
         },
         "available_skills": {
           "default": [],
@@ -6683,6 +7178,10 @@
         },
         "default_loads": {
           "$ref": "#/$defs/LoadsPolicy"
+        },
+        "explicit_project_base": {
+          "description": "Explicitly choosing main keeps the forge from substituting its detected default branch.",
+          "type": "boolean"
         },
         "forge": {
           "$ref": "#/$defs/ForgeConfig"
@@ -6763,12 +7262,29 @@
         "project_base": {
           "type": "string"
         },
-        "runners": {
-          "additionalProperties": {
-            "$ref": "#/$defs/RunnerConfig"
-          },
-          "default": {},
-          "type": "object"
+        "role_plan": {
+          "$ref": "#/$defs/FrozenRoles",
+          "description": "What the run fixes in addition to configured agent profiles when it uses a role binding."
+        },
+        "settings_generation": {
+          "description": "Distinguishes two organizations that use the same ID at different times.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "settings_owner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingsOwner"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The registered project's owner when the run begins. Replay never consults today's directory."
         },
         "silencers": {
           "default": [],
@@ -6805,21 +7321,21 @@
       "type": "string"
     },
     "RunModels": {
-      "description": "The models of one run: the versions it fixed for each runner, and what people picked instead.",
+      "description": "The models of one run: the versions it fixed for each agent profile, and what people picked instead.",
       "properties": {
+        "agent_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentProfileVersions"
+          },
+          "description": "By agent profile, for a session that loads what the run's do by default. One of which no list\nresolved anything is absent.",
+          "type": "object"
+        },
         "picks": {
           "description": "Oldest first. The last one that names a session is the one it runs with.",
           "items": {
             "$ref": "#/$defs/PickedModel"
           },
           "type": "array"
-        },
-        "runners": {
-          "additionalProperties": {
-            "$ref": "#/$defs/RunnerVersions"
-          },
-          "description": "By runner, for a session that loads what the run's do by default. One of which no list\nresolved anything is absent.",
-          "type": "object"
         }
       },
       "type": "object"
@@ -6934,109 +7450,6 @@
         "dynamic_scope",
         "changed_paths"
       ],
-      "type": "object"
-    },
-    "RunnerConfig": {
-      "description": "Who a step can run with: a provider, the rule for its model, how much effort it asks for, and\nwho takes over.",
-      "properties": {
-        "effort": {
-          "default": null,
-          "description": "A level of the model it stands for, or `adaptive` for a model that adapts its own.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "fallback": {
-          "default": [],
-          "description": "What takes over, in order, when the account of this one is refused.",
-          "items": {
-            "$ref": "#/$defs/Fallback"
-          },
-          "type": "array"
-        },
-        "icon": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RunnerIcon"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The face of this runner, independent of the provider and model."
-        },
-        "model": {
-          "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "personality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RunnerPersonality"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The working style applied to visits this runner starts."
-        },
-        "provider": {
-          "$ref": "#/$defs/ProviderId"
-        }
-      },
-      "required": [
-        "provider"
-      ],
-      "type": "object"
-    },
-    "RunnerIcon": {
-      "description": "A built-in drawing. The same key names the asset on every graphical client.",
-      "enum": [
-        "helmet",
-        "robot",
-        "cat",
-        "owl",
-        "fox",
-        "wizard",
-        "sprout",
-        "astronaut"
-      ],
-      "type": "string"
-    },
-    "RunnerName": {
-      "description": "Identifier of a configured runner.",
-      "type": "string"
-    },
-    "RunnerPersonality": {
-      "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
-      "type": "string"
-    },
-    "RunnerVersions": {
-      "description": "The versions the definition of one runner stands for: a run fixes them together, and another\ndefinition replaces them together.",
-      "properties": {
-        "fallback": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ExactModel"
-          },
-          "description": "Those of the models in its list, by how the list writes each one, at the level it runs in\nthis runner's place. One no list resolved is absent.",
-          "type": "object"
-        },
-        "own": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ExactModel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Its own. Absent when no list resolved its rule, which launches as it is written."
-        }
-      },
       "type": "object"
     },
     "SandboxBackend": {
@@ -7160,50 +7573,6 @@
     "SecretName": {
       "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
       "type": "string"
-    },
-    "SecretSource": {
-      "description": "Secret value source resolved only outside the box.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": {
-            "env": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "env"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "file": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "file"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "exec": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "exec"
-          ],
-          "type": "object"
-        }
-      ]
     },
     "Seq": {
       "description": "Per-run gap-free event sequence number starting at 1.",
@@ -7589,6 +7958,54 @@
         "sandbox"
       ],
       "type": "object"
+    },
+    "SettingsOwner": {
+      "description": "Who shares defaults. A local socket on a server still uses its server settings.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "personal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "server",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "organization",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SkillName": {
       "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
@@ -8012,7 +8429,7 @@
         "role": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RunnerName"
+              "$ref": "#/$defs/AgentName"
             },
             {
               "type": "null"

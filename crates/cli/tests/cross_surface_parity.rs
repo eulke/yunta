@@ -66,7 +66,7 @@ mod unix_cross_surface_parity {
 version: 1
 description: Five-surface canonical parity workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -115,7 +115,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "parity repo\n").unwrap();
@@ -820,7 +820,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -935,7 +935,7 @@ nodes:
 version: 1
 description: Auto-model onboarding parity workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:

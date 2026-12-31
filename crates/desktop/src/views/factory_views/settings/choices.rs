@@ -81,6 +81,9 @@ pub(super) fn single_amount(raw: &str) -> Option<&str> {
 }
 
 pub(super) fn format_choice(field: &ConfigField, value: &str) -> String {
+    if field.section == role_assignments::SECTION {
+        return value.to_owned();
+    }
     if field.path == ["adoption", "level"] {
         return match value {
             "0" => "0 · Edit tests only",
@@ -115,6 +118,51 @@ pub(super) fn format_choice(field: &ConfigField, value: &str) -> String {
         "false" if field.kind == "toggle" => "Off".into(),
         _ => value.to_string(),
     }
+}
+
+/// The preview knows what policy allows. While it is pending, a local choice takes
+/// precedence over the setting it replaces. An absent value stays unknown.
+pub(super) fn current_choice(field: &ConfigField, local: Option<&Value>) -> Option<String> {
+    field
+        .effective
+        .clone()
+        .or_else(|| local.map(|value| field.option_of(value)))
+        .or_else(|| field.rules.as_ref()?.inherited.clone())
+}
+
+/// Preserve the order of the offered choices, including names from a catalog.
+pub(super) fn distinct(options: Vec<String>) -> impl Iterator<Item = String> {
+    let mut seen = BTreeSet::new();
+    options
+        .into_iter()
+        .filter(move |value| seen.insert(value.clone()))
+}
+
+/// A registered switch resets through its checkbox. A gateway needs its one
+/// address source as long as the gateway itself is present.
+pub(super) fn has_reset_button(field: &ConfigField) -> bool {
+    if field.kind == "toggle" {
+        return field.section == "Other";
+    }
+    !matches!(field.path.as_slice(), [group, _, gateway, source]
+        if group == "providers" && gateway == "gateway"
+            && matches!(source.as_str(), "url" | "env" | "file" | "exec"))
+}
+
+/// A numeric choice obeys the same range as a typed amount, even if the
+/// daemon gives no separate explanation for that option.
+pub(super) fn restriction<'a>(
+    field: &'a ConfigField,
+    value: &Value,
+    amount: Option<u64>,
+) -> Option<&'a str> {
+    let rules = field.rules.as_ref()?;
+    if let Some(reason) = rules.blocked.get(&field.option_of(value)) {
+        return Some(reason);
+    }
+    let n = amount?;
+    (rules.min.is_some_and(|min| n < min) || rules.max.is_some_and(|max| n > max))
+        .then_some("Enter an amount within the allowed range.")
 }
 
 pub(super) fn matches_effective(field: &ConfigField, value: &Value, resolved: &str) -> bool {
@@ -152,7 +200,11 @@ pub(super) fn guidance(field: &ConfigField) -> Vec<String> {
         if !range.is_empty() {
             lines.push(range);
         }
-        lines.extend(rules.impact.iter().cloned());
+        if let Some(impact) = &rules.impact {
+            if !field.description.contains(impact) {
+                lines.push(impact.clone());
+            }
+        }
         for (option, reason) in &rules.blocked {
             lines.push(format!("{} · {reason}", format_choice(field, option)));
         }

@@ -110,7 +110,7 @@ pub struct FactoryWorkspaceView {
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
-    runners: Entity<settings::RunnersView>,
+    agent_profiles: Entity<settings::AgentProfilesView>,
     leeway: Entity<settings::LeewayView>,
     price_form: plans_and_prices::PriceForm,
     last_settings_project: Option<String>,
@@ -152,12 +152,15 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
-        let runners =
-            cx.new(|cx| settings::RunnersView::new(store.clone(), connection.clone(), window, cx));
-        cx.subscribe(&runners, |this, _, edits, cx| this.edit_runners(edits, cx))
-            .detach();
-        // Whether the draft can be saved depends on the runner being added.
-        cx.observe(&runners, |_, _, cx| cx.notify()).detach();
+        let agent_profiles = cx.new(|cx| {
+            settings::AgentProfilesView::new(store.clone(), connection.clone(), window, cx)
+        });
+        cx.subscribe(&agent_profiles, |this, _, edits, cx| {
+            this.edit_agent_profiles(edits, cx)
+        })
+        .detach();
+        // Whether the draft can be saved depends on the agent profile being added.
+        cx.observe(&agent_profiles, |_, _, cx| cx.notify()).detach();
         let leeway = cx.new(|cx| settings::LeewayView::new(store.clone(), cx));
         cx.subscribe(&leeway, |this, _, edit, cx| this.edit_leeway(edit, cx))
             .detach();
@@ -290,7 +293,8 @@ impl FactoryWorkspaceView {
                 this.disarm_destructive();
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
-                this.runners.update(cx, |runners, cx| runners.forget(cx));
+                this.agent_profiles
+                    .update(cx, |agent_profiles, cx| agent_profiles.forget(cx));
                 this.leeway.update(cx, |leeway, cx| leeway.forget(cx));
                 this.price_form = plans_and_prices::PriceForm::new(cx);
                 this.last_settings_project = None;
@@ -337,7 +341,7 @@ impl FactoryWorkspaceView {
             knowledge_search_input,
             settings_input,
             settings: settings::Panel::new(theme, cx),
-            runners,
+            agent_profiles,
             leeway,
             price_form: plans_and_prices::PriceForm::new(cx),
             last_settings_project: None,
@@ -2113,9 +2117,24 @@ impl FactoryWorkspaceView {
         self.settings.switch_scope(cx);
         let needs_load = !self.store.read(cx).config_editors.contains_key(&sc);
         self.store.update(cx, |s, cx| {
+            s.owners.delivery.close();
             s.active_settings_scope = sc;
             cx.notify();
         });
+        if sc == ConfigScope::Shared {
+            let has_owner = self.store.read(cx).owners.current().is_some();
+            self.connection.update(cx, |c, cx| {
+                if has_owner {
+                    c.read_defaults(false, cx);
+                } else {
+                    c.load_config_scope(sc, cx);
+                }
+            });
+            return;
+        }
+        if sc == ConfigScope::Project && !self.store.read(cx).config_project_available() {
+            return;
+        }
         if needs_load {
             self.connection
                 .update(cx, |c, cx| c.load_config_scope(sc, cx));
@@ -2128,6 +2147,7 @@ impl FactoryWorkspaceView {
             let should_preview = {
                 let s = self.store.read(cx);
                 s.is_admin()
+                    && s.config_is_launch_project()
                     && s.init_preview.is_none()
                     && s.maintenance_reason.is_none()
                     && s.config_editors
@@ -2156,7 +2176,10 @@ impl FactoryWorkspaceView {
             let sc = s.active_settings_scope;
             (
                 sc,
-                s.config_editors.get(&sc).cloned(),
+                s.config_editors
+                    .get(&sc)
+                    .filter(|_| sc != ConfigScope::Project || s.config_project_available())
+                    .cloned(),
                 s.is_admin(),
                 s.can_edit_config(sc),
                 s.active_daemon.is_remote,
@@ -2267,7 +2290,7 @@ impl FactoryWorkspaceView {
                             cx,
                         ));
                     }
-                    let has_changes = self.runners.read(cx).can_save(ed.is_dirty(), cx);
+                    let has_changes = self.agent_profiles.read(cx).can_save(ed.is_dirty(), cx);
                     // The source of the layer says what it says, whatever a control lacks.
                     let is_whole =
                         self.settings.advanced || !self.leeway.read(cx).is_unfinished(cx);
@@ -2298,12 +2321,12 @@ impl FactoryWorkspaceView {
                                 },
                                 show_diff
                                     || ed.is_dirty()
-                                    || self.runners.read(cx).has_identity_edit(cx),
+                                    || self.agent_profiles.read(cx).has_identity_edit(cx),
                                 theme,
                                 cx.listener(move |this, _, window, cx| {
                                     if !show_diff
-                                        && !this.runners.update(cx, |runners, cx| {
-                                            runners.apply_identity(window, cx)
+                                        && !this.agent_profiles.update(cx, |agent_profiles, cx| {
+                                            agent_profiles.apply_identity(window, cx)
                                         })
                                     {
                                         return;
@@ -2397,6 +2420,12 @@ impl FactoryWorkspaceView {
                 .into_any_element();
         }
 
+        let scope_bar = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(scope_bar)
+            .children(self.settings_owner_bar(theme, cx));
         let Some(ed) = ed_opt else {
             return div()
                 .flex_1()
@@ -2413,15 +2442,7 @@ impl FactoryWorkspaceView {
                         .text_color(theme.ink_muted())
                         .flex_col()
                         .gap(theme.space(Space::Sm))
-                        .child(
-                            if scope == ConfigScope::Project
-                                && !self.store.read(cx).config_project_available()
-                            {
-                                "Choose a project in New run to view its settings.".to_owned()
-                            } else {
-                                format!("Waiting for {} settings", scope.label())
-                            },
-                        )
+                        .child(self.waiting_for_settings(cx))
                         .child(small_btn(
                             "settings-reload",
                             "Reload",
@@ -2439,6 +2460,8 @@ impl FactoryWorkspaceView {
         let role_readonly_banner = (scope != ConfigScope::Organization && !can_edit).then(|| {
             let msg = if scope == ConfigScope::Person && is_remote {
                 "Remote servers do not maintain a personal host configuration layer."
+            } else if scope == ConfigScope::Shared {
+                "Reload shared settings to confirm access."
             } else {
                 "Read-only view: administrator role is required to edit or save configuration."
             };
@@ -2471,8 +2494,10 @@ impl FactoryWorkspaceView {
                             .text_color(theme.ink_primary())
                             .child("Project configuration (.yunta/config.yaml) is not initialized"),
                     );
-                if is_admin && !ed.is_dirty() && !editing {
+                if is_admin && !ed.is_dirty() && !editing && self.store.read(cx).config_is_launch_project() {
                     callout = callout.child(self.render_project_setup(theme, cx));
+                } else if is_admin && !self.store.read(cx).config_is_launch_project() {
+                    callout = callout.child("Choose this project in New run to initialize its starter configuration.");
                 } else if !is_admin {
                     callout = callout.child(
                         div()
@@ -2611,18 +2636,21 @@ impl FactoryWorkspaceView {
                                     .update(cx, |c, cx| c.load_config_scope(scope, cx));
                             }),
                         ))
-                        .when(overwrite_armed.is_none(), |row| {
-                            let action_arm = overwrite_action.clone();
-                            row.child(small_btn(
-                                "settings-conflict-overwrite",
-                                "Overwrite Latest",
-                                can_overwrite,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.arm_destructive(action_arm.clone(), cx);
-                                }),
-                            ))
-                        })
+                        .when(
+                            scope != ConfigScope::Shared && overwrite_armed.is_none(),
+                            |row| {
+                                let action_arm = overwrite_action.clone();
+                                row.child(small_btn(
+                                    "settings-conflict-overwrite",
+                                    "Overwrite Latest",
+                                    can_overwrite,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.arm_destructive(action_arm.clone(), cx);
+                                    }),
+                                ))
+                            },
+                        )
                         .when_some(overwrite_armed, |row, unlocked| {
                             let action_confirm = overwrite_action;
                             row.child(small_btn(
@@ -3552,9 +3580,9 @@ impl FactoryWorkspaceView {
                 .child(provider_models::models(
                     &prov.id, list, checking, now, theme,
                 ))
-                .children(provider_models::runners(
+                .children(provider_models::agent_profiles(
                     &prov.id,
-                    &prov.runner_models,
+                    &prov.agent_profile_models,
                     theme,
                 ));
             col = col.child(card);
@@ -3761,7 +3789,7 @@ impl Render for FactoryWorkspaceView {
         self.prune_stale_destructive_arm(cx);
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
-        self.place_runners(window, cx);
+        self.place_agent_profiles(window, cx);
         let body = match self.active_section {
             // The New run screen is a view of its own, which the window paints instead of this one.
             FactorySection::NewRun => div().into_any_element(),

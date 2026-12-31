@@ -29,7 +29,7 @@ const IN_A_SETTING: &str = "In a setting";
 const SECRET: &str = "tok-live-4242-abcdef";
 
 const HEADER: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 inputs: { request: { type: text } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: \"Plan the limit. ${inputs.request}\", outputs: { tasks: tasks } }
@@ -380,7 +380,7 @@ async fn resumes(at: &Project, run: &RunId) {
     let resume = RunResumeParams {
         run_id: run.clone(),
         grant: None,
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();

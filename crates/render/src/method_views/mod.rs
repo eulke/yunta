@@ -40,6 +40,7 @@ use yunta_protocol::methods::{
     RunStartResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
     WorkflowSaveResult,
 };
+use yunta_protocol::settings::{SettingsDirectory, SharedSettingsSource};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{RunChanges, RunPlan, RunThread};
 use yunta_protocol::usage::{ProviderPricesView, ProviderQuotasView, StatsView, WorkflowUsageView};
@@ -73,7 +74,7 @@ pub use self::ops::{
     render_audit_export, render_box_run, render_diagnose, render_policy_status,
     render_provider_probe, render_public_events, render_schedule_entry, render_schedule_fire,
     render_schedule_list, render_token_created, render_token_list, render_webhook_entry,
-    render_webhook_list,
+    render_webhook_list, settings_owner, settings_projects,
 };
 pub use self::organizations::{
     render_organization, render_organization_list, render_team, render_team_list,
@@ -126,6 +127,12 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::DeliveryClaim
         | Method::BridgeRegister
         | Method::ConnectorList
+        | Method::ConnectorProjectSources
+        | Method::ConnectorSetProjectSources
+        | Method::ConnectorDeliveryProvider
+        | Method::ConnectorSetDeliveryProvider
+        | Method::ConnectorDelivery
+        | Method::ConnectorSetDelivery
         | Method::ConnectorInstall
         | Method::ConnectorAuthorize
         | Method::ConnectorComplete
@@ -135,6 +142,7 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::ConnectorPreview
         | Method::ConnectorRemove
         | Method::ConnectorChoices
+        | Method::ConnectorPullRequestChanged
         | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim
@@ -267,6 +275,7 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         | Method::PackRemove
         | Method::PackAudit
         | Method::PackNew
+        | Method::SettingsSave
         | Method::ConfigSave
         | Method::DaemonRestart
         | Method::DaemonStop
@@ -303,10 +312,16 @@ pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Opt
         Method::ProviderProbe => serde_json::from_value::<ProviderProbeResult>(val.clone())
             .ok()
             .map(|r| render_provider_probe(&r)),
+        Method::SettingsList => serde_json::from_value::<SettingsDirectory>(val.clone())
+            .ok()
+            .map(|directory| ops::render_settings_list(&directory)),
+        Method::SettingsGet => serde_json::from_value::<SharedSettingsSource>(val.clone())
+            .ok()
+            .map(|layer| ops::render_settings_source(&layer)),
         Method::ConfigGet => Some(render_config_value(val)),
-        Method::ConfigEdit => Some(titled_doc("Settings preview").with(note(
-            "Nothing saved. Review the changed fields before saving.",
-        ))),
+        Method::SettingsEdit | Method::ConfigEdit => Some(titled_doc("Settings preview").with(
+            note("Nothing saved. Review the changed fields before saving."),
+        )),
         Method::ConfigCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
             .ok()
             .map(|r| render_config_check(&r))
@@ -490,6 +505,7 @@ fn ack_heading(method: Method) -> &'static str {
         Method::PackRemove => "Pack removed",
         Method::PackAudit => "Pack audit",
         Method::PackNew => "Pack scaffolded",
+        Method::SettingsSave => "Shared defaults saved",
         Method::ConfigSave => "Configuration saved",
         Method::DaemonRestart => "Daemon restarting",
         Method::DaemonStop => "Daemon stopping",

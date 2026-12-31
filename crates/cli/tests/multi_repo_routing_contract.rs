@@ -191,7 +191,7 @@ fn single_local_daemon_routes_multi_repo_cli_commands_and_guards_home_and_root()
     //    `yunta run wf-b` AND `yunta migrate --check` from `repo-b`.
     std::fs::write(
         repo_b.join(".yunta/config.yaml"),
-        "version: 1\ncommands:\n  ok-b: \"true\"\nrunners:\n  worker:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+        "version: 1\ncommands:\n  ok-b: \"true\"\nagent_profiles:\n  worker:\n    provider: claude\n    model: claude-sonnet-4-6\n",
     )
     .unwrap();
     let run_b = run_yunta(&repo_b, &home, &sock, &["run", "wf-b"]);

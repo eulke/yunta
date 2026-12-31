@@ -10,6 +10,7 @@ pub mod gateway;
 mod integration;
 pub mod judge;
 mod own_plan;
+mod pr_settings;
 pub mod prompt;
 pub mod session;
 pub(crate) mod session_policy;
@@ -1342,7 +1343,7 @@ impl EngineRuntimeHandle {
         (endpoints, env_vars)
     }
     /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying configured secrets,
-    /// forge token, daemon/gateway secrets, and active organization redaction patterns.
+    /// daemon/gateway secrets, and active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
         let patterns = self
@@ -1470,7 +1471,7 @@ mod tests {
         let owner = NodePath::parse("implement").unwrap();
         let workflow = yunta_domain::workflow::parse_workflow(
             r#"version: 1
-defaults: {runner: worker, on_failure: {"*": ask}}
+defaults: {role: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   proofs: {kind: agent, after: [plan], prompt: Prove, outputs: {checks: spec}}
@@ -1479,7 +1480,7 @@ nodes:
         )
         .unwrap();
         let config = yunta_domain::config::parse_single_config(
-            "version: 1\nrunners: {worker: {provider: claude}}\n",
+            "version: 1\nagent_profiles: {worker: {provider: claude}}\n",
         )
         .unwrap();
         let checked =

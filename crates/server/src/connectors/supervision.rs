@@ -187,7 +187,7 @@ impl Connectors {
         for entry in registry.entries.values() {
             let program = self.program(&entry.provider)?;
             if entry.removing() {
-                program.stop(&entry.id).await;
+                program.stop(entry).await;
                 let result = self.finish_removal(entry).await;
                 self.system_audit(entry.audit("retire"), result.as_ref().err())
                     .await;

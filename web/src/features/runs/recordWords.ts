@@ -318,7 +318,9 @@ export function diagnosticOf({ id }: RunView, reasons: readonly string[]): strin
 /** Where the run works, what it may touch, and what the reader can do with it. */
 export function detailsFacts(run: RunView, onlyReads: boolean): readonly RecordFact[] {
   const { target } = run;
-  const decides = run.decisions.some(({ open, can_resolve: can }) => open && can !== false);
+  const decides = run.decisions.some(
+    ({ open, kind, can_resolve: can }) => open && kind !== "pull_request" && can !== false,
+  );
   return [
     ...fact("Project", target?.project_id ?? run.project),
     ...fact("Workspace", target?.workspace),

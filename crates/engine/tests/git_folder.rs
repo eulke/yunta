@@ -28,7 +28,7 @@ use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestPr
 use yunta_workspace::git::HermeticGit;
 
 const CONFIG: &str = "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 commands:
   history: { cmd: git log --oneline -1 }
@@ -284,7 +284,7 @@ fn workflow(project: &Project) -> String {
     let hidden = hidden.collect::<Vec<_>>().join(" ");
     format!(
         r#"version: 1
-defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+defaults: {{role: builder, on_failure: {{"*": ask}}}}
 nodes:
   look:
     kind: command

@@ -122,6 +122,7 @@ fn asks(short: &str, request: &str, cap: CapKind, [cost, of]: [&str; 2]) -> RunV
         kind: DecisionKind::Cap,
         node: node("sort"),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: Some(reached),
         note_count: 0,
@@ -211,7 +212,10 @@ fn settings(scope: SettingsScope, source: &str, filter: &str) -> TuiApp {
     });
     let layer = match scope {
         SettingsScope::Person => ConfigScope::Person,
-        SettingsScope::Project | SettingsScope::Organization => ConfigScope::Project,
+        SettingsScope::Shared => ConfigScope::Shared,
+        SettingsScope::Project | SettingsScope::Registration | SettingsScope::Organization => {
+            ConfigScope::Project
+        }
     };
     let read = form(source, layer, &[], Some(&Config::default())).expect("the settings are read");
     let previews = effects

@@ -1,14 +1,18 @@
 //! Pickers read the current preview on every keystroke. A reference list owns
 //! its rows until Enter applies the whole sequence as one edit.
+//! Before the first search word, the results jump to sections in the same field list.
 
-use super::runners::RunnerLine;
+use super::agent_profiles::AgentProfileLine;
 use super::*;
 use crate::settings::{field_choices, readable, Choices};
 use yunta_domain::id::{CommandName, SecretName};
+use yunta_render::settings_navigation::{section, sections};
 
 pub(crate) struct Menu {
     pub rows: Vec<Row>,
     pub hint: String,
+    /// The value in force stays marked as the cursor moves.
+    pub picked: Option<usize>,
 }
 
 pub(crate) struct Row {
@@ -19,22 +23,26 @@ pub(crate) struct Row {
 pub(crate) enum Selection {
     Focus(usize),
     Choose(String),
-    Blocked(String),
-    Reset,
+    Blocked { value: String, reason: String },
+}
+
+impl Menu {
+    pub fn cursor(&self, edit: &Edit) -> usize {
+        match edit {
+            Edit::Search(at) => Some(*at),
+            Edit::Pick { at, .. } => at.or(self.picked),
+            Edit::Order { adding, .. } => *adding,
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
 }
 
 impl Edit {
-    pub fn menu_cursor(&self) -> Option<usize> {
-        match self {
-            Self::Search(at) | Self::Pick { at, .. } => Some(*at),
-            Self::Order { adding, .. } => *adding,
-            _ => None,
-        }
-    }
-
     pub(super) fn select(&mut self, index: usize) {
         match self {
-            Self::Search(at) | Self::Pick { at, .. } => *at = index,
+            Self::Search(at) => *at = index,
+            Self::Pick { at, .. } => *at = Some(index),
             Self::Order {
                 adding: Some(at), ..
             } => *at = index,
@@ -53,20 +61,45 @@ impl Edit {
     }
 }
 
+fn section_results(form: &ConfigForm, selected: usize) -> Menu {
+    let headings = form.fields.iter().map(|field| field.section.as_str());
+    let choices = sections(headings);
+    let hint = format!(
+        "Choose a section ({}/{}) or type to find a field.",
+        selected + 1,
+        choices.len()
+    );
+    let rows = choices
+        .into_iter()
+        .map(|(name, at)| Row {
+            label: name.to_owned(),
+            action: Selection::Focus(at),
+        })
+        .collect();
+    Menu {
+        rows,
+        hint,
+        picked: None,
+    }
+}
+
 fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut rows = Vec::new();
-    let runners = fields.runners.settings.runners();
+    let agent_profiles = fields.agent_profiles.settings.agent_profiles();
     for (at, field) in form.fields.iter().enumerate() {
         let path = field.path.join(".");
         let mut label = full_label(field);
-        // Search only visible values. Keep runner instructions, command bodies and credentials out.
-        let value = match (runner_line(field), &field.leeway) {
-            (Some(RunnerLine::Runner(runner)), _) => {
-                let Some(row) = runners.iter().find(|row| row.runner == runner) else {
+        // Search only visible values. Keep agent profile instructions, command bodies and credentials out.
+        let value = match (agent_profile_line(field), &field.leeway) {
+            (Some(AgentProfileLine::AgentProfile(agent_profile)), _) => {
+                let Some(row) = agent_profiles
+                    .iter()
+                    .find(|row| row.agent_profile == agent_profile)
+                else {
                     continue;
                 };
-                label = crate::theme::with_runner_icon(&label, row.icon);
+                label = crate::theme::with_agent_profile_icon(&label, row.icon);
                 let model = row
                     .model
                     .as_ref()
@@ -83,7 +116,8 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
             }
             _ => String::new(),
         };
-        let text = format!("{} {label} {path} {value}", field.section).to_lowercase();
+        let task = section(&field.section);
+        let text = format!("{task} {} {label} {path} {value}", field.section).to_lowercase();
         if terms.iter().all(|word| text.contains(word)) {
             rows.push(Row {
                 label: format!("{label} · {path}"),
@@ -93,7 +127,8 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     }
     Menu {
         rows,
-        hint: "Search labels, paths and runner values.".into(),
+        hint: "Search labels, paths and profile values.".into(),
+        picked: None,
     }
 }
 
@@ -108,6 +143,7 @@ impl TuiApp {
         let text = self.settings_edit_line.as_str().trim();
         let query = text.to_lowercase();
         let (field, existing) = match edit {
+            Edit::Search(at) if query.is_empty() => return Some(section_results(form, *at)),
             Edit::Search(_) => return Some(field_results(fields, form, &query)),
             Edit::Pick { field, .. } => (field, &[][..]),
             Edit::Order {
@@ -129,6 +165,7 @@ impl TuiApp {
             return Some(Menu {
                 rows,
                 hint: "Choose a different name. Duplicates are excluded.".into(),
+                picked: None,
             });
         }
         for value in &choices.values {
@@ -144,7 +181,10 @@ impl TuiApp {
             }
             let action = if let Some(reason) = Choices::blocked(current, value) {
                 label = format!("Blocked · {label}");
-                Selection::Blocked(reason.into())
+                Selection::Blocked {
+                    value: value.clone(),
+                    reason: reason.into(),
+                }
             } else {
                 Selection::Choose(value.clone())
             };
@@ -176,23 +216,22 @@ impl TuiApp {
                 action: Selection::Choose(text.into()),
             });
         }
-        if query.is_empty()
-            && matches!(edit, Edit::Pick { .. })
-            && !matches!(field.path.as_slice(), [g, _, k] if g == "providers" && k=="cli")
-        {
-            let inherited = current.rules.as_ref().and_then(|r| r.inherited.as_deref());
-            let label = inherited.map_or_else(
-                || "Use default".into(),
-                |v| format!("Inherit · {}", readable(current, v)),
-            );
-            rows.push(Row {
-                label,
-                action: Selection::Reset,
-            });
-        }
+        let picked = if matches!(edit, Edit::Pick { .. }) {
+            let selected = local_value(form, &current.path).map(value_text);
+            let selected = selected.as_deref().or_else(|| resolved(current));
+            rows.iter().position(|row| match &row.action {
+                Selection::Choose(value) | Selection::Blocked { value, .. } => {
+                    Some(value.as_str()) == selected
+                }
+                Selection::Focus(_) => false,
+            })
+        } else {
+            None
+        };
         Some(Menu {
             rows,
             hint: choices.hint,
+            picked,
         })
     }
 
@@ -263,23 +302,20 @@ impl TuiApp {
     }
 
     pub(super) fn choose(&mut self, mut edit: Edit) -> Edited {
-        let at = edit.menu_cursor().unwrap_or_default();
-        let row = self
-            .settings_menu(&edit)
-            .and_then(|m| m.rows.into_iter().nth(at))
-            .ok_or("No matches. Change the search or choose another entry.")?;
+        let missing = "No matches. Change the search or choose another entry.";
+        let menu = self.settings_menu(&edit).ok_or(missing)?;
+        let at = menu.cursor(&edit);
+        let row = menu.rows.into_iter().nth(at).ok_or(missing)?;
         match row.action {
             Selection::Focus(index) => {
                 self.close_setting();
                 self.config_state_mut(self.settings_scope).fields.cursor = index;
                 Ok(Vec::new())
             }
-            Selection::Blocked(reason) => Err(reason),
-            Selection::Reset => {
-                let Edit::Pick { field, .. } = edit else {
-                    return Ok(Vec::new());
-                };
-                self.apply_setting(ConfigEdit::Unset { path: field.path })
+            Selection::Blocked { reason, .. } => Err(reason),
+            Selection::Choose(_) if Some(at) == menu.picked => {
+                self.close_setting();
+                Ok(Vec::new())
             }
             Selection::Choose(value) => match &mut edit {
                 Edit::Order {

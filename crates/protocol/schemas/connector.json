@@ -160,7 +160,7 @@
       "oneOf": [
         {
           "const": "links",
-          "description": "One set of pairs, editable from either side.",
+          "description": "Each project chooses sources from an authorized account.",
           "type": "string"
         },
         {
@@ -301,6 +301,10 @@
         "$ref": "#/$defs/ConnectorField"
       },
       "type": "array"
+    },
+    "forge": {
+      "description": "The program accepts pull request operations with repository-scoped access.",
+      "type": "boolean"
     },
     "format": {
       "$ref": "#/$defs/ManifestFormat"

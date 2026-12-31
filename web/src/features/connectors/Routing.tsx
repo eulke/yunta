@@ -1,7 +1,7 @@
-import { BookMarked, ChevronDown, Eye, FolderClosed, Info, Pencil, Plus } from "lucide-react";
-import { useRef, useState } from "react";
+import { BookMarked, Eye, Info, Pencil, Plus } from "lucide-react";
+import { type ReactNode, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
-import { counted } from "../../lib/words";
+import { counted, grouped } from "../../lib/words";
 import type {
   ConnectorCatalog,
   ConnectorDescription,
@@ -9,7 +9,7 @@ import type {
   ConnectorPolicy,
   ConnectorScope,
 } from "../../protocol/generated";
-import { type Choice, Filter, matches, Picker, type ProjectChoice, projectChoices } from "./Picker";
+import { type Choice, Filter, matches, Picker, projectChoices } from "./Picker";
 import { Preview } from "./Preview";
 import {
   projectCount,
@@ -19,13 +19,15 @@ import {
   targetKey,
   targetLabel,
   withScope,
-  withSources,
 } from "./routes";
 import { ScopeDialog } from "./ScopeDialog";
 
+/** Keep account controls reachable below the first page on a laptop. */
+const ROWS_PER_PAGE = 8;
+
 type Dialog =
   | { kind: "choose" }
-  | { kind: "edit"; item: Choice | ProjectChoice; fromChooser: boolean }
+  | { kind: "edit"; item: Choice }
   | { kind: "preview"; label: string; scope: ConnectorScope };
 
 function groupLabel(scope: ConnectorScope, catalog: ConnectorCatalog) {
@@ -35,6 +37,25 @@ function groupLabel(scope: ConnectorScope, catalog: ConnectorCatalog) {
   return catalog.teams.find((team) => team.id === scope.items[0])?.name ?? "Unavailable team";
 }
 
+/** Only the account can clear dangling pairs whose project or source no longer exists. */
+function removeUnavailable(routes: Routes, saved: ConnectorPolicy, catalog: ConnectorCatalog) {
+  const sources = new Set(saved.sources.map((s) => s.id));
+  const destinations = new Set(catalog.targets.map(targetKey));
+  const next = new Map<string, ConnectorScope>();
+  for (const [id, scope] of Object.entries(routes)) {
+    if (!sources.has(id)) continue;
+    if (scope.kind !== "projects") {
+      next.set(id, scope);
+      continue;
+    }
+    const items = scope.items.filter((t) => destinations.has(targetKey(t)));
+    if (items.length) next.set(id, { kind: "projects", items });
+  }
+  return Object.fromEntries(next);
+}
+
+/** A connection lists what the provider grants. Projects choose their own links.
+ * Shared channels can instead grant access by team or to every project. */
 export function Routing({
   description,
   host,
@@ -42,6 +63,7 @@ export function Routing({
   onChange,
   saved,
   unavailable,
+  projectLink,
 }: {
   description: ConnectorDescription;
   host: ConnectorListResult;
@@ -49,167 +71,66 @@ export function Routing({
   onChange: ((routes: Routes) => void) | undefined;
   saved: ConnectorPolicy;
   unavailable: Set<string>;
+  projectLink: ReactNode;
 }) {
   const { catalog, allows_all, organization } = host;
-  const { sources } = saved;
-  const [byProject, setByProject] = useState(false);
+  const { source, sources: plural, mode } = description;
+  const groups = mode === "groups";
   const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(ROWS_PER_PAGE);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
-  const links = description.mode === "links";
-  const { source, sources: plural } = description;
-  const add = links ? "Add link" : `Add ${source}`;
-  const heading =
-    source === "project"
-      ? `${description.title} ${plural}`
-      : plural.charAt(0).toUpperCase() + plural.slice(1);
-  const sourceChoices: Choice[] = sources.map(({ id, title }) => ({ id, label: title }));
-  const names = new Map(sources.map(({ id, title }) => [id, title]));
-  const forward = new Map(Object.entries(routes));
-  for (const id of forward.keys()) {
-    if (names.has(id)) continue;
-    const label = id;
-    names.set(id, label);
-    sourceChoices.push({ id, label, unavailable: true });
-  }
-  const projects: ProjectChoice[] = projectChoices(catalog.targets, catalog);
-  const known = new Set(projects.map(({ id }) => id));
-  const reverse = new Map<string, string[]>();
-  for (const [id, scope] of forward) {
-    if (scope.kind !== "projects") continue;
-    for (const target of scope.items) {
-      const key = targetKey(target);
-      if (!known.has(key)) {
-        known.add(key);
-        projects.push({ id: key, label: targetLabel(target), target, unavailable: true });
-      }
-      const linked = reverse.get(key) ?? [];
-      linked.push(id);
-      reverse.set(key, linked);
-    }
-  }
-  const choices: (Choice | ProjectChoice)[] = byProject ? projects : sourceChoices;
-  const rows = choices.filter(({ id }) => (byProject ? reverse.has(id) : forward.has(id)));
-  const origins = choices.filter((item) => !item.unavailable && (links || !forward.has(item.id)));
-  const projectSearch = "Search projects or teams";
-  const sourceSearch = `Search ${plural}`;
-  const Icon = byProject ? FolderClosed : BookMarked;
+  const filter = (value: string) => {
+    setQuery(value);
+    setLimit(ROWS_PER_PAGE);
+  };
   const close = () => setDialog(null);
   const choose = () => setDialog({ kind: "choose" });
   const apply = (next: Routes) => {
     onChange?.(next);
-    setQuery("");
+    filter("");
     close();
   };
-  const rendered = rows.flatMap((item) => {
-    const scope = byProject ? undefined : forward.get(item.id);
-    const related = scope
-      ? projectsIn(scope, catalog).map(targetLabel)
-      : (reverse.get(item.id) ?? []).map((id) => names.get(id) ?? id);
-    const summary = byProject
-      ? counted(related.length, source, plural)
-      : projectCount(related.length);
-    const group = !links && scope ? groupLabel(scope, catalog) : "";
-    if (!matches(query, [item.label, group, ...related].join(" "))) return [];
-    const missing = item.unavailable;
-    const edit = links ? `Edit links for ${item.label}` : `Edit ${item.label}`;
-    return [
-      <li key={item.id} className="flex items-center justify-between gap-2 py-4 sm:gap-3">
-        <div className="flex min-w-0 items-start gap-2.5">
-          {links ? (
-            <Icon className="mt-0.5 hidden size-4 shrink-0 text-ink-muted sm:block" aria-hidden />
-          ) : null}
-          <div className="min-w-0">
-            <h3 className="text-title3 text-ink-primary">{item.label}</h3>
-            {missing ? (
-              <p className="mt-1 text-label text-tone-warning-fg">
-                {byProject ? "Project unavailable" : "Unavailable to this account"}
-              </p>
-            ) : !byProject && unavailable.has(item.id) ? (
-              <p className="mt-1 text-label text-tone-warning-fg">Review destinations</p>
-            ) : null}
-            <div className="mt-1 text-label font-normal text-ink-muted">
-              {group ? (
-                `${group} · ${summary}`
-              ) : related.length > 3 ? (
-                <details className="group">
-                  <summary className="inline-flex cursor-pointer items-center gap-1 text-tone-accent-fg hover:underline pointer-coarse:min-h-11">
-                    {summary}
-                    <ChevronDown aria-hidden className="size-3.5 group-open:rotate-180" />
-                  </summary>
-                  <p>{related.join(" · ")}</p>
-                </details>
-              ) : (
-                related.join(" · ")
-              )}
-            </div>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
-          {missing ? (
-            onChange ? (
-              <Button
-                size="sm"
-                aria-label={`Remove ${item.label}`}
-                onClick={() =>
-                  apply(
-                    "target" in item
-                      ? withSources(routes, item.target, new Set())
-                      : withScope(routes, item.id, null),
-                  )
-                }
-              >
-                Remove
-              </Button>
-            ) : null
-          ) : (
-            <>
-              {scope && !unavailable.has(item.id) ? (
-                <Button
-                  size="sm"
-                  aria-label={`Preview ${item.label}`}
-                  aria-haspopup="dialog"
-                  onClick={() => setDialog({ kind: "preview", scope, label: item.label })}
-                >
-                  <Eye className="size-4 max-[389px]:hidden" aria-hidden /> Preview
-                </Button>
-              ) : null}
-              {onChange ? (
-                <Button
-                  ref={(button) => {
-                    if (button) editButtons.current.set(item.id, button);
-                    else editButtons.current.delete(item.id);
-                  }}
-                  size="sm"
-                  variant="ghost"
-                  aria-label={edit}
-                  title={edit}
-                  aria-haspopup="dialog"
-                  className="size-9 pointer-coarse:size-11"
-                  onClick={() => setDialog({ kind: "edit", item, fromChooser: false })}
-                >
-                  <Pencil className="size-4 shrink-0" aria-hidden />
-                </Button>
-              ) : null}
-            </>
-          )}
-        </div>
-      </li>,
-    ];
+  const heading =
+    source === "project"
+      ? `${description.title} ${plural}`
+      : plural.charAt(0).toUpperCase() + plural.slice(1);
+  const byId = new Map(saved.sources.map(({ id, title }) => [id, title]));
+  const linked = new Map(Object.entries(routes));
+  const missing = [...linked.keys()].filter((id) => !byId.has(id));
+  const showCatalog = !groups && !!onChange;
+  const rows = showCatalog
+    ? [...linked.keys(), ...[...byId.keys()].filter((id) => !linked.has(id))]
+    : [...linked.keys()];
+  const matchesQuery = rows.filter((id) => {
+    if (!query) return true;
+    const scope = linked.get(id);
+    const related = scope ? projectsIn(scope, catalog).map(targetLabel) : [];
+    return matches(query, [byId.get(id) ?? id, ...related].join(" "));
   });
+  const origins = groups ? saved.sources.filter((s) => !linked.has(s.id)) : [];
+  const add = `Add ${source}`;
 
   return (
-    <section className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-semibold tracking-tight text-ink-primary">
-          {links ? `${heading} & Yunta projects` : heading}
-        </h2>
-        {onChange && origins.length && sources.length && catalog.targets.length ? (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <div>
+          <h2 className="text-base font-semibold tracking-tight text-ink-primary">{heading}</h2>
+          {rows.length > 0 && (
+            <p className="text-label font-normal text-ink-muted">
+              {showCatalog
+                ? `${grouped(linked.size - missing.length)} of ${counted(saved.sources.length, source, plural)} linked`
+                : routeSummary(description, routes, catalog)}
+            </p>
+          )}
+        </div>
+        {showCatalog && projectLink}
+        {onChange && origins.length && catalog.targets.length ? (
           <Button
             ref={addButton}
             size="sm"
-            variant={rows.length ? "secondary" : "primary"}
+            variant={linked.size ? "secondary" : "primary"}
             aria-haspopup="dialog"
             onClick={choose}
           >
@@ -218,55 +139,94 @@ export function Routing({
           </Button>
         ) : null}
       </div>
-      {links ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <fieldset
-            aria-label="Group links"
-            className="flex w-full gap-0.5 rounded-md bg-surface-subtle p-0.5 sm:w-auto"
-          >
-            {[false, true].map((project) => (
-              <Button
-                key={String(project)}
-                variant="ghost"
-                size="sm"
-                aria-pressed={byProject === project}
-                className="flex-1 whitespace-nowrap aria-pressed:bg-surface-raised aria-pressed:border-border-subtle aria-pressed:text-tone-accent-fg aria-pressed:font-semibold"
-                onClick={() => {
-                  setByProject(project);
-                  setQuery("");
-                }}
-              >
-                By{" "}
-                {project
-                  ? source === "project"
-                    ? "Yunta project"
-                    : "project"
-                  : source === "project"
-                    ? `${description.title} project`
-                    : source}
-              </Button>
-            ))}
-          </fieldset>
-          {rows.length ? (
-            <p className="text-label font-normal text-ink-muted">
-              {routeSummary(description, routes, catalog)}
-            </p>
-          ) : null}
-        </div>
-      ) : (
+      {showCatalog && !catalog.targets.length ? (
         <p className="text-body text-ink-muted">
-          People choose projects privately for each request in {description.title}.
+          Add a project in Yunta to link {plural} in Settings → Projects.
         </p>
-      )}
-      {rows.length > 6 ? (
-        <Filter label={links ? "Search links" : sourceSearch} value={query} onChange={setQuery} />
       ) : null}
-      {rendered.length ? (
+      {showCatalog && (unavailable.size > 0 || missing.length > 0) ? (
+        <Button size="sm" onClick={() => apply(removeUnavailable(routes, saved, catalog))}>
+          Remove unavailable links
+        </Button>
+      ) : null}
+      {rows.length > 6 || query ? (
+        <Filter label={`Search ${plural}`} value={query} onChange={filter} />
+      ) : null}
+      {matchesQuery.length ? (
         <ul
           className="divide-y divide-border-subtle border-y border-border-subtle"
-          aria-label={byProject ? "Linked projects" : `Linked ${plural}`}
+          aria-label={heading}
         >
-          {rendered}
+          {matchesQuery.slice(0, limit).map((id) => {
+            const scope = linked.get(id);
+            const label = byId.get(id) ?? id;
+            const related = scope ? projectsIn(scope, catalog).map(targetLabel) : [];
+            const missingSource = !byId.has(id);
+            return (
+              <li key={id} className="flex items-center justify-between gap-2 py-3 sm:gap-3">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  {!groups && (
+                    <BookMarked className="mt-0.5 size-4 shrink-0 text-ink-muted" aria-hidden />
+                  )}
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
+                    <h3 className="text-title3 text-ink-primary">{label}</h3>
+                    {missingSource && (
+                      <p className="mt-1 text-label text-tone-warning-fg">
+                        Unavailable to this account
+                      </p>
+                    )}
+                    {scope && (
+                      <p className="mt-1 text-label font-normal text-ink-muted">
+                        {groups
+                          ? `${groupLabel(scope, catalog)} · ${projectCount(related.length)}`
+                          : related.length > 3 && !unavailable.has(id)
+                            ? projectCount(related.length)
+                            : related.join(" · ")}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {scope && !missingSource && !unavailable.has(id) && (
+                    <Button
+                      size="sm"
+                      aria-label={`Preview ${label}`}
+                      aria-haspopup="dialog"
+                      onClick={() => setDialog({ kind: "preview", scope, label })}
+                    >
+                      <Eye className="size-4 max-[389px]:hidden" aria-hidden /> Preview
+                    </Button>
+                  )}
+                  {groups &&
+                    onChange &&
+                    (missingSource ? (
+                      <Button
+                        size="sm"
+                        aria-label={`Remove ${label}`}
+                        onClick={() => apply(withScope(routes, id, null))}
+                      >
+                        Remove
+                      </Button>
+                    ) : (
+                      <Button
+                        ref={(el) => {
+                          if (el) editButtons.current.set(id, el);
+                          else editButtons.current.delete(id);
+                        }}
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Edit ${label}`}
+                        aria-haspopup="dialog"
+                        className="size-9 pointer-coarse:size-11"
+                        onClick={() => setDialog({ kind: "edit", item: { id, label } })}
+                      >
+                        <Pencil className="size-4" aria-hidden />
+                      </Button>
+                    ))}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <p className="border-y border-border-subtle py-5 text-body text-ink-muted">
@@ -274,22 +234,30 @@ export function Routing({
             ? "No matches. Try another name."
             : !onChange
               ? `No ${plural} linked.`
-              : !sources.length
+              : !saved.sources.length
                 ? `No ${plural} found. Check account access and refresh ${plural}.`
                 : !catalog.targets.length
                   ? "Add a project in Yunta, then reload these settings to link it."
-                  : !Object.keys(saved.routes).length
-                    ? `Choose a ${source} and its Yunta projects to start receiving requests.`
-                    : `No ${plural} linked. Saving without links pauses requests.`}
+                  : `Choose a ${source} and its Yunta projects to start receiving requests.`}
         </p>
+      )}
+      {matchesQuery.length > limit && (
+        <div className="flex items-center justify-between gap-2">
+          <span role="status" className="text-label text-ink-muted">
+            Showing {grouped(limit)} of {grouped(matchesQuery.length)}
+          </span>
+          <Button size="sm" onClick={() => setLimit(limit + ROWS_PER_PAGE)}>
+            Show more
+          </Button>
+        </div>
       )}
       <p className="flex items-start gap-2 text-label font-normal text-ink-muted">
         <Info aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {links
-          ? "Links allow requests. Runs start only on request or when a rule matches."
-          : "Each person only sees projects they can run in Yunta."}
+        {groups
+          ? "Each person only sees projects they can run in Yunta."
+          : `This account can read these ${plural}. Choose which ones send requests in Settings → Projects.`}
       </p>
-      {dialog?.kind === "choose" ? (
+      {dialog?.kind === "choose" && (
         <ModalDialog
           open
           onOpenChange={close}
@@ -297,29 +265,25 @@ export function Routing({
             event.preventDefault();
             addButton.current?.focus();
           }}
-          title={`Choose a ${byProject ? "Yunta project" : source}`}
+          title={`Choose a ${source}`}
           maxWidthClass="max-w-[29rem]"
           footer={<Button onClick={close}>Cancel</Button>}
         >
           <Picker
-            label={byProject ? projectSearch : sourceSearch}
-            choices={origins}
-            onPick={(id) => {
-              const item = origins.find((choice) => choice.id === id);
-              if (item) setDialog({ kind: "edit", item, fromChooser: true });
-            }}
+            label={`Search ${plural}`}
+            choices={origins.map(({ id, title }) => ({ id, label: title }))}
+            onPick={(id) => setDialog({ kind: "edit", item: { id, label: byId.get(id) ?? id } })}
           />
         </ModalDialog>
-      ) : null}
-      {dialog?.kind === "edit" ? (
+      )}
+      {dialog?.kind === "edit" && (
         <ScopeDialog
           item={dialog.item}
           description={description}
           catalog={catalog}
           allowsAll={allows_all}
           routes={routes}
-          sources={sourceChoices}
-          projects={projects}
+          projects={projectChoices(catalog.targets, catalog)}
           onApply={apply}
           onClose={close}
           onCloseAutoFocus={(event) => {
@@ -329,10 +293,10 @@ export function Routing({
               button.focus();
             }
           }}
-          onBack={dialog.fromChooser ? choose : null}
+          onBack={linked.has(dialog.item.id) ? null : choose}
         />
-      ) : null}
-      {dialog?.kind === "preview" ? (
+      )}
+      {dialog?.kind === "preview" && (
         <Preview
           label={dialog.label}
           scope={dialog.scope}
@@ -340,7 +304,7 @@ export function Routing({
           catalog={catalog}
           onClose={close}
         />
-      ) : null}
+      )}
     </section>
   );
 }

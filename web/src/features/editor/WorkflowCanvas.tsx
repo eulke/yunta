@@ -35,7 +35,7 @@ import { Button } from "../../components/ui";
 import { useTheme } from "../../lib/theme";
 import { counted } from "../../lib/words";
 import type { SurcoThemeTokens } from "../../tokens/surco";
-import { RunnerName } from "../models/RunnerName";
+import { AgentName } from "../models/AgentName";
 import {
   buildStudioFlowElements,
   focusConnections,
@@ -89,7 +89,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
   data,
 }: NodeProps & { data: WorkflowNodeData }) {
   const { tokens } = useTheme();
-  const { node, faults, stands, visits, selected, runnerIcon } = data;
+  const { node, faults, stands, visits, selected, profileIcon } = data;
   const accent = kindAccentColor(node.kind, node.standby, tokens);
   const hasFaults = faults.length > 0;
 
@@ -160,12 +160,12 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
 
       {/* Body summary */}
       <div className="border-t border-border-subtle px-3 py-1.5 text-caption text-ink-muted space-y-0.5">
-        {node.runner ? (
+        {node.role ? (
           <p
             className="flex items-center gap-1 whitespace-nowrap font-mono text-ink-body"
-            title={node.runner}
+            title={node.role}
           >
-            runner: <RunnerName name={node.runner} icon={runnerIcon} />
+            {data.isRole ? "role:" : "profile:"} <AgentName name={node.role} icon={profileIcon} />
           </p>
         ) : node.detail ? (
           <p className="truncate text-ink-body">{node.detail}</p>
@@ -485,7 +485,7 @@ export class WorkflowCanvas extends Component<WorkflowCanvasProps, { failed: boo
 
 function CanvasView({
   graph,
-  runners,
+  profiles,
   diagnostics,
   selectedNodeId,
   overlayRun,
@@ -497,8 +497,8 @@ function CanvasView({
 }: WorkflowCanvasProps) {
   const { tokens, resolvedTheme, reducedMotion } = useTheme();
   const layout = useMemo(
-    () => buildStudioFlowElements({ graph, runners, diagnostics, selectedNodeId, overlayRun }),
-    [graph, runners, diagnostics, selectedNodeId, overlayRun],
+    () => buildStudioFlowElements({ graph, profiles, diagnostics, selectedNodeId, overlayRun }),
+    [graph, profiles, diagnostics, selectedNodeId, overlayRun],
   );
   const { nodes, edges } = useMemo(
     () => focusConnections(layout, focusEnabled ? selectedNodeId : null),

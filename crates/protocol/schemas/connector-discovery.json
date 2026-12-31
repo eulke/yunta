@@ -11,6 +11,17 @@
         "id": {
           "type": "string"
         },
+        "repository_case_insensitive": {
+          "description": "Allow ASCII case differences in the path only when the provider treats\nthose names as the same repository. Hosts always compare canonically.",
+          "type": "boolean"
+        },
+        "repository_host": {
+          "description": "Canonical Git host and optional non-default port for repository grants.\nUnlike routing facts, this comes from discovery alone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "type": "string"
         }

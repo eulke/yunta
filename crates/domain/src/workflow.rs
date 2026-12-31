@@ -10,14 +10,16 @@ use crate::config::{
     parse_ask_policy, parse_duration_node, parse_loads_policy, AskPolicy, LoadsPolicy,
 };
 use crate::document::DocumentKind;
-use crate::expr::{parse_expr, Expr};
+use crate::expr::{collect_refs, parse_expr, Expr};
 use crate::id::{
-    CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId, OutputName,
-    RunnerName, SecretName, SkillName, SourceId, WorkflowName,
+    AgentName, CommandName, DurationSpec, EnvName, InputName, McpServerName, NodeId, OptionId,
+    OutputName, SecretName, SkillName, SourceId, WorkflowName,
 };
 use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
 use crate::network::NetworkSpec;
 use crate::outside_plan::OutsidePlan;
+use crate::pull_request::{PullRequestSettings, PullRequestSignal};
+use crate::roles::{PortableAgentProfile, RoleBinding};
 use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -51,7 +53,10 @@ impl Workflow {
 /// Workflow-level defaults inherited by nodes that do not override them.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowDefaults {
-    pub runner: Option<RunnerName>,
+    pub role: Option<AgentName>,
+    pub roles: std::collections::BTreeMap<AgentName, PortableAgentProfile>,
+    /// A request that replaces the default names an actual agent profile.
+    pub agent_profile_override: bool,
     pub ask: Option<AskPolicy>,
     pub loads: Option<LoadsPolicy>,
     pub outside_plan: Option<OutsidePlan>,
@@ -150,7 +155,7 @@ pub struct SkillRef {
     pub when: Option<Expr>,
 }
 
-/// Context read declared on an `agent` or `command` node.
+/// One item a step reads from `context` or a gate presents under `shows`.
 #[derive(Debug, Clone)]
 pub struct ReadSpec {
     pub span: SourceSpan,
@@ -182,6 +187,8 @@ pub enum ReadKind {
     Findings,
     Changes,
     Failure,
+    /// The run's recorded pull request evidence for an agent or a task.
+    PullRequest,
 }
 
 /// Criterion declared on an `agent` node.
@@ -218,6 +225,8 @@ pub enum FailureRoute {
 #[derive(Debug, Clone)]
 pub struct NodeCommon {
     pub id: NodeId,
+    /// Whether the agent profile comes from a request for this step.
+    pub agent_profile_override: bool,
     pub span: SourceSpan,
     pub when: Option<(SourceSpan, Expr, String)>,
     pub after: Vec<(SourceSpan, NodeId)>,
@@ -247,6 +256,42 @@ pub struct Node {
 }
 
 impl Node {
+    /// The direct gate whose recorded human answer can authorize this step to enable auto-merge.
+    /// A dependency names where to look for consent. The run still checks who answered and how.
+    #[must_use]
+    pub fn auto_merge_approval(&self, workflow: &Workflow) -> Option<NodeId> {
+        if !matches!(&self.kind, NodeKind::PullRequest(pr) if pr.enables_auto_merge()) {
+            return None;
+        }
+        let mut references = Vec::new();
+        if let Some((_, expr, _)) = &self.common.when {
+            collect_refs(expr, &mut references);
+        }
+        let in_condition = references
+            .iter()
+            .filter(|reference| reference.root == "gates")
+            .filter_map(|reference| NodeId::parse(reference.segments.first()?).ok());
+        let preceding = self.common.after.iter().map(|(_, id)| id.clone());
+        let mut approval = None;
+        for id in preceding.chain(in_condition) {
+            let Some(Node {
+                kind: NodeKind::Gate(gate),
+                ..
+            }) = workflow.nodes.get(&id)
+            else {
+                continue;
+            };
+            if !gate.can_approve_auto_merge() {
+                continue;
+            }
+            if approval.as_ref().is_some_and(|previous| previous != &id) {
+                return None;
+            }
+            approval = Some(id);
+        }
+        approval
+    }
+
     /// What each session of this step may use by the workflow alone: its `max_cost` and
     /// `max_tokens`. Not all that holds for one, which the run's configuration limits too.
     #[must_use]
@@ -280,27 +325,42 @@ impl Node {
                 && agent.context.iter().any(|read| read.kind == ReadKind::Changes))
     }
 
-    /// Whether a visit of this node runs a provider session, so its runner's definition decides
+    /// Whether a visit of this node runs a provider session, so its agent profile's definition decides
     /// how the visit launches.
     pub fn runs_session(&self) -> bool {
         matches!(self.kind, NodeKind::Agent(_) | NodeKind::Tasks(_))
     }
 
-    /// The sessions a visit of this node opens, by the runner the workflow asks each for: one for
-    /// each reviewer, or one. Empty for a node that runs no session or names no runner, which the
+    #[must_use]
+    pub fn inherits_role(&self) -> bool {
+        match &self.kind {
+            NodeKind::Agent(agent) => agent.role.is_none() && agent.roles.is_empty(),
+            NodeKind::Tasks(tasks) => tasks.role.is_none(),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn agent_profile_overridden(&self, defaults: &WorkflowDefaults) -> bool {
+        self.common.agent_profile_override
+            || defaults.agent_profile_override && self.inherits_role()
+    }
+
+    /// The sessions a visit of this node opens, by the role the workflow asks each for: one for
+    /// each reviewer, or one. Empty for a node that runs no session or names no role, which the
     /// check of a workflow refuses.
     pub fn seats(&self, defaults: &WorkflowDefaults) -> Vec<Seat> {
         let named = match &self.kind {
-            NodeKind::Agent(agent) if agent.runners.len() > 1 => return agent.review_seats(),
-            NodeKind::Agent(agent) => agent.runner.as_ref().or(agent.runners.first()),
-            NodeKind::Tasks(tasks) => tasks.runner.as_ref(),
+            NodeKind::Agent(agent) if agent.roles.len() > 1 => return agent.review_seats(),
+            NodeKind::Agent(agent) => agent.role.as_ref().or(agent.roles.first()),
+            NodeKind::Tasks(tasks) => tasks.role.as_ref(),
             NodeKind::Command(_)
             | NodeKind::Gate(_)
             | NodeKind::Call(_)
             | NodeKind::PullRequest(_) => return Vec::new(),
         };
-        let runner = named.or(defaults.runner.as_ref());
-        runner.cloned().map(Seat::alone).into_iter().collect()
+        let role = named.or(defaults.role.as_ref());
+        role.cloned().map(Seat::alone).into_iter().collect()
     }
 
     /// Returns whether this node is an invariant (`command` with `invariant: true`).
@@ -340,21 +400,32 @@ impl Node {
 /// The place of one session in a step: the step's only one, or that of one of its reviewers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seat {
-    /// What its evidence is filed under: its runner's name, or `review-2` for the second reviewer
-    /// of a step that names one runner twice.
-    pub role: RunnerName,
-    /// The runner the workflow asks for.
-    pub runner: RunnerName,
+    /// What its evidence is filed under: its role's name, or `review-2` for the second reviewer
+    /// of a step that names one role twice.
+    pub role: AgentName,
+    /// The agent profile that takes this seat, initially the name in the workflow.
+    pub agent_profile: AgentName,
+    /// How the name in the workflow selects this agent profile, when it has a binding.
+    pub binding: Option<RoleBinding>,
 }
 
 impl Seat {
     /// The only one of a step.
     #[must_use]
-    pub fn alone(runner: RunnerName) -> Self {
+    pub fn alone(agent_profile: AgentName) -> Self {
         Self {
-            role: runner.clone(),
-            runner,
+            role: agent_profile.clone(),
+            agent_profile,
+            binding: None,
         }
+    }
+
+    /// The name that a model pick can use across steps, including a repeated reviewer's name.
+    #[must_use]
+    pub fn requested(&self) -> &AgentName {
+        self.binding
+            .as_ref()
+            .map_or(&self.agent_profile, |binding| &binding.role)
     }
 }
 
@@ -369,8 +440,8 @@ pub enum Independence {
 /// Read-only or editing agent configuration.
 #[derive(Debug, Clone)]
 pub struct AgentNode {
-    pub runner: Option<RunnerName>,
-    pub runners: Vec<RunnerName>,
+    pub role: Option<AgentName>,
+    pub roles: Vec<AgentName>,
     pub independence: Independence,
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
@@ -399,20 +470,21 @@ impl AgentNode {
     /// seats so both sessions have independent evidence after replay.
     #[must_use]
     pub fn review_seats(&self) -> Vec<Seat> {
-        let names: std::collections::BTreeSet<_> = self.runners.iter().collect();
-        let repeats = names.len() < self.runners.len();
-        let role = |(at, runner): (usize, &RunnerName)| {
+        let names: std::collections::BTreeSet<_> = self.roles.iter().collect();
+        let repeats = names.len() < self.roles.len();
+        let role = |(at, requested): (usize, &AgentName)| {
             let role = if repeats {
-                RunnerName::parse(format!("review-{}", at + 1)).ok()?
+                AgentName::parse(format!("review-{}", at + 1)).ok()?
             } else {
-                runner.clone()
+                requested.clone()
             };
             Some(Seat {
                 role,
-                runner: runner.clone(),
+                agent_profile: requested.clone(),
+                binding: None,
             })
         };
-        self.runners.iter().enumerate().filter_map(role).collect()
+        self.roles.iter().enumerate().filter_map(role).collect()
     }
 }
 
@@ -439,7 +511,7 @@ pub struct TasksNode {
     pub plan: TaskPlanSource,
     pub plan_span: SourceSpan,
     pub spec: Option<(SourceSpan, ReadKind)>,
-    pub runner: Option<RunnerName>,
+    pub role: Option<AgentName>,
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
     pub context: Vec<ReadSpec>,
@@ -466,6 +538,20 @@ pub struct GateOption {
     pub max: Option<u32>,
     pub requires: Option<(SourceSpan, Expr, String)>,
     pub fits: Option<(SourceSpan, Expr, String)>,
+    /// Pull request signals that must hold together. Empty when the option omits `on`.
+    pub on: Vec<PullRequestSignal>,
+}
+
+impl GateOption {
+    /// Review routes can omit `on` alongside explicit conditions on the same gate.
+    #[must_use]
+    pub fn pull_request_signals(&self) -> &[PullRequestSignal] {
+        match (self.on.is_empty(), self.id.as_str()) {
+            (true, "approved") => &[PullRequestSignal::Approved],
+            (true, "changes_requested") => &[PullRequestSignal::ChangesRequested],
+            _ => &self.on,
+        }
+    }
 }
 
 /// `gate` node fields.
@@ -483,6 +569,34 @@ pub struct GateNode {
 }
 
 impl GateNode {
+    /// A person chooses this option to let the forge merge when its conditions hold.
+    pub const ENABLE_AUTO_MERGE: &str = "enable_auto_merge";
+
+    fn can_approve_auto_merge(&self) -> bool {
+        let mut choices = self
+            .options
+            .iter()
+            .filter(|option| option.id.as_str() == Self::ENABLE_AUTO_MERGE);
+        self.external.is_none()
+            && self.ask == Some(AskPolicy::Always)
+            && self.recommended_by.is_none()
+            && self
+                .on_expiry
+                .as_ref()
+                .is_none_or(|(_, id)| id.as_str() != Self::ENABLE_AUTO_MERGE)
+            && choices
+                .next()
+                .is_some_and(|option| option.to.is_none() && option.fits.is_none())
+            && choices.next().is_none()
+    }
+
+    /// Whether the gate waits for explicit evidence beyond the original state-based options.
+    #[must_use]
+    pub fn observes_pull_request(&self) -> bool {
+        self.external == Some(ExternalGateKind::PullRequest)
+            && self.options.iter().any(|option| !option.on.is_empty())
+    }
+
     /// What its author wrote for it to ask, when they wrote anything.
     #[must_use]
     pub fn says(&self) -> Option<&str> {
@@ -505,6 +619,23 @@ pub struct PullRequestNode {
     pub title: Option<String>,
     pub draft: bool,
     pub base: Option<String>,
+    /// An update to the pull request the run tracks. Absent when this step publishes it.
+    pub set: Option<PullRequestSettings>,
+}
+
+impl PullRequestNode {
+    /// Whether this step requires a person's permission to merge the pull request later.
+    #[must_use]
+    pub fn enables_auto_merge(&self) -> bool {
+        self.set
+            .is_some_and(|settings| settings.auto_merge == Some(true))
+    }
+
+    /// Whether this step publishes the work on the run's branch.
+    #[must_use]
+    pub const fn publishes(&self) -> bool {
+        self.set.is_none()
+    }
 }
 
 /// Parses a workflow YAML file into a typed [`Workflow`] AST.
@@ -665,16 +796,31 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
     let map = node.as_mapping("defaults")?;
     reject_unknown_keys(
         map,
-        &["runner", "ask", "loads", "outside_plan", "on_failure"],
+        &[
+            "role",
+            "roles",
+            "ask",
+            "loads",
+            "outside_plan",
+            "on_failure",
+        ],
         "defaults",
     )?;
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("defaults.runner")?)
+            AgentName::parse(r.as_str("defaults.role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
     };
+    let mut roles = std::collections::BTreeMap::new();
+    if let Some((_, values)) = map.get("roles") {
+        for (name, (span, value)) in values.as_mapping("defaults.roles")? {
+            let name = AgentName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *span, e.to_string(), None))?;
+            roles.insert(name, PortableAgentProfile::parse(value)?);
+        }
+    }
     let ask = match map.get("ask") {
         Some((_, a)) => Some(parse_ask_policy(a)?),
         None => None,
@@ -688,7 +834,9 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
         None => IndexMap::new(),
     };
     Ok(WorkflowDefaults {
-        runner,
+        role,
+        roles,
+        agent_profile_override: false,
         ask,
         loads,
         outside_plan: parse_outside_plan(map)?,
@@ -779,8 +927,8 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "timeout",
             "repeatable",
             "description",
-            "runner",
-            "runners",
+            "role",
+            "roles",
             "independence",
             "prompt",
             "skills",
@@ -836,7 +984,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "description",
             "plan",
             "spec",
-            "runner",
+            "role",
             "prompt",
             "skills",
             "context",
@@ -897,6 +1045,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "title",
             "draft",
             "base",
+            "set",
         ],
         _ => &[],
     }
@@ -1000,6 +1149,7 @@ fn parse_node(id: NodeId, node: &YamlNode) -> Result<Node, YamlError> {
 
     let common = NodeCommon {
         id: id.clone(),
+        agent_profile_override: false,
         span: node.span,
         when,
         after,
@@ -1037,18 +1187,18 @@ fn parse_agent_node(
 ) -> Result<AgentNode, YamlError> {
     refuse_renamed(Place::Step, map)?;
     reject_unknown_keys(map, node_keys("agent"), &format!("agent node `{id}`"))?;
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("runner")?)
+            AgentName::parse(r.as_str("role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
     };
-    let mut runners = Vec::new();
-    if let Some((_, rs)) = map.get("runners") {
-        for item in rs.as_seq("runners")? {
-            runners.push(
-                RunnerName::parse(item.as_str("runner name")?)
+    let mut roles = Vec::new();
+    if let Some((_, rs)) = map.get("roles") {
+        for item in rs.as_seq("roles")? {
+            roles.push(
+                AgentName::parse(item.as_str("role name")?)
                     .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
             );
         }
@@ -1060,26 +1210,26 @@ fn parse_agent_node(
     let independence = match map.get("independence") {
         None => Independence::Session,
         Some((_, val)) => match val.as_str("independence")? {
-            "session" if runners.len() > 1 => Independence::Session,
-            "provider" if runners.len() > 1 => Independence::Provider,
-            "model" if runners.len() > 1 => Independence::Model,
+            "session" if roles.len() > 1 => Independence::Session,
+            "provider" if roles.len() > 1 => Independence::Provider,
+            "model" if roles.len() > 1 => Independence::Model,
             _ => {
                 return Err(YamlError::at(
                     "review-independence",
                     val.span,
-                    "Choose session, provider or model independence for at least two runners"
+                    "Choose session, provider or model independence for at least two roles"
                         .to_string(),
                     None,
                 ))
             }
         },
     };
-    if !runners.is_empty() && permissions == PermissionsMode::Edit {
+    if !roles.is_empty() && permissions == PermissionsMode::Edit {
         return Err(YamlError::at(
-            "parallel-runners-read-only",
+            "parallel-roles-read-only",
             span,
-            format!("agent node `{id}` uses `runners` and must have `permissions: read`"),
-            Some("remove `permissions: edit` or use a single `runner`".to_string()),
+            format!("agent node `{id}` uses `roles` and must have `permissions: read`"),
+            Some("remove `permissions: edit` or use a single `role`".to_string()),
         ));
     }
     let prompt = match map.get("prompt") {
@@ -1166,8 +1316,8 @@ fn parse_agent_node(
     }
 
     Ok(AgentNode {
-        runner,
-        runners,
+        role,
+        roles,
         independence,
         prompt,
         skills,
@@ -1344,9 +1494,9 @@ fn parse_tasks_node(
             ));
         }
     }
-    let runner = match map.get("runner") {
+    let role = match map.get("role") {
         Some((_, r)) => Some(
-            RunnerName::parse(r.as_str("runner")?)
+            AgentName::parse(r.as_str("role")?)
                 .map_err(|e| YamlError::at("invalid-id", r.span, e.to_string(), None))?,
         ),
         None => None,
@@ -1392,7 +1542,7 @@ fn parse_tasks_node(
         plan,
         plan_span: plan_node.1.span,
         spec,
-        runner,
+        role,
         prompt,
         skills,
         context,
@@ -1497,7 +1647,7 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
     let map = node.as_mapping("gate option")?;
     reject_unknown_keys(
         map,
-        &["id", "label", "to", "max", "requires", "fits"],
+        &["id", "label", "to", "max", "requires", "fits", "on"],
         "gate option",
     )?;
     let id_node = map.get("id").ok_or_else(|| {
@@ -1542,6 +1692,26 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
         }
         None => None,
     };
+    let on = match map.get("on") {
+        Some((_, value)) => {
+            let items = match &value.value {
+                YamlValue::Sequence(items) => items.as_slice(),
+                _ => std::slice::from_ref(value),
+            };
+            let mut signals = Vec::with_capacity(items.len());
+            for item in items {
+                let signal = item
+                    .as_str("option.on")?
+                    .parse::<PullRequestSignal>()
+                    .map_err(|why| YamlError::at("invalid-value", item.span, why, None))?;
+                signals.push(signal);
+            }
+            PullRequestSignal::validate_all(&signals)
+                .map_err(|why| YamlError::at("invalid-value", value.span, why, None))?;
+            signals
+        }
+        None => Vec::new(),
+    };
     Ok(GateOption {
         id,
         span: node.span,
@@ -1550,6 +1720,7 @@ fn parse_gate_option(node: &YamlNode) -> Result<GateOption, YamlError> {
         max,
         requires,
         fits,
+        on,
     })
 }
 
@@ -1613,7 +1784,48 @@ fn parse_pr_node(
         Some((_, b)) => Some(b.as_str("pull_request.base")?.to_string()),
         None => None,
     };
-    Ok(PullRequestNode { title, draft, base })
+    let set = match map.get("set") {
+        Some((span, _)) if title.is_some() || base.is_some() || map.contains_key("draft") => {
+            return Err(YamlError::at(
+                "invalid-value",
+                *span,
+                format!("pull request step `{id}` combines `set` with publication fields"),
+                Some("use `set` alone to update a PR, or omit it to publish one".to_string()),
+            ));
+        }
+        Some((_, value)) => Some(parse_pr_settings(value)?),
+        None => None,
+    };
+    Ok(PullRequestNode {
+        title,
+        draft,
+        base,
+        set,
+    })
+}
+
+fn parse_pr_settings(node: &YamlNode) -> Result<PullRequestSettings, YamlError> {
+    let map = node.as_mapping("pull_request.set")?;
+    reject_unknown_keys(
+        map,
+        &["draft", "wip", "auto_merge", "queued"],
+        "pull_request.set",
+    )?;
+    let read = |key: &str| {
+        map.get(key)
+            .map(|(_, value)| value.as_bool(&format!("pull_request.set.{key}")))
+            .transpose()
+    };
+    let settings = PullRequestSettings {
+        draft: read("draft")?,
+        wip: read("wip")?,
+        auto_merge: read("auto_merge")?,
+        queued: read("queued")?,
+    };
+    settings
+        .validate()
+        .map_err(|why| YamlError::at("invalid-value", node.span, why, None))?;
+    Ok(settings)
 }
 
 fn parse_permissions_mode(node: &YamlNode) -> Result<PermissionsMode, YamlError> {
@@ -1816,6 +2028,7 @@ pub(crate) fn parse_read_string(raw: &str, span: SourceSpan) -> Result<ReadKind,
         "findings" => return Ok(ReadKind::Findings),
         "changes" => return Ok(ReadKind::Changes),
         "failure" => return Ok(ReadKind::Failure),
+        "pull_request" => return Ok(ReadKind::PullRequest),
         _ => {}
     }
     let (trimmed, optional) = match raw.strip_suffix('?') {
@@ -2004,7 +2217,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 check:\n\
@@ -2026,7 +2239,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 plan:\n\
@@ -2053,7 +2266,7 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
                 "version: 1\n\
                  description: {desc}\n\
                  defaults:\n\
-                 \x20 runner: builder\n\
+                 \x20 role: builder\n\
                  \x20 on_failure: {{ \"*\": ask }}\n\
                  nodes:\n\
                  \x20 work:\n\
@@ -2067,6 +2280,58 @@ pub fn workflow_skeleton(name: &str, shape: &str) -> String {
 }
 
 #[cfg(test)]
+mod pull_request_tests {
+    use super::*;
+
+    /// Reached by: `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_settings_have_one_unambiguous_effect() {
+        let parse = |fields: &str| {
+            parse_workflow(&format!(
+                "version: 1\nnodes:\n  pr: {{kind: pull_request, {fields}}}\n"
+            ))
+        };
+        for fields in [
+            "set: {}",
+            "set: false",
+            "set: {draft: 'true'}",
+            "set: {priority: true}",
+            "set: {queued: true}",
+            "set: {auto_merge: true, draft: true}",
+            "set: {auto_merge: true, wip: true}",
+            "set: {draft: false}, draft: false",
+            "set: {draft: true}, title: New",
+            "set: {draft: false}, base: main",
+        ] {
+            let error = parse(fields).unwrap_err();
+            assert_eq!(error.line, 3, "{fields}: {error}");
+        }
+        parse("set: {draft: false, wip: false, auto_merge: true}").unwrap();
+        parse("set: {draft: true, wip: true, auto_merge: false, queued: false}").unwrap();
+        parse("draft: false, base: main, title: New").unwrap();
+    }
+
+    /// Reached by: `crates/domain/src/pull_request.rs`
+    #[test]
+    fn pull_request_signal_errors_point_to_the_option() {
+        for on in [
+            "[]",
+            "unknown",
+            "null",
+            "true",
+            "[ci_passed, ci_passed]",
+            "[ci_passed, ci_failed]",
+        ] {
+            let source = format!(
+                "version: 1\nnodes:\n  watch:\n    kind: gate\n    external: pull_request\n    options:\n      - {{id: go, on: {on}}}\n"
+            );
+            let error = parse_workflow(&source).unwrap_err();
+            assert_eq!(error.line, 7, "{on}: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod skeleton_tests {
     use super::*;
     use crate::check::{check_workflow, CheckContext};
@@ -2075,7 +2340,7 @@ mod skeleton_tests {
     #[test]
     fn every_workflow_skeleton_parses_and_passes_static_check() {
         let cfg_layer = parse_config(
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: \"cargo test\"\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: \"cargo test\"\n",
             ConfigScope::Project,
         )
         .unwrap();

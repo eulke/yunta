@@ -266,7 +266,7 @@ export function GettingStarted({ firstVisit, canRun }: { firstVisit: boolean; ca
             <h2 className="intro-heading">Check your team access</h2>
             <p>
               Open the server address your team shares and sign in there. Select an authorized
-              project from the workspace menu.
+              project in the project switcher.
             </p>
             <p className="text-ink-primary [overflow-wrap:anywhere]">
               Current identity · {session?.actor_id} · {session?.role}
@@ -281,10 +281,10 @@ export function GettingStarted({ firstVisit, canRun }: { firstVisit: boolean; ca
             </Link>
             <Link
               to="/settings/$scope"
-              params={{ scope: "person" }}
+              params={{ scope: "project" }}
               className="inline-block py-2 text-tone-accent-fg hover:underline"
             >
-              Open personal settings
+              Open project settings
             </Link>
           </>
         )}

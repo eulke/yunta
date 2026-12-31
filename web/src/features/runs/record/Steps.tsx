@@ -13,8 +13,8 @@ import type {
   VisitLine,
 } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
+import { AgentName } from "../../models/AgentName";
 import { ExplainedFigure } from "../../models/ModelFigure";
-import { RunnerName } from "../../models/RunnerName";
 import { stepAgents } from "../../models/relay";
 import {
   decidedAt,
@@ -114,12 +114,23 @@ function OneStep({
         <Visits sign={step.sign} />
       </p>
       <small>{stepSays(run, step)}</small>
-      {stepAgents(run.sessions, step).map(({ role, runner, icon, figure }) => (
-        <small key={role} className="run-step-agent">
-          {role && role !== runner && <span>{role} </span>}
-          {runner && <RunnerName name={runner} icon={icon} />} <ExplainedFigure of={figure} />
-        </small>
-      ))}
+      {stepAgents(run.sessions, step).map(
+        ({ role, agent_profile: profile, icon, seat, figure }) => (
+          <small key={role} className="run-step-agent">
+            {role && role !== profile && role !== seat?.binding?.role && <span>{role} </span>}
+            {seat?.binding && (
+              <AgentName name={seat.agent_profile} icon={seat.icon} binding={seat.binding} />
+            )}
+            {profile && (!seat?.binding || profile !== seat.agent_profile) && (
+              <span>
+                {seat?.binding && "Ran as "}
+                <AgentName name={profile} icon={icon} />
+              </span>
+            )}{" "}
+            <ExplainedFigure of={figure} />
+          </small>
+        ),
+      )}
       {visits.length > 0 ? (
         <ol className="run-record-times">
           {visits.map((visit) => (

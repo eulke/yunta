@@ -425,7 +425,7 @@ export class FakeSocket {
 function NewRunStandsIn({ follows, queries }: { follows: string; queries: QueryClient }) {
   const run = queries.getQueryData<Moment["run"]>(queryKeys.run(follows));
   if (!run) return null;
-  const { model } = draftsOf(queries, "ana").following(run, { project: null, workspace: null });
+  const { model } = draftsOf(queries, "ana").following(run);
   const box = model.textBox();
   return <output>{"text" in box ? box.text : ""}</output>;
 }

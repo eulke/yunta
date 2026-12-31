@@ -125,7 +125,7 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 fn gate_selection_preserves_conditional_document_positions() {
     let config = fixture_config();
     let source = r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 inputs: {also: {type: bool, default: false}}
 nodes:
   a: {kind: agent, prompt: A, outputs: {doc: tasks}}
@@ -469,7 +469,7 @@ mod fragua_guided {
             let NodeKind::Agent(agent) = &nodes[&NodeId::parse(id).unwrap()].kind else {
                 panic!("{id} must use a read-only reviewer")
             };
-            assert_eq!(agent.runner.as_ref().unwrap().as_str(), role);
+            assert_eq!(agent.role.as_ref().unwrap().as_str(), role);
             if id != "coordination" {
                 assert!(agent.context.iter().any(|r| r.kind == ReadKind::Changes));
             }
@@ -942,12 +942,12 @@ defaults:
 nodes:
   source:
     kind: agent
-    runner: builder
+    role: builder
     prompt: "Submit the current value."
     outputs: { value: text }
   first:
     kind: agent
-    runner: builder
+    role: builder
     prompt: "Read the value."
     context: [nodes.source.value]
   decide:
@@ -1001,7 +1001,7 @@ defaults:
 nodes:
   edit:
     kind: agent
-    runner: builder
+    role: builder
     prompt: "Edit a.txt, then ask whether to keep the edit."
     permissions: edit
     scope: ["a.txt"]
@@ -1033,7 +1033,7 @@ nodes:
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -1131,7 +1131,7 @@ nodes:
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -1230,7 +1230,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
         .any(|d| d.rule == CheckRule::ForwardAcyclic));
 
     // `writers-have-scope`
-    let noscope = parse_workflow("version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  w: { kind: agent, permissions: edit }\n").unwrap();
+    let noscope = parse_workflow("version: 1\ndefaults: { role: builder, on_failure: { '*': ask } }\nnodes:\n  w: { kind: agent, permissions: edit }\n").unwrap();
     assert!(check_workflow(noscope, &cfg, &CheckContext::default())
         .unwrap_err()
         .iter()
@@ -1258,7 +1258,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
         .any(|d| d.rule == CheckRule::ExpiryOptionExists));
 
     // `findings-are-settled`
-    let unsettled = parse_workflow("version: 1\ndefaults: { runner: reviewer, on_failure: { '*': ask } }\nnodes:\n  rev: { kind: agent, prompt: 'review' }\n").unwrap();
+    let unsettled = parse_workflow("version: 1\ndefaults: { role: reviewer, on_failure: { '*': ask } }\nnodes:\n  rev: { kind: agent, prompt: 'review' }\n").unwrap();
     assert!(check_workflow(unsettled, &cfg, &CheckContext::default())
         .unwrap_err()
         .iter()
@@ -1284,7 +1284,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
 
     // `fits-reads-on-route` soundness: `present(x?) || x <= 2` and `!present(x?) && x <= 2` are NOT sound guards!
     let bad_or_guard = parse_workflow(
-        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: 'present(nodes.late.n?) || nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
+        "version: 1\ndefaults: { role: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: 'present(nodes.late.n?) || nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
     )
     .unwrap();
     assert!(check_workflow(bad_or_guard, &cfg, &CheckContext::default())
@@ -1293,7 +1293,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
         .any(|d| d.rule == CheckRule::FitsReadsOnRoute));
 
     let bad_and_guard = parse_workflow(
-        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: '!present(nodes.late.n?) && nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
+        "version: 1\ndefaults: { role: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: '!present(nodes.late.n?) && nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
     )
     .unwrap();
     assert!(
@@ -1305,7 +1305,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
 
     // AST `open()` check: string literal `"open(major)"` must NOT bypass `findings-are-settled`!
     let fake_open_str = parse_workflow(
-        "version: 1\ninputs: { req: { type: text } }\ndefaults: { runner: reviewer, on_failure: { '*': ask } }\nnodes:\n  rev:\n    kind: agent\n    prompt: 'review'\n    criteria:\n      - { expect: 'inputs.req == \"open(major)\"', proves: fake }\n",
+        "version: 1\ninputs: { req: { type: text } }\ndefaults: { role: reviewer, on_failure: { '*': ask } }\nnodes:\n  rev:\n    kind: agent\n    prompt: 'review'\n    criteria:\n      - { expect: 'inputs.req == \"open(major)\"', proves: fake }\n",
     )
     .unwrap();
     assert!(
@@ -1317,7 +1317,7 @@ fn check_rules_corpus_rejects_every_rule_violation() {
 
     // `when-reads-earlier`: reading a downstream node or standby node in `when` fails specifically with `when-reads-earlier`.
     let when_downstream = parse_workflow(
-        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  first:\n    kind: agent\n    when: 'nodes.second.ok == true'\n    prompt: 'first'\n  second:\n    kind: agent\n    after: [first]\n    prompt: 'second'\n    outputs: { ok: bool }\n",
+        "version: 1\ndefaults: { role: builder, on_failure: { '*': ask } }\nnodes:\n  first:\n    kind: agent\n    when: 'nodes.second.ok == true'\n    prompt: 'first'\n  second:\n    kind: agent\n    after: [first]\n    prompt: 'second'\n    outputs: { ok: bool }\n",
     )
     .unwrap();
     assert!(
@@ -1407,7 +1407,7 @@ proptest! {
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -1486,8 +1486,8 @@ proptest! {
 #[test]
 fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     use yunta_domain::config::{
-        CommandSpec, ForgeConfig, HookStep, HooksConfig, LimitsConfig, McpServerConfig,
-        PermissionsConfig, RunConfig, RunnerConfig, WorkspaceConfig,
+        AgentProfile, CommandSpec, ForgeConfig, HookStep, HooksConfig, LimitsConfig,
+        McpServerConfig, PermissionsConfig, RunConfig, WorkspaceConfig,
     };
     use yunta_domain::document::{
         AcceptedDeviation, KnowledgePin, Part, Receipt, ReceiptSession, RejudgmentReceipt,
@@ -1496,7 +1496,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         CriterionJudgment, CriterionPhase, CriterionVerdict, NoteKey, ReadBinding, Surface,
     };
     use yunta_domain::id::{
-        CommandName, DurationSpec, McpServerName, ProviderId, RunnerName, SessionId, StepId,
+        AgentName, CommandName, DurationSpec, McpServerName, ProviderId, SessionId, StepId,
         WorkflowName,
     };
     use yunta_domain::spend::{Cost, ModelSpend, Spend, TokenTotals, Usd};
@@ -1554,12 +1554,12 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             environment: None,
         },
     );
-    cfg.runners.insert(
-        RunnerName::parse("builder").unwrap(),
-        RunnerConfig {
+    cfg.agent_profiles.insert(
+        AgentName::parse("builder").unwrap(),
+        AgentProfile {
             model: Some("sonnet".to_string()),
             effort: Some("medium".to_string()),
-            ..RunnerConfig::new(ProviderId::parse("claude").unwrap())
+            ..AgentProfile::new(ProviderId::parse("claude").unwrap())
         },
     );
     cfg.mcp.insert(
@@ -1603,7 +1603,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 effective_level: None,
                 spend_project: Some("acme".to_string()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -1717,7 +1717,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 // All 11 Config structs inside RunCreated:
                 inject_extra_at(&mut val, &["body", "config"]);
                 inject_extra_at(&mut val, &["body", "config", "commands", "test"]);
-                inject_extra_at(&mut val, &["body", "config", "runners", "builder"]);
+                inject_extra_at(&mut val, &["body", "config", "agent_profiles", "builder"]);
                 inject_extra_at(&mut val, &["body", "config", "mcp", "docs"]);
                 inject_extra_at(&mut val, &["body", "config", "hooks"]);
                 inject_extra(
@@ -1919,7 +1919,7 @@ fn run_created_freezes_the_work_and_the_start_scope_but_no_host_value() {
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,

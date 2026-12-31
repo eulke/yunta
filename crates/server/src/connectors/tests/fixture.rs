@@ -4,13 +4,14 @@
 use std::io::Write;
 
 use yunta_protocol::connectors::exchange::{Fields, Reply, Request};
+use yunta_protocol::connectors::manifest::ListenerPurpose;
 
 use super::*;
 
 pub(super) const PROGRAM: &str = r#"#!/bin/sh
 set -eu
 case "$YUNTA_CONNECTOR_MODE" in
-    exchange|discover) test "$#" = 0 ;;
+    exchange|discover|forge) test "$#" = 0 ;;
     run)
         test "$#" = 4 && test "$1" = --listen && test "$3" = --reader || exit 1
         export TEST_ADDRESS="$2" TEST_READER="$4" ;;
@@ -184,7 +185,34 @@ fn exchange(manifest: &Manifest, request: Request) -> Reply {
             writeln!(calls, "revoke").unwrap();
             Reply::Revoked
         }
-        Request::Scope { fields, source, .. } => {
+        Request::Scope {
+            fields,
+            source,
+            forge,
+            ..
+        } => {
+            if let Some(forge) = forge {
+                use yunta_protocol::connectors::exchange::{ForgeAccess, Refusal};
+                writeln!(calls, "grant {source} {forge:?}").unwrap();
+                if (Path::new("refuse-checks").is_file()
+                    && matches!(
+                        forge,
+                        ForgeAccess::Observe { ci: true, .. } | ForgeAccess::PublishCheck
+                    ))
+                    || (Path::new("refuse-comparison").is_file()
+                        && matches!(
+                            forge,
+                            ForgeAccess::Observe {
+                                mergeability: true,
+                                ..
+                            }
+                        ))
+                {
+                    return Reply::Refused {
+                        reason: Refusal::Permissions,
+                    };
+                }
+            }
             assert_eq!(fields, synthetic(manifest).fields);
             Reply::Scoped {
                 token: format!("scoped-{source}"),
@@ -216,22 +244,61 @@ fn connector() {
         eprintln!("{}", serde_json::to_string(&reply).unwrap());
         return;
     }
+    if mode == "forge" {
+        use yunta_forge::program::{Operation, Request};
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.token, format!("scoped-{}", request.source));
+        assert_eq!(request.repository, format!("org/{}", request.source));
+        let repository = request.repository.clone();
+        let response = match request.into_operation() {
+            Operation::DefaultBranch => json!({"kind":"default_branch","branch":"trunk"}),
+            Operation::ObservePullRequest { number, .. } => json!({
+                "kind":"observed",
+                "observation":{
+                    "record":{"number":number,"url":format!("https://example.test/{repository}/changes/{number}"),
+                        "head_branch":"work","base_branch":"trunk","head_sha":"abc",
+                        "title":"Change","body":"","state":"open","draft":false},
+                    "facts":{"head_sha":"abc","auto_merge":false,"unresolved_threads":2,"mergeable":true,
+                        "ci":{"head_sha":"abc","evaluated_sha":"abc","state":"passed",
+                              "checks":[{"name":"test","state":"passed","url":null}]}}
+                }
+            }),
+            _ => json!({"kind":"auth_refused"}),
+        };
+        eprintln!("{response}");
+        return;
+    }
     let mut fields: Fields = serde_json::from_str(&line).unwrap();
-    let token = fields.remove(&manifest.access_key).unwrap();
-    if token.starts_with(BEARER) {
+    let token = fields.remove(&manifest.access_key);
+    if token
+        .as_ref()
+        .is_some_and(|token| token.starts_with(BEARER))
+    {
         assert_eq!(
             fields.remove(&manifest.signature_key).as_deref(),
             Some(SIGNING_SECRET)
         );
     }
     if mode == "discover" {
+        let token = token.unwrap();
         assert!(fields.is_empty());
         assert!(token == "synthetic-secret" || token.starts_with(BEARER));
         let fact = manifest
             .binding
             .as_ref()
             .map_or("project", |b| b.fact.as_str());
-        let sources = ["alpha", "beta"].map(|id| json!({"id":id,"title":id,"facts":{(fact):id}}));
+        let sources = ["alpha", "beta"].map(|id| {
+            let value = if manifest.forge {
+                format!("org/{id}")
+            } else {
+                id.to_owned()
+            };
+            let mut source = json!({"id":id,"title":id,"facts":{(fact):value}});
+            if manifest.forge && !Path::new("omit-host").exists() {
+                source["repository_host"] = json!("example.test");
+            }
+            source
+        });
         eprintln!(
             "{}",
             json!({"account":"bot","account_label":"Acme","sources":sources})
@@ -241,12 +308,22 @@ fn connector() {
     assert_eq!(mode, "run");
     assert!(fields.remove("YUNTA_TOKEN").is_some());
     assert!(fields.is_empty());
+    let purpose =
+        ListenerPurpose::parse(&std::env::var(ListenerPurpose::VARIABLE).unwrap()).unwrap();
+    assert_eq!(purpose.accepts_work(), token.is_some());
+    assert!(manifest.forge || !purpose.sends_notices());
     if manifest.per_source {
         let source = std::env::var("YUNTA_CONNECTOR_SOURCE").unwrap();
-        assert_eq!(token, format!("scoped-{source}"));
+        if let Some(token) = token {
+            assert_eq!(token, format!("scoped-{source}"));
+        }
         assert_eq!(
             std::env::var(&manifest.binding.unwrap().variable).unwrap(),
-            source
+            if manifest.forge {
+                format!("org/{source}")
+            } else {
+                source
+            }
         );
     }
     eprintln!("ready");

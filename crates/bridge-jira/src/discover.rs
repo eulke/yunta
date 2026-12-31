@@ -172,6 +172,8 @@ impl Credentials {
                     return Err(NotStarted::failure("invalid Jira project key"));
                 }
                 sources.push(ConnectorSource {
+                    repository_host: None,
+                    repository_case_insensitive: false,
                     id: format!("{}/{key}", site.hostname),
                     title: format!("{name} ({key})"),
                     facts: [

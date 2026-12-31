@@ -3,7 +3,7 @@ description: Fixes a bug or makes a small change with red-to-green proof and a p
 inputs:
   request: { type: text, description: What needs to be fixed }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   fix:

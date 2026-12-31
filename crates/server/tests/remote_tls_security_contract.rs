@@ -836,7 +836,7 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: std::collections::BTreeMap::new(),
+                agent_profile_overrides: std::collections::BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,

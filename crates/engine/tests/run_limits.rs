@@ -56,7 +56,7 @@ const MILLION: u64 = 1_000_000;
 
 /// Three steps, one after the other, that a turn each ends.
 const THREE_STEPS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   one:
     kind: agent
@@ -79,7 +79,7 @@ nodes:
 
 /// A step that plans three tasks apart, and one that builds them.
 const PLANNED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: Plan, outputs: { tasks: tasks } }
   build: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 3, prompt: Do it }
@@ -193,7 +193,7 @@ impl Project {
 
 fn config(limits: &str, model: &str) -> String {
     format!(
-        "version: 1\nlimits: {limits}\nrunners:\n  builder: {{ provider: claude, model: {model} }}\n"
+        "version: 1\nlimits: {limits}\nagent_profiles:\n  builder: {{ provider: claude, model: {model} }}\n"
     )
 }
 
@@ -574,15 +574,15 @@ async fn a_turn_cut_at_a_limit_stops_at_all_that_its_cli_counted() {
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/budget.rs`
 #[tokio::test]
 async fn sessions_cut_together_stop_at_what_all_of_them_used() {
-    let reviewed = THREE_STEPS.replacen("read", "read\n    runners: [builder, second, third]", 1);
+    let reviewed = THREE_STEPS.replacen("read", "read\n    roles: [builder, second, third]", 1);
     for (workflow, step) in [(&*reviewed, "one"), (PLANNED, "build")] {
         let project = Project::new("{ cost_per_run: $1 }", HAIKU);
         let file = project.root.path().join("repo/.yunta/config.yaml");
-        let mut runners = std::fs::read_to_string(&file).unwrap();
+        let mut agent_profiles = std::fs::read_to_string(&file).unwrap();
         for name in ["second", "third"] {
-            runners += &format!("  {name}: {{ provider: claude, model: {OPUS} }}\n");
+            agent_profiles += &format!("  {name}: {{ provider: claude, model: {OPUS} }}\n");
         }
-        std::fs::write(&file, runners).unwrap();
+        std::fs::write(&file, agent_profiles).unwrap();
         project.save(workflow);
         let (started, all) = (AtomicUsize::new(0), Arc::new(Barrier::new(3)));
         agents_of_a_plan(&project.engine, move |_| {
@@ -914,7 +914,7 @@ async fn a_resume_raises_the_limit_its_run_has() {
             cap,
             amount: amount.to_owned(),
         }),
-        runner_override: None,
+        agent_profile_override: None,
         model: None,
     };
     for (refused, rule) in [
@@ -999,7 +999,7 @@ async fn a_conversation_that_goes_on_pays_only_for_its_second_part() {
     let project = Project::new("{}", HAIKU);
     project.save(
         r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   note: { kind: agent, prompt: Write it, outputs: { note: text } }
 "#,
@@ -1179,10 +1179,10 @@ async fn the_prices_of_a_project_are_of_the_models_it_runs() {
 
     let project = Project::new("{}", OPUS);
     let config = project.root.path().join("repo/.yunta/config.yaml");
-    let runners = format!(
-        "version: 1\nrunners:\n  builder: {{ provider: claude, model: {OPUS} }}\n  reviewer: {{ provider: codex, model: {SOL} }}\n"
+    let agent_profiles = format!(
+        "version: 1\nagent_profiles:\n  builder: {{ provider: claude, model: {OPUS} }}\n  reviewer: {{ provider: codex, model: {SOL} }}\n"
     );
-    std::fs::write(config, runners).unwrap();
+    std::fs::write(config, agent_profiles).unwrap();
     let list = serde_json::json!({
         OPUS: { "litellm_provider": "anthropic", "mode": "chat",
             "input_cost_per_token": 5e-6, "output_cost_per_token": 25e-6 },
@@ -1213,9 +1213,9 @@ async fn the_prices_of_a_project_are_of_the_models_it_runs() {
         )
     };
     let sol = [sol("", "$2"), sol(" over 200000", "$4")];
-    let of_runners = [vec![opus.clone()], sol.to_vec()].concat();
+    let of_agent_profiles = [vec![opus.clone()], sol.to_vec()].concat();
     let before = prices(&project.engine, Refresh::Never, true).await;
-    assert_eq!(rows(&before), of_runners);
+    assert_eq!(rows(&before), of_agent_profiles);
 
     project.save(THREE_STEPS);
     agents(&project.engine, |_| {

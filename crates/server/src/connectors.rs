@@ -8,10 +8,12 @@ mod catalog;
 mod consent;
 mod delivery;
 mod exchange;
+mod forge;
 mod lifecycle;
 mod program;
 mod records;
 mod runtime;
+mod selection;
 mod storage;
 mod supervision;
 mod vault;
@@ -42,9 +44,12 @@ use storage::Saved;
 
 pub(crate) use consent::Completion;
 pub(crate) use records::{Connection, Registry, Review, Status};
+pub(crate) use selection::{DeliveryLink, DeliverySelection, ProjectRepository};
 pub(crate) use supervision::supervise;
 
 pub use catalog::{catalog_from_directories, ApprovedPackage};
+pub(crate) use forge::ForgeListener;
+pub use forge::ForgeRegistry;
 
 /// Only a package approved at host startup can replace the normal release lookup.
 pub type Installer = fn(
@@ -195,9 +200,12 @@ impl Connectors {
 
     pub(crate) fn active(&self) -> bool {
         self.enabled()
-            && self
-                .registry()
-                .is_ok_and(|r| r.entries.values().any(|entry| self.permits(entry)))
+            && self.registry().is_ok_and(|r| {
+                r.entries.values().any(|entry| {
+                    (!entry.bindings.is_empty() || !entry.projects.is_empty())
+                        && self.permits_account(entry)
+                })
+            })
     }
 
     pub(crate) fn require_leader(&self) -> Result<Arc<Dispatcher>, ProtocolError> {
@@ -212,6 +220,27 @@ impl Connectors {
                     "Open Settings on the active Yunta server and try again.",
                 )
             })
+    }
+
+    pub(crate) fn connector_program(&self, name: BridgeName) -> ConnectorProgram {
+        let program = self.programs.get(&name);
+        let description = program.map(|p| &p.manifest.description);
+        ConnectorProgram {
+            title: description.map_or_else(|| name.as_str().to_owned(), |d| d.title.clone()),
+            icon_png: description.and_then(|d| d.icon_png.clone()),
+            publisher: program
+                .and_then(|p| p.package.as_ref())
+                .map(|p| p.publisher.clone()),
+            name,
+        }
+    }
+
+    pub(crate) fn link_description(&self, entry: &Connection) -> Option<&ConnectorDescription> {
+        let description = &self.program(&entry.provider).ok()?.manifest.description;
+        (description.mode == ConnectorMode::Links
+            && !entry.removing()
+            && self.allowed(&entry.provider, entry.organization.as_deref()))
+        .then_some(description)
     }
 
     fn program(&self, name: &BridgeName) -> Result<&Program, ProtocolError> {
@@ -255,6 +284,10 @@ impl Connectors {
     }
 
     fn permits(&self, entry: &Connection) -> bool {
+        !entry.bindings.is_empty() && self.permits_account(entry)
+    }
+
+    fn permits_account(&self, entry: &Connection) -> bool {
         entry.active(&self.limits(), now_ms())
             && self.allowed(&entry.provider, entry.organization.as_deref())
             && self
@@ -352,7 +385,15 @@ impl Connectors {
         }
         let registry = self.registry()?;
         let entry = registry.get(name)?;
-        if !self.permits(entry) {
+        if !self.permits(entry)
+            || !entry.bindings.keys().any(|source| {
+                if source.is_empty() {
+                    !entry.policy.routes.is_empty()
+                } else {
+                    entry.policy.routes.contains_key(source)
+                }
+            })
+        {
             return Err(blocked());
         }
         Ok(Some(Routing {
@@ -369,7 +410,9 @@ impl Connectors {
         method: Method,
         params: &Value,
     ) -> Result<(), ProtocolError> {
-        if method.name().starts_with("connector.")
+        if method == Method::ConnectorPullRequestChanged {
+            ForgeListener::from_auth(auth)?;
+        } else if method.name().starts_with("connector.")
             && !matches!(method, Method::ConnectorList | Method::ConnectorChoices)
             && auth.transport != Transport::Protected
         {
@@ -416,6 +459,18 @@ impl Connectors {
         };
         if !entry.bindings.contains_key(id) {
             return Err(blocked());
+        }
+        let purpose = self
+            .program(&entry.provider)?
+            .listener_purpose(entry, id)
+            .ok_or_else(blocked)?;
+        match method {
+            Method::Initialize | Method::BridgeRegister => return Ok(()),
+            Method::ConnectorPullRequestChanged => {
+                return purpose.sends_notices().then_some(()).ok_or_else(blocked)
+            }
+            _ if !purpose.accepts_work() => return Err(blocked()),
+            _ => {}
         }
         let facts = match method {
             Method::IngestionSubmit => params.pointer("/envelope/payload/facts"),

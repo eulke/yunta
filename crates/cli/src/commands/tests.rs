@@ -337,7 +337,7 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
             "resume",
             "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "--grant=25000",
-            "--runner=reviewer",
+            "--agent-profile=reviewer",
         ]),
         &tx,
         StreamContext::non_tty(),
@@ -402,7 +402,7 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grant": { "cap": "tokens", "amount": "25000" },
-            "runner_override": "reviewer",
+            "agent_profile_override": "reviewer",
             "return_after_commit": true
         })
     );
@@ -951,7 +951,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         available: true,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
-        runner_models: Default::default(),
+        agent_profile_models: Default::default(),
         gateway: None,
         issues: Vec::new(),
     }])
@@ -1023,7 +1023,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         available: false,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
-        runner_models: Default::default(),
+        agent_profile_models: Default::default(),
         gateway: None,
         issues: Vec::new(),
     }])
@@ -1069,7 +1069,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         available: true,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
-        runner_models: Default::default(),
+        agent_profile_models: Default::default(),
         gateway: None,
         issues: Vec::new(),
     }])
@@ -1250,7 +1250,7 @@ async fn doctor_surfaces_unmasked_shell_proxy_advisory_across_human_json_and_tsv
         available: true,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
-        runner_models: Default::default(),
+        agent_profile_models: Default::default(),
         gateway: None,
         issues: Vec::new(),
     }])
@@ -1370,10 +1370,10 @@ fn payments_target() -> yunta_protocol::views::RunTargetView {
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
 #[tokio::test]
 async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
-    let session = |id: u128, visit: u32, runner: &str| {
+    let session = |id: u128, visit: u32, agent_profile: &str| {
         json!({
             "id": yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id),
-            "node": "plan", "visit": visit, "runner": runner, "provider": "claude",
+            "node": "plan", "visit": visit, "agent_profile": agent_profile, "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6",
             "active": false, "standing": "closed", "backend": "external",
         })
@@ -1566,17 +1566,17 @@ async fn a_visit_is_read_with_the_models_that_worked_in_it() {
     let stand_in = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
     run["sessions"] = json!([
         {
-            "id": ids[0], "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
+            "id": ids[0], "node": "plan", "visit": 1, "agent_profile": "planner", "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6", "stand_in": stand_in,
             "active": false, "standing": "closed", "backend": "external"
         },
         {
-            "id": ids[1], "node": "plan", "visit": 2, "runner": "planner", "provider": "claude",
+            "id": ids[1], "node": "plan", "visit": 2, "agent_profile": "planner", "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6", "goes_on_from": ids[0],
             "active": false, "standing": "closed", "backend": "external"
         },
         {
-            "id": ids[2], "node": "plan", "visit": 3, "runner": "planner", "provider": "codex",
+            "id": ids[2], "node": "plan", "visit": 3, "agent_profile": "planner", "provider": "codex",
             "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": ids[1],
             "active": true, "standing": "running", "backend": "external"
         }
@@ -1881,7 +1881,46 @@ async fn preflight_alone_checks_the_same_request_as_launch() {
     assert_eq!(tx.recorded()[0], calls[0]);
 }
 
-/// A step whose gate is open needs a person, wherever the run is printed.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/views.rs`, `crates/render/src/method_views/core.rs`
+#[tokio::test]
+async fn status_names_the_outstanding_pr_conditions_without_asking_for_an_answer() {
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.route.nodes[1].standing = StepStanding::Waiting {
+        on: DecisionKind::PullRequest,
+    };
+    let mut value = json!(run);
+    value["decisions"] = json!([{
+        "id":yunta_domain::id::DecisionId::example(), "node":"verify", "kind":"pull_request",
+        "open":true, "note_count":0, "pull_request_wait":"Waits until CI passes"
+    }]);
+    for (tty, more) in [
+        (true, vec![]),
+        (false, vec![]),
+        (false, vec!["--full"]),
+        (false, vec!["--node", "verify"]),
+    ] {
+        let mut args = argv(&["status", run.id.as_str(), "--no-tui", "--color", "never"]);
+        args.extend(argv(&more));
+        let tx = RecordingTransport::new(value.clone());
+        let mut stream = StreamContext::non_tty();
+        stream.stdout_tty = tty;
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("Waits until CI passes"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("yunta decide") && !out.stdout.contains("approver"),
+            "{}",
+            out.stdout
+        );
+        assert_eq!(tx.recorded().len(), 1);
+    }
+}
+
+/// A step whose gate asks a person says which person, wherever the run is printed.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/mod.rs`
 #[tokio::test]
 async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view() {
@@ -1944,14 +1983,14 @@ async fn terminal_status_says_who_answers_in_a_step() {
     let mut run = json!(sample_run_view(RunStatus::Running));
     run["route"]["nodes"][0]["visits"] = json!(2);
     run["route"]["nodes"][0]["seats"] = json!([
-        {"role": "builder", "runner": "builder", "model": "Opus 5.6 · High", "picked": false},
+        {"role": "builder", "agent_profile": "builder", "model": "Opus 5.6 · High", "picked": false},
     ]);
     let session = |id: u8, more: Value| {
         let mut session = json!({
             "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
             "node": "plan",
             "visit": id,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "codex",
             "cli": "codex",
             "model": "the-id-1",
@@ -2499,7 +2538,7 @@ async fn open_prints_token_query_param_matching_server() {
 }
 
 #[tokio::test]
-async fn invalid_runner_on_resume_rejects_before_committing_grant() {
+async fn invalid_agent_profile_on_resume_rejects_before_committing_grant() {
     let tx = RecordingTransport::new(json!({}));
     let out = run_cli_with_context(
         &argv(&[
@@ -2507,8 +2546,8 @@ async fn invalid_runner_on_resume_rejects_before_committing_grant() {
             "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "--grant",
             "1000",
-            "--runner",
-            "INVALID RUNNER!",
+            "--agent-profile",
+            "INVALID PROFILE!",
         ]),
         &tx,
         StreamContext::non_tty(),
@@ -2517,7 +2556,7 @@ async fn invalid_runner_on_resume_rejects_before_committing_grant() {
     assert_eq!(out.exit_code, 2);
     assert!(
         tx.recorded().is_empty(),
-        "invalid --runner must not emit partial RunGrant: {:?}",
+        "invalid --agent-profile must not emit partial RunGrant: {:?}",
         tx.recorded()
     );
 }
@@ -3399,8 +3438,8 @@ async fn open_revokes_minted_web_token_via_meta_id_when_web_url_absent() {
 
 #[tokio::test]
 async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
-    let mut runner_models = std::collections::BTreeMap::new();
-    runner_models.insert(
+    let mut agent_profile_models = std::collections::BTreeMap::new();
+    agent_profile_models.insert(
         "worker".to_string(),
         serde_json::from_value(json!({
             "rule": { "kind": "latest", "family": { "id": "sonnet", "name": "Sonnet" } },
@@ -3415,7 +3454,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             available: true,
             hosts: vec!["api.openai.com".into()],
             loopback_ipc: false,
-            runner_models,
+            agent_profile_models,
             gateway: None,
             issues: Vec::new(),
         },
@@ -3425,7 +3464,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             available: false,
             hosts: vec!["api.anthropic.com".into()],
             loopback_ipc: false,
-            runner_models: std::collections::BTreeMap::new(),
+            agent_profile_models: std::collections::BTreeMap::new(),
             gateway: None,
             issues: vec![LaunchIssueView {
                 code: "provider_binary_not_found".into(),
@@ -3584,8 +3623,8 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             1,
         ),
         (
-            vec![PreflightIssueKind::MissingRunners {
-                runners: vec!["builder".into()],
+            vec![PreflightIssueKind::MissingAgentProfiles {
+                agent_profiles: vec!["builder".into()],
             }],
             1,
         ),
@@ -3763,7 +3802,7 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             available: true,
             hosts: Vec::new(),
             loopback_ipc: false,
-            runner_models: Default::default(),
+            agent_profile_models: Default::default(),
             gateway: Some(ProviderGatewayStatusView {
                 builtin: false,
                 origin: Some("http://127.0.0.1:18787".into()),
@@ -3778,7 +3817,7 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             available: true,
             hosts: Vec::new(),
             loopback_ipc: false,
-            runner_models: Default::default(),
+            agent_profile_models: Default::default(),
             gateway: Some(ProviderGatewayStatusView {
                 builtin: false,
                 origin: None,
@@ -4077,6 +4116,7 @@ async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
         kind: decision.kind,
         node: decision.node.clone(),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: None,
         can_resolve: Some(true),
@@ -4181,6 +4221,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         kind: DecisionKind::Gate,
         node: NodePath::parse("untrusted-entry").unwrap(),
         open: true,
+        pull_request_wait: None,
         about_the_checks: false,
         limit_reached: None,
         can_resolve: Some(true),
@@ -4409,7 +4450,7 @@ async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv()
         available: true,
         hosts: Vec::new(),
         loopback_ipc: false,
-        runner_models: Default::default(),
+        agent_profile_models: Default::default(),
         gateway: None,
         issues: Vec::new(),
     }])
@@ -5002,7 +5043,7 @@ mod doctor_goldens {
             available: issues.is_empty(),
             hosts: Vec::new(),
             loopback_ipc: false,
-            runner_models: Default::default(),
+            agent_profile_models: Default::default(),
             gateway: None,
             issues,
         }
@@ -5148,6 +5189,172 @@ Configuration check passed with zero diagnostics.
         assert_eq!(two.exit_code, 0);
         assert_eq!(no_store.exit_code, 1);
     }
+}
+
+/// The server URL selects a transport and never implies a settings owner.
+/// Reached by: `crates/cli/src/cli/mod.rs`, `crates/cli/src/cli/ops.rs`, `crates/cli/src/commands/config.rs`, `crates/render/src/method_views/ops.rs`
+#[tokio::test]
+async fn shared_defaults_require_one_explicit_owner_and_show_its_projects() {
+    let tx = RecordingTransport::new(json!({}));
+    for args in [
+        &["settings", "show"][..],
+        &["settings", "set", "forge.title", "title"][..],
+        &["settings", "show", "--personal", "--server-defaults"][..],
+        &["settings", "show", "--personal", "--organization", "north"][..],
+        &["settings", "show", "--organization", ""][..],
+        &["--server", "https://host.test", "settings", "show"][..],
+    ] {
+        let output = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 2, "{args:?} {output:?}");
+    }
+    assert!(tx.recorded().is_empty());
+    let owner = json!({"kind":"organization","id":"north"});
+    let groups = json!({"items":[{"owner":owner,"label":"North team","can_manage":true,"projects":["shop","docs"]}]});
+    let tx = RecordingTransport::new(groups);
+    for format in [
+        &["settings", "list"][..],
+        &["--tsv", "settings", "list"][..],
+    ] {
+        let output = run_cli_with_context(&argv(format), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0);
+        for part in ["North team", "Organization north", "shop", "docs"] {
+            assert!(output.stdout.contains(part), "{output:?}");
+        }
+    }
+    assert!(tx
+        .recorded()
+        .iter()
+        .all(|(method, params)| *method == Method::SettingsList && *params == json!({})));
+    for (args, owner) in [
+        (
+            &["settings", "show", "--personal"][..],
+            json!({"kind":"personal"}),
+        ),
+        (
+            &[
+                "--server",
+                "https://host.test",
+                "settings",
+                "show",
+                "--server-defaults",
+            ][..],
+            json!({"kind":"server"}),
+        ),
+        (&["settings", "show", "--organization", "north"][..], owner),
+    ] {
+        let tx = RecordingTransport::new(json!({
+            "owner":owner,"source":"forge:\n  title: Team changes\n","projects":["docs"],
+            "revision":yunta_domain::id::Digest::example()
+        }));
+        let output = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0);
+        assert!(
+            output.stdout.contains("Team changes") && output.stdout.contains("docs"),
+            "{output:?}"
+        );
+        assert_eq!(
+            tx.recorded(),
+            vec![(Method::SettingsGet, json!({"owner":owner}))]
+        );
+    }
+}
+
+/// Only the daemon's exact edited source and the original owner revision may reach a save.
+/// Reached by: `crates/cli/src/commands/config.rs`, `crates/protocol/src/settings.rs`, `crates/domain/src/settings.rs`
+#[tokio::test]
+async fn shared_defaults_preview_only_the_edit_and_save_against_the_reviewed_impact() {
+    use yunta_domain::config::ConfigScope;
+    use yunta_domain::id::Digest;
+    use yunta_domain::settings::{form, ConfigEdit};
+
+    let source = "# private\nversion: 1\nforge:\n  title: Old title\n";
+    let owner = json!({"kind":"organization","id":"north"});
+    let revision = Digest::example();
+    let layer = json!({"owner":owner,"projects":["shop"],"source":source,"revision":revision});
+    let path = vec!["forge".to_owned(), "title".to_owned()];
+    let set = ConfigEdit::Set {
+        path: path.clone(),
+        value: json!("true"),
+    };
+    let unset = ConfigEdit::Unset { path };
+    for (args, edit) in [
+        (
+            &[
+                "--json",
+                "settings",
+                "set",
+                "--organization",
+                "north",
+                "forge.title",
+                "true",
+                "--literal",
+            ][..],
+            set,
+        ),
+        (
+            &[
+                "--json",
+                "settings",
+                "unset",
+                "--organization",
+                "north",
+                "forge.title",
+            ][..],
+            unset,
+        ),
+    ] {
+        let draft = form(
+            source,
+            ConfigScope::Shared,
+            std::slice::from_ref(&edit),
+            None,
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let mut args = argv(args);
+            if dry_run {
+                args.push("--dry-run".into());
+            }
+            let tx = RecordingTransport::with_responses(vec![
+                Ok(layer.clone()),
+                Ok(json!(draft)),
+                Ok(json!({"ok":true})),
+            ]);
+            let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+            assert_eq!(output.exit_code, 0, "{output:?}");
+            assert!(!output.stdout.contains("# private"));
+            let mut expected = vec![
+                (Method::SettingsGet, json!({"owner":owner})),
+                (
+                    Method::SettingsEdit,
+                    json!({"owner":owner,"source":source,"edits":[edit]}),
+                ),
+            ];
+            if dry_run {
+                let result: Value = serde_json::from_str(&output.stdout).unwrap();
+                assert_eq!(result["status"], "preview");
+                assert_eq!(result["owner"], owner);
+                assert_eq!(result["projects"], json!(["shop"]));
+                assert_eq!(result["revision"], json!(revision));
+                assert_eq!(result["value"], draft.values["forge"]["title"]);
+            } else {
+                expected.push((
+                    Method::SettingsSave,
+                    json!({"owner":owner,"source":draft.source,"expected":revision}),
+                ));
+            }
+            assert_eq!(tx.recorded(), expected);
+        }
+    }
+    let tx = RecordingTransport::new(layer);
+    let output = run_cli_with_context(
+        &argv(&["settings", "set", "--personal", "forge.title", "hello"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_ne!(output.exit_code, 0);
+    assert_eq!(tx.recorded().len(), 1);
 }
 
 /// A field command reads one layer and never writes a merged document or
@@ -5296,10 +5503,10 @@ async fn config_get_reads_personal_overrides_and_refuses_a_project_mismatch() {
 async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let report = json!({
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
-        "execution":{"steps":[{"path":"fix/work","loads":"run","seats":[{"role":"cheap","runner":"cheap"}]},
-            {"path":"review","loads":"person","seats":[{"role":"dual","runner":"dual"}]}],
-        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol",
-             "fallback":[{"kind":"runner","name":"spare"},
+        "execution":{"steps":[{"path":"fix/work","loads":"run","seats":[{"role":"cheap","agent_profile":"cheap"}]},
+            {"path":"review","loads":"person","seats":[{"role":"dual","agent_profile":"dual"}]}],
+        "agent_profiles":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol",
+             "fallback":[{"kind":"agent_profile","name":"spare"},
                  {"kind":"model","provider":"codex","rule":"Latest GPT Astra","effort":"high",
                   "model":{"provider":"codex","id":"gpt-6.3-astra","name":"GPT 6.3 Astra","effort":"high"}},
                  {"kind":"model","provider":"claude","rule":"Latest Opus","effort":"low"}],
@@ -5314,9 +5521,9 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let args = argv(&[
         "run",
         "ticket",
-        "--runner",
+        "--agent-profile",
         "default=dual",
-        "--runner",
+        "--agent-profile",
         "fix/work=cheap",
         "--preflight",
     ]);
@@ -5336,19 +5543,19 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "yunta provider plans",
         "--model",
         "yunta provider models",
-        "--runner",
+        "--agent-profile",
     ] {
         assert!(said.contains(text), "{text} missing from {said}");
     }
     assert!(
         !said.contains("not there"),
-        "a runner is blocked only in a step that starts on it: {said}"
+        "an agent profile is blocked only in a step that starts on it: {said}"
     );
     let calls = tx.recorded();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, Method::RunPreflight);
     assert_eq!(
-        calls[0].1["runners"],
+        calls[0].1["agent_profiles"],
         json!({"default":"dual","fix/work":"cheap"})
     );
 }
@@ -5366,14 +5573,19 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
         "catalog":{
             "providers":[{"id":"team","cli":"claude","efforts":["low","medium","adaptive"]},
                          {"id":"custom","cli":null,"efforts":[]}],
-            "runners":[{"name":"build","provider":"team","model":null,"effort":null,"fallback":[]},
+            "agent_profiles":[{"name":"build","provider":"team","model":null,"effort":null,"fallback":[]},
                        {"name":"team","provider":"custom","model":null,"effort":null,"fallback":[]}],
+            "assignments":{"writer":{"agent_profile":"build","source":"person"}},
             "environments":["testing"],"commands":["check"],"secrets":["ONLY_NAMES"]
         }
     });
     for (key, choices) in [
-        ("runners.build.effort", json!(["low", "medium", "adaptive"])),
-        ("runners.build.fallback", json!(["team", "custom"])),
+        ("assignments.writer", json!(["build", "team"])),
+        (
+            "agent_profiles.build.effort",
+            json!(["low", "medium", "adaptive"]),
+        ),
+        ("agent_profiles.build.fallback", json!(["team", "custom"])),
         ("defaults.loads", json!(["run"])),
         ("commands.check.environment", json!(["testing"])),
         ("commands.check.secrets", json!(["ONLY_NAMES"])),
@@ -5394,6 +5606,11 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
             output.stdout.contains("ONLY_NAMES"),
             key.ends_with("secrets")
         );
+        if key == "assignments.writer" {
+            assert_eq!(out["kind"], "select");
+            assert_eq!(out["rules"]["inherited"], "build");
+            assert_eq!(out["rules"]["origin"], "personal settings");
+        }
         if key == "defaults.loads" {
             assert_eq!(
                 out["rules"]["blocked"]["person"],
@@ -5401,10 +5618,25 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
             );
         }
         // The lists say the levels of its model, and the models that can take over from it.
-        let asks_for_models = ["runners.build.effort", "runners.build.fallback"].contains(&key);
+        let asks_for_models = [
+            "agent_profiles.build.effort",
+            "agent_profiles.build.fallback",
+        ]
+        .contains(&key);
         assert_eq!(tx.recorded().len(), 2 + usize::from(asks_for_models));
         assert_eq!(tx.recorded()[1].1["edits"], json!([]));
     }
+    let tx = RecordingTransport::with_responses(vec![Ok(read.clone()), Ok(preview.clone())]);
+    let output = run_cli_with_context(
+        &argv(&["--json", "config", "get", "assignments.writer"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    let out: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(out["effective"], "build");
+    assert!(out["value"].is_null());
+    assert_eq!(out["inherited"], true);
     let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview)]);
     let output = run_cli_with_context(
         &argv(&["--tsv", "config", "options", "defaults.loads"]),
@@ -5422,13 +5654,13 @@ async fn config_options_reads_as_prose_on_a_terminal() {
         "source":read["source"], "values":{}, "fields":[],
         "catalog":{
             "providers":[{"id":"claude","cli":"claude","efforts":["low"]}],
-            "runners":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
+            "agent_profiles":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
             "environments":[],"commands":[],"secrets":[]
         }
     });
     let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview), Ok(listed_models())]);
     let output = run_cli_with_context(
-        &argv(&["config", "options", "runners.build.model"]),
+        &argv(&["config", "options", "agent_profiles.build.model"]),
         &tx,
         StreamContext::non_tty(),
     )
@@ -5438,6 +5670,42 @@ async fn config_options_reads_as_prose_on_a_terminal() {
         output.stdout.contains("the provider's default."),
         "{output:?}"
     );
+}
+
+/// The terminal marks one of the two values. Pipes keep their raw options and provenance.
+/// Reached by: `crates/cli/src/commands/config.rs`, `crates/tui/src/settings.rs`
+#[tokio::test]
+async fn config_options_marks_the_current_switch_without_an_extra_value() {
+    let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+    let preview = json!({
+        "source":read["source"], "values":{},
+        "fields":[{"path":["metrics","enabled"],"kind":"toggle","options":[],
+                   "section":"General","label":"Collect metrics","description":"Record usage.",
+                   "effective":"false","rules":{"inherited":"false","origin":"Personal"}}]
+    });
+    for flag in [None, Some("--json"), Some("--tsv")] {
+        let tx = RecordingTransport::with_responses(vec![Ok(read.clone()), Ok(preview.clone())]);
+        let mut args = Vec::from_iter(flag);
+        args.extend(["config", "options", "metrics.enabled"]);
+        let output = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        match flag {
+            Some("--json") => {
+                let out: Value = serde_json::from_str(&output.stdout).unwrap();
+                assert_eq!(out["options"], json!(["false", "true"]));
+                assert_eq!(out["rules"], preview["fields"][0]["rules"]);
+            }
+            Some(_) => assert_eq!(output.stdout, "false\ntrue\n"),
+            None => {
+                let shown = output.stdout;
+                assert!(shown.contains("false · Off (current)"), "{shown}");
+                assert!(shown.contains("true · On"), "{shown}");
+                assert!(shown.contains("Default from Personal"), "{shown}");
+                assert_eq!(shown.matches("Off").count(), 1);
+                assert!(!shown.contains("Inherit"), "{shown}");
+            }
+        }
+    }
 }
 
 /// An accepted YAML edit can still select a value blocked by the resolved policy.
@@ -5470,7 +5738,7 @@ async fn config_set_rejects_a_blocked_choice_before_writing() {
 }
 
 #[tokio::test]
-async fn config_set_checks_runner_overrides_before_sending_a_save() {
+async fn config_set_checks_agent_profile_overrides_before_sending_a_save() {
     for (key, value, message) in [
         ("effort", json!("ultra"), "supported effort"),
         ("fallback", json!(["build"]), "self references"),
@@ -5478,9 +5746,9 @@ async fn config_set_checks_runner_overrides_before_sending_a_save() {
     ] {
         let preview = json!({
             "source":"# private-comment\nversion: 1\n", "fields":[],
-            "values":{"runners":{"build":{"provider":"team",(key):value}}},
+            "values":{"agent_profiles":{"build":{"provider":"team",(key):value}}},
             "catalog":{"providers":[{"id":"team","cli":"claude","efforts":["high","adaptive"]}],
-                       "runners":[],"environments":[],"commands":[],"secrets":[]}
+                       "agent_profiles":[],"environments":[],"commands":[],"secrets":[]}
         });
         let tx = RecordingTransport::with_responses(vec![
             Ok(json!({"scope":"project","source":"version: 1\n","revision":"rev"})),
@@ -5491,7 +5759,7 @@ async fn config_set_checks_runner_overrides_before_sending_a_save() {
                 "--json",
                 "config",
                 "set",
-                &format!("runners.build.{key}"),
+                &format!("agent_profiles.build.{key}"),
                 &value.to_string(),
             ]),
             &tx,
@@ -5579,10 +5847,34 @@ fn listed_models() -> Value {
     ])
 }
 
+/// A renamed flag must fail before sending a start or committing a grant.
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/cli/src/cli/mod.rs`
+#[tokio::test]
+async fn run_and_resume_reject_the_removed_runner_flag() {
+    let id = RunId::example();
+    for args in [
+        vec!["run", "yunta/fix", "--runner", "default=builder"],
+        vec![
+            "run",
+            "yunta/fix",
+            "--preflight",
+            "--runner",
+            "review=builder",
+        ],
+        vec!["resume", id.as_str(), "--runner", "builder"],
+    ] {
+        let tx = RecordingTransport::new(Value::Null);
+        let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 2, "{args:?}: {}", out.stderr);
+        assert!(out.stderr.contains("--runner"), "{}", out.stderr);
+        assert!(tx.recorded().is_empty());
+    }
+}
+
 /// A session of `builder` whose account ran out of quota.
 fn stopped_on() -> Value {
     json!({
-        "step": "fix", "runner": "builder", "provider": "claude",
+        "step": "fix", "role": "builder", "provider": "claude",
         "model": {
             "provider": "claude", "cli": "claude", "id": "claude-opus-5-6",
             "name": "Opus 5.6", "effort": "high",
@@ -5614,7 +5906,7 @@ async fn each_command_sends_the_model_a_person_picks() {
             json!([
                 { "model": "opus" },
                 {
-                    "step": "review", "runner": "reviewer", "provider": "codex",
+                    "step": "review", "role": "reviewer", "provider": "codex",
                     "model": "gpt-6.3-astra", "effort": "high",
                 },
             ]),
@@ -5722,19 +6014,22 @@ async fn a_text_that_is_no_pick_never_reaches_the_daemon() {
     }
 }
 
-/// A runner and a model beside a grant: the daemon answers which one to leave out, and nothing
+/// An agent profile and a model beside a grant: the daemon answers which one to leave out, and nothing
 /// was granted by then.
 /// Reached by: `crates/cli/src/commands/runs.rs`
 #[tokio::test]
 async fn a_resume_that_is_refused_grants_nothing() {
-    let refusal = ProtocolError::invalid("model_and_runner", "Pick a model or a runner, not both.");
+    let refusal = ProtocolError::invalid(
+        "model_and_agent_profile",
+        "Pick a model or an agent profile, not both.",
+    );
     let tx = RecordingTransport::with_responses(vec![Err(refusal)]);
     let args = argv(&[
         "resume",
         RunId::example().as_str(),
         "--grant",
         "20000",
-        "--runner",
+        "--agent-profile",
         "backup",
         "--model",
         "opus",
@@ -5872,12 +6167,12 @@ async fn provider_models_asks_every_cli_only_when_told_to() {
     }
 }
 
-/// A runner can write the name of its CLI's program, or that of the CLI a profile binds. What it
+/// An agent profile can write the name of its CLI's program, or that of the CLI a profile binds. What it
 /// can choose is what its provider has all the same, and a model the organization refuses says so.
 /// Reached by: `crates/tui/src/settings.rs`, `crates/domain/src/settings/controls.rs`, `crates/cli/src/commands/config.rs`
 #[tokio::test]
-async fn a_runner_chooses_among_what_its_provider_has() {
-    let runner = |name: &str, provider: &str, model: &str| json!({"name":name,"provider":provider,"model":model,"effort":null,"fallback":[]});
+async fn an_agent_profile_chooses_among_what_its_provider_has() {
+    let agent_profile = |name: &str, provider: &str, model: &str| json!({"name":name,"provider":provider,"model":model,"effort":null,"fallback":[]});
     let preview = json!({
         "source":"version: 1\n", "values":{}, "fields":[],
         "catalog":{
@@ -5886,7 +6181,7 @@ async fn a_runner_chooses_among_what_its_provider_has() {
                 {"id":"claude","cli":"claude","efforts":["low","high"]},
                 {"id":"claude-corp","cli":"claude","efforts":["low","high"]},
             ],
-            "runners":[runner("build", "claude", "haiku"), runner("scout", "agy", "gemini-neon")],
+            "agent_profiles":[agent_profile("build", "claude", "haiku"), agent_profile("scout", "agy", "gemini-neon")],
             "environments":[],"commands":[],"secrets":[]
         }
     });
@@ -5896,7 +6191,7 @@ async fn a_runner_chooses_among_what_its_provider_has() {
     lists[0]["refused"] = json!(["claude-haiku-5-5"]);
     for (key, said) in [
         (
-            "runners.build.model",
+            "agent_profiles.build.model",
             vec![
                 "  opus · Latest Opus (Opus 5.6 · Low)",
                 "  haiku · Latest Haiku (Haiku 5.5) (not allowed)",
@@ -5905,12 +6200,12 @@ async fn a_runner_chooses_among_what_its_provider_has() {
             ],
         ),
         (
-            "runners.build.effort",
+            "agent_profiles.build.effort",
             vec!["Latest Haiku (Haiku 5.5) has no effort levels."],
         ),
-        ("runners.scout.effort", vec!["  low", "  high"]),
+        ("agent_profiles.scout.effort", vec!["  low", "  high"]),
         (
-            "runners.build.fallback",
+            "agent_profiles.build.fallback",
             vec![
                 "  scout · Latest Gemini Neon",
                 "  claude-corp/opus · Latest Opus (Opus 5.6)",
@@ -5940,7 +6235,7 @@ async fn a_provider_in_a_list_says_when_what_it_runs_is_refused() {
         "source":"version: 1\n", "values":{}, "fields":[],
         "catalog":{
             "providers":[{"id":"claude","cli":"claude","efforts":["low"]}],
-            "runners":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
+            "agent_profiles":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
             "environments":[],"commands":[],"secrets":[]
         }
     });
@@ -5960,7 +6255,7 @@ async fn a_provider_in_a_list_says_when_what_it_runs_is_refused() {
         let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
         let answers = vec![Ok(read), Ok(preview.clone()), Ok(lists)];
         let tx = RecordingTransport::with_responses(answers);
-        let args = argv(&["config", "options", "runners.build.fallback"]);
+        let args = argv(&["config", "options", "agent_profiles.build.fallback"]);
         let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
         let mark = if marked { " (not allowed)" } else { "" };
         let said = format!("  claude · Provider · claude{mark}");
@@ -5969,19 +6264,19 @@ async fn a_provider_in_a_list_says_when_what_it_runs_is_refused() {
     }
 }
 
-/// A runner's effort is judged against the levels of the model its rule stands for: `options`
+/// An agent profile's effort is judged against the levels of the model its rule stands for: `options`
 /// lists those, and `set` refuses one the model lacks.
 /// Reached by: `crates/cli/src/commands/config.rs`, `crates/mcp/src/config.rs`
 #[tokio::test]
-async fn an_effort_is_judged_against_the_model_its_runner_stands_for() {
+async fn an_effort_is_judged_against_the_model_its_agent_profile_stands_for() {
     let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
     let preview = |source: &str, model: &str, effort: Option<&str>| {
         json!({
             "source":source, "fields":[],
-            "values":{"runners":{"build":{"provider":"claude","model":model,"effort":effort}}},
+            "values":{"agent_profiles":{"build":{"provider":"claude","model":model,"effort":effort}}},
             "catalog":{
                 "providers":[{"id":"claude","cli":"claude","efforts":["low","medium","high","xhigh","max","adaptive"]}],
-                "runners":[{"name":"build","provider":"claude","model":model,"effort":effort,"fallback":[]}],
+                "agent_profiles":[{"name":"build","provider":"claude","model":model,"effort":effort,"fallback":[]}],
                 "environments":[],"commands":[],"secrets":[]
             }
         })
@@ -5999,7 +6294,7 @@ async fn an_effort_is_judged_against_the_model_its_runner_stands_for() {
             Ok(preview("version: 1\n", model, None)),
             Ok(listed_models()),
         ]);
-        let args = argv(&["--json", "config", "options", "runners.build.effort"]);
+        let args = argv(&["--json", "config", "options", "agent_profiles.build.effort"]);
         let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
         assert_eq!(out.exit_code, 0, "{out:?}");
         let said: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -6008,10 +6303,20 @@ async fn an_effort_is_judged_against_the_model_its_runner_stands_for() {
 
     let tx = RecordingTransport::with_responses(vec![
         Ok(read),
-        Ok(preview("version: 1\nrunners: {}\n", "opus", Some("xhigh"))),
+        Ok(preview(
+            "version: 1\nagent_profiles: {}\n",
+            "opus",
+            Some("xhigh"),
+        )),
         Ok(listed_models()),
     ]);
-    let args = argv(&["--json", "config", "set", "runners.build.effort", "xhigh"]);
+    let args = argv(&[
+        "--json",
+        "config",
+        "set",
+        "agent_profiles.build.effort",
+        "xhigh",
+    ]);
     let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     assert_ne!(out.exit_code, 0);
     let printed = format!("{}{}", out.stdout, out.stderr);
@@ -6424,4 +6729,32 @@ async fn migrated_cli_commands_render_json_and_verbose_errors_uniformly() {
     assert_eq!(pack_out.exit_code, 2);
     let pack_json: Value = serde_json::from_str(&pack_out.stderr).expect("pack update JSON err");
     assert_eq!(pack_json["rule"], "missing_pack_source");
+}
+
+/// Resolved configuration distinguishes role assignments from agent profile definitions.
+/// Reached by: `crates/render/src/method_views/core.rs`, `crates/domain/src/roles.rs`
+#[tokio::test]
+async fn config_show_names_the_layer_of_each_workflow_role() {
+    use yunta_domain::config::{parse_config, ConfigScope};
+    let parsed = parse_config(
+        "version: 1\nagent_profiles:\n  build: {provider: claude}\nassignments:\n  writer: build\n",
+        ConfigScope::Project,
+    )
+    .unwrap();
+    let tx = RecordingTransport::new(json!(parsed.config));
+    let out = run_cli_with_context(&argv(&["config", "show"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    for words in [
+        "Agent profiles",
+        "Workflow roles",
+        "writer",
+        "build",
+        "project assignment",
+    ] {
+        assert!(
+            out.stdout.contains(words),
+            "{words} missing from {}",
+            out.stdout
+        );
+    }
 }

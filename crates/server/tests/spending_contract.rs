@@ -53,7 +53,7 @@ const MILLION: u64 = 1_000_000;
 
 /// Three steps, one after the other, that a turn each ends.
 const THREE_STEPS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   one:
     kind: agent
@@ -91,7 +91,7 @@ impl World {
             let repo = root.path().join(project);
             std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
             let config = format!(
-                "version: 1\nlimits: {limits}\nrunners:\n  builder: {{ provider: claude, model: {HAIKU} }}\n"
+                "version: 1\nlimits: {limits}\nagent_profiles:\n  builder: {{ provider: claude, model: {HAIKU} }}\n"
             );
             std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
             std::fs::write(repo.join(".yunta/workflows/work.yaml"), THREE_STEPS).unwrap();
@@ -858,6 +858,10 @@ fn less_its_policy(mut status: Value) -> Value {
 struct Asks(Mutex<Vec<String>>);
 
 impl ListClient for Asks {
+    fn public_url(&self) -> &str {
+        "https://public.example/prices.json"
+    }
+
     fn ask<'a>(
         &'a self,
         address: &'a str,
@@ -899,7 +903,7 @@ async fn a_daemon_asks_for_its_prices_where_a_person_says() {
         PATIENCE,
     );
     let workers = workers.unwrap();
-    until("the first question", || !lists.0.lock().unwrap().is_empty()).await;
+    lists.is_asked_at(lists.public_url()).await;
 
     let config = json!({
         "scope": "person",

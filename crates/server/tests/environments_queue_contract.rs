@@ -44,14 +44,14 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::plans;
 
 const SIMPLE_CFG: &str = r#"version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 "#;
 
 const OPEN_GATE_WF: &str = r#"version: 1
 description: Simple gate workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   approve:

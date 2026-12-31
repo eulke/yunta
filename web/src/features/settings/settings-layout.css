@@ -1,0 +1,139 @@
+.settings-topics {
+  container: settings / inline-size;
+}
+
+.settings-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 3.25rem;
+  margin-bottom: 1.375rem;
+  border-bottom: 1px solid var(--s-border-subtle);
+}
+
+.settings-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: 1.5rem;
+}
+
+.settings-tabs > button {
+  position: relative;
+  color: var(--s-ink-muted);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.settings-tabs > button:hover {
+  color: var(--s-ink-primary);
+}
+
+.settings-tabs > button[aria-selected="true"] {
+  color: var(--s-tone-accent-fg);
+  font-weight: 600;
+}
+
+.settings-tabs > button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: currentColor;
+}
+
+.settings-tabs > button:focus-visible {
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.settings-tools .settings-compact {
+  display: none;
+}
+
+.settings-find {
+  position: relative;
+  width: 11rem;
+  min-width: 0;
+}
+
+.settings-find input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.settings-topics[data-many] .settings-tabs {
+  gap: 1rem;
+}
+
+@container settings (width < 47rem) {
+  .settings-topics[data-many] .settings-tabs {
+    display: none;
+  }
+
+  .settings-topics[data-many] .settings-compact {
+    display: block;
+    min-width: 0;
+    width: calc(50% - 0.3125rem);
+  }
+}
+
+/* Use the form's width. Opening the main sidebar can leave less room on a wider screen. */
+@container settings (width < 42rem) {
+  .settings-tools {
+    gap: 0.625rem;
+    padding-bottom: 1rem;
+    margin-bottom: 1rem;
+  }
+
+  .settings-tabs {
+    display: none;
+  }
+
+  .settings-tools .settings-compact {
+    display: block;
+    width: calc(50% - 0.3125rem);
+    min-width: 0;
+  }
+
+  .settings-find {
+    flex: 1;
+    min-width: 46%;
+  }
+}
+
+@container settings (width < 21rem) {
+  .settings-tools .settings-compact {
+    width: 52%;
+  }
+
+  .settings-find {
+    min-width: 0;
+  }
+
+  .settings-tools [role="status"] {
+    max-width: 46%;
+  }
+}
+
+.settings-actions[data-idle="true"]:not(:has(> [data-setup]:not(:empty))) {
+  display: none;
+}
+
+.settings-select select {
+  padding-inline-end: 2.25rem;
+  text-overflow: ellipsis;
+}
+
+@media (forced-colors: none) {
+  .settings-select select {
+    appearance: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .settings-select > svg {
+    display: none;
+  }
+}

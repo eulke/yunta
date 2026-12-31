@@ -60,7 +60,7 @@ impl OpenedDecision {
         if let Some(target) = chosen.and_then(|entry| entry.to.as_ref()) {
             return Some(target);
         }
-        // `rebind` swaps the runner of the failed step, then visits it as `retry` does.
+        // `rebind` swaps the agent profile of the failed step, then visits it as `retry` does.
         let visits_again = self.kind == DecisionKind::Failure
             && self.visit_failed
             && matches!(option.as_str(), "retry" | "rebind");

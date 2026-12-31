@@ -244,7 +244,7 @@ describe("the thread under the person who reads", () => {
     expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
   });
 
-  it("shows the selected session's runner even when the next agent uses the same model", async () => {
+  it("shows the selected session's profile even when the next agent uses the same model", async () => {
     const daemon = new RunDaemon("building");
     for (const session of daemon.at.run.sessions) {
       session.icon = session.id === CAP_AGENT ? "owl" : "cat";
@@ -252,12 +252,12 @@ describe("the thread under the person who reads", () => {
     const { user } = await open("building", { daemon });
     const recipient = button(/^Recipient:/);
     expect(recipient.querySelector('[data-face="owl"]')).toBeTruthy();
-    expect(recipient.title).toContain("Runner builder");
-    expect(recipient.getAttribute("aria-description")).toBe("Runner builder · owl");
+    expect(recipient.title).toContain("Agent profile builder");
+    expect(recipient.getAttribute("aria-description")).toBe("Agent profile builder · owl");
     await user.click(recipient);
     const next = screen.getByRole("menuitemradio", { name: "To overflow · builder" });
     expect(next.querySelector('[data-face="cat"]')).toBeTruthy();
-    expect(next.title).toContain("Runner builder");
+    expect(next.title).toContain("Agent profile builder");
     await user.click(next);
     expect(recipient.querySelector('[data-face="cat"]')).toBeTruthy();
     await user.click(recipient);

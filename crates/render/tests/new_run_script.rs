@@ -244,7 +244,9 @@ impl<'a> Screen<'a> {
             Step::Start {} => self.act(Action::Start),
             Step::TakeWayOut { label } => {
                 let ways_out = self.ways_out();
-                let way_out = ways_out.iter().find(|way| way.to_string() == *label);
+                let way_out = ways_out
+                    .iter()
+                    .find(|way| way.label_in(&ways_out) == *label);
                 let Some(WayOut::Here(remedy)) = way_out else {
                     return Err(format!("the model offers {ways_out:?}"));
                 };
@@ -308,7 +310,7 @@ impl<'a> Screen<'a> {
                 same(&self.focus, &Some(Focus::Field(field_called(field))))
             }
             Step::WayOutFocused { label } => match &self.focus {
-                Some(Focus::WayOut(way_out)) => same(&way_out.to_string(), label),
+                Some(Focus::WayOut(way_out)) => same(&way_out.label_in(&self.ways_out()), label),
                 other => Err(format!("the focus is on {other:?}")),
             },
             Step::TextReadsAs { label } => {
@@ -431,7 +433,8 @@ impl<'a> Screen<'a> {
                 same(&said, words)
             }
             Step::WaysOut { labels } => {
-                let shown = self.ways_out().iter().map(ToString::to_string).collect();
+                let ways = self.ways_out();
+                let shown = ways.iter().map(|way| way.label_in(&ways)).collect();
                 same(&shown, labels)
             }
             Step::RecentsShow { runs } => {

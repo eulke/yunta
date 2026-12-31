@@ -11,7 +11,7 @@ inputs:
     description: ID of a finished run in this project to compare with the draft.
 outputs: { workflow: nodes.draft.source }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   interview:

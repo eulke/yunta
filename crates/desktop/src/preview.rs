@@ -298,6 +298,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             kind: DecisionKind::Gate,
             node: node_gate.clone(),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             note_count: 1,
@@ -319,7 +320,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             id: sess_plan.clone(),
             node: node_plan.clone(),
             visit: 2,
-            runner: "builder".to_string(),
+            agent_profile: "builder".to_string(),
             icon: models::icon("builder"),
             provider: "claude".to_string(),
             cli: Some(KnownCli::Claude),
@@ -571,7 +572,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             node: node_plan.clone(),
             visit: 2,
             session_id: Some(sess_plan.clone()),
-            runner: Some("builder".to_string()),
+            agent_profile: Some("builder".to_string()),
             model: Some("Opus 5.6".to_string()),
         },
     );
@@ -823,7 +824,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
 version: 1
 description: Plan, gate review, implementation, and independent verification.
 defaults:
-  runner: builder
+  role: builder
   on_failure: { \"*\": ask }
 nodes:
   # Draft implementation plan and criteria
@@ -1487,6 +1488,6 @@ fn stop(kind: RouteStopKind, label: &str, standing: StepStanding) -> RouteStop {
         node: NodePath::parse(label).ok(),
         standing,
         sign: None,
-        runners: Vec::new(),
+        roles: Vec::new(),
     }
 }

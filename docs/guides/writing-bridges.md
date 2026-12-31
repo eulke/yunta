@@ -201,16 +201,17 @@ A new reader starts with what happens from then on, in the projects your bridge 
 
 ## What a bridge can ask
 
-Your token reaches these methods. [The reference](../reference/protocol.md) says what each one does, and [methods.json](../../crates/protocol/schemas/methods.json) has the shape of every request and answer.
+The table groups methods by whom the bridge acts for. [The reference](../reference/protocol.md) says what each one does, and [methods.json](../../crates/protocol/schemas/methods.json) has the shape of every request and answer.
 
 | For whom | Methods |
 | --- | --- |
-| Itself | `bridge.register`, `ingestion.submit`, `events.since`, `events.ack`, `run.sync`, `workspace.enabled`, `daemon.status` |
+| Itself | `bridge.register`, `ingestion.submit`, `events.since`, `events.ack`, `run.sync`, `connector.pull_request_changed`, `workspace.enabled`, `daemon.status` |
 | A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened`, `connector.choices` |
 | A person, once for each `delivery` | `decision.resolve`, `decision.note`, `run.grant`, `session.steer`, `session.interrupt`, `delivery.claim` |
 | A person, once for each `delivery`, or itself on a run of its own | `run.stop`, `run.resume`, `run.close` |
 | A person or itself | `run.list`, `run.get`, `run.link`, `run.thread`, `run.plan`, `run.changes`, `run.receipt`, `decision.list`, `decision.get` |
 
+- Only a [managed repository listener](writing-connectors.md#support-pull-requests) can call `connector.pull_request_changed`, through its private connection. A bridge token alone gives no access to this method.
 - `ingestion.submit` starts the work at once. On a server with workspaces, `work.submit` leaves a request that a person starts after they look at it, with `work.respond`.
 - `run.resume`, `run.sync` and `decision.resolve` answer when the run pauses or ends. Send `"return_after_commit": true` to have the answer once the change is written. A start can still take seconds, so answer your tool before you ask Yunta when it waits less than that.
 - `decision.resolve` takes in `option` what one entry of the decision's `menu` has there, among the ones that are `offered`. Send `"supports_criterion_scopes": true` with it when you show what each option accepts.

@@ -6,9 +6,9 @@ import { newRunOf } from "./newRun";
 import { agent, testOver } from "./ownDaemon";
 import { accessible, overflowOf, runWindow } from "./runWindow";
 
-const CONFIG = `# The runners of the team
+const CONFIG = `# The profiles of the team
 project: { base: main }
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus, effort: high }
   reviewer: { provider: codex, model: gpt-6.2-sol, effort: medium }
 `;
@@ -18,7 +18,7 @@ const WORKFLOWS = {
   build:
     agent("plan") +
     agent("implement", "    after: [plan]\n") +
-    agent("review", "    after: [implement]\n    runner: reviewer\n"),
+    agent("review", "    after: [implement]\n    role: reviewer\n"),
 };
 
 const test = testOver({ config: CONFIG, workflows: WORKFLOWS });
@@ -73,7 +73,7 @@ test("runs the exact model a person picks, from the pill to the run with the key
   await finishedOn(page, { tidy: "Haiku 5.5 · High" });
 });
 
-test("chooses the model of one step, and the others keep their runner's", async ({
+test("chooses the model of one step, and the others keep their profile's", async ({
   page,
   yunta,
 }) => {
@@ -98,7 +98,7 @@ test("chooses the model of one step, and the others keep their runner's", async 
   });
 });
 
-test("runs a model of another provider when the CLI of the runner is not here, for that run alone", async ({
+test("runs a model of another provider when the CLI of the profile is not here, for that run alone", async ({
   page,
   yunta,
 }) => {
@@ -219,7 +219,7 @@ test("leads from a change of model to who takes over the next time, and back to 
   }
 
   const choose = page.getByRole("link", { name: "Choose who takes over" });
-  // A window whose first screen of Settings ends over the runners.
+  // A window whose first screen of Settings ends over the profiles.
   await page.setViewportSize({ width: page.viewportSize()?.width ?? 0, height: 620 });
   await choose.click();
   const list = page.getByRole("dialog", { name: "If builder can't run" });
@@ -227,7 +227,7 @@ test("leads from a change of model to who takes over the next time, and back to 
     "The run stops and waits for you. On a flagged request, Claude Code goes on with a model it chooses.",
   );
   await expect(list.locator(":focus")).toHaveCount(1);
-  await expect(page.locator(".runner-fallbacks button").first()).toBeInViewport();
+  await expect(page.locator(".profile-fallbacks button").first()).toBeInViewport();
   await list.getByRole("button", { name: "Another model" }).click();
   await list.getByRole("radio", { name: "GPT 6.3 Astra" }).click();
   await expect(list.getByRole("listitem")).toContainText("GPT 6.3 Astra · High");
@@ -303,12 +303,14 @@ test("goes on with another model of the same provider after a run was stopped", 
   await finishedOn(page, { tidy: "Haiku 5.5 · High" });
 });
 
-test("writes the rule of a runner, from the latest version to a fixed one and back", async ({
+test("writes the rule of an agent profile, from the latest version to a fixed one and back", async ({
   page,
   yunta,
 }) => {
   await yunta.start();
-  await page.goto(yunta.at("/settings/project#runners"), { waitUntil: "networkidle" });
+  await page.goto(yunta.at("/settings/project?project=default#profiles"), {
+    waitUntil: "networkidle",
+  });
   const builder = page.getByRole("button", { name: /^Model for builder: / });
   const save = async () => {
     await page.keyboard.press("Escape");
@@ -340,14 +342,14 @@ test("allows exact models in the organization, which every picker and rule keep 
   yunta,
 }) => {
   await yunta.start();
-  await page.goto(yunta.at("/settings/organization"), { waitUntil: "networkidle" });
+  await page.goto(yunta.at("/settings/policy"), { waitUntil: "networkidle" });
   const of = (provider: string) => page.getByRole("group", { name: provider });
   await of("Claude Code").getByRole("radio", { name: "Some" }).check();
   await of("Claude Code").getByRole("checkbox", { name: "Opus 5.6" }).uncheck();
   await of("Codex").getByRole("radio", { name: "None" }).check();
   await page.getByRole("button", { name: /Save signed policy/ }).click();
   await page.getByRole("button", { name: "Sign & apply policy" }).click();
-  await expect(page.getByText("Signed organization policy activated.")).toBeVisible();
+  await expect(page.getByText("Signed server policy activated.")).toBeVisible();
 
   await page.reload({ waitUntil: "networkidle" });
   await expect(of("Codex").getByRole("radio", { name: "None" })).toBeChecked();
@@ -374,22 +376,22 @@ test("allows exact models in the organization, which every picker and rule keep 
   await finishedOn(page, { tidy: "Opus 5.5 · High" });
 });
 
-test("gives a step another runner of the project in Studio", async ({ page, yunta }) => {
+test("chooses a different role for a step in Studio", async ({ page, yunta }) => {
   await yunta.start();
   const before = yunta.workflow("build");
   await page.goto(yunta.at("/editor/build"), { waitUntil: "networkidle" });
   await page.getByLabel("Select node", { exact: true }).selectOption("review");
-  await page.getByRole("button", { name: "Runner: reviewer, GPT 6.2 Sol · Medium, Codex" }).click();
+  await page.getByRole("button", { name: "Role: reviewer, GPT 6.2 Sol · Medium, Codex" }).click();
   await page.getByRole("radio", { name: /^builder/ }).click();
   await expect(
-    page.getByRole("button", { name: "Runner: builder, Opus 5.6 · High, Claude Code" }),
+    page.getByRole("button", { name: "Role: builder, Opus 5.6 · High, Claude Code" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText(/Saved build/)).toBeVisible();
-  expect(yunta.workflow("build")).toBe(before.replace("runner: reviewer", "runner: builder"));
+  expect(yunta.workflow("build")).toBe(before.replace("role: reviewer", "role: builder"));
 });
 
-test("gives a workflow another default runner in Studio, and leaves the rest of its defaults", async ({
+test("gives a workflow another default role in Studio, and leaves the rest of its defaults", async ({
   page,
   yunta,
 }) => {
@@ -400,13 +402,13 @@ test("gives a workflow another default runner in Studio, and leaves the rest of 
     .getByLabel("Select node", { exact: true })
     .selectOption({ label: "Workflow · 3 nodes" });
   await page
-    .getByRole("button", { name: "Default runner: builder, Opus 5.6 · High, Claude Code" })
+    .getByRole("button", { name: "Default role: builder, Opus 5.6 · High, Claude Code" })
     .click();
   await page.getByRole("radio", { name: /^reviewer/ }).click();
   await expect(
-    page.getByRole("button", { name: "Default runner: reviewer, GPT 6.2 Sol · Medium, Codex" }),
+    page.getByRole("button", { name: "Default role: reviewer, GPT 6.2 Sol · Medium, Codex" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText(/Saved build/)).toBeVisible();
-  expect(yunta.workflow("build")).toBe(before.replace("  runner: builder", "  runner: reviewer"));
+  expect(yunta.workflow("build")).toBe(before.replace("  role: builder", "  role: reviewer"));
 });

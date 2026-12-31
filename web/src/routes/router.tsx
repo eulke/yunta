@@ -415,7 +415,7 @@ const settingsIndexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
   beforeLoad: () => {
-    throw redirect({ to: "/settings/$scope", params: { scope: "person" }, replace: true });
+    throw redirect({ to: "/settings/$scope", params: { scope: "projects" }, replace: true });
   },
 });
 
@@ -423,8 +423,16 @@ const settingsScopeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/$scope",
   validateSearch: (search: Record<string, unknown>): SettingsSearchParams => {
-    const runner = coerceStringParam(search.takes_over_from);
-    return runner ? { takes_over_from: runner } : {};
+    const profile = coerceStringParam(search.takes_over_from);
+    const organization = coerceStringParam(search.organization);
+    const owner = coerceStringParam(search.owner);
+    const project = coerceStringParam(search.project);
+    return {
+      ...(profile ? { takes_over_from: profile } : {}),
+      ...(organization ? { organization } : {}),
+      ...(owner ? { owner } : {}),
+      ...(project ? { project } : {}),
+    };
   },
   component: function SettingsScopeRouteView() {
     const { scope } = settingsScopeRoute.useParams();

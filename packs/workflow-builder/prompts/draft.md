@@ -6,7 +6,7 @@ Apply the person's revision request and keep every unrelated decision. Address e
 
 Use typed inputs for values a step needs from the person. Omit labels and other inputs that do not affect the work. Keep prompts inline. Use a YAML block scalar (`>-` or `|-`) for messages and prompts that contain punctuation such as a colon or a hash sign.
 
-Use the project's runner and command names. Leave the model choice to the runner. Start with read access and no network. Give each failure a route, such as the default below. This complete example illustrates a read-only report. Adapt the steps and names to the brief.
+Name the job in `role` and use the project's command names. A role such as `reviewer` can use a different agent profile in each installation. Leave assignments and credentials out of the workflow. Set a portable default in `defaults.roles` only if the brief requests one. Start with read access and no network. Give each failure a route, such as the default below. This complete example illustrates a read-only report. Adapt the steps and names to the brief.
 
 ```yaml
 version: 1
@@ -15,7 +15,7 @@ inputs:
   command: { type: text, required: true, description: Which command needs a usage example? }
 outputs: { report: nodes.inspect.report }
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   inspect:

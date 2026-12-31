@@ -38,7 +38,7 @@ impl Grammar {
             "say" => (&[RUN_FLAG, "--session"], &[INTERRUPT_FLAG], 0),
             "decide" => (&[RUN_FLAG, "--decision", "--model"], &[], 1),
             "note" => (&[RUN_FLAG, "--decision"], &[], 1),
-            "resume" => (&[RUN_FLAG, "--runner", "--model"], &[], 0),
+            "resume" => (&[RUN_FLAG, "--agent-profile", "--model"], &[], 0),
             "grant" => (&[RUN_FLAG, "--cap", "--node"], &[], 1),
             "status" | "stop" | "close" => (&[RUN_FLAG], &[], 0),
             _ => return None,

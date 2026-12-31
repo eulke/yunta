@@ -1194,13 +1194,13 @@ function recipientsOf(model: RunWindow) {
   return box.shownRecipients;
 }
 
-it("addresses the selected session through a handoff even when runners share a model", () => {
+it("addresses the selected session through a handoff even when profiles share a model", () => {
   const { run, thread } = momentCalled("building");
   const [cap, overflow] = run.sessions;
   const [toCap] = thread.addressees;
   if (!cap || !overflow || !toCap) throw new Error("two tasks are at work");
   cap.icon = "cat";
-  overflow.runner = "reserve";
+  overflow.agent_profile = "reserve";
   overflow.icon = "owl";
   thread.addressees.reverse();
   const model = new RunWindow(run.id, "approver", "window");
@@ -1208,20 +1208,20 @@ it("addresses the selected session through a handoff even when runners share a m
   model.threadRead(thread);
   model.act({ kind: "write_to", to: toCap.to }, SCRIPT.now);
   expect(recipientsOf(model)).toMatchObject([
-    { runner: "reserve", icon: "owl", chosen: false },
-    { runner: "builder", icon: "cat", chosen: true },
+    { agent_profile: "reserve", icon: "owl", chosen: false },
+    { agent_profile: "builder", icon: "cat", chosen: true },
   ]);
 
   const after = momentCalled("capping_on_sol");
   after.thread.addressees.reverse();
   const fallback = after.run.sessions.find((session) => session.goes_on_from === cap.id);
-  if (!fallback) throw new Error("another runner takes over");
+  if (!fallback) throw new Error("another profile takes over");
   fallback.icon = "fox";
   const chosen = () => recipientsOf(model).find((recipient) => recipient.chosen);
   model.threadRead(after.thread);
-  expect(chosen()).toMatchObject({ runner: null, icon: null });
+  expect(chosen()).toMatchObject({ agent_profile: null, icon: null });
   model.runRead(after.run, SCRIPT.now);
-  expect(chosen()).toMatchObject({ runner: "second", icon: "fox" });
+  expect(chosen()).toMatchObject({ agent_profile: "second", icon: "fox" });
 });
 
 it("addresses the next agent by its single seat while other recipients stay neutral", () => {
@@ -1230,7 +1230,7 @@ it("addresses the next agent by its single seat while other recipients stay neut
   if (!node) throw new Error("the build step is on the route");
   const seat = {
     role: "worker",
-    runner: "maker",
+    agent_profile: "maker",
     icon: "sprout",
     model: "Opus 5.6",
     picked: true,
@@ -1238,19 +1238,19 @@ it("addresses the next agent by its single seat while other recipients stay neut
   const model = new RunWindow(run.id, "approver", "window");
   model.runRead(structuredClone(run), SCRIPT.now);
   model.threadRead(thread);
-  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  expect(recipientsOf(model)).toMatchObject([{ agent_profile: null, icon: null }]);
   node.seats = [seat];
   model.runRead(structuredClone(run), SCRIPT.now);
-  expect(recipientsOf(model)).toMatchObject([{ runner: "maker", icon: "sprout" }]);
-  node.seats.push({ ...seat, role: "reader", runner: "other" });
+  expect(recipientsOf(model)).toMatchObject([{ agent_profile: "maker", icon: "sprout" }]);
+  node.seats.push({ ...seat, role: "reader", agent_profile: "other" });
   model.runRead(run, SCRIPT.now);
-  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  expect(recipientsOf(model)).toMatchObject([{ agent_profile: null, icon: null }]);
   const stopped = momentCalled("stopped_at_the_failure");
   model.runRead(stopped.run, SCRIPT.now);
   model.threadRead(stopped.thread);
   expect(recipientsOf(model)).toMatchObject([
-    { runner: null, icon: null },
-    { runner: null, icon: null },
+    { agent_profile: null, icon: null },
+    { agent_profile: null, icon: null },
   ]);
 });
 

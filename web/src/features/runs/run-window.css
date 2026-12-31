@@ -17,7 +17,8 @@
   position: relative;
   display: grid;
   flex: 1;
-  grid-template: "head" auto "thread" minmax(0, 1fr) "foot" auto / minmax(0, 1fr);
+  --thread-floor: 0px;
+  grid-template: "head" auto "thread" minmax(var(--thread-floor), 1fr) "foot" auto / minmax(0, 1fr);
   min-height: 0;
   padding-bottom: var(--keyboard-inset, 0px);
   font-size: 14px;
@@ -1386,20 +1387,19 @@ button.run-earlier-line:hover {
   font-weight: 600;
   color: var(--s-ink-primary);
 }
-/* Open, they can ask for more height than there is. Only what scrolls gives way, so that the answers
-   stay in sight. */
-.run-window:has(.run-ways) {
-  grid-template-rows: auto minmax(0, 1fr) minmax(0, auto);
+/* Long questions and the expanded choices scroll while the answers stay in sight. */
+.run-window:has(.run-ways, .run-asked) {
+  grid-template-rows: auto minmax(var(--thread-floor), 1fr) minmax(0, auto);
 }
 .run-foot .writing-box:has(.run-ways) {
   max-height: none;
 }
-:is(.run-foot, .run-foot > .run-col, .run-foot .writing-box, .run-box):has(.run-ways) {
+:is(.run-foot, .run-foot > .run-col, .run-foot .writing-box, .run-box):has(.run-ways, .run-asked) {
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
-.run-box:has(.run-ways) > :not(.run-above) {
+.run-box:has(.run-ways, .run-asked) > :not(.run-above) {
   flex: none;
 }
 .run-above:has(> .run-ways) {
@@ -1718,7 +1718,7 @@ button.run-to:hover,
   filter: brightness(0.92);
 }
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .runner-face {
+  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .agent_profile-face {
     transform-origin: 24% 38%;
     animation: run-greet 600ms var(--s-ease-standard);
   }
@@ -2546,6 +2546,40 @@ button.run-to:hover,
     content: "";
   }
 }
+/* Keep the question, the answers and a portion of the thread together in landscape. */
+@media (height <= 640px) {
+  .run-window {
+    --thread-floor: min(16dvh, 100px);
+    overflow-y: auto;
+  }
+  .run-head {
+    padding-block: 6px 4px;
+  }
+  .run-title > h1 {
+    -webkit-line-clamp: 1;
+  }
+  .run-head .route-rail {
+    margin-top: 3px;
+  }
+  .run-foot {
+    padding-block: 4px max(6px, env(safe-area-inset-bottom));
+  }
+  .run-asked {
+    padding-block: 7px;
+  }
+  .run-above:has(.run-asked) {
+    min-height: 52px;
+  }
+  .run-box:has(.run-asked) > .run-text {
+    min-height: 38px;
+    max-height: 44px;
+    padding-block: 6px;
+  }
+  .run-bar {
+    padding-block: 4px 7px;
+  }
+}
+
 @media print {
   .run-window,
   .run-scroll,

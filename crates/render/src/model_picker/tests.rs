@@ -171,7 +171,7 @@ fn a_provider_says_whether_it_can_be_used_in_the_words_of_the_picker() {
         available: code != Some("provider_binary_not_found"),
         hosts: Vec::new(),
         loopback_ipc: false,
-        runner_models: BTreeMap::new(),
+        agent_profile_models: BTreeMap::new(),
         gateway: None,
         issues: code
             .map(|code| LaunchIssueView {

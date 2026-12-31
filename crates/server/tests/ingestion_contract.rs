@@ -41,7 +41,7 @@ const TEST_CFG: &str = r#"version: 1
 commands:
   ok:
     cmd: "true"
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -429,7 +429,7 @@ nodes:
         (
             "edit-agent",
             r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   edit: { kind: agent, permissions: edit, network: none, scope: ["src/**"], prompt: "Edit." }
 "#,
@@ -437,7 +437,7 @@ nodes:
         (
             "network-agent",
             r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   net: { kind: agent, permissions: read, network: open, prompt: "Read." }
 "#,
@@ -453,7 +453,7 @@ nodes:
         (
             "standby-command-before-approval",
             r#"version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   inspect:
     kind: agent
@@ -468,7 +468,7 @@ nodes:
         (
             "parallel-branch-bypass",
             r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   a-gate:
     kind: gate
@@ -510,7 +510,7 @@ nodes:
 
     // Safe read-only network:none agent followed by `ask: always` gate followed by edit passes!
     let safe_yaml = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   triage:
     kind: agent

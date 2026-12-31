@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::event::{Event, EventBody};
-use yunta_domain::id::{NodePath, RunnerName, SessionId, TaskId};
+use yunta_domain::id::{AgentName, NodePath, SessionId, TaskId};
 
 /// What a session works on: a step, one of its tasks, or one of its reviews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub(crate) struct Work<'e> {
     pub(crate) step: &'e NodePath,
     pub(crate) task: Option<&'e TaskId>,
     /// The reviewer that owes it, in a step with several.
-    pub(crate) role: Option<&'e RunnerName>,
+    pub(crate) role: Option<&'e AgentName>,
 }
 
 impl<'e> Work<'e> {

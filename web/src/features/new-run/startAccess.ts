@@ -1,11 +1,11 @@
+import { useProjectChoices } from "../../components/projectChoices";
 import { hasMinimumRole } from "../../protocol/client";
 import type { RunView } from "../../protocol/generated";
 import { useMaintenanceState, useWorkspaceAccess } from "../../protocol/queries";
-import type { Notice, Target } from "./newRun";
+import type { Notice } from "./newRun";
 
 /** Where a draft starts its run, and what the person on the screen may do there. */
 export interface StartAccess {
-  readonly target: Target;
   /** Why they may not start, or `null` when they may or nothing says it yet. */
   readonly refusal: Notice | null;
   /** Whether the daemon answers what they ask to read. */
@@ -18,13 +18,13 @@ export interface StartAccess {
 export function useStartAccess(earlier: RunView | undefined): StartAccess {
   const { initQuery, maintenanceReason } = useMaintenanceState();
   const access = useWorkspaceAccess(!maintenanceReason, { run: earlier });
-  const { activeProject: project, activeWorkspace: workspace, canStart } = access;
+  const { status } = useProjectChoices();
   const role = initQuery.data?.role;
-  const reading = initQuery.isLoading || (workspace !== null && access.isLoading);
+  const reading = initQuery.isLoading || (earlier ? access.isLoading : status === "loading");
+  const canStart = access.canStart && (earlier !== undefined || status === "ready");
   const mayRead = !maintenanceReason && !reading && canStart;
   const mayStart = mayRead && hasMinimumRole(role, "runner");
   return {
-    target: { project, workspace },
     refusal: mayStart || reading ? null : refusal(Boolean(maintenanceReason), canStart),
     mayRead,
     mayStart,

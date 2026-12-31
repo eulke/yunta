@@ -1011,7 +1011,12 @@ fn render_inspector(
     } else if let Some(active) = run.sessions.iter().find(|s| s.active) {
         if let Some(talk) = conversation_of(&run.sessions, &active.id) {
             let role = role_of(&talk);
-            let who = crate::theme::with_runner(role, Some(role), &active.runner, active.icon);
+            let who = crate::theme::with_agent_profile(
+                role,
+                Some(role),
+                &active.agent_profile,
+                active.icon,
+            );
             let session = format!("{} / {who}", talk.first().node);
             facts.add("Session", theme.words(&session), Tone::Default);
             facts.add_models("Model", &talk.figure());

@@ -1,5 +1,5 @@
 //! `cargo xtask web`: verifies schemas, TypeScript SDK, and Surco tokens, builds
-//! the lazy `yunta-domain-wasm` module (`<= 370 KiB` gz), runs TypeScript typechecking,
+//! the lazy `yunta-domain-wasm` module, runs TypeScript typechecking,
 //! Biome linting, Vitest unit tests, and Vite production bundling into `target/web-dist/`,
 //! and enforces the `<= 250 KiB` gzipped initial route bundle budget.
 
@@ -16,11 +16,9 @@ use wasm_bindgen_cli_support::Bindgen;
 
 use crate::{schema, sdk, tokens, workspace_root, Mode};
 
-/// Maximum compressed lazy `domain-wasm` download budget in bytes (376 KiB): the module weighs
-/// about 371 KiB built without `wasm-opt`, as CI builds it, and the rest is room for the
-/// messages of the domain's next rules. A dependency that does not belong in the browser costs
-/// far more than that room, which is what the budget catches.
-const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 376 * 1024;
+/// Workflow roles, their bindings, and editor checks bring the lazy module to 387 KiB
+/// compressed. Five KiB allow for diagnostics while catching a new browser dependency.
+const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 392 * 1024;
 
 /// Maximum compressed initial entry route (JS + CSS) budget in bytes (250 KiB).
 const MAX_INITIAL_BUNDLE_GZIP_BYTES: usize = 250 * 1024;
@@ -37,8 +35,8 @@ pub fn run() -> Result<(), String> {
 }
 
 /// Builds `crates/domain-wasm` under `[profile.wasm-release]`, generates ESM web
-/// bindings via pinned `wasm-bindgen-cli-support`, runs `wasm-opt -Oz` when
-/// installed, and enforces the [`MAX_DOMAIN_WASM_GZIP_BYTES`] gzipped ceiling.
+/// bindings via pinned `wasm-bindgen-cli-support`, and enforces the
+/// [`MAX_DOMAIN_WASM_GZIP_BYTES`] gzipped ceiling.
 pub fn build_domain_wasm(root: &Path) -> Result<(), String> {
     verify_wasm_bindgen_lock_match(root)?;
     let status = Command::new("cargo")
@@ -79,19 +77,8 @@ pub fn build_domain_wasm(root: &Path) -> Result<(), String> {
         .map_err(|err| format!("wasm-bindgen generation failed: {err}"))?;
 
     let bg_wasm = out_dir.join("yunta_domain_wasm_bg.wasm");
-    if which::which("wasm-opt").is_ok() {
-        let opt_status = Command::new("wasm-opt")
-            .args(["-Oz", "--strip-debug", "--strip-producers"])
-            .arg(&bg_wasm)
-            .arg("-o")
-            .arg(&bg_wasm)
-            .status()
-            .map_err(|err| format!("cannot run wasm-opt: {err}"))?;
-        if !opt_status.success() {
-            return Err(format!("wasm-opt -Oz failed with status {opt_status}"));
-        }
-    }
-
+    // Measure and ship the same bytes on every host. An ambient wasm-opt can shrink
+    // the raw module while increasing its compressed download.
     let wasm_bytes =
         fs::read(&bg_wasm).map_err(|err| format!("cannot read {}: {err}", bg_wasm.display()))?;
     let gzip_bytes = gzip_len(&wasm_bytes)?;

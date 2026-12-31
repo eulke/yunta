@@ -391,7 +391,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,

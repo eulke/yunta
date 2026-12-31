@@ -276,7 +276,7 @@ describe("Connector programs", () => {
     expect(button("Set up GitHub").disabled).toBe(false);
   });
 
-  it("installs the listed program, authorizes once and saves links separately", async () => {
+  it("installs the listed program and authorizes once without assigning any projects", async () => {
     const { rpc, calls, dirty, saved, accounts } = page(
       fixture({ ...program(forge), state: "available" }),
     );
@@ -294,7 +294,7 @@ describe("Connector programs", () => {
       forge.help,
     );
     expect(screen.getByText(/Keychain/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     forgeFields();
     expect(dirty).toHaveBeenLastCalledWith(true);
     rpc
@@ -302,7 +302,7 @@ describe("Connector programs", () => {
       .mockResolvedValueOnce(fixture(program(forge, connection())));
     submitForge();
     expect(secret.value).toBe("");
-    await screen.findByText(/Choose a repository and its Yunta projects/);
+    await screen.findByText("0 of 3 repositories linked");
     expect(document.activeElement?.textContent).toContain("Acme");
     expect(calls("connector.authorize")).toEqual([
       {
@@ -319,21 +319,9 @@ describe("Connector programs", () => {
     expect(dirty).toHaveBeenLastCalledWith(false);
     expect(screen.queryByLabelText("Webhook secret")).toBeNull();
     expect(calls("connector.configure")).toEqual([]);
-    click("Add link");
-    change("Search repositories", "core");
-    expect(screen.queryByRole("button", { name: "team/site" })).toBeNull();
-    click("team/core");
-    toggle("west / api");
-    click("Apply");
-    const routes = { a: projects(west) };
-    const running = connection(routes, {
-      listeners: [{ source: "a", port: 8453, running: true, received: false }],
-    });
-    saved(fixture(program(forge, running)));
-    click("Save changes");
-    await screen.findByText("Links saved.");
-    expect(screen.getByRole("link", { name: "Set up delivery" })).toBeTruthy();
-    expect(calls("connector.configure")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
+    expect(screen.getByRole("heading", { name: "team/core" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Link team/core" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Uninstall Forge" })).toBeNull();
     click("Linked accounts");
     expect(accounts).toHaveBeenCalledOnce();
@@ -445,24 +433,47 @@ describe("Connection links", () => {
     host.catalog = { targets: [], teams: [] };
     const { rpc, saved, calls } = page(host);
     await open("Configure Forge");
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(screen.queryByText("Paused")).toBeNull();
     expect(screen.getByText(/Add a project in Yunta/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "team/site" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Link team/site" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     rpc.mockResolvedValueOnce(fixture(program(forge, connection())));
     click("Reload");
-    await screen.findByText(/Choose a repository/);
+    await screen.findByText("0 of 3 repositories linked");
     saved(fixture(program(forge, connection({}, { policy: { routes: {}, sources: [] } }))));
     click("Refresh repositories");
     await screen.findByText(/No repositories found/);
-    click("By project");
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     saved(fixture(program(forge, connection())));
     click("Refresh repositories");
-    await screen.findByRole("button", { name: "Add link" });
+    await screen.findByRole("heading", { name: "team/core" });
     expect(calls("connector.control")).toEqual([
       { connection: "yc-main", revision: 8, action: "refresh" },
       { connection: "yc-main", revision: 8, action: "refresh" },
     ]);
     expect(calls("connector.authorize")).toEqual([]);
+  });
+
+  it("lists authorized repositories before linking and finds results beyond the first page", async () => {
+    const sources = Array.from({ length: 170 }, (_, index) => ({
+      id: `source-${index}`,
+      title: `company/payments-${index}`,
+      facts: {},
+    }));
+    const { calls } = page(
+      fixture(program(forge, connection({}, { policy: { sources, routes: {} } }))),
+    );
+    await open("Configure Forge");
+    expect(screen.getByRole("heading", { name: "company/payments-0" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "company/payments-169" })).toBeNull();
+    change("Search repositories", "  PAYMENTS-169  ");
+    expect(screen.getByRole("heading", { name: "company/payments-169" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Link company/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "By project" })).toBeNull();
+    expect(calls("connector.configure")).toEqual([]);
+    expect(calls("connector.set_project_sources")).toEqual([]);
   });
 
   it("keeps unavailable projects and sources visible until the editor removes them", async () => {
@@ -482,12 +493,9 @@ describe("Connection links", () => {
     await open("Configure Forge");
     expect(screen.getByText(/destinations are unavailable/)).toBeTruthy();
     expect(screen.getByText(/can’t access every linked repository/)).toBeTruthy();
-    click("By project");
-    expect(screen.getByText("archived / api")).toBeTruthy();
-    click("Remove archived / api");
-    expect(button("Save changes").disabled).toBe(true);
-    click("By repository");
-    click("Remove removed");
+    expect(screen.getAllByText(/archived \/ api/)).toHaveLength(2);
+    click("Remove unavailable links");
+    expect(calls("connector.configure")).toHaveLength(0);
     expect(screen.queryByRole("alert")).toBeNull();
     const routes = { a: projects(east), b: projects(west) };
     saved(fixture(program(forge, connection(routes))));
@@ -550,23 +558,13 @@ describe("Connection links", () => {
     expect(calls("connector.list").at(-1)).toEqual({});
   });
 
-  it("edits one set of links from either side and previews only the current scope", async () => {
-    const { rpc, calls, saved } = page(
-      fixture(program(forge, connection({ a: projects(west, east), b: projects(west) }))),
+  it("previews linked destinations without editing them from the account", async () => {
+    const { rpc, calls } = page(
+      fixture(program(forge, connection({ a: projects(east), b: projects(west) }))),
     );
     await open("Configure Forge");
-    click("By project");
-    click("Edit links for west / api");
-    toggle("team/core");
-    toggle("team/app");
-    click("Apply");
-    click("By repository");
-    click("Edit links for team/app");
-    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "west / api" }).checked).toBe(
-      true,
-    );
-    toggle("west / ui");
-    click("Apply");
+    expect(screen.queryByRole("button", { name: /Edit links/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     rpc.mockResolvedValueOnce({ targets: [east] });
     click("Preview team/core");
     await screen.findByRole("checkbox", { name: "east / api" });
@@ -577,17 +575,7 @@ describe("Connection links", () => {
     click("Done");
     expect(calls("connector.preview")).toEqual([{ scope: projects(east) }]);
     expect(calls("connector.configure")).toEqual([]);
-    const routes = { a: projects(east), b: projects(west), c: projects(west, ui) };
-    saved(fixture(program(forge, connection(routes))));
-    click("Save changes");
-    await screen.findByText("Links saved.");
-    expect(calls("connector.configure")).toEqual([{ connection: "yc-main", revision: 8, routes }]);
-    expect(rpc.mock.calls.map(([name]) => name)).toEqual([
-      "connector.list",
-      "connector.preview",
-      "connector.configure",
-      "connector.list",
-    ]);
+    expect(calls("connector.set_project_sources")).toEqual([]);
   });
 
   it("counts overlapping teams once and finds a workspace project among 120 choices", async () => {
@@ -675,7 +663,7 @@ describe("Connection preferences", () => {
     const host = { ...fixture(program(configurable, account)), can_manage: false };
     const { calls, dirty, saved } = page(host);
     await open("Configure Forge");
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     const drafts = screen.getByRole<HTMLInputElement>("checkbox", {
       name: "Include drafts",
       description: "Receive requests from draft issues.",
@@ -706,7 +694,7 @@ describe("Connection preferences", () => {
     expect(dirty).toHaveBeenLastCalledWith(false);
   });
 
-  it("saves links and preferences together and keeps them out of credential entry", async () => {
+  it("saves preferences without submitting project links and keeps them out of credential entry", async () => {
     const account = connection({ a: projects(west) }, { options });
     const { calls, saved } = page(fixture(program(configurable, account)));
     await open("Configure Forge");
@@ -715,37 +703,26 @@ describe("Connection preferences", () => {
     expect(screen.queryByLabelText("Post updates")).toBeNull();
     click("Cancel");
     toggle("Include drafts");
-    click("Add link");
-    click("team/site");
-    toggle("west / ui");
-    click("Apply");
-    const routes = { a: projects(west), b: projects(ui) };
+    expect(screen.queryByRole("button", { name: "Link team/site" })).toBeNull();
+    const routes = { a: projects(west) };
     const next = { drafts: false, updates: "failure" };
     saved(fixture(program(configurable, connection(routes, { revision: 9, options: next }))));
     click("Save changes");
     await screen.findByText("Settings saved.");
     expect(calls("connector.configure")).toStrictEqual([
-      { connection: "yc-main", revision: 8, routes, options: next },
+      { connection: "yc-main", revision: 8, options: next },
     ]);
   });
 
-  it("lets a route editor save only links while preferences stay read-only", async () => {
+  it("shows the catalog to a route editor while preferences stay read-only", async () => {
     const account = connection({}, { options, permissions: { ...permissions, edit_routes: true } });
-    const { calls, saved } = page(fixture(program(configurable, account)));
+    const { calls } = page(fixture(program(configurable, account)));
     await open("Configure Forge");
     expect(screen.getByLabelText("Include drafts").matches(":disabled")).toBe(true);
     expect(screen.getByLabelText("Post updates").matches(":disabled")).toBe(true);
-    click("Add link");
-    click("team/core");
-    toggle("west / api");
-    click("Apply");
-    const routes = { a: projects(west) };
-    saved(fixture(program(configurable, connection(routes, { options }))));
-    click("Save changes");
-    await screen.findByText("Links saved.");
-    expect(calls("connector.configure")).toStrictEqual([
-      { connection: "yc-main", revision: 8, routes },
-    ]);
+    expect(screen.getByText("team/core")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Link team/core" })).toBeNull();
+    expect(calls("connector.configure")).toHaveLength(0);
   });
 
   it("shows an approver the saved values even when there are no links", async () => {
@@ -826,13 +803,22 @@ describe("Account authorization", () => {
     change("App registration", "yc-main");
     expect(screen.queryByLabelText("Webhook secret")).toBeNull();
     change("Installation ID", "999");
-    const added = connection({}, { id: "yc-new", account: "New store", revision: 19 });
+    const added = connection(
+      {},
+      {
+        id: "yc-new",
+        account: "New store",
+        revision: 19,
+        policy: { sources: [{ id: "a", title: "store/shop", facts: {} }], routes: {} },
+      },
+    );
     rpc
       .mockResolvedValueOnce({ kind: "connected", connection: "yc-new" })
       .mockResolvedValueOnce({ ...host, items: [program(forge, first, added)] });
     click("Connect with Forge");
     await screen.findByRole("heading", { name: "New store" });
     expect(screen.getByLabelText<HTMLSelectElement>("Connection").value).toBe("yc-new");
+    expect(screen.getByText("store/shop")).toBeTruthy();
     expect(screen.queryByText("team/core")).toBeNull();
     expect(calls("connector.authorize")).toEqual([
       {
@@ -847,7 +833,7 @@ describe("Account authorization", () => {
     rpc.mockResolvedValueOnce({ ...host, items: [program(forge, first)] });
     click("Reload");
     expect((await screen.findByRole("alert")).textContent).toContain("no longer available");
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     change("Connection", "yc-main");
     expect(screen.getByText("team/core")).toBeTruthy();
   });
@@ -987,8 +973,8 @@ describe("Account authorization", () => {
         },
       },
     ]);
-    expect(button("By Tracker project")).toBeTruthy();
-    expect(button("By Yunta project")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Tracker projects" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "By Yunta project" })).toBeNull();
   });
 });
 
@@ -1200,7 +1186,7 @@ describe("Chat consent", () => {
   });
 });
 
-describe("Delivery and recovery", () => {
+describe("Webhooks and recovery", () => {
   const first = {
     source: "a",
     port: 8432,
@@ -1225,8 +1211,8 @@ describe("Delivery and recovery", () => {
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     page(fixture(program(forge, settings)));
     await open("Configure Forge");
-    expect(screen.getByText("Delivery pending").parentElement?.textContent).toContain("Running");
-    expect(screen.getByText("Delivery verified").parentElement?.textContent).toContain("Stopped");
+    expect(screen.getByText("Webhook pending").parentElement?.textContent).toContain("Running");
+    expect(screen.getByText("Webhook verified").parentElement?.textContent).toContain("Stopped");
     expect(screen.getAllByText("App webhook")).toHaveLength(1);
     click("Copy App webhook address");
     await screen.findByText("Copied", { selector: "button" });
@@ -1287,24 +1273,33 @@ describe("Delivery and recovery", () => {
     expect(writeText).toHaveBeenLastCalledWith("http://127.0.0.1:8433/tracker/webhook");
   });
 
-  it("keeps delivery refresh scoped and protects drafts across a conflicting update", async () => {
+  it("keeps webhook refresh scoped and protects drafts across a conflicting update", async () => {
     const settings = connection({ b: projects(west) }, { listeners: [second] });
-    const host = { ...fixture(program(forge, settings)), organization: "west" };
+    const host = {
+      ...fixture(program({ ...forge, mode: "groups" }, settings)),
+      organization: "west",
+    };
     const { rpc, calls, dirty } = page(host);
     await screen.findByRole("button", { name: "Configure Forge" });
     vi.useFakeTimers();
     click("Configure Forge");
-    click("Edit links for team/site");
+    click("Edit team/site");
     toggle("west / ui");
     click("Apply");
     const verified = { ...settings, listeners: [{ ...second, received: true }] };
-    rpc.mockResolvedValueOnce({ ...host, items: [program(forge, { ...verified, revision: 9 })] });
+    rpc.mockResolvedValueOnce({
+      ...host,
+      items: [program({ ...forge, mode: "groups" }, { ...verified, revision: 9 })],
+    });
     await act(async () => window.dispatchEvent(new Event("focus")));
-    expect(screen.queryByText("Delivery verified")).toBeNull();
-    rpc.mockResolvedValueOnce({ ...host, items: [program(forge, verified)] });
+    expect(screen.queryByText("Webhook verified")).toBeNull();
+    rpc.mockResolvedValueOnce({
+      ...host,
+      items: [program({ ...forge, mode: "groups" }, verified)],
+    });
     await act(async () => vi.advanceTimersByTimeAsync(5000));
-    expect(screen.getByText("Delivery verified")).toBeTruthy();
-    expect(screen.getByText(/west \/ ui/)).toBeTruthy();
+    expect(screen.getByText("Webhook verified")).toBeTruthy();
+    expect(screen.getByText("Selected projects · 2 projects")).toBeTruthy();
     expect(dirty).toHaveBeenLastCalledWith(true);
     await act(async () => vi.advanceTimersByTimeAsync(60000));
     expect(calls("connector.list")).toEqual([
@@ -1440,7 +1435,7 @@ describe("Connection permissions", () => {
       for (const name of [
         "Edit links for team/core",
         "Suspend",
-        "Add link",
+        "Link repositories",
         "Change credentials",
         "Connection access",
         "Connect another",
@@ -1510,7 +1505,7 @@ describe("Connection permissions", () => {
     await screen.findByRole("button", { name: "Approve" });
     expect(screen.queryByRole("button", { name: "Connection access" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Change credentials" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Add link" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link repositories" })).toBeNull();
     saved({ ...host, items: [program(forge, { ...original, revision: 10, access: proposal })] });
     click("Approve");
     await screen.findByText("Connection approved.");
@@ -1584,17 +1579,22 @@ describe("Connection permissions", () => {
     const a = connection({ a: projects(west) });
     const b = connection(
       { b: projects(east) },
-      { id: "yc-second", account: "Second", permissions: { ...permissions, edit_routes: true } },
+      {
+        id: "yc-second",
+        account: "Second",
+        permissions: { ...permissions, edit_routes: true },
+        policy: { sources: repos.filter(({ id }) => id === "b"), routes: { b: projects(east) } },
+      },
     );
-    const { dirty, saved, calls } = page(fixture(program(forge, a, b)));
+    const { dirty, saved, calls } = page(fixture(program({ ...forge, mode: "groups" }, a, b)));
     await open("Configure Forge");
-    click("Edit links for team/core");
+    click("Edit team/core");
     toggle("west / ui");
     click("Apply");
     change("Connection", "yc-second");
     click("Cancel");
     expect(screen.getByLabelText<HTMLSelectElement>("Connection").value).toBe("yc-main");
-    expect(screen.getByText(/west \/ ui/)).toBeTruthy();
+    expect(screen.getByText("Selected projects · 2 projects")).toBeTruthy();
     vi.useFakeTimers();
     change("Connection", "yc-second");
     confirmAction("Discard changes");
@@ -1602,11 +1602,11 @@ describe("Connection permissions", () => {
     expect(dirty).toHaveBeenLastCalledWith(false);
     expect(screen.queryByText("team/core")).toBeNull();
     expect(screen.queryByRole("button", { name: "Change credentials" })).toBeNull();
-    click("Edit links for team/site");
+    click("Edit team/site");
     toggle("west / ui");
     click("Apply");
     const routes = { b: projects(east, ui) };
-    saved(fixture(program(forge, a, connection(routes, b))));
+    saved(fixture(program({ ...forge, mode: "groups" }, a, connection(routes, b))));
     click("Save changes");
     await screen.findByText("Links saved.");
     expect(calls("connector.configure")).toEqual([
@@ -1616,10 +1616,10 @@ describe("Connection permissions", () => {
   });
 
   it("keeps a conflicted edit until the operator confirms reloading the saved links", async () => {
-    const host = fixture(program(forge, connection({ a: projects(west) })));
+    const host = fixture(program({ ...forge, mode: "groups" }, connection({ a: projects(west) })));
     const { rpc, calls, dirty } = page(host);
     await open("Configure Forge");
-    click("Edit links for team/core");
+    click("Edit team/core");
     toggle("west / ui");
     click("Apply");
     rpc.mockRejectedValueOnce(
@@ -1638,7 +1638,7 @@ describe("Connection permissions", () => {
     rpc.mockResolvedValueOnce(host);
     confirmAction("Discard and reload");
     await screen.findByText("team/core");
-    expect(screen.queryByText(/west \/ ui/)).toBeNull();
+    expect(screen.queryByText("Selected projects · 2 projects")).toBeNull();
     expect(calls("connector.configure")).toHaveLength(1);
     expect(dirty).toHaveBeenLastCalledWith(false);
   });

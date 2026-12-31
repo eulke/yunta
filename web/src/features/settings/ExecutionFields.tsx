@@ -218,6 +218,8 @@ export function ProviderFields({
           field={{
             path: [...path, "loads"],
             label: "Load settings from",
+            placeholder: "Use the session setting",
+            resetLabel: "Use the session setting",
             kind: "select",
             options: ["run", "person"],
           }}
@@ -230,6 +232,7 @@ export function ProviderFields({
           field={{
             path: [...path, "gateway", "access"],
             label: "Gateway access",
+            rules: { inherited: "public" },
             kind: "select",
             options: ["public", "private"],
             description: "Defaults to public. Private access permits private gateway addresses.",
@@ -371,7 +374,7 @@ export function CommandFields({
               label: "Test report",
               kind: "select",
               options: ["none", "junit_xml"],
-              description: "Default produces no test report.",
+              rules: { inherited: "none" },
             }}
             values={values}
             change={change}
@@ -381,7 +384,7 @@ export function CommandFields({
               path: [...path, "repeatable"],
               label: "Repeatable",
               kind: "toggle",
-              description: "Off by default.",
+              rules: { inherited: "false" },
             }}
             values={values}
             change={change}
@@ -391,7 +394,7 @@ export function CommandFields({
               path: [...path, "flake_sensitive"],
               label: "Sensitive to flaky results",
               kind: "toggle",
-              description: "Off by default.",
+              rules: { inherited: "false" },
             }}
             values={values}
             change={change}

@@ -13,7 +13,7 @@ use crate::project::{ana, lines, Project};
 use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
 
 const HEADER: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 nodes:
 ";
 

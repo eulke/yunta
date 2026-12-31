@@ -73,7 +73,7 @@ fn run_created_event(run: &RunId) -> Event {
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -1480,7 +1480,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                     (
                         Actor::engine(),
                         EventBody::RunResumed {
-                            runner_override: None,
+                            agent_profile_override: None,
                             step: None,
                             versions: BTreeMap::new(),
                         },
@@ -1534,7 +1534,7 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
     };
     let created = |run: &RunId| vec![run_created_event(run).body];
     let resumed = || EventBody::RunResumed {
-        runner_override: None,
+        agent_profile_override: None,
         step: None,
         versions: BTreeMap::new(),
     };
@@ -1625,7 +1625,7 @@ fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
     let at = Timestamp::from_millis(1_700_000_330_000);
     let noted = |last_seq, delivery: &str| {
         let resumed = EventBody::RunResumed {
-            runner_override: None,
+            agent_profile_override: None,
             step: None,
             versions: BTreeMap::new(),
         };
@@ -1812,7 +1812,7 @@ fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
             let held = row.query_one(holds_it, &[&resumes.as_str()]).await;
             let holder: i32 = held.unwrap().get(0);
             let resumed = EventBody::RunResumed {
-                runner_override: None,
+                agent_profile_override: None,
                 step: None,
                 versions: BTreeMap::new(),
             };
@@ -2792,7 +2792,7 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
             cli: None,
             effort: None,
             review_role: None,
-            runner_name: None,
+            agent_profile_name: None,
             launch: SessionLaunch {
                 sandbox,
                 ..SessionLaunch::example()

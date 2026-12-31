@@ -30,6 +30,7 @@ use std::time::Duration;
 use yunta_bridge::deliveries::Deliveries;
 use yunta_bridge::domain::bridges::{BridgeDescription, BridgeField};
 use yunta_bridge::domain::id::FactName;
+use yunta_bridge::protocol::connectors::manifest::ListenerPurpose;
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 use yunta_bridge::protocol::views::RunView;
 use yunta_bridge::{Bridge, DefaultPlace, RunningBridge};
@@ -48,8 +49,9 @@ const TYPE: FactName = FactName::from_static("type");
 pub struct AppRepository {
     pub installation_id: NonZeroU64,
     pub repository_id: NonZeroU64,
-    /// An authenticated GET of the exact repository name that the forge uses for comments.
-    pub lookup: Arc<reqwest::RequestBuilder>,
+    pub purpose: ListenerPurpose,
+    /// Only a listener with incoming work has credentials for comments.
+    pub lookup: Option<Arc<reqwest::RequestBuilder>>,
 }
 
 impl AppRepository {
@@ -65,7 +67,11 @@ impl AppRepository {
                 "GitHub could not confirm the repository.",
             )
         };
-        let request = self.lookup.try_clone().ok_or_else(unavailable)?;
+        let request = self
+            .lookup
+            .as_ref()
+            .and_then(|lookup| lookup.try_clone())
+            .ok_or_else(unavailable)?;
         let (current, _) = yunta_bridge::managed::page::<Current>(request)
             .await
             .map_err(|_| unavailable())?;
@@ -155,14 +161,16 @@ pub async fn start(
         poll_interval,
         ..
     } = github.config;
-    let of_runs = Arc::clone(&github);
-    let on_event = move |event| {
-        let github = Arc::clone(&of_runs);
-        async move { github.tell(event).await }
-    };
-    running
-        .follow(reader.clone(), poll_interval, on_event)
-        .await?;
+    if github.purpose().accepts_work() {
+        let of_runs = Arc::clone(&github);
+        let on_event = move |event| {
+            let github = Arc::clone(&of_runs);
+            async move { github.tell(event).await }
+        };
+        running
+            .follow(reader.clone(), poll_interval, on_event)
+            .await?;
+    }
     running
         .listen(listen, webhook::routes(Arc::clone(&github)))
         .await?;
@@ -170,6 +178,13 @@ pub async fn start(
 }
 
 impl GitHub {
+    fn purpose(&self) -> ListenerPurpose {
+        self.config
+            .installation
+            .as_ref()
+            .map_or(ListenerPurpose::Work, |app| app.purpose)
+    }
+
     /// The same pull request URL can appear on runs from different connections. A managed
     /// listener also needs a reference that names this connection and its repository.
     fn handles(&self, run: &RunView) -> bool {

@@ -60,7 +60,7 @@ fn open(
         editor.expect("the layer is open").saved_source = source;
     });
     s.ui.simulate_accessibility_activation();
-    s.click("settings-section-Permissions");
+    s.choose_section("settings-section-Permissions");
     s
 }
 
@@ -277,6 +277,11 @@ fn what_a_stricter_layer_rules_out_says_why_and_is_not_picked(cx: &mut TestAppCo
     assert_eq!(s.written(), "never");
     rules_out(&mut s, NEVER);
     assert_eq!(s.written(), "never");
+    s.click(RESET);
+    assert!(s.written().is_null());
+    assert_eq!(s.picked(), [ASK]);
+    assert_eq!(s.says(RESET), None);
+    assert!(s.cases().is_empty());
 }
 
 /// A person who looks at a project that is stricter than they are reads it in their own settings.
@@ -312,7 +317,16 @@ fn an_empty_list_is_not_saved_and_the_field_says_what_it_lacks(cx: &mut TestAppC
     lacks(&mut s);
     s.enter(FIRST, "  ");
     lacks(&mut s);
+    s.choose_section("settings-section-General");
+    assert_eq!(
+        s.hears("settings-section").description,
+        "Unfinished edits in Permissions"
+    );
+    assert_eq!(s.saves(), "ask");
+    s.choose_section("settings-section-Permissions");
+    lacks(&mut s);
     s.enter(FILES, "4");
+    assert!(s.hears("settings-section").description.is_empty());
     assert_eq!(s.says("settings-leeway-needs"), None);
     assert_eq!(s.written(), json!({ "ask_after_files": 4 }));
     s.enter(FILES, "");

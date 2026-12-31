@@ -115,7 +115,7 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**. The title names the project the run works in and the branch it starts from. Choose either one to change it. With workspaces, the project list shows the projects of each one and leads to **Manage workspaces**.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. Select the project in the title to choose another checkout, then choose its branch. To add a local project, drop a Git repository folder into the window. With workspaces, the project list groups projects and leads to **Manage workspaces**. Describe the work, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**.
 
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
@@ -128,8 +128,8 @@ The buttons under the text hold the rest. Each one shows when there is something
 The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
-- When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it, with your plans and [what each model costs](costs-and-limits.md#where-the-price-comes-from). There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
-- When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
+- When a model or one of its fallbacks cannot launch on the daemon’s machine, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the agent profiles that use it, with your plans and [what each model costs](costs-and-limits.md#where-the-price-comes-from). There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
+- If a role lacks a profile or its assignment is invalid, choose **Open agent settings**. When the notice offers separate actions, choose the project or personal layer. After saving, choose **Back to New run** to return to the request and check it again.
 - The run opens as soon as the daemon accepts the request, ready for you to write to its agent. You can leave the screen or switch daemons meanwhile. If the connection drops, check your runs on the original daemon before retrying. Retrying the same draft reuses its request key. A different daemon or a restart can give you a second run.
 - A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The run says it over the box.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
@@ -138,8 +138,8 @@ The line under the box says what the run does and when it asks you. The steps be
 
 Open **Model** under the text. Each provider lists the newest version of each family, and **older versions** opens the rest. Type in **Search models** to find one by its name, its ID or its provider. Under the list, **Effort** offers the levels that model has. **Model default is Medium** goes back to the level the model comes with.
 
-- When the steps use different runners, the panel starts with **All steps** and a row for each runner, with the steps that share it. Open **All steps** to pick one model for the whole run, or a row to change only its steps. **Choose by step** splits a row that covers several steps.
-- Reviewers that must differ keep their own rows, even when their runner also works in other steps. A model another reviewer uses cannot be picked for them.
+- When the steps use different roles, the panel shows **All steps** and a row for each role. Two roles that share an agent profile still have separate rows. Open **All steps** to pick one model for the whole run, or a row to change only its steps. **Choose by step** splits a row that covers several steps.
+- Reviewers that must differ keep their own rows, even if other steps use the same role. Choose a different model or provider for each, as the workflow requires.
 - A provider that cannot start says why under its name, such as **Not signed in**, and its models cannot be picked. The last line of a provider counts the models your organization does not allow, and a search finds each one with that reason.
 - **Ran out of quota** beside a provider describes a past refusal, and its models can still be picked. The warning under the box says which steps would go on with another model and where the run would stop.
 - **Workflow default** marks what the workflow runs without a choice. **Back to the defaults** undoes every choice.
@@ -148,22 +148,26 @@ Open **Model** under the text. Each provider lists the newest version of each fa
 
 ### Change settings
 
-Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project in New run. **Person** applies to the local host. A remote server keeps personal configuration private. **Organization** shows the policy in read-only mode. Editing requires administrator access.
+Open **Settings** with **Cmd+,** or **Ctrl+,**. Under **Agents & Delivery**, choose the owner to set defaults for its projects. **Projects** lets you choose a checkout under **Project exceptions** without changing the target in **New run**. **Personal host** is private to this computer. **Policy** is read-only.
 
-1. Find a setting by name or choose a section. With a scope tab focused, use the left and right arrows to switch layers. Unapplied fields stay with their project and scope.
-2. Pick a value or choose **Edit**. Check the inherited value, the effective result, and any restrictions the daemon reports. **Reset** or **Inherit** removes an override. Clearing a number keeps the editor open. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
+To publish pull requests, choose **Delivery** under **Agents & Delivery**, then **Pull requests…**. Review the projects and open pull requests before you confirm the provider. Under **Projects**, choose the project and open **Pull requests…** to review its repository and account. Confirm access or request approval. These actions leave your draft intact. Connect a missing account in Yunta Web under **Settings → Connectors**.
+
+1. Move between tabs with the left and right arrows. Open **Settings section** beside search, move with the up and down arrows and press **Enter**. Search finds fields across sections. Choosing a section clears the search. Drafts stay with their owner or project.
+2. A switch shows the effective value. Clear the box beside it to keep the value here and unlock the switch. Check it again to follow the default. When a rule locks the switch, the box appears only if you have a saved exception to remove. For other fields, pick a value or choose **Edit**. Use **Reset** to remove an exception. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
 3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
 
 Under **Limits**, each limit of cost and tokens is one line with two amounts, such as `$25` and `40M`. **Edit** opens both. An empty amount is no limit. [How limits work](costs-and-limits.md#set-a-limit)
 
-Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
+Under **Agent profiles**, each row shows a profile’s model rule, the current version and what takes over **If it can't run**.
 
-- Select the icon beside a runner to edit its [identity](../reference/language.md#runner-identity). Choose an icon and write how it should work in **Personality**. **Done** keeps the edit in the draft. **Escape** cancels it. Choose **Default** and clear the text to reset both. **Review changes** and **Save** include the edit while it is open.
-- Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
-- Open **If it can't run** to choose who takes over, in order: other runners, or a model of any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [level of the runner](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
-- **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
+- Select the icon beside a profile to edit its [identity](../reference/language.md#agent-profile-identity). Choose an icon and write how it should work in **Personality**. **Done** keeps the edit in the draft. **Escape** cancels it. Choose **Default** and clear the text to reset both. **Review changes** and **Save** include the edit while it is open.
+- Open a profile’s model to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
+- Open **If it can't run** to choose who takes over, in order. Add other agent profiles or a model from any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [profile’s effort level](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
+- **Add agent profile** asks for a name and a model. The **×** of a row removes a profile from this layer and asks first when another profile falls back to it.
 - A row says when a newer version than its fixed one is out.
+
+Under **Workflow roles**, choose **Add role assignment**. Enter the [role](../reference/language.md#workflow-roles-and-agent-profiles) that the workflow asks for, such as `reviewer`, and select an agent profile, such as `auditor`. In **Advanced YAML**, the same choice reads `assignments: { reviewer: auditor }`. **Reset** clears just this layer’s assignment.
 
 Under **Permissions**, choose what a step does [when it needs something outside its plan](web.md#when-a-step-needs-something-outside-the-plan).
 
@@ -177,6 +181,6 @@ Select a workflow to open it in **Workflow Studio**. Use **← Workflows** above
 
 Select a gate and press the number next to an option. Change its label, destination or limit. Choose **Apply** or press **Cmd+Enter** or **Ctrl+Enter**. Review the YAML, undo any unwanted change, then choose **Check** and **Save**. If a property is still open, apply or cancel it first. See [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
 
-Select a step to choose its runner among the ones of the project, each with the model it runs. A workflow names a runner and never a model, so each project runs it with its own models. A step that does not write can have several reviewers. With no node selected, the inspector shows the runner of every step that names none. A runner the project does not have stays marked, and **Open Settings** goes to the runners of the project.
+Select an agent or task step to choose its role. A read-only agent can have several reviewers. With no node selected, the inspector shows the default role that other steps inherit. To see which profile a role selects, [preview the run](#choose-the-models-of-a-run). **Open Settings** takes you to the project’s agent profiles.
 
 [Find a desktop build](../compatibility.md#platform-and-artifact-matrix) · [Connect a team server](server.md) · [Open the same run in a browser](web.md)

@@ -28,7 +28,7 @@ use yunta_domain::workflow::parse_workflow;
 /// A plan two nodes build, beside a check that reads the plan and one that reads nothing.
 const TWO_BUILDS: &str = r#"
 version: 1
-defaults: {runner: builder, on_failure: {"*": ask}}
+defaults: {role: builder, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   build: {kind: tasks, plan: nodes.plan.tasks, prompt: Build}
@@ -86,7 +86,7 @@ impl Log {
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -454,7 +454,7 @@ fn a_failed_node_waits_for_the_answers_about_the_plan_its_route_writes_again() {
         checked(&format!(
             r#"
 version: 1
-defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+defaults: {{role: builder, on_failure: {{"*": ask}}}}
 nodes:
   read: {{kind: agent, prompt: Read, outputs: {{summary: text}}}}
   plan: {{kind: agent, prompt: Plan, context: [nodes.read.summary], outputs: {{tasks: tasks}}}}
@@ -712,7 +712,7 @@ fn a_run_at_rest_is_stopped_resumed_and_ended() {
         log.write(stop);
         assert_eq!(log.stands(), (RunStatus::Stopped, false));
         let resumed = EventBody::RunResumed {
-            runner_override: None,
+            agent_profile_override: None,
             step: None,
             versions: BTreeMap::new(),
         };

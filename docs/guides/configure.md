@@ -1,6 +1,6 @@
 # Configure a repository for real changes
 
-Start with a Git repository that has an initial base commit. Decide which runner role executes each job, which test command proves a change works, and how pull requests publish.
+Start with a Git repository that has an initial base commit. Decide which agent profile handles each workflow role, which test command proves a change works, and how pull requests publish.
 
 ## Install Yunta
 
@@ -33,31 +33,35 @@ yunta init
 yunta list
 ```
 
-Initialization creates `.yunta/config.yaml` and installs `starter` and [`workflow-builder`](writing-workflows.md#build-a-workflow-from-an-example). **New run** offers the same in the browser, Desktop and the terminal to an administrator of a repository with nothing set up, and shows the file before it writes it. If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
+Initialization creates `.yunta/config.yaml` and installs `starter` and [`workflow-builder`](writing-workflows.md#build-a-workflow-from-an-example). The generated `starter_agent_profiles` fill gaps in your profiles. A shared profile with the same name takes precedence. **New run** offers initialization to an administrator in an unconfigured repository and shows the file before writing it. To try a local decision without a provider, follow the [5-minute quickstart](../tutorial.md).
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Person** for your own machine when you connect locally.
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. Open **Settings** and select **Personal**, **Server** or your organization. Configure **Agents** once for these projects.
 
-1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Follow the CLI's default, the newest version of a family such as Opus, or one version you choose.
-2. In **Commands**, add `test` and enter the command that tests your repository.
-3. Check the effective values before you save. An organization limit can still cap a value you enter. Reset a field to remove the override in this layer.
-4. Review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
+1. In **Agent profiles**, configure `builder` and add `auditor`. For each profile, choose a provider and a model. You can follow the CLI’s default, follow a family such as Opus or select a fixed version.
+2. In **Workflow roles**, choose **Assign role**. Enter `reviewer`, select `auditor` and choose **Add assignment**. Review your changes and save.
+3. Open **Settings → Projects**, select the checkout and open **Commands**. Set `test` to the command that tests your repository.
+4. Check the effective values, review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
 
-**Advanced YAML** opens the same draft. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
+In the project, **YAML** opens the same draft as the fields. Use it to repair a file that fails validation. To keep both the profiles and the test command in the repository, use a project configuration like this one.
 
 ```yaml config=project
 version: 1
-runners:
+agent_profiles:
   builder: { provider: codex }
-  reviewer: { provider: codex }
+  auditor: { provider: codex }
+assignments:
+  reviewer: auditor
 commands:
   test: { cmd: "sh tests/retry.sh" }
 ```
 
-A workflow names a **runner** and each project chooses its model. You can also give the runner an [icon and personality](../reference/language.md#runner-identity) or [pick another model for one run](../reference/cli-and-config.md#pick-the-models-of-one-run).
+A **role** describes a job in a workflow. An **agent profile** says which provider and model do that job. Here, `yunta/fix` uses the profile named `builder` for its `builder` role. The `reviewer` role in `yunta/review` uses `auditor`. The assignment also covers other workflows that ask for `reviewer`, even when they supply a [default model](../reference/language.md#workflow-roles-and-agent-profiles).
 
-To share a runner with your team, save it in **Project** and commit the project configuration. Editing an inherited runner copies its entire definition into this layer. Review the personality before sharing it.
+Set a profile or assignment under the project's **Agents** section when it should differ from the shared choice. Editing a shared profile here copies its entire definition into the repository. Review its [icon and personality](../reference/language.md#agent-profile-identity) before committing. **Reset** removes a project assignment and uses the shared choice again.
+
+Under **General**, a checked **Use default** box keeps the switch at the effective value. Clear it to set a project value, even if it matches today's default. Check it again to remove the exception. Under **Session settings**, a project can isolate the CLI. Only trusted settings can enable personal CLI configuration.
 
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 
@@ -65,7 +69,7 @@ Enter the whole command, including any line breaks. To remove a command, delete 
 
 ### Choose a provider for one run
 
-Open **New run**, pick a workflow and choose the model button under the text. Pick one model for all steps, or one for each step. Steps that require several reviewers keep all their seats. If a provider is unavailable, the screen says so and offers a model that can launch. To add another one, save a runner in Settings and return to your draft.
+Open **New run**, pick a workflow and choose the model button under the text. Pick one model for all steps, or one for each step. Steps that require several reviewers keep all their seats. If a provider is unavailable, the screen says so and offers a model that can launch. To add another one, save an agent profile in **Settings → Agents** and return to your draft.
 
 Your choices apply to this run only. **Workflow default** undoes them.
 
@@ -97,17 +101,17 @@ Questions about a run need no setup when the run uses Claude Code, or Codex 0.17
 
 ```yaml
 version: 1
-runners:
+agent_profiles:
   answers:
     provider: codex
 side_chat:
-  runner: answers
+  agent_profile: answers
   cost_per_day: $1
 ```
 
-- **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
+- **Name an agent profile** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
 - **Give Codex an API key** on Linux, or when it keeps its login in the Keychain. A question cannot use those logins. Declare the key as a [secret of the provider](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets).
-- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the limit of the day. It cannot name the runner or raise the limit.
+- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the limit of the day. It cannot choose the agent profile or raise the limit.
 - **Limit the day** with `cost_per_day`, `tokens_per_day`, or both. Each person has their own 24 hours. Without either, there is no limit.
 - **Nobody can ask** with `sandbox: external`, or while the project is at the [limit of its organization](organizations.md#limit-what-projects-spend).
 
@@ -127,8 +131,8 @@ network:
 `network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Every process Yunta launches and every TLS client of the daemon trust the system's roots plus the bundle's:
 
 - **Every process Yunta launches:** Yunta stages the bundle's certificates (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory, writing each certificate again so that a private key, a comment, or any other text the file holds never reaches a launched process, and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta provider probe`, `yunta doctor --box`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
-- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the price list, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
-- **A bundle that does not load:** When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place. The forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code `1`.
+- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the price list, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
+- **A bundle that does not load:** When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place. Webhook deliveries and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code `1`.
 - **System roots:** The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
 - **The bundle file:** It must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
 - **An issuer the roots lack:** When a session fails and neither the CLI nor the egress proxy says why, Yunta checks the certificate of each model host the session reached with a TLS handshake of its own (through `network.upstream_proxy` when the host is public and one is set) against the roots the session was given. A host whose issuer those roots lack fails the session with `untrusted_certificate`, naming the host and the fix: add that issuer to `network.ca_bundle` and retry.
@@ -187,17 +191,16 @@ yunta check yunta/fix
 | A provider cannot launch | Follow the fix of each issue the preflight and `yunta provider status` name by code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`): the issues a session would be refused with. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. The [recovery table](recovery.md#quick-symptom-table) gives the fix for each login and link issue. (`yunta doctor` can exit `1` even when command-only runs work.) |
 | Sandbox unavailable | Review [OS confinement prerequisites](../explanation/security-and-sessions.md). |
 | Gateway unavailable or denied | Confirm the gateway is listening, test `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy errors. |
-| Unknown runner or command | Match workflow `runner:` and `run:` names to keys under `runners:` and `commands:`. |
+| Unknown agent profile or command | Check the [role assignment or workflow default](../reference/language.md#workflow-roles-and-agent-profiles). Without either, define an agent profile with the same name as the role. Match `run:` to a key under `commands:`. |
 | Wrong base commit or dirty tree | Check `project.base` and `git status`; pass `--base <ref>` or `--with-changes` explicitly when intended. |
 
 ## Take a fix to a pull request
 
-For GitHub delivery, verify the `origin` remote (or `forge.repo`), push access, and daemon credentials (`GITHUB_TOKEN` or `GH_TOKEN` in the daemon environment—keep tokens out of project `.yunta/config.yaml`):
+[Select the provider in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Open **Projects**, select the checkout and confirm the detected repository and account under **Pull requests**. The connector reads the base branch and handles pull requests. The daemon keeps Git fetch and push separate from the connector's grant.
 
-- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS through a host-filtered `GIT_ASKPASS` helper that reads the token from an ephemeral `0600` file, removed when that `git` ends, or when the next daemon starts if a crash left it (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
-- **Non-destructive re-pushes:** Updates to an existing PR branch use `--force-with-lease` pinned to the last SHA Yunta pushed, stopping rather than overwriting external commits.
+For a private repository, configure an SSH remote and make the SSH agent available to the daemon through `SSH_AUTH_SOCK` or set its `GIT_SSH_COMMAND`. The daemon does not use a connector grant or an environment token to authenticate an HTTPS push. Git runs without hooks or HTTP redirects. When updating a branch, Yunta uses `--force-with-lease` with the last commit it pushed to protect other people's commits.
 
-Start the starter fix workflow with explicit human approval:
+Run the starter fix workflow with explicit human approval.
 
 ```sh
 yunta run yunta/fix 'Cap webhook retry backoff at 30 seconds' --ask always

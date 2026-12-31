@@ -1,5 +1,6 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
+mod agent_profiles;
 mod amount_lines;
 mod figure;
 mod leeway;
@@ -10,7 +11,6 @@ mod palette;
 mod popup;
 mod rail;
 mod run;
-mod runners;
 mod runs;
 mod secondary;
 mod settings;

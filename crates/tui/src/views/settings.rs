@@ -1,31 +1,42 @@
-//! Scoped CAS Settings renderer (`Person`, `Project`, `Organization`) with
+//! Scoped Settings renderer for shared defaults, project exceptions and host files with
 //! clamped vertical scrolling, Admin RBAC gating, empty-config initialization,
 //! and advisory YAML migration diff previews.
 
+mod owners;
+
+use crate::settings_calls::Target;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 
 use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
-use crate::state::settings::runners::{runner_line, RunnerLine};
-use crate::state::settings::{line_at, local_value, value_text, Edit, Selection};
+use crate::state::settings::agent_profiles::{agent_profile_line, AgentProfileLine};
+use crate::state::settings::{
+    can_reset, line_at, local_value, resolved, switch_of, value_text, Edit, Selection,
+};
 use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::amount_lines::{self, Amount};
 use crate::views::popup::flow;
 use crate::views::text_box::wrapped;
-use crate::views::{cell_at, leeway, render_cockpit_header, render_status_bar, runners, usage};
+use crate::views::{
+    agent_profiles, cell_at, leeway, render_cockpit_header, render_status_bar, usage,
+};
 use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::Prices;
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
-use yunta_render::runner_settings::{RunnerRef, RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
+use yunta_render::agent_profile_settings::{
+    AgentProfileRef, AgentProfileRow, AgentProfileSettings, FROM_OTHER_LAYERS,
+};
+use yunta_render::settings_navigation::section;
 use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
-/// Renders the three-scope Settings editor screen with clamped viewport scrolling.
+/// Renders the Settings editor screen with clamped viewport scrolling.
 pub(crate) fn render_settings(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -52,8 +63,12 @@ pub(crate) fn render_settings(
 
     render_cockpit_header(frame, header_area, app, theme);
 
+    if app.owners.menu.is_some() {
+        owners::render(frame, body_area, status_area, app, theme);
+        return;
+    }
     let scope = app.settings_scope;
-    let is_admin = app.is_admin();
+    let is_admin = app.can_edit_settings();
     let cfg = app.config_state(scope).clone();
     let advisory_items: Vec<_> = app
         .advisory_config_migrations_for(scope)
@@ -81,7 +96,7 @@ pub(crate) fn render_settings(
         SettingsScope::Project,
         SettingsScope::Organization,
     ];
-    let scope_spans: Vec<Span<'static>> = scopes
+    let mut scope_spans: Vec<Span<'static>> = scopes
         .iter()
         .flat_map(|s| {
             let label = format!(" {} ", s.as_str());
@@ -93,8 +108,27 @@ pub(crate) fn render_settings(
             [Span::styled(label, st), Span::raw(" ")]
         })
         .collect();
+    if scope.named() {
+        let what = match &cfg.target {
+            Some(Target::Owner(_)) => {
+                format!(
+                    " Shared defaults · {}",
+                    counted(app.owners.impact.len(), "project", "projects")
+                )
+            }
+            _ => " Project exceptions".into(),
+        };
+        scope_spans = vec![Span::styled(theme.words(&what), theme.primary())];
+    }
+    if structured && !app.editing_settings {
+        scope_spans.push(Span::styled("  / find or jump", theme.tone(Tone::Accent)));
+    }
     lines.push(Line::from(scope_spans));
-    lines.push(Line::default());
+    if scope == SettingsScope::Organization {
+        lines.push(Line::default());
+    } else {
+        lines.push(Line::styled(owners::SHORTCUTS, theme.tone(Tone::Accent)));
+    }
 
     if scope != SettingsScope::Organization && !is_admin {
         for chunk in hard_wrap_tokens(
@@ -142,7 +176,7 @@ pub(crate) fn render_settings(
                     };
                     for chunk in hard_wrap_tokens(
                         &format!(
-                            "Starter preview: providers [{providers}] | test: {}",
+                            "Starter providers [{providers}] | test {}",
                             preview.test_command
                         ),
                         inner_w,
@@ -220,20 +254,22 @@ pub(crate) fn render_settings(
         }
 
         if let Some(error) = &cfg.fields.error {
-            lines.push(Line::styled(
-                "Advanced YAML · e to repair",
-                theme.tone(Tone::Warning),
-            ));
+            let action = if cfg.loaded {
+                "Advanced YAML · e to repair"
+            } else {
+                "Cannot load settings · r to retry"
+            };
+            lines.push(Line::styled(theme.words(action), theme.tone(Tone::Warning)));
             for chunk in hard_wrap_tokens(error, inner_w) {
                 lines.push(Line::styled(chunk, theme.tone(Tone::Danger)));
             }
         }
-        if !cfg.loaded {
+        if !cfg.loaded && cfg.fields.error.is_none() {
             lines.push(Line::from(Span::styled(
                 truncate_to_width("Loading configuration scope...", inner_w, theme.ellipsis()),
                 theme.muted(),
             )));
-        } else if cfg.source.trim().is_empty() {
+        } else if cfg.loaded && cfg.source.trim().is_empty() {
             let empty_msg = if scope == SettingsScope::Organization || !is_admin {
                 "(empty layer)"
             } else {
@@ -243,7 +279,7 @@ pub(crate) fn render_settings(
                 truncate_to_width(empty_msg, inner_w, theme.ellipsis()),
                 theme.muted(),
             )));
-        } else {
+        } else if cfg.loaded {
             for (i, raw_line) in cfg.source.lines().enumerate() {
                 let formatted = format!("{:>3} | {raw_line}", i + 1);
                 lines.push(Line::from(Span::styled(
@@ -274,7 +310,11 @@ pub(crate) fn render_settings(
 
     let revision = cfg.revision.as_deref().unwrap_or("absent");
     let rev_label = revision.get(..12).unwrap_or(revision);
-    let dirty_tag = if cfg.dirty { " [modified]" } else { "" };
+    let dirty_tag = if cfg.dirty || (scope.named() && cfg.has_settings_edits()) {
+        " [modified]"
+    } else {
+        ""
+    };
     let scroll_tag = if total > inner_h {
         let first_row = app.settings_scroll + 1;
         let last_row = (app.settings_scroll + inner_h).min(total);
@@ -282,12 +322,27 @@ pub(crate) fn render_settings(
     } else {
         String::new()
     };
-    let title = if structured {
+    let title = if scope == SettingsScope::Person {
+        let tag = if cfg.saving { " [saving]" } else { dirty_tag };
+        format!(" Settings · Private host{tag} · Local personal projects{scroll_tag} ")
+    } else if scope.named() {
+        let tag = if cfg.saving { " [saving]" } else { dirty_tag };
+        match &cfg.target {
+            Some(Target::Owner(_)) => format!(" Agents{tag} · {} ", app.owners.label()),
+            Some(Target::Project { name, .. }) => {
+                format!(" Project{tag} · {name} · {} ", app.owners.label())
+            }
+            None => " Settings ".into(),
+        }
+    } else if structured {
         let count = cfg.fields.form.as_ref().map_or(0, |f| f.fields.len());
         let tag = if cfg.saving { " [saving]" } else { dirty_tag };
+        let task = cfg
+            .fields
+            .selected()
+            .map_or("General", |field| section(&field.section));
         format!(
-            " Settings · {}{tag} · {}/{} ",
-            scope.as_str(),
+            " Settings · {task}{tag} · {}/{} ",
             cfg.fields.cursor + 1,
             count
         )
@@ -326,7 +381,9 @@ pub(crate) fn render_settings(
         .collect();
     frame.render_widget(Paragraph::new(visible).block(block), body_area);
 
-    let mode = if app.editing_settings {
+    let mode = if matches!(app.editing_field, Some(Edit::Search(_))) {
+        "FIND"
+    } else if app.editing_settings {
         "EDIT"
     } else {
         "SETTINGS"
@@ -339,15 +396,25 @@ pub(crate) fn render_settings(
                 adding: Some(_), ..
             } => "Type to filter  ↑↓ choose  Enter use  Esc back",
             Edit::Order { .. } | Edit::Remove { .. } => "Enter confirm  Esc cancel",
-            Edit::Name("runners") => "Enter choose its model  Esc cancel",
+            Edit::Name("agent_profiles") => "Enter choose its model  Esc cancel",
+            Edit::Name(yunta_render::role_assignments::KEY) => "Enter choose profile  Esc cancel",
             _ => "Enter keep · Esc cancel · Ctrl+U clear",
         }
     } else if structured && is_admin {
-        match cfg.fields.selected().and_then(runner_line) {
-            Some(RunnerLine::Runner(_)) => "Enter open  f identity  w save  ? keys",
-            Some(RunnerLine::Add) => "Enter add runner  w save  Tab scope  ? keys",
-            None => "Enter edit  x reset  w save  Tab scope  ? keys",
+        match cfg.fields.selected().and_then(agent_profile_line) {
+            Some(AgentProfileLine::AgentProfile(_)) => "Enter open  f identity  w save  ? keys",
+            Some(AgentProfileLine::Add) => "Enter add profile  w save  Tab scope  ? keys",
+            None if cfg
+                .fields
+                .selected()
+                .is_some_and(|field| field.kind == "add_assignment") =>
+            {
+                "Enter assign role  w save  Tab scope  ? keys"
+            }
+            None => field_keys(&cfg.fields),
         }
+    } else if structured {
+        "↑↓ move  Tab scope  r reload  y YAML  ? keys"
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
         "y fields  e $EDITOR  w save  Tab scope  ? keys"
     } else if app.editing_settings {
@@ -368,12 +435,48 @@ pub(crate) fn render_settings(
         "Tab scope | e $EDITOR | i line | w save CAS | j/k scroll | r reload | ? keys"
     };
     let hints = with_keys(hints, theme);
-    render_status_bar(frame, status_area, mode, scope.as_str(), &hints, theme);
+    let hints = if scope.named() {
+        hints.replace("Tab scope", "Tab owners")
+    } else {
+        hints
+    };
+    let status_scope = if structured { "" } else { scope.as_str() };
+    render_status_bar(frame, status_area, mode, status_scope, &hints, theme);
     if let Some(row) = selected {
         // The border of the list and the sign of the cursor go before a line.
         let anchor = cell_at(body_area, 3, row + 1);
-        runners::paint_open(frame, app, anchor, area, theme);
+        agent_profiles::paint_open(frame, app, anchor, area, theme);
         leeway::paint_open(frame, app, anchor, area, theme);
+    }
+}
+
+fn field_keys(fields: &crate::state::settings::Fields) -> &'static str {
+    let Some((form, field)) = fields.form.as_ref().zip(fields.selected()) else {
+        return "Tab scope  ? keys";
+    };
+    let reset = can_reset(form, field).is_ok()
+        || (field.leeway.is_some() && fields.leeway().is_some_and(|v| v.is_set_here()));
+    if let Some(switch) = switch_of(form, field) {
+        if switch.blocked.is_some() {
+            return match switch.use_default {
+                Some(false) => "d Use default  w save  Tab scope  ? keys",
+                None if reset => "x Use default  w save  Tab scope  ? keys",
+                _ => "w save  Tab scope  ? keys",
+            };
+        }
+        return match switch.use_default {
+            Some(true) => "d pin value  w save  Tab scope  ? keys",
+            Some(false) => "Space toggle  d Use default  w save  ? keys",
+            None if reset => "Space toggle  x Use default  w save  ? keys",
+            None => "Space toggle  w save  Tab scope  ? keys",
+        };
+    }
+    match (field.kind.as_str(), reset) {
+        ("toggle", false) => "Tab scope  ? keys",
+        ("toggle", true) => "x Use default  w save  Tab scope  ? keys",
+        ("command", true) => "Enter edit  x remove  w save  Tab scope  ? keys",
+        (_, true) => "Enter edit  x Use default  w save  ? keys",
+        (_, false) => "Enter edit  w save  Tab scope  ? keys",
     }
 }
 
@@ -545,23 +648,44 @@ fn render_fields(
     let (Some(form), Some(field)) = (&fields.form, fields.selected()) else {
         return None;
     };
-    let runner_rows = fields.runners.settings.runners();
-    let columns = runners::Columns::of(&runner_rows, width);
-    let row_of = |field: &ConfigField| -> Option<&RunnerRow> {
-        let Some(RunnerLine::Runner(runner)) = runner_line(field) else {
+    let agent_profile_rows = fields.agent_profiles.settings.agent_profiles();
+    let columns = agent_profiles::Columns::of(&agent_profile_rows, width);
+    let row_of = |field: &ConfigField| -> Option<&AgentProfileRow> {
+        let Some(AgentProfileLine::AgentProfile(agent_profile)) = agent_profile_line(field) else {
             return None;
         };
-        runner_rows.iter().find(|row| row.runner == runner)
+        agent_profile_rows
+            .iter()
+            .find(|row| row.agent_profile == agent_profile)
     };
     let outside_plan = fields.leeway();
     let on_outside_plan = outside_plan.as_ref().filter(|_| field.leeway.is_some());
     let mut bottom = vec![Line::default()];
-    let detail = match (row_of(field), on_outside_plan, &field.effective) {
-        (Some(row), ..) => runners::about(row, fields.runners.part_of(&row.runner)),
+    let detail = match (row_of(field), on_outside_plan, field.effective.as_deref()) {
+        (Some(row), ..) => {
+            agent_profiles::about(row, fields.agent_profiles.part_of(&row.agent_profile))
+        }
         (None, Some(view), _) if !view.setting.status.is_empty() => {
             format!("{} · {}", view.path(), view.setting.status)
         }
+        (None, _, None) if field.kind == "add_assignment" => field.section.clone(),
         (None, _, None) | (None, Some(_), _) => field.path.join("."),
+        (None, None, Some(v))
+            if (field.kind == "toggle" || field.kind == "select" || !field.options.is_empty())
+                && local_value(form, &field.path).is_none_or(|value| value_text(value) == v) =>
+        {
+            field.path.join(".")
+        }
+        (None, None, Some(_)) if field.kind == "toggle" => {
+            let request = local_value(form, &field.path)
+                .map(value_text)
+                .unwrap_or_default();
+            format!(
+                "{} · Requested {}",
+                field.path.join("."),
+                readable(field, &request)
+            )
+        }
         (None, None, Some(v)) => format!(
             "{} · Effective: {}",
             field.path.join("."),
@@ -677,7 +801,8 @@ fn render_fields(
             {
                 bottom.push(Line::styled(chunk, accent));
             }
-            if let (Some(at), Some(menu)) = (edit.menu_cursor(), app.settings_menu(edit)) {
+            if let Some(menu) = app.settings_menu(edit) {
+                let at = menu.cursor(edit);
                 bottom.push(Line::styled(
                     truncate_to_width(&menu.hint, width, theme.ellipsis()),
                     theme.muted(),
@@ -693,21 +818,27 @@ fn render_fields(
                     let prefix = if i == at { theme.cursor_glyph() } else { " " };
                     let style = if i == at {
                         theme.selected()
-                    } else if matches!(row.action, Selection::Blocked(_)) {
+                    } else if matches!(row.action, Selection::Blocked { .. }) {
                         theme.muted()
                     } else {
                         theme.body()
                     };
+                    let mark = match edit {
+                        Edit::Pick { .. } if menu.picked == Some(i) => theme.in_force_glyph(),
+                        Edit::Pick { .. } => theme.not_in_force_glyph(),
+                        _ => "",
+                    };
+                    let label = if mark.is_empty() {
+                        format!("{prefix} {}", row.label)
+                    } else {
+                        format!("{prefix} {mark} {}", row.label)
+                    };
                     bottom.push(Line::styled(
-                        truncate_to_width(
-                            &format!("{prefix} {}", row.label),
-                            width,
-                            theme.ellipsis(),
-                        ),
+                        truncate_to_width(&theme.words(&label), width, theme.ellipsis()),
                         style,
                     ));
                 }
-                if let Some(Selection::Blocked(reason)) = menu
+                if let Some(Selection::Blocked { reason, .. }) = menu
                     .rows
                     .get(at)
                     .map(|r| &r.action)
@@ -744,22 +875,29 @@ fn render_fields(
             }
         }
     } else {
-        if runner_line(field).is_some() {
-            if let Some(row) = row_of(field).filter(|_| app.is_admin()) {
-                let hint = match row.runner {
-                    RunnerRef::New => "←→ name or model   f icon and personality",
-                    RunnerRef::Named(_) => "←→ model or fallbacks   f icon and personality",
+        if agent_profile_line(field).is_some() {
+            if let Some(row) = row_of(field).filter(|_| app.can_edit_settings()) {
+                let hint = match row.agent_profile {
+                    AgentProfileRef::New => "←→ name or model   f icon and personality",
+                    AgentProfileRef::Named(_) => "←→ model or fallbacks   f icon and personality",
                 };
                 bottom.push(Line::styled(with_keys(hint, theme), theme.muted()));
             }
             if row_of(field).is_some_and(|row| row.inherited) {
                 bottom.push(Line::styled(FROM_OTHER_LAYERS, theme.muted()));
             }
-            // A project with no name yet has nothing to say the runners are for.
-            let project = app.new_runs.opened_name().map(str::to_owned);
-            if project.is_some() || app.settings_scope == SettingsScope::Person {
-                let project = project.filter(|_| app.settings_scope == SettingsScope::Project);
-                for words in wrapped(&RunnerSettings::new(project).lead(), width) {
+            let lead = match app.config_state(app.settings_scope).target.as_ref() {
+                Some(Target::Project { name, .. }) => {
+                    Some(AgentProfileSettings::new(Some(name.clone())).lead())
+                }
+                None if app.settings_scope == SettingsScope::Project => app
+                    .new_runs
+                    .opened_name()
+                    .map(|name| AgentProfileSettings::new(Some(name.into())).lead()),
+                _ => Some(AgentProfileSettings::new(None).lead()),
+            };
+            if let Some(lead) = lead {
+                for words in wrapped(&theme.words(&lead), width) {
                     bottom.push(Line::styled(words, theme.muted()));
                 }
             }
@@ -770,25 +908,47 @@ fn render_fields(
                 &field.description
             };
             // What a limit does takes more than one line to say.
-            let help = wrapped(help, width).into_iter().take(HELP_ROWS);
+            let help = wrapped(&theme.words(help), width)
+                .into_iter()
+                .take(HELP_ROWS);
             bottom.extend(help.map(|row| Line::styled(row, theme.muted())));
         }
         if let Some(warning) = reference_warning(form, field) {
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
-        if app.is_admin() {
+        if let Some(reason) = switch_of(form, field)
+            .and_then(|switch| switch.blocked)
+            .filter(|_| {
+                field
+                    .rules
+                    .as_ref()
+                    .is_none_or(|rules| rules.impact.is_none())
+            })
+        {
+            for row in wrapped(&theme.words(reason), width) {
+                bottom.push(Line::styled(row, theme.tone(Tone::Warning)));
+            }
+        }
+        if app.can_edit_settings() {
             let keys = match row_of(field) {
-                Some(row) if row.runner == RunnerRef::New => {
-                    "/ find   x cancel runner   Tab scope   y YAML"
+                Some(row) if row.agent_profile == AgentProfileRef::New => {
+                    "x cancel profile   Tab scope   y YAML"
                 }
-                Some(row) if !row.inherited => "/ find   + runner   x remove   Tab scope   y YAML",
+                Some(row) if !row.inherited => "+ profile   x remove   Tab scope   y YAML",
+                Some(_) => "+ profile   Tab scope   y YAML",
+                _ if app.settings_scope == SettingsScope::Shared => "+ profile   y YAML",
                 _ if app.settings_scope == SettingsScope::Person => {
-                    "/ find   + runner   c command   p price   a field   y YAML"
+                    "+ profile   c command   p price   a field   y YAML"
                 }
-                _ => "/ find   + runner   c command   a field   y YAML",
+                _ => "+ profile   c command   a field   y YAML",
+            };
+            let keys = if app.settings_scope.named() {
+                keys.replace("Tab scope", "Tab owners")
+            } else {
+                keys.to_owned()
             };
             bottom.push(Line::styled(
-                truncate_to_width(keys, width, theme.ellipsis()),
+                truncate_to_width(&keys, width, theme.ellipsis()),
                 theme.tone(Tone::Accent),
             ));
         }
@@ -808,7 +968,7 @@ fn render_fields(
     let mut selected = 0..1;
     let says = |field: &ConfigField| amount_of(form, field, theme);
     for (index, item) in form.fields.iter().enumerate() {
-        let is_runner = runner_line(item).is_some();
+        let is_agent_profile = agent_profile_line(item).is_some();
         let line = line_at(&form.fields, index);
         // The first of the amounts paints the line of all of them.
         if index > line.start {
@@ -816,8 +976,8 @@ fn render_fields(
         }
         if item.section != section {
             section = &item.section;
-            rows.push(if is_runner {
-                columns.heading(section, theme)
+            rows.push(if is_agent_profile {
+                columns.heading(theme)
             } else {
                 Line::styled(
                     truncate_to_width(section, width, theme.ellipsis()),
@@ -840,8 +1000,8 @@ fn render_fields(
             continue;
         }
         if let Some(row) = row_of(item) {
-            let on = active.then(|| fields.runners.part_of(&row.runner));
-            let lines = runners::lines(row, on, &columns, theme);
+            let on = active.then(|| fields.agent_profiles.part_of(&row.agent_profile));
+            let lines = agent_profiles::lines(row, on, &columns, theme);
             if active {
                 selected = rows.len()..rows.len() + lines.len();
             }
@@ -860,7 +1020,7 @@ fn render_fields(
         if active {
             selected = rows.len()..rows.len() + 1;
         }
-        if is_runner {
+        if is_agent_profile || item.kind == "add_assignment" {
             let words = format!(
                 "{} + {}",
                 if active { theme.cursor_glyph() } else { " " },
@@ -875,7 +1035,12 @@ fn render_fields(
             continue;
         }
         let local = local_value(form, &item.path);
+        let switch = switch_of(form, item);
         let text = match local {
+            _ if item.kind == "toggle" => switch.as_ref().map_or_else(
+                || "Unavailable".into(),
+                |switch| readable(item, &switch.value.to_string()),
+            ),
             Some(value) if item.kind == "command" => value_text(value).replace('\n', " ↵ "),
             Some(value)
                 if item.kind == "list" && value.as_array().is_some_and(|a| !a.is_empty()) =>
@@ -889,12 +1054,19 @@ fn render_fields(
                     .join(" · ")
             }
             Some(value) => readable(item, &value_text(&display_value(&item.path, value))),
-            None => match item.path.as_slice() {
-                [group, _, _] if group == "commands" => "Default".into(),
-                _ => item.effective.as_ref().map_or_else(
-                    || "Inherited".to_owned(),
-                    |v| format!("{} · inherited", readable(item, v)),
-                ),
+            None => match resolved(item) {
+                Some(v)
+                    if item.path.first().is_some_and(|group| {
+                        matches!(group.as_str(), "commands" | "providers")
+                    }) =>
+                {
+                    readable(item, v)
+                }
+                Some(v) => format!("{} · inherited", readable(item, v)),
+                None if item.path.first().is_some_and(|group| group == "commands") => {
+                    "Default".into()
+                }
+                None => "Inherited".to_owned(),
             },
         };
         let prefix = if active { theme.cursor_glyph() } else { " " };
@@ -911,15 +1083,21 @@ fn render_fields(
         } else {
             theme.body()
         };
-        let value_style = if !active && local.is_none() {
+        let follows = switch.as_ref().and_then(|switch| switch.use_default);
+        let value_style = if follows == Some(true) || (!active && local.is_none()) {
             theme.muted()
         } else {
             style
         };
-        rows.push(Line::from(vec![
-            Span::styled(label, style),
-            Span::styled(value, value_style),
-        ]));
+        let mut spans = vec![Span::styled(label, style)];
+        if let Some(checked) = follows {
+            let mark = if checked { "[x]" } else { "[ ]" };
+            spans.push(Span::styled(format!("{value:3}"), value_style));
+            spans.push(Span::styled(format!("  {mark} Use default"), style));
+        } else {
+            spans.push(Span::styled(value, value_style));
+        }
+        rows.push(Line::from(spans));
     }
     let room = height.saturating_sub(lines.len() + 1);
     if bottom.len() > room {

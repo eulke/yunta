@@ -133,6 +133,8 @@ impl Credentials {
                     .ok_or_else(|| NotStarted::failure("invalid Slack channel"))?;
                 let id = place.to_string();
                 sources.push(ConnectorSource {
+                    repository_host: None,
+                    repository_case_insensitive: false,
                     title: format!("#{}", channel.name),
                     facts: [("channel".into(), id.clone())].into(),
                     id,

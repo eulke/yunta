@@ -424,7 +424,13 @@ impl Writer<'_> {
             .sessions
             .iter()
             .filter(|session| session.standing == SessionStanding::Running)
-            .map(|session| format!("{} works on `{}`", session.runner, step_name(&session.node)))
+            .map(|session| {
+                format!(
+                    "{} works on `{}`",
+                    session.agent_profile,
+                    step_name(&session.node)
+                )
+            })
             .collect();
         if view.status == RunStatus::Waiting {
             self.line(if self.record.time.waits() {
@@ -771,7 +777,7 @@ impl Writer<'_> {
         );
         self.line(&format!(
             "- `{}` ({model}) on `{label}`{on}: {state}. {mark}",
-            session.runner
+            session.agent_profile
         ));
         let said = record.said.get(&session.id).map_or(&[][..], Vec::as_slice);
         if let Some(words) = said
@@ -806,7 +812,7 @@ impl Writer<'_> {
         }
         let whole: String = said.iter().map(|message| self.said_line(message)).collect();
         let name = format!("said/{place}-{}.txt", session.node.leaf());
-        let shown = self.file(name, format!("what {} said", session.runner), whole);
+        let shown = self.file(name, format!("what {} said", session.agent_profile), whole);
         self.line(&format!("  Everything it said and did: {shown}."));
     }
 
@@ -1382,6 +1388,7 @@ fn decision_words(decision: &DecisionView) -> &'static str {
     // by hand: what each kind of decision asks
     match decision.kind {
         DecisionKind::Gate => "a decision the workflow asks",
+        DecisionKind::PullRequest => "the run waits for evidence from the pull request",
         DecisionKind::Questions => "questions of an agent",
         DecisionKind::OutsidePlan => "an agent asks to change more files",
         DecisionKind::Contest => "an agent says a check is wrong",

@@ -6,8 +6,9 @@ use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use serde_json::json;
 use std::sync::Arc;
 
+mod agent_profiles;
+mod choices;
 mod leeway;
-mod runners;
 
 /// What a screen reader gets of one thing of the window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,6 +108,11 @@ impl Settings {
         self.ui.run_until_parked();
     }
 
+    fn choose_section(&mut self, id: &'static str) {
+        self.click("settings-section");
+        self.click(id);
+    }
+
     fn enter(&mut self, id: &'static str, text: &str) {
         self.click(id);
         self.ui.simulate_keystrokes("home shift-end backspace");
@@ -187,12 +193,127 @@ impl Settings {
     }
 }
 
+/// Section choices take one tab stop even on the narrowest pane. The list stays in the
+/// window, Escape leaves the draft and selection alone and the keys reach the last item.
+/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/picker.rs`
+#[gpui::test]
+fn one_section_picker_fits_the_settings_pane(cx: &mut TestAppContext) {
+    let source = "version: 1\n";
+    let mut s = Settings::open(cx, source, |_| {});
+    s.ui.simulate_accessibility_activation();
+    for (width, height) in [
+        (728., 520.),
+        (480., 520.),
+        (360., 520.),
+        (320., 240.),
+        (1440., 900.),
+    ] {
+        s.ui.simulate_resize(gpui::size(px(width), px(height)));
+        s.ui.run_until_parked();
+        let choices: Vec<_> = s
+            .heard()
+            .into_iter()
+            .filter(|item| item.id.starts_with("settings-section-"))
+            .map(|item| item.label)
+            .collect();
+        assert!(choices.is_empty(), "{width}×{height} shows {choices:?}");
+        let section = s.hears("settings-section");
+        assert_eq!(section.role, "ComboBox");
+        assert_eq!(section.value, "General");
+        assert_eq!(section.expanded, Some(false));
+        let control = s.ui.debug_bounds("settings-section").unwrap();
+        let search = s.ui.debug_bounds("settings-search").unwrap();
+        assert!(
+            control.right() <= search.left() || control.bottom() <= search.top(),
+            "{control:?} overlaps {search:?}"
+        );
+        assert!(search.right() <= px(width), "{search:?}");
+        let page = s.ui.debug_bounds("settings-body").unwrap();
+        if !page.contains(&control.center()) {
+            s.ui.simulate_event(gpui::ScrollEvent {
+                position: page.center(),
+                delta: gpui::ScrollDelta::Pixels(point(
+                    px(0.),
+                    page.center().y - control.center().y,
+                )),
+                ..Default::default()
+            });
+            s.ui.run_until_parked();
+        }
+        let visible = s.ui.debug_bounds("settings-section").unwrap();
+        assert!(
+            page.contains(&visible.center()),
+            "{width}×{height} has {control:?} then {visible:?} in {page:?}"
+        );
+        s.click("settings-section");
+        let list =
+            s.ui.debug_bounds("settings-sections")
+                .unwrap_or_else(|| panic!("{width}×{height} has {visible:?} in {page:?}"));
+        assert!(
+            list.left() >= px(0.) && list.right() <= px(width),
+            "{list:?}"
+        );
+        assert!(
+            list.top() >= px(0.) && list.bottom() <= px(height),
+            "{list:?}"
+        );
+        assert_eq!(s.hears("settings-section").expanded, Some(true));
+        s.keys("end");
+        let last = s.ui.debug_bounds("settings-section-Other").unwrap();
+        assert!(list.contains(&last.center()), "{last:?} outside {list:?}");
+        s.keys("escape");
+        assert_eq!(s.focused().id, "settings-section");
+        assert_eq!(s.focused().value, "General");
+        assert_eq!(s.focused().expanded, Some(false));
+        s.keys("down end enter");
+        assert_eq!(s.focused().value, "Other");
+        s.keys("enter home enter");
+        assert_eq!(s.focused().value, "General");
+        assert_eq!(s.draft().source, source);
+    }
+}
+
+/// Search spans the layer. Choosing a task clears the search and keeps its related fields
+/// together without changing the scope or the draft.
+/// Reached by: `crates/render/src/settings_navigation.rs`, `crates/desktop/src/views/factory_views/settings/sections.rs`
+#[gpui::test]
+fn choosing_a_section_from_search_shows_all_of_its_fields(cx: &mut TestAppContext) {
+    let source = "version: 1\n";
+    let mut s = Settings::open_layer(cx, ConfigScope::Person, source, |_| {});
+    s.ui.simulate_accessibility_activation();
+    s.enter("settings-search", "branch template");
+    assert_eq!(s.hears("settings-section").value, "Search results");
+    assert!(s.ui.debug_bounds("settings-edit-network.hosts").is_none());
+    s.click("settings-section");
+    assert!(s.ui.debug_bounds("settings-section-Workspace").is_none());
+    assert!(s.ui.debug_bounds("settings-section-Prices").is_none());
+    s.keys("e enter");
+    assert_eq!(s.focused().value, "Environment");
+    assert!(s
+        .ui
+        .debug_bounds("settings-edit-workspace.worktree")
+        .is_some());
+    assert!(s.ui.debug_bounds("settings-edit-network.hosts").is_some());
+    s.choose_section("settings-section-Providers");
+    assert!(s.ui.debug_bounds("settings-add-providers").is_some());
+    assert!(s.ui.debug_bounds("settings-edit-prices.source").is_some());
+    assert!(s.ui.debug_bounds("settings-open-providers").is_some());
+    s.click("settings-section");
+    s.keys("tab");
+    assert_eq!(s.hears("settings-section").expanded, Some(false));
+    assert_eq!(s.focused().label, "Find a setting or profile");
+    s.click("settings-section");
+    s.click("settings-search");
+    assert_eq!(s.hears("settings-section").expanded, Some(false));
+    assert_eq!(s.draft().source, source);
+}
+
 /// A command is a script, including its indentation and blank lines. A blank script stays local.
 /// Reached by: `crates/desktop/src/views/text_input.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/domain/src/settings.rs`
 #[gpui::test]
 fn native_command_keeps_multiline_text_and_rejects_blank_input(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx, "version: 1\ncommands:\n  check: echo old\n", |_| {});
-    s.click("settings-section-Commands");
+    s.choose_section("settings-section-Commands");
     s.click("settings-edit-commands-check");
     s.enter("settings-field-cmd", "   ");
     s.click("settings-apply");
@@ -211,7 +332,7 @@ fn native_command_keeps_multiline_text_and_rejects_blank_input(cx: &mut TestAppC
 
 fn catalog(form: &mut ConfigForm) {
     let resolved = json!({
-        "providers":[],"runners":[],
+        "providers":[],"agent_profiles":[],
         "commands":["check","lint"],"environments":["ci"],"secrets":["CI_TOKEN"]
     });
     form.catalog = Some(serde_json::from_value(resolved).unwrap());
@@ -225,11 +346,13 @@ fn native_adoption_choices_respect_blocked_options_and_number_types(cx: &mut Tes
         form.fields = vec![serde_json::from_value(json!({
             "label":"Adoption","path":["adoption","level"],"section":"General","kind":"number",
             "options":["0","1","2","3"],"description":"Review policy","effective":"1",
-            "rules":{"blocked":{"3":"Organization caps this project at 2."},"max":2}
+            "rules":{"blocked":{"3":"Organization caps this project at 2."},"min":1,"max":2}
         }))
         .unwrap()];
     });
     s.click("settings-set-adoption.level-3");
+    assert_eq!(s.draft().values["adoption"]["level"], 1);
+    s.click("settings-set-adoption.level-0");
     assert_eq!(s.draft().values["adoption"]["level"], 1);
     s.click("settings-set-adoption.level-2");
     assert_eq!(s.draft().values["adoption"]["level"], 2);
@@ -251,7 +374,7 @@ fn native_guard_references_use_catalog_commands(cx: &mut TestAppContext) {
             form.fields = vec![serde_json::from_value(field).unwrap()];
         },
     );
-    s.click("settings-section-Commands");
+    s.choose_section("settings-section-Commands");
     s.click("settings-edit-guards");
     s.click("settings-add-value-lint");
     s.click("settings-value-Remove-0");
@@ -265,7 +388,7 @@ fn native_guard_references_use_catalog_commands(cx: &mut TestAppContext) {
 #[gpui::test]
 fn native_acp_program_preserves_argument_boundaries(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx, "version: 1\n", catalog);
-    s.click("settings-section-Providers");
+    s.choose_section("settings-section-Providers");
     s.click("settings-add-providers");
     s.enter("settings-field-name", "test-agent");
     s.enter("settings-field-acp", "demo --run");
@@ -294,7 +417,7 @@ fn changing_the_helper_preserves_its_arguments(cx: &mut TestAppContext) {
         "version: 1\nsecrets:\n  KEY: {exec: [helper, \"one\\ntwo\", '']}\n",
         |_| {},
     );
-    s.click("settings-section-Other");
+    s.choose_section("settings-section-Other");
     s.click("settings-edit-secrets.KEY.exec");
     s.enter("settings-field-value", "replacement");
     s.click("settings-apply");
@@ -374,7 +497,7 @@ fn native_limit_and_scope_navigation_preserve_unapplied_input(cx: &mut TestAppCo
     assert_eq!(
         s.store
             .read_with(&s.ui, |store, _| store.active_settings_scope),
-        ConfigScope::Person
+        ConfigScope::Shared
     );
     s.ui.simulate_keystrokes("right");
     s.ui.run_until_parked();
@@ -396,7 +519,7 @@ fn native_command_selects_environment_and_secret_references(cx: &mut TestAppCont
     );
     s.enter("settings-search", "secret names");
     s.click("settings-edit-commands-check");
-    s.click("settings-choice-environment-1");
+    s.click("settings-choice-environment-0");
     s.enter("settings-field-secrets", "bad name");
     s.click("settings-secrets-add");
     s.click("settings-apply");
@@ -420,7 +543,7 @@ fn native_cli_to_acp_preserves_launch_override(cx: &mut TestAppContext) {
         "version: 1\nproviders:\n  team:\n    cli: codex\n    command: [wrapper, 'one arg', '']\n",
         catalog,
     );
-    s.click("settings-section-Providers");
+    s.choose_section("settings-section-Providers");
     s.click("settings-edit-providers-team");
     s.click("settings-choice-cli-0");
     s.enter("settings-field-acp", "agent");
@@ -429,4 +552,60 @@ fn native_cli_to_acp_preserves_launch_override(cx: &mut TestAppContext) {
         s.draft().values["providers"]["team"],
         json!({"acp":["agent"],"command":["wrapper","one arg",""]})
     );
+}
+
+/// An assignment names an available profile and can be reset independently of its definition.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/desktop/src/views/factory_views/settings/controls.rs`
+#[gpui::test]
+fn native_workflow_role_assignments_edit_only_the_chosen_layer(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\nagent_profiles:\n  build: {provider: claude}\n  spare: {provider: codex}\n",
+        |_| {},
+    );
+    let profiles = s.draft().values["agent_profiles"].clone();
+    s.choose_section("settings-section-Workflow roles");
+    s.click("settings-add-assignments");
+    s.enter("settings-field-name", "writer");
+    s.click("settings-choice-agent_profile-0");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["assignments"]["writer"], "build");
+    s.click("settings-set-assignments.writer-spare");
+    assert_eq!(s.draft().values["assignments"]["writer"], "spare");
+    s.click("settings-reset-assignments.writer");
+    assert!(s.draft().values["assignments"]["writer"].is_null());
+    assert_eq!(s.draft().values["agent_profiles"], profiles);
+    s.enter("settings-search", "workflow roles");
+    assert!(s.ui.debug_bounds("settings-add-assignments").is_some());
+}
+
+/// An inherited choice can be overridden without copying the inherited profile into the project.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/desktop/src/views/factory_views/settings.rs`
+#[gpui::test]
+fn a_personal_assignment_can_be_overridden_in_the_project(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\n", |form| {
+        form.catalog = Some(
+            serde_json::from_value(json!({
+                "providers": [], "commands": [], "environments": [], "secrets": [],
+                "agent_profiles": [
+                    {"name": "build", "provider": "codex", "fallback": []},
+                    {"name": "check", "provider": "claude", "fallback": []}
+                ],
+                "assignments": {"writer": {"agent_profile": "build", "source": "person"}}
+            }))
+            .unwrap(),
+        );
+    });
+    s.choose_section("settings-section-Workflow roles");
+    s.ui.simulate_accessibility_activation();
+    assert!(s.hears("settings-set-assignments.writer-build").is_on);
+    assert!(s
+        .ui
+        .debug_bounds("settings-reset-assignments.writer")
+        .is_none());
+    s.click("settings-set-assignments.writer-check");
+    assert_eq!(s.draft().values["assignments"]["writer"], "check");
+    assert!(s.draft().values["agent_profiles"].is_null());
+    s.click("settings-reset-assignments.writer");
+    assert!(s.draft().values["assignments"]["writer"].is_null());
 }

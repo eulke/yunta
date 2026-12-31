@@ -79,7 +79,7 @@ mod unix_pty_gate {
 version: 1
 project:
   base: main
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -89,7 +89,7 @@ runners:
 version: 1
 description: Gated review workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -115,7 +115,7 @@ nodes:
 version: 1
 description: Staged release workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -137,7 +137,7 @@ nodes:
 version: 1
 description: Structured questions review workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -597,7 +597,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -619,7 +619,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -966,8 +966,72 @@ printf '%s' "$TEXT" >> "$1"
         daemon.stop().await;
     }
 
+    /// A layered switch follows the parent until pinned. Restoring the default removes the key
+    /// from the file on a checked save.
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/domain/src/settings.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_settings_switch_pins_and_restores_the_default() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let path = proj.join(".yunta/config.yaml");
+            let source = format!("{CFG_YAML}metrics: {{enabled: false}}\n");
+            std::fs::write(&path, &source).unwrap();
+            let mut pty = LivePtyHarness::spawn(&sock, &proj, 60, 24, &[], &[]);
+            pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
+            pty.send(b"S");
+            pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
+            pty.send(b"/metrics.enabled\r");
+            let shows = |text: &str, value: &str, check: &str| {
+                text.lines().any(|line| {
+                    line.contains("▸ Collect metrics")
+                        && line.contains(value)
+                        && line.contains(check)
+                })
+            };
+            pty.wait_for("local metrics", |s| {
+                shows(&s.contents(), "Off", "[ ] Use default")
+            });
+            for (key, value, check) in [
+                (b'd', "On", "[x] Use default"),
+                (b'd', "On", "[ ] Use default"),
+                (b' ', "Off", "[ ] Use default"),
+                (b'd', "On", "[x] Use default"),
+            ] {
+                pty.send(&[key]);
+                pty.wait_for(value, |s| shows(&s.contents(), value, check));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            pty.send(b"w");
+            pty.wait_for("checked save", |s| {
+                let text = s.contents();
+                shows(&text, "On", "[x] Use default")
+                    && !text.contains("[modified]")
+                    && !text.contains("[saving]")
+            });
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let layer = yunta_domain::settings::form(
+                &saved,
+                yunta_domain::config::ConfigScope::Project,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                layer.values.pointer("/metrics/enabled").is_none(),
+                "{saved}"
+            );
+            pty.send(b"qq");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+        daemon.stop().await;
+    }
+
     /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
-    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/state/settings/runners.rs`, `crates/tui/src/views/settings.rs`, `crates/tui/src/views/runners.rs`, `crates/server/src/dispatch.rs`
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/state/settings/agent_profiles.rs`, `crates/tui/src/views/settings.rs`, `crates/tui/src/views/agent_profiles.rs`, `crates/server/src/dispatch.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_settings_reorders_fallbacks_and_saves_the_selected_layer() {
         let tmp = TempDir::new().unwrap();
@@ -983,11 +1047,11 @@ printf '%s' "$TEXT" >> "$1"
             pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
             pty.send(b"S");
             pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
-            pty.send(b"/runners.builder\r");
-            pty.wait_for("selected runner", |s| {
-                s.contents().contains("runners.builder")
+            pty.send(b"/agent_profiles.builder\r");
+            pty.wait_for("selected agent profile", |s| {
+                s.contents().contains("agent_profiles.builder")
             });
-            // Right goes from the runner's model to its fallbacks, and Enter opens them.
+            // Right goes from the agent profile's model to its fallbacks, and Enter opens them.
             pty.send(b"\x1b[C\r");
             pty.wait_for("ordered fallbacks", |s| s.contents().contains("1 review"));
             pty.send(b"\x1b[C");
@@ -998,7 +1062,7 @@ printf '%s' "$TEXT" >> "$1"
             pty.send(b"w");
             pty.wait_for("checked save", |s| {
                 let text = s.contents();
-                text.contains("runners.builder")
+                text.contains("agent_profiles.builder")
                     && !text.contains("[modified]")
                     && !text.contains("[saving]")
             });
@@ -1011,7 +1075,7 @@ printf '%s' "$TEXT" >> "$1"
             )
             .unwrap();
             assert_eq!(
-                layer.values["runners"]["builder"]["fallback"],
+                layer.values["agent_profiles"]["builder"]["fallback"],
                 serde_json::json!(["backup", "review"])
             );
             pty.send(b"qq");
@@ -1455,7 +1519,7 @@ fi
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -1620,7 +1684,7 @@ fi
                         ask_always: false,
                         base: None,
                         with_changes: false,
-                        runners: Default::default(),
+                        agent_profiles: Default::default(),
                         limit: WrittenLimit {
                             tokens: Some("1M".into()),
                             ..Default::default()
@@ -1886,7 +1950,7 @@ fi
 version: 1
 description: Auto-model onboarding workflow
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -2206,9 +2270,9 @@ nodes:
 
     const REBIND_WF: &str = "\
 version: 1
-description: One agent node whose runner the person rebinds
+description: One agent step whose profile the person rebinds
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     \"*\": ask
 nodes:
@@ -2220,19 +2284,19 @@ nodes:
 ";
 
     const CLAUDE_BUILDER: &str =
-        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
+        "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: claude\n    model: opus\n";
 
-    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.4\n";
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nagent_profiles:\n  builder:\n    provider: codex\n    model: gpt-5.4\n";
 
     const NO_BUILDER: &str =
-        "version: 1\nproject:\n  base: main\nrunners:\n  spare:\n    provider: claude\n    model: opus\n";
+        "version: 1\nproject:\n  base: main\nagent_profiles:\n  spare:\n    provider: claude\n    model: opus\n";
 
     /// The whole stumble on the real binary: a spent quota stops the run on a failure decision,
     /// which lists no `rebind` while there is nothing to apply. The person edits the project's
-    /// configuration in another window and drops the runner by mistake: coming back reads the
+    /// configuration in another window and drops the agent profile by mistake: coming back reads the
     /// decision again, and the option says why nobody can take it. They fix the file and come
     /// back: the drift shows, `rebind` is chosen and confirmed, the run finishes on the new
-    /// runner, and its thread keeps what the answer changed.
+    /// agent profile, and its thread keeps what the answer changed.
     ///
     /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/state/run.rs`, `crates/tui/src/state/run/opened.rs`, `crates/tui/src/views/run/writing_box.rs`, `crates/render/src/run_window/deciding.rs`, `crates/tui/src/runtime.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`, `crates/render/src/plan.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2314,7 +2378,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
@@ -2344,7 +2408,7 @@ nodes:
                 txt.contains("Claude Code ran out of quota")
                     && txt.contains("The draft step was using")
                     && txt.contains("Stop run")
-                    && !txt.contains("Apply the new runner from here")
+                    && !txt.contains("Apply the new agent profile from here")
             });
 
             // A person edits the configuration in another window. Coming back reads the decision
@@ -2355,23 +2419,24 @@ nodes:
                 pty.send(b"\x1b[I");
             };
             edits_and_comes_back(&mut pty, NO_BUILDER);
-            pty.wait_for("why the new runner cannot be applied", |scr| {
+            pty.wait_for("why the new agent profile cannot be applied", |scr| {
                 let txt = scr.contents();
-                txt.contains("Apply the new runner from here")
-                    && txt.contains("no longer defines runner")
+                txt.contains("Apply the new agent profile from here")
+                    && txt.contains("no longer defines agent profile")
             });
             edits_and_comes_back(&mut pty, CODEX_BUILDER);
             pty.wait_for("what the configuration changed", |scr| {
                 let txt = scr.contents();
                 txt.contains("Your .yunta/config.yaml changed since this run started:")
-                    && txt
-                        .contains("runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex")
-                    && !txt.contains("no longer defines runner")
+                    && txt.contains(
+                        "agent_profiles.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex",
+                    )
+                    && !txt.contains("no longer defines agent profile")
             });
 
             pty.send(b"2");
-            pty.signs("Apply the new runner from here");
-            pty.wait_for("the run finishes on the new runner", |_| {
+            pty.signs("Apply the new agent profile from here");
+            pty.wait_for("the run finishes on the new agent profile", |_| {
                 engine_c.get_run(&run_c).unwrap().status == RunStatus::Finished
             });
             pty.wait_for(
@@ -2392,19 +2457,21 @@ nodes:
         assert_eq!(
             *trace.opened_providers.lock().unwrap(),
             ["claude", "codex"],
-            "the retry launches the rebound runner"
+            "the retry launches the rebound agent profile"
         );
         let rebound_by = engine
             .events_for_run(&run_id)
             .unwrap()
             .iter()
             .find_map(|e| match &e.body {
-                EventBody::RunnerRebound { runner, config, .. } => {
-                    Some((runner.clone(), config.clone(), e.actor.clone()))
-                }
+                EventBody::AgentProfileRebound {
+                    agent_profile,
+                    config,
+                    ..
+                } => Some((agent_profile.clone(), config.clone(), e.actor.clone())),
                 _ => None,
             })
-            .expect("the log records the rebound runner");
+            .expect("the log records the rebound agent profile");
         assert_eq!(rebound_by.0.as_str(), "builder");
         assert_eq!(rebound_by.1.provider.as_str(), "codex");
         assert_eq!(rebound_by.1.model.as_deref(), Some("gpt-5.4"));

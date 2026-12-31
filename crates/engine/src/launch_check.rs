@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
-use yunta_domain::id::{CommandName, McpServerName, ProviderId, RunnerName, SecretName};
+use yunta_domain::id::{AgentName, CommandName, McpServerName, ProviderId, SecretName};
 use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
 use yunta_domain::model::{Candidate, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
@@ -279,8 +279,8 @@ impl<'a> LaunchCheck<'a> {
 }
 
 /// The provider and `loads:` of every session in `sessions`, each pair once: those each session
-/// can launch with, a picked model's and the fallbacks' included. A runner that is neither
-/// configured nor a provider is left to the check that reports undeclared runners.
+/// can launch with, a picked model's and the fallbacks' included. An agent profile that is neither
+/// configured nor a provider is left to the check that reports undeclared agent profiles.
 #[must_use]
 pub(crate) fn session_launches(
     sessions: &[ReachedSession],
@@ -367,10 +367,17 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
         .map_or(&[], |command| command.secrets.as_slice())
 }
 
-/// The providers a session of `runner` would try, in order: the runner's and its fallbacks'.
+/// The providers a session of `agent_profile` would try, in order: the agent profile's and its fallbacks'.
 #[must_use]
-pub(crate) fn runner_providers(config: &Config, runner: &RunnerName) -> Vec<ProviderId> {
-    let line = RunModels::default().line_of_a_runner(config, config.run.default_loads, runner);
+pub(crate) fn agent_profile_providers(
+    config: &Config,
+    agent_profile: &AgentName,
+) -> Vec<ProviderId> {
+    let line = RunModels::default().line_of_an_agent_profile(
+        config,
+        config.run.default_loads,
+        agent_profile,
+    );
     launchable_providers(config, &line)
 }
 
@@ -383,8 +390,11 @@ fn launchable_providers(config: &Config, candidates: &[Candidate]) -> Vec<Provid
     let mut out = Vec::new();
     for (at, candidate) in candidates.iter().enumerate() {
         let provider = &candidate.provider;
-        let defined =
-            candidate.origin == Origin::Pick || config.run.runners.contains_key(&candidate.runner);
+        let defined = candidate.origin == Origin::Pick
+            || config
+                .run
+                .agent_profiles
+                .contains_key(&candidate.agent_profile);
         let unknown = matches!(
             config.host.resolve_provider_config(provider),
             Err(ProviderLookupError::UnknownProvider(_))
@@ -397,17 +407,17 @@ fn launchable_providers(config: &Config, candidates: &[Candidate]) -> Vec<Provid
     out
 }
 
-/// The provider of every runner `config` declares, with their fallbacks, and every profile
-/// `providers:` declares; with no runner, the default CLI a session would seed. What
+/// The provider of every agent profile `config` declares, with their fallbacks, and every profile
+/// `providers:` declares; with no agent profile, the default CLI a session would seed. What
 /// `config.check` asks the launch value about.
 #[must_use]
 pub fn configured_providers(config: &Config) -> Vec<ProviderId> {
     let mut out = Vec::new();
-    if config.run.runners.is_empty() {
+    if config.run.agent_profiles.is_empty() {
         out.extend(ProviderId::parse(KnownCli::DEFAULT.profile().id).ok());
     }
-    for name in config.run.runners.keys() {
-        for provider in runner_providers(config, name) {
+    for name in config.run.agent_profiles.keys() {
+        for provider in agent_profile_providers(config, name) {
             if !out.contains(&provider) {
                 out.push(provider);
             }

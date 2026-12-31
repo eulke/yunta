@@ -29,7 +29,7 @@
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "Apply the new runner from here"
+          "label": "Apply the new agent profile from here"
         },
         {
           "option": "stop",
@@ -48,9 +48,9 @@
       "notes": [],
       "config_drift": {
         "heading": "Your .yunta/config.yaml changed since this run started:",
-        "runners": [
+        "agent_profiles": [
           {
-            "runner": "builder",
+            "agent_profile": "builder",
             "from": "Latest Opus on Claude Code",
             "to": "Gemini Neon on Antigravity"
           }
@@ -59,7 +59,7 @@
       },
       "stopped_on": {
         "step": "builder",
-        "runner": "builder",
+        "role": "builder",
         "provider": "claude",
         "model": {
           "provider": "claude",
@@ -74,13 +74,13 @@
       "Claude Code ran out of quota",
       "The builder step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.",
       "Your .yunta/config.yaml changed since this run started:",
-      "runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity",
+      "agent_profiles.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity",
       "It also changed commands, guards: a live run keeps what it started with. Start a new run to take them.",
       "Retry as it was",
-      "Apply the new runner from here"
+      "Apply the new agent profile from here"
     ],
     "after_rebind": [
-      "Applied runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity"
+      "Applied agent_profiles.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity"
     ]
   },
   "cap": {

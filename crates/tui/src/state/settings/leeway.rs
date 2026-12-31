@@ -6,7 +6,7 @@
 //! lacks the case it needs ([`LeewayDraft::lacks`]), and the cases of the options a person went
 //! through, which come back with them.
 //!
-//! The arrows go over an option without picking it, as in the list of who takes over from a runner
+//! The arrows go over an option without picking it, as in the list of who takes over from an agent profile
 //! and not as in the picker of models: a pick here says what every run of the layer does, so a
 //! person reads the options first and `Enter` picks one.
 
@@ -356,7 +356,7 @@ impl Fields {
                     way.files.iter_mut().for_each(|it| it.most = None);
                 }
             }
-        } else if form.catalog.is_none() && setting.reset.is_none() {
+        } else if form.catalog.is_none() && field.effective.is_none() && setting.reset.is_none() {
             setting
                 .options
                 .iter_mut()

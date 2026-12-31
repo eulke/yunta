@@ -1,14 +1,19 @@
 //! One catalog revision binds project grants, routing rules and published operations.
 //! Removing the final workspace keeps the installation managed even when the catalog is empty.
+//! The stream sequence advances on every change. Only directory edits advance the
+//! access revision, so saving defaults alone cannot turn on workspace restrictions.
 
 use super::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use yunta_domain::routing::AutomationRule;
+use yunta_domain::settings::SharedSettings;
 use yunta_domain::workspaces::*;
 use yunta_protocol::methods::Role;
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    pub(super) sequence: i64,
+    pub(super) defaults: SharedSettings,
     pub revision: i64,
     pub items: Vec<Workspace>,
     pub organizations: Vec<Organization>,
@@ -123,6 +128,8 @@ impl From<PersistedWorkspace> for Workspace {
 #[derive(Serialize, Deserialize)]
 struct PersistedCatalog {
     revision: i64,
+    #[serde(default)]
+    defaults: SharedSettings,
     items: Vec<PersistedWorkspace>,
     #[serde(default)]
     organizations: Vec<Organization>,
@@ -135,6 +142,7 @@ impl From<&Catalog> for PersistedCatalog {
     fn from(catalog: &Catalog) -> Self {
         Self {
             revision: catalog.revision,
+            defaults: catalog.defaults.clone(),
             items: catalog
                 .raw_workspaces()
                 .iter()
@@ -147,9 +155,11 @@ impl From<&Catalog> for PersistedCatalog {
     }
 }
 
-impl From<PersistedCatalog> for Catalog {
-    fn from(persisted: PersistedCatalog) -> Self {
+impl Catalog {
+    fn from_snapshot(sequence: i64, persisted: PersistedCatalog) -> Self {
         Self {
+            sequence,
+            defaults: persisted.defaults,
             revision: persisted.revision,
             items: persisted.items.into_iter().map(Workspace::from).collect(),
             organizations: persisted.organizations,
@@ -343,7 +353,7 @@ impl Catalog {
 
 impl Dispatcher {
     pub(super) fn load_persisted_catalog(&self) -> Result<Catalog, ProtocolError> {
-        let Some((_, body)) = self
+        let Some((sequence, body)) = self
             .engine
             .store_arc()
             .workspace_head("catalog")
@@ -352,12 +362,22 @@ impl Dispatcher {
             return Ok(Catalog::default());
         };
         let persisted: PersistedCatalog = serde_json::from_str(&body).map_err(storage_error)?;
-        Ok(persisted.into())
+        persisted
+            .defaults
+            .validate_directory(&persisted.organizations)
+            .map_err(|message| {
+                ProtocolError::new(ErrorCode::Internal, Some("settings_directory"), message)
+            })?;
+        Ok(Catalog::from_snapshot(sequence, persisted))
     }
 
     pub(super) fn save_catalog(&self, catalog: &Catalog) -> Result<(), ProtocolError> {
         let persisted = PersistedCatalog::from(catalog);
-        self.append_record("catalog", catalog.revision, &persisted)
+        self.append_record(
+            "catalog",
+            catalog.sequence.checked_add(1).ok_or_else(conflict)?,
+            &persisted,
+        )
     }
 
     pub(super) fn catalog(&self) -> Result<Catalog, ProtocolError> {

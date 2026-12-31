@@ -60,7 +60,10 @@ fn public_list() -> Result<PriceList, String> {
         .enable_all()
         .build()
         .map_err(|err| format!("cannot start a runtime: {err}"))?;
-    let client = HttpsListClient::new(&DaemonCaBundle::default());
+    let client = HttpsListClient::new(
+        &DaemonCaBundle::default(),
+        include_str!("../../crates/cli/data/public-prices-url.txt").trim(),
+    );
     match runtime.block_on(download(&client, &ListAddress::PUBLIC, None)) {
         Ok(Answer::New { list, .. }) => Ok(list),
         Ok(Answer::Unchanged) => Err("the server sent no list".to_string()),

@@ -19,10 +19,10 @@
 //! a report did, and the start after a finished run names no commit, so one that merged since the
 //! last report counts.
 //!
-//! The models of a run are picked by runner, one row for all the steps that share it, in a picker
+//! The models of a run are picked by role, one row for all the steps that share it, in a picker
 //! that lives here from [`ModelsAction::Open`] to [`ModelsAction::Close`] ([`crate::model_picker`] has
 //! its rules). Moving in it changes what is held and painted at once and asks nothing: the check
-//! goes out when it closes. A row is a runner and not a step because that is how a workflow says
+//! goes out when it closes. A row is a role and not a step because that is how a workflow says
 //! which steps think alike; the person splits one when they want otherwise.
 //!
 //! A pick is held only where it differs from what the workflow or the project says, so no request
@@ -45,10 +45,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, KnownCli};
 use yunta_domain::event::{RunOutcome, RunStatus};
 use yunta_domain::id::{
-    GateId, NodePath, OptionId, ProjectId, ProviderId, RunId, RunnerName, Timestamp,
+    AgentName, GateId, NodePath, OptionId, ProjectId, ProviderId, RunId, Timestamp,
 };
 use yunta_domain::model::{Model, ModelPick, ModelRule};
 use yunta_domain::spend::Measure;
@@ -58,8 +58,8 @@ use yunta_protocol::methods::{
     WorkflowUsageParams,
 };
 use yunta_protocol::views::{
-    Distinct, EarlyAnswer, EarlyDecision, ExecutionFallback, ExecutionPlan, ExecutionProvider,
-    ExecutionRunner, ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind,
+    Distinct, EarlyAnswer, EarlyDecision, ExecutionAgentProfile, ExecutionFallback, ExecutionPlan,
+    ExecutionProvider, ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind,
     PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunOutline, RunView,
     WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
@@ -103,7 +103,7 @@ pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
 const ASK_ME: &str = "Ask me";
 
 /// What the screen says of a run with more steps than a report lists.
-const STEPS_LEFT_OUT: &str = "This run has more steps than the model picker lists. A step it leaves out runs with the model of its runner.";
+const STEPS_LEFT_OUT: &str = "This run has more steps than the model picker lists. A step it leaves out runs with the model of its agent profile.";
 
 /// The tag of the model a row has while nobody picks another.
 const WORKFLOW_DEFAULT: &str = "Workflow default";
@@ -198,7 +198,7 @@ pub enum ModelsAction {
     Back,
     /// Splits the row on screen into one for each of its steps, and goes back to the rows.
     ChooseByStep,
-    /// Gives every step back the model of its runner.
+    /// Gives every step back the model of its agent profile.
     BackToDefaults,
     /// Something in the models of the row on screen. Enter in the search is
     /// [`PickerAction::TakeFirstMatch`], then [`Self::Close`].
@@ -212,13 +212,13 @@ pub enum ModelsAction {
 pub enum Sessions {
     /// Those of every step, but the steps whose reviewers must differ.
     All,
-    /// Those the workflow gives to a runner and no other row has.
-    OfRunner(RunnerName),
-    /// Those of one step on a runner, once the person chose by step, or when the step's reviewers
-    /// must differ and its runner works in others too.
-    OfStep { step: NodePath, runner: RunnerName },
-    /// The one of a reviewer after the first a step takes from the same runner.
-    OfReviewer { step: NodePath, role: RunnerName },
+    /// Those the workflow gives to a role and no other row has.
+    OfRole(AgentName),
+    /// Those of one step on a role, once the person chose by step, or when the step's reviewers
+    /// must differ and its role works in others too.
+    OfStep { step: NodePath, role: AgentName },
+    /// The one of a reviewer after the first a step takes from the same role.
+    OfReviewer { step: NodePath, role: AgentName },
 }
 
 /// What a step asks of the screen that made it.
@@ -288,6 +288,24 @@ pub enum Remedy {
     ClearModelsAndDecisions,
 }
 
+impl WayOut {
+    /// Names the layer when a choice opens either of two agent settings pages.
+    #[must_use]
+    pub fn label_in(&self, offered: &[Self]) -> String {
+        if let Self::Elsewhere(RemediationAction::EditExecution { scope }) = self {
+            if offered.iter().any(|other| matches!(other,
+                Self::Elsewhere(RemediationAction::EditExecution { scope: other }) if other != scope
+            )) {
+                return match scope.as_str() {
+                    "person" => "Open personal agent settings".to_string(),
+                    _ => "Open project agent settings".to_string(),
+                };
+            }
+        }
+        self.to_string()
+    }
+}
+
 impl fmt::Display for WayOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -303,6 +321,7 @@ impl fmt::Display for WayOut {
                 RemediationAction::EditConfig { scope } => {
                     write!(f, "Open {} Settings", capital(scope))
                 }
+                RemediationAction::EditExecution { .. } => f.write_str("Open agent settings"),
                 RemediationAction::CheckProviders => f.write_str("Open Providers"),
                 RemediationAction::RunMigrate => f.write_str("Open Migration panel"),
                 RemediationAction::InspectWorkflow { .. } => f.write_str("Open Workflow Studio"),
@@ -462,8 +481,8 @@ struct Setup {
     inputs: BTreeMap<String, String>,
     /// The models picked, by the row they were picked in. A row at its default is not here.
     picked: BTreeMap<Sessions, ModelChoice>,
-    /// The runners whose steps have a row each.
-    by_step: BTreeSet<RunnerName>,
+    /// The roles whose steps have a row each.
+    by_step: BTreeSet<AgentName>,
     /// `picked` as a request says it. Kept because only a report says which rows there are, and a
     /// request goes out before the report of its workflow comes back.
     models: Vec<ModelPick>,
@@ -812,7 +831,9 @@ impl NewRun {
         });
         let effort = self.at().and_then(|at| {
             let rows = self.covered(&at);
-            let asked = rows.first().and_then(|row| self.asked_effort(row.runner));
+            let asked = rows
+                .first()
+                .and_then(|row| self.asked_effort(row.agent_profile));
             let asked = asked.filter(|_| at != Sessions::All).map(str::to_string);
             self.shared(&rows).and_then(|model| model.effort).or(asked)
         });
@@ -844,22 +865,22 @@ impl NewRun {
     }
 
     fn choose_by_step(&mut self) {
-        let Some(Sessions::OfRunner(runner)) = self.at() else {
+        let Some(Sessions::OfRole(role)) = self.at() else {
             return;
         };
-        let steps = self.step_rows(&runner);
+        let steps = self.step_rows(&role);
         if steps.len() < 2 {
             return;
         }
-        self.split(&runner, steps);
+        self.split(&role, steps);
         self.go_to(None);
     }
 
     /// Gives each of `steps` a row of its own, with the model their row had.
-    fn split(&mut self, runner: &RunnerName, steps: Vec<Sessions>) {
+    fn split(&mut self, role: &AgentName, steps: Vec<Sessions>) {
         if let Some(setup) = self.setup_mut() {
-            setup.by_step.insert(runner.clone());
-            let shared = setup.picked.remove(&Sessions::OfRunner(runner.clone()));
+            setup.by_step.insert(role.clone());
+            let shared = setup.picked.remove(&Sessions::OfRole(role.clone()));
             for step in steps {
                 if let Some(model) = shared.clone() {
                     setup.picked.insert(step, model);
@@ -869,16 +890,16 @@ impl NewRun {
         self.write_models();
     }
 
-    /// The rows the one of `runner` splits into. Empty when it has no row of its own.
-    fn step_rows(&self, runner: &RunnerName) -> Vec<Sessions> {
-        let own = Sessions::OfRunner(runner.clone());
+    /// The rows the one of `role` splits into. Empty when it has no row of its own.
+    fn step_rows(&self, role: &AgentName) -> Vec<Sessions> {
+        let own = Sessions::OfRole(role.clone());
         let rows = self.rows();
         let row = rows.iter().find(|row| row.sessions == own);
         row.into_iter()
             .flat_map(|row| &row.seats)
             .map(|seated| Sessions::OfStep {
                 step: seated.step.path.clone(),
-                runner: runner.clone(),
+                role: role.clone(),
             })
             .collect()
     }
@@ -914,12 +935,12 @@ impl NewRun {
         let mut note = None;
         let mut held = Vec::new();
         for row in self.covered(at) {
-            let own = self.own_model(row.runner);
+            let own = self.own_model(row.agent_profile);
             let own = own.filter(|own| own.model == *model && *at != Sessions::All);
             if let Some(own) = own {
                 if self.model_of(&row).is_none_or(|now| now.model != *model) {
                     wanted = (own.effort.clone())
-                        .or_else(|| self.asked_effort(row.runner).map(str::to_string));
+                        .or_else(|| self.asked_effort(row.agent_profile).map(str::to_string));
                     held.push((row.sessions.clone(), own));
                 }
                 continue;
@@ -930,7 +951,7 @@ impl NewRun {
             let effort = wanted
                 .as_deref()
                 .or_else(|| picking.efforts.get(&row.sessions).map(String::as_str))
-                .or_else(|| self.asked_effort(row.runner));
+                .or_else(|| self.asked_effort(row.agent_profile));
             if let Some(fit) = self.lists.fit(model, effort) {
                 note = note.or(fit.note);
                 held.push((row.sessions.clone(), fit.choice));
@@ -974,7 +995,9 @@ impl NewRun {
             .iter()
             .map(|(sessions, model)| {
                 let row = rows.iter().find(|row| row.sessions == *sessions);
-                row.and_then(|row| self.own_model(row.runner)).as_ref() == Some(model)
+                row.and_then(|row| self.own_model(row.agent_profile))
+                    .as_ref()
+                    == Some(model)
             })
             .collect();
         if let Some(setup) = self.setup_mut() {
@@ -1011,7 +1034,7 @@ impl NewRun {
         picks
     }
 
-    /// The pick that names neither step nor runner, when it says what `together` have: every row
+    /// The pick that names neither step nor role, when it says what `together` have: every row
     /// but those of steps whose reviewers must differ, which that pick leaves alone.
     fn one_for_all(&self, together: &[&Row<'_>]) -> Option<ModelPick> {
         let models: Option<Vec<ModelChoice>> =
@@ -1026,7 +1049,7 @@ impl NewRun {
         let mut efforts = together
             .iter()
             .zip(&models)
-            .map(|(row, model)| self.effort_to_ask(row.runner, model));
+            .map(|(row, model)| self.effort_to_ask(row.agent_profile, model));
         let effort = if efforts.all(|effort| effort.is_none()) {
             None
         } else if rest.iter().all(|model| model.effort == first.effort) {
@@ -1037,29 +1060,29 @@ impl NewRun {
         Self::pick_for(None, None, first, effort)
     }
 
-    /// The picks that say the model of `row`, or none when it is the default. A pick for a runner
-    /// reaches every session the workflow gives it, so while another row of the runner keeps its
+    /// The picks that say the model of `row`, or none when it is the default. A pick for a role
+    /// reaches every session the workflow gives it, so while another row of the role keeps its
     /// default the pick names each session of this one.
     fn picks_of(&self, row: &Row<'_>, rows: &[Row<'_>]) -> Vec<ModelPick> {
         let Some(model) = self.picked(row) else {
             return Vec::new();
         };
-        let effort = self.effort_to_ask(row.runner, model);
-        let pick = |step: Option<&NodePath>, runner: &RunnerName| {
-            Self::pick_for(step.cloned(), Some(runner.clone()), model, effort.clone())
+        let effort = self.effort_to_ask(row.agent_profile, model);
+        let pick = |step: Option<&NodePath>, role: &AgentName| {
+            Self::pick_for(step.cloned(), Some(role.clone()), model, effort.clone())
         };
         let steps: BTreeSet<&NodePath> = row.seats.iter().map(|at| &at.step.path).collect();
         let reaches_another = rows.iter().any(|other| {
             other.sessions != row.sessions
-                && other.runner == row.runner
+                && other.requested == row.requested
                 && self.picked(other).is_none()
-                && (matches!(row.sessions, Sessions::OfRunner(_))
+                && (matches!(row.sessions, Sessions::OfRole(_))
                     || other.seats.iter().any(|at| steps.contains(&at.step.path)))
         });
         let picks: Vec<Option<ModelPick>> = match &row.sessions {
-            Sessions::OfRunner(runner) if !reaches_another => vec![pick(None, runner)],
-            Sessions::OfStep { step, runner } if !reaches_another => {
-                vec![pick(Some(step), runner)]
+            Sessions::OfRole(role) if !reaches_another => vec![pick(None, role)],
+            Sessions::OfStep { step, role } if !reaches_another => {
+                vec![pick(Some(step), role)]
             }
             _ => row
                 .seats
@@ -1072,13 +1095,13 @@ impl NewRun {
 
     fn pick_for(
         step: Option<NodePath>,
-        runner: Option<RunnerName>,
+        role: Option<AgentName>,
         choice: &ModelChoice,
         effort: Option<String>,
     ) -> Option<ModelPick> {
         Some(ModelPick {
             step,
-            runner,
+            role,
             provider: Some(choice.model.provider.clone()),
             model: choice.model.id.clone()?,
             effort,
@@ -1086,10 +1109,10 @@ impl NewRun {
     }
 
     /// The effort of `choice` when a pick has to say it: when the daemon would choose another by
-    /// itself, which is the level `runner` asks for if the model has it, else the model's own.
-    fn effort_to_ask(&self, runner: &RunnerName, choice: &ModelChoice) -> Option<String> {
+    /// itself, which is the level `agent_profile` asks for if the model has it, else the model's own.
+    fn effort_to_ask(&self, agent_profile: &AgentName, choice: &ModelChoice) -> Option<String> {
         let listed = self.lists.model(&choice.model);
-        let by_itself = listed.map(|model| model.effort_for(self.asked_effort(runner)));
+        let by_itself = listed.map(|model| model.effort_for(self.asked_effort(agent_profile)));
         let same = by_itself.is_some_and(|effort| effort == choice.effort.as_deref());
         choice.effort.clone().filter(|_| !same)
     }
@@ -1155,7 +1178,7 @@ impl NewRun {
     /// Gives `model` to every step whose own cannot launch, and to no other: a row stopped in some
     /// of its steps alone is split first.
     fn use_model(&mut self, model: &ModelChoice) {
-        let split: Vec<(RunnerName, Vec<Sessions>)> = self
+        let split: Vec<(AgentName, Vec<Sessions>)> = self
             .rows()
             .iter()
             .filter(|row| {
@@ -1165,17 +1188,17 @@ impl NewRun {
                     .filter(|at| self.stop_at(row, at).is_some());
                 (1..row.seats.len()).contains(&stopped.count())
             })
-            .map(|row| (row.runner.clone(), self.step_rows(row.runner)))
+            .map(|row| (row.requested.clone(), self.step_rows(row.requested)))
             .collect();
-        for (runner, steps) in split {
-            self.split(&runner, steps);
+        for (role, steps) in split {
+            self.split(&role, steps);
         }
         let held = self
             .rows()
             .iter()
             .filter(|row| self.stop_of(row).is_some())
             .map(|row| {
-                let asked = self.asked_effort(row.runner);
+                let asked = self.asked_effort(row.agent_profile);
                 let fit = self
                     .lists
                     .model(&model.model)
@@ -1283,7 +1306,7 @@ impl NewRun {
     }
 
     /// The lists of models that answer the [`Call::ListModels`] sent with `refresh`. The daemon
-    /// may now know the version of a runner of this run that the last report did not, so it is
+    /// may now know the version of an agent profile of this run that the last report did not, so it is
     /// asked again. A report still on its way is compared with them when it lands.
     pub fn models_listed(&mut self, refresh: Refresh, lists: Vec<ProviderModelsView>) -> Reaction {
         let next = self.lists.listed(refresh, lists).map(list_models);
@@ -1306,14 +1329,16 @@ impl NewRun {
         Some(self.question(run, false))
     }
 
-    /// Whether the lists say another version than the last report for a runner this run uses.
+    /// Whether the lists say another version than the last report for an agent profile this run uses.
     fn report_is_behind(&self) -> bool {
         let rows = self.rows();
-        let mut used = rows.iter().filter_map(|row| self.declared(row.runner));
-        used.any(|runner| {
-            let today = (self.lists.of(&runner.provider))
-                .and_then(|list| stands_for_today(&runner.rule, list));
-            let reported = runner.model.as_ref().map(|model| model.id.as_str());
+        let mut used = rows
+            .iter()
+            .filter_map(|row| self.declared(row.agent_profile));
+        used.any(|agent_profile| {
+            let today = (self.lists.of(&agent_profile.provider))
+                .and_then(|list| stands_for_today(&agent_profile.rule, list));
+            let reported = agent_profile.model.as_ref().map(|model| model.id.as_str());
             today.is_some_and(|today| reported != Some(today.id.as_str()))
         })
     }
@@ -1523,7 +1548,7 @@ impl NewRun {
             ask_always: setup.asks_at_every_gate,
             base: self.starts_from.clone(),
             with_changes: self.uncommitted,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: setup.models,
             limit: setup.limit.written(),
             work_item: None,
@@ -1673,7 +1698,7 @@ impl NewRun {
                 None => true,
             },
             PreflightIssueKind::Provider { .. }
-            | PreflightIssueKind::MissingRunners { .. }
+            | PreflightIssueKind::MissingAgentProfiles { .. }
             | PreflightIssueKind::PolicyDenied { .. }
             | PreflightIssueKind::GatewayUnavailable { .. } => judged.models == run.models,
             PreflightIssueKind::OverrideInvalid { .. } => {
@@ -1700,7 +1725,7 @@ impl NewRun {
             PreflightIssueKind::LimitInvalid { measure } => Some(Field::Limit(*measure)),
             PreflightIssueKind::ProjectNotInitialized
             | PreflightIssueKind::ConfigInvalid { .. }
-            | PreflightIssueKind::MissingRunners { .. }
+            | PreflightIssueKind::MissingAgentProfiles { .. }
             | PreflightIssueKind::MissingCommands { .. }
             | PreflightIssueKind::Provider { .. }
             | PreflightIssueKind::WorkflowNotFound { .. }
@@ -1798,12 +1823,12 @@ impl NewRun {
         self.report().map(|report| &report.execution)
     }
 
-    /// The runner `name` of the project, or `None` when its configuration declares none.
-    fn declared(&self, name: &RunnerName) -> Option<&ExecutionRunner> {
+    /// The agent profile `name` of the project, or `None` when its configuration declares none.
+    fn declared(&self, name: &AgentName) -> Option<&ExecutionAgentProfile> {
         self.plan()?
-            .runners
+            .agent_profiles
             .iter()
-            .find(|runner| runner.name == *name)
+            .find(|agent_profile| agent_profile.name == *name)
     }
 
     fn provider(&self, id: &ProviderId) -> Option<&ExecutionProvider> {
@@ -1818,30 +1843,34 @@ impl NewRun {
         listed.or_else(|| self.provider(provider).map(|known| known.cli))?
     }
 
-    /// The model `runner` has while nobody picks another, or `None` when nobody declares it.
-    fn own_model(&self, runner: &RunnerName) -> Option<ModelChoice> {
-        let runner = self.declared(runner)?;
-        Some(match &runner.model {
+    /// The model `agent_profile` has while nobody picks another, or `None` when nobody declares it.
+    fn own_model(&self, agent_profile: &AgentName) -> Option<ModelChoice> {
+        let agent_profile = self.declared(agent_profile)?;
+        Some(match &agent_profile.model {
             Some(exact) => ModelChoice::from(exact),
             None => ModelChoice {
                 model: ModelRef {
-                    provider: runner.provider.clone(),
+                    provider: agent_profile.provider.clone(),
                     id: None,
                 },
-                cli: self.cli_of(&runner.provider),
-                name: runner.rule.clone(),
-                effort: runner.effort.clone(),
+                cli: self.cli_of(&agent_profile.provider),
+                name: agent_profile.rule.clone(),
+                effort: agent_profile.effort.clone(),
             },
         })
     }
 
-    /// The provider and the name of the model that goes on when a runner whose list has `next`
-    /// cannot. `None` for a runner nobody declares.
+    /// The provider and the name of the model that goes on when an agent profile whose list has `next`
+    /// cannot. `None` for an agent profile nobody declares.
     fn goes_on<'s>(&'s self, next: &'s ExecutionFallback) -> Option<(&'s ProviderId, &'s str)> {
         let (provider, model, rule) = match next {
-            ExecutionFallback::Runner { name } => {
-                let runner = self.declared(name)?;
-                (&runner.provider, &runner.model, &runner.rule)
+            ExecutionFallback::AgentProfile { name } => {
+                let agent_profile = self.declared(name)?;
+                (
+                    &agent_profile.provider,
+                    &agent_profile.model,
+                    &agent_profile.rule,
+                )
             }
             ExecutionFallback::Model {
                 provider,
@@ -1853,8 +1882,8 @@ impl NewRun {
         Some((provider, model.as_ref().map_or(rule, |model| &model.name)))
     }
 
-    fn asked_effort(&self, runner: &RunnerName) -> Option<&str> {
-        self.declared(runner)?.effort.as_deref()
+    fn asked_effort(&self, agent_profile: &AgentName) -> Option<&str> {
+        self.declared(agent_profile)?.effort.as_deref()
     }
 
     /// The model a person picked for `row`.
@@ -1862,61 +1891,61 @@ impl NewRun {
         self.setup()?.picked.get(&row.sessions)
     }
 
-    /// The model `row` runs with. `None` when its runner is not declared and nobody picked one.
+    /// The model `row` runs with. `None` when its agent profile is not declared and nobody picked one.
     fn model_of(&self, row: &Row<'_>) -> Option<ModelChoice> {
         let picked = self.picked(row).cloned();
-        picked.or_else(|| self.own_model(row.runner))
+        picked.or_else(|| self.own_model(row.agent_profile))
     }
 
-    /// The sessions of the run as a person picks models for them: a row for each runner, in the
-    /// order the steps first use them, for all the steps that ask for it. The steps of a runner the
+    /// The sessions of the run as a person picks models for them: a row for each role, in the
+    /// order the steps first use them, for all the steps that ask for it. The steps of a role the
     /// person split have a row each, in its place, and so has a step whose reviewers must differ
-    /// when its runner works in others too, since a model for all steps reaches only those. A step
-    /// that takes several reviewers from one runner gives each one after the first a row of its
-    /// own, after the runner's.
+    /// when its role works in others too, since a model for all steps reaches only those. A step
+    /// that takes several reviewers from one role gives each one after the first a row of its
+    /// own, after the role's.
     fn rows(&self) -> Vec<Row<'_>> {
-        let mut runners: Vec<(&RunnerName, Vec<Seated<'_>>)> = Vec::new();
+        let mut roles: Vec<(&AgentName, Vec<Seated<'_>>)> = Vec::new();
         let steps = self.plan().into_iter().flat_map(|plan| &plan.steps);
         for step in steps {
             for (at, seat) in step.seats.iter().enumerate() {
                 let seated = Seated { step, seat, at };
-                let same = |(runner, _): &&mut (&RunnerName, _)| **runner == seat.runner;
-                match runners.iter_mut().find(same) {
+                let same = |(role, _): &&mut (&AgentName, _)| *role == seat.requested();
+                match roles.iter_mut().find(same) {
                     Some((_, seats)) => seats.push(seated),
-                    None => runners.push((&seat.runner, vec![seated])),
+                    None => roles.push((seat.requested(), vec![seated])),
                 }
             }
         }
-        let rows = runners.into_iter();
-        rows.flat_map(|(runner, seats)| self.rows_of(runner, seats))
+        let rows = roles.into_iter();
+        rows.flat_map(|(role, seats)| self.rows_of(role, seats))
             .collect()
     }
 
-    fn rows_of<'a>(&self, runner: &'a RunnerName, seats: Vec<Seated<'a>>) -> Vec<Row<'a>> {
-        let split = |setup: &Setup| setup.by_step.contains(runner);
+    fn rows_of<'a>(&self, requested: &'a AgentName, seats: Vec<Seated<'a>>) -> Vec<Row<'a>> {
+        let split = |setup: &Setup| setup.by_step.contains(requested);
         let by_step = self.setup().is_some_and(split);
         let (own, others): (Vec<_>, Vec<_>) =
-            seats.into_iter().partition(Seated::is_first_of_its_runner);
+            seats.into_iter().partition(Seated::is_first_of_its_role);
         let works = own.iter().any(|at| !at.must_differ());
         let mut rows: Vec<Row<'a>> = Vec::new();
         for at in own {
             let sessions = if by_step || works && at.must_differ() {
                 Sessions::OfStep {
                     step: at.step.path.clone(),
-                    runner: runner.clone(),
+                    role: requested.clone(),
                 }
             } else {
-                Sessions::OfRunner(runner.clone())
+                Sessions::OfRole(requested.clone())
             };
             match rows.iter_mut().find(|row| row.sessions == sessions) {
                 Some(shared) => shared.seats.push(at),
-                None => rows.push(Row::of(sessions, runner, at)),
+                None => rows.push(Row::of(sessions, requested, at)),
             }
         }
         rows.extend(others.into_iter().map(|at| {
             let step = at.step.path.clone();
             let role = at.seat.role.clone();
-            Row::of(Sessions::OfReviewer { step, role }, runner, at)
+            Row::of(Sessions::OfReviewer { step, role }, requested, at)
         }));
         rows
     }
@@ -1958,13 +1987,13 @@ impl NewRun {
     }
 
     /// Why the session `at` of `row` cannot start, in a few words. A picked model takes the place
-    /// of the runner's and not of its fallbacks, which still have to launch.
+    /// of the agent profile's and not of its fallbacks, which still have to launch.
     fn stop_at(&self, row: &Row<'_>, at: &Seated<'_>) -> Option<String> {
         let own = self
-            .declared(row.runner)
-            .and_then(|runner| runner.cannot_launch_in(at.step));
+            .declared(row.agent_profile)
+            .and_then(|agent_profile| agent_profile.cannot_launch_in(at.step));
         let Some(picked) = self.picked(row) else {
-            return match self.declared(row.runner) {
+            return match self.declared(row.agent_profile) {
                 Some(_) => own.map(words_of_stop),
                 None => Some("Not declared".to_string()),
             };
@@ -2048,20 +2077,25 @@ impl NewRun {
     fn offer(&self, at: &Sessions, now: Timestamp) -> Offer<'_> {
         let rows = self.covered(at);
         let row = rows.first().filter(|_| *at != Sessions::All);
-        let own = row.and_then(|row| self.own_model(row.runner));
+        let own = row.and_then(|row| self.own_model(row.agent_profile));
+        let binding = row.and_then(|row| row.seats.first()?.seat.binding.as_ref());
+        let tag = match binding.map(|binding| binding.source) {
+            Some(yunta_domain::roles::RoleSource::Assignment(_)) => "Assigned model",
+            _ => WORKFLOW_DEFAULT,
+        };
         Offer {
             lists: &self.lists,
             providers: self.providers_for(&rows),
             others: row.map(|row| self.others(row)).unwrap_or_default(),
             picked: self.picked_in(at),
-            tagged: own.map(|own| (own, WORKFLOW_DEFAULT)),
+            tagged: own.map(|own| (own, tag)),
             without: Vec::new(),
             now,
         }
     }
 
     /// A model that can take the place of the ones that cannot launch in every step they stop: the
-    /// one of the first runner of the project that can, else the first a provider offers. `None`
+    /// one of the first agent profile of the project that can, else the first a provider offers. `None`
     /// when no pick is sure to start the run: what stops it is a fallback, which a pick leaves as
     /// it is, or the report leaves out steps that may be stopped too.
     fn way_around(&self) -> Option<Remedy> {
@@ -2077,8 +2111,8 @@ impl NewRun {
         }
         let by_fallback = |(row, at): &(&Row<'_>, &Seated<'_>)| {
             let own = self
-                .declared(row.runner)
-                .and_then(|runner| runner.cannot_launch_in(at.step));
+                .declared(row.agent_profile)
+                .and_then(|agent_profile| agent_profile.cannot_launch_in(at.step));
             own.is_some_and(|issue| issue.code == FALLBACK_CANNOT_LAUNCH)
         };
         if stopped.is_empty() || stopped.iter().any(by_fallback) {
@@ -2098,19 +2132,22 @@ impl NewRun {
             !stopped.iter().any(|(_, at)| blocked(&at.step.loads))
                 && offer.forbids(&model.model, model.cli).is_none()
         };
-        let of_runners = plan.runners.iter().filter(|runner| {
+        let of_agent_profiles = plan.agent_profiles.iter().filter(|agent_profile| {
             let mut steps = stopped.iter().map(|(_, at)| at.step);
-            steps.all(|step| runner.cannot_launch_in(step).is_none())
+            steps.all(|step| agent_profile.cannot_launch_in(step).is_none())
         });
-        let of_runners = of_runners.filter_map(|runner| runner.model.as_ref());
-        let of_runners = of_runners.map(ModelChoice::from).find(&launches);
+        let of_agent_profiles =
+            of_agent_profiles.filter_map(|agent_profile| agent_profile.model.as_ref());
+        let of_agent_profiles = of_agent_profiles.map(ModelChoice::from).find(&launches);
         let of_providers = || {
             let providers = plan.providers.iter();
             let models = providers.flat_map(|known| self.lists.models_to_try(&known.id));
             let fitted = models.filter_map(|model| Some(self.lists.fit(&model, None)?.choice));
             fitted.into_iter().find(&launches)
         };
-        of_runners.or_else(of_providers).map(Remedy::UseModel)
+        of_agent_profiles
+            .or_else(of_providers)
+            .map(Remedy::UseModel)
     }
 
     fn decisions(&self) -> &[EarlyDecision] {
@@ -2485,6 +2522,11 @@ impl NewRun {
                 sentence(&failure.problem),
                 failure.fix.as_deref().map(sentence).unwrap_or_default(),
             );
+            if failure.technical.rule.as_deref() == Some("agent_profile_binding") {
+                notice.offer(WayOut::Elsewhere(RemediationAction::EditExecution {
+                    scope: "project".into(),
+                }));
+            }
             notice.offer(WayOut::Here(Remedy::TryAgain));
         }
         let mut issues = self.issues();
@@ -2654,7 +2696,7 @@ impl NewRun {
     }
 
     /// The name of the model that takes over from the one of `row` when its account has no quota:
-    /// the first one in the list of its runner whose own account has. Reviewers that must differ
+    /// the first one in the list of its agent profile whose own account has. Reviewers that must differ
     /// have none.
     fn takes_over(&self, row: &Row<'_>) -> Option<String> {
         if row.keeps_apart() {
@@ -2665,7 +2707,7 @@ impl NewRun {
             let provider = self.provider(id);
             **id != used && provider.is_none_or(|provider| provider.out_of_quota_at.is_none())
         };
-        let fallback = self.declared(row.runner)?.fallback.iter();
+        let fallback = self.declared(row.agent_profile)?.fallback.iter();
         let (_, name) = fallback
             .filter_map(|next| self.goes_on(next))
             .find(has_quota)?;
@@ -2748,25 +2790,25 @@ impl NewRun {
         let picker = &picking.picker;
         let sections = picker.sections(&offer);
         let row = rows.iter().find(|row| row.sessions == at);
-        let undeclared = row.filter(|row| self.declared(row.runner).is_none());
+        let undeclared = row.filter(|row| self.declared(row.agent_profile).is_none());
         let nothing_picked = match undeclared {
             Some(row) => format!(
-                "The configuration declares no runner {}. Pick a model for this run.",
-                row.runner
+                "The configuration declares no agent profile {}. Pick a model for this run.",
+                row.requested
             ),
             None => "Pick a model to use it in every step.".to_string(),
         };
         let several = rows.len() > 1;
         Some(ModelPicker::Models(Box::new(RowModels {
-            runner: row.map(|row| row.runner.clone()),
-            icon: row.and_then(|row| self.declared(row.runner)?.icon),
+            role: row.map(|row| row.requested.clone()),
+            icon: row.and_then(|row| self.declared(row.agent_profile)?.icon),
             title: match row {
                 None => ALL_STEPS.to_string(),
                 Some(row) if several => row.label(),
                 Some(_) => PillKind::Model.name().to_string(),
             },
             goes_back: several,
-            by_step: matches!(at, Sessions::OfRunner(_))
+            by_step: matches!(at, Sessions::OfRole(_))
                 && row.is_some_and(|row| row.seats.len() > 1),
             models: ModelsView {
                 search: picker.searched().to_string(),
@@ -2785,7 +2827,7 @@ impl NewRun {
             let model = self.shared(&together);
             StepRow {
                 sessions: Sessions::All,
-                runner: None,
+                role: None,
                 icon: None,
                 label: ALL_STEPS.to_string(),
                 reads: (model.as_ref())
@@ -2804,8 +2846,10 @@ impl NewRun {
                     let model = self.model_of(row);
                     StepRow {
                         sessions: row.sessions.clone(),
-                        runner: Some(row.runner.clone()),
-                        icon: self.declared(row.runner).and_then(|runner| runner.icon),
+                        role: Some(row.requested.clone()),
+                        icon: self
+                            .declared(row.agent_profile)
+                            .and_then(|agent_profile| agent_profile.icon),
                         label: row.label(),
                         reads: (model.as_ref())
                             .map_or_else(|| CHOOSE_A_MODEL.to_string(), ToString::to_string),
@@ -3156,9 +3200,9 @@ pub struct StepModels {
 pub struct StepRow {
     /// What [`ModelsAction::Enter`] takes.
     pub sessions: Sessions,
-    /// Whose model this picks. All steps can span runners even when they share a model.
-    pub runner: Option<RunnerName>,
-    pub icon: Option<RunnerIcon>,
+    /// Whose model this picks. All steps can span roles even when they share a model.
+    pub role: Option<AgentName>,
+    pub icon: Option<AgentProfileIcon>,
     /// Their steps: `plan, implement`, `review, second reviewer`.
     pub label: String,
     /// `None` when the steps differ, or nobody chose one.
@@ -3173,8 +3217,8 @@ pub struct StepRow {
 /// The models one row can take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowModels {
-    pub runner: Option<RunnerName>,
-    pub icon: Option<RunnerIcon>,
+    pub role: Option<AgentName>,
+    pub icon: Option<AgentProfileIcon>,
     /// `Model` for a run with one row, else the row's label.
     pub title: String,
     /// Whether there are rows to go back to.
@@ -3199,25 +3243,29 @@ impl Seated<'_> {
         self.step.distinct.is_some()
     }
 
-    fn is_first_of_its_runner(&self) -> bool {
+    fn is_first_of_its_role(&self) -> bool {
         let mut before = self.step.seats.iter().take(self.at);
-        !before.any(|seat| seat.runner == self.seat.runner)
+        !before.any(|seat| seat.requested() == self.seat.requested())
     }
 }
 
-/// The sessions one model is picked for, all on one runner.
+/// The sessions one model is picked for, all on one agent profile.
 #[derive(Debug, Clone)]
 struct Row<'a> {
     sessions: Sessions,
-    runner: &'a RunnerName,
+    /// What a pick names. Several roles can use one configured agent profile.
+    requested: &'a AgentName,
+    /// The entry in the execution plan with the model, effort, icon and fallbacks.
+    agent_profile: &'a AgentName,
     seats: Vec<Seated<'a>>,
 }
 
 impl<'a> Row<'a> {
-    fn of(sessions: Sessions, runner: &'a RunnerName, first: Seated<'a>) -> Self {
+    fn of(sessions: Sessions, requested: &'a AgentName, first: Seated<'a>) -> Self {
         Self {
             sessions,
-            runner,
+            requested,
+            agent_profile: &first.seat.agent_profile,
             seats: vec![first],
         }
     }
@@ -3234,6 +3282,18 @@ impl<'a> Row<'a> {
 
     /// Its steps, and which reviewer it is when it is not the first of them all.
     fn label(&self) -> String {
+        let steps = self.step_label();
+        match self
+            .seats
+            .first()
+            .and_then(|first| crate::views::bound_as(first.seat))
+        {
+            Some(binding) => format!("{steps} · {binding}"),
+            None => steps,
+        }
+    }
+
+    fn step_label(&self) -> String {
         let steps = self.steps();
         let place = |at: &Seated<'_>| (at.at > 0).then(|| reviewer_called(at.at));
         let first = self.seats.first().and_then(place);
@@ -3363,6 +3423,18 @@ impl ListedProject {
     pub fn label(&self) -> &str {
         project_label(&self.name, self.path.as_deref())
     }
+
+    /// A directory name can also be the name of a different registration. In that picker
+    /// the daemon's own registration keeps its literal name.
+    #[must_use]
+    pub fn picker_label(&self, projects: &[Self]) -> &str {
+        let label = self.label();
+        if self.name == DAEMON_PROJECT && projects.iter().any(|other| other.name == label) {
+            DAEMON_PROJECT
+        } else {
+            label
+        }
+    }
 }
 
 /// What a person calls the project `name`, which lives at `path`. The daemon's own name for the
@@ -3375,25 +3447,16 @@ fn project_label<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
         .unwrap_or("default project")
 }
 
-/// The projects to pick from, each directory once. The daemon lists the one it was started in as
-/// its own, and again by name once somebody registers it: the one `in_use` stays, else the one
-/// with a name.
+/// Keep each registered name once, in directory order. Two projects can share a checkout
+/// while inheriting different settings, regardless of which one is currently open.
 #[must_use]
-pub fn projects_to_pick(mut listed: Vec<ListedProject>, in_use: &str) -> Vec<ListedProject> {
-    let own = |project: &ListedProject| project.name == DAEMON_PROJECT;
-    let Some(path) = listed.iter().find(|p| own(p)).and_then(|p| p.path.clone()) else {
-        return listed;
-    };
-    let named = |project: &ListedProject| !own(project) && project.path.as_ref() == Some(&path);
-    if in_use == DAEMON_PROJECT {
-        listed.retain(|project| !named(project));
-    } else if listed.iter().any(named) {
-        listed.retain(|project| !own(project));
-    }
+pub fn projects_to_pick(mut listed: Vec<ListedProject>, _in_use: &str) -> Vec<ListedProject> {
+    let mut names = BTreeSet::new();
+    listed.retain(|project| names.insert(project.name.clone()));
     listed
 }
 
-/// The model `rule`, a runner's rule in words, stands for in `list` when it follows what the
+/// The model `rule`, an agent profile's rule in words, stands for in `list` when it follows what the
 /// provider says. `None` for a fixed version, which no list changes.
 fn stands_for_today<'a>(rule: &str, list: &'a ProviderModelsView) -> Option<&'a Model> {
     if rule == ModelRule::ProviderDefault.label(&list.provider_name) {
@@ -3469,6 +3532,9 @@ fn elsewhere(issue: &PreflightIssue) -> Option<&RemediationAction> {
         PreflightIssueKind::Provider { .. } | PreflightIssueKind::OverrideInvalid { .. }
     );
     issue.remediation.as_ref().filter(|action| match action {
+        RemediationAction::EditExecution { scope } => {
+            matches!(scope.as_str(), "project" | "person")
+        }
         _ if own => false,
         // The other layers belong to the machine and the organization: no screen edits them.
         RemediationAction::EditConfig { scope } => matches!(scope.as_str(), "project" | "person"),

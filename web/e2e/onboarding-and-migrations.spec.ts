@@ -13,6 +13,7 @@ import {
   WEB_DIST,
   YUNTA_BIN,
 } from "./daemon";
+import { projectRow } from "./projectSwitcher";
 import { runWindow } from "./runWindow";
 
 function commitAll(repoDir: string, message: string): void {
@@ -62,6 +63,14 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
         commitAll(cwd, "add review workflow");
       }
       daemon = (await startLocalDaemon(options)).handle;
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(mintLocalOpenUrl(daemon));
+      const picker = page.getByRole("dialog", { name: "Switch project" });
+      await page.getByRole("button", { name: "Switch project, primary", exact: true }).click();
+      await expect(picker.getByRole("searchbox")).toHaveCount(0);
+      await picker.getByRole("button", { name: "Add project" }).click();
+      await expect(picker.getByText("yunta project add shop /srv/shop")).toBeVisible();
       for (const project of ["api", "frontend"]) {
         execFileSync(
           YUNTA_BIN,
@@ -73,24 +82,27 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
           },
         );
       }
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(mintLocalOpenUrl(daemon));
-      await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+      await picker.getByRole("button", { name: "Refresh" }).click();
+      await expect(projectRow(page, "api")).toBeVisible();
+      await expect(projectRow(page, "primary")).toHaveAttribute("aria-current", "true");
+      await picker.getByRole("tab", { name: "Workspaces" }).click();
       await page.getByRole("button", { name: "New workspace" }).click();
       const editor = page.getByRole("dialog", { name: "New workspace" });
       await editor.getByLabel("Name", { exact: true }).fill("Shop");
       await editor.getByRole("checkbox", { name: "api" }).check();
       await editor.getByRole("checkbox", { name: "frontend" }).check();
       await editor.getByRole("button", { name: "Create workspace" }).click();
-      await page.getByRole("button", { name: "Open api in Shop" }).click();
-      const project = page.getByLabel("Active project");
-      await expect(project).toHaveValue("api");
-      await expect(project.locator("option")).toHaveText(["api", "frontend"]);
-      await project.selectOption("frontend");
+      await projectRow(page, "api", "Shop").click();
+      const trigger = page.getByRole("button", { name: "Switch project, api in Shop" });
+      await expect(trigger).toBeFocused();
+      await trigger.press("Enter");
+      await expect(projectRow(page, "api", "Shop")).toHaveAttribute("aria-current", "true");
+      await expect(projectRow(page, "api")).not.toHaveAttribute("aria-current", "true");
+      await projectRow(page, "frontend", "Shop").press("Enter");
+      const project = page.getByRole("button", { name: "Switch project, frontend in Shop" });
+      await expect(project).toBeFocused();
       await page.reload();
-      await expect(page.getByRole("button", { name: "Workspaces, active Shop" })).toBeVisible();
-      await expect(project).toHaveValue("frontend");
+      await expect(project).toBeVisible();
       await page.getByRole("link", { name: "Delivery", exact: true }).click();
       await page.getByRole("tab", { name: "Work items" }).click();
       await page.getByRole("button", { name: "New work item" }).click();
@@ -171,7 +183,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
           "  implement:",
           "    kind: agent",
           "    after: [confirm-start]",
-          "    runner: builder",
+          "    role: builder",
           "    permissions: read",
           "    network: none",
           '    prompt: "Summarize repository status."',

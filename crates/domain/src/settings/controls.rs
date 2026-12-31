@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    ConfigCatalog, ConfigField, ConfigProviderChoice, ConfigQuantity, ConfigRunnerChoice,
+    ConfigAgentProfileChoice, ConfigCatalog, ConfigField, ConfigProviderChoice, ConfigQuantity,
     FieldRules,
 };
 use crate::config::{
@@ -51,7 +51,7 @@ pub(super) fn explain_limit(
 }
 
 impl ConfigCatalog {
-    /// The provider a runner that writes `name` runs on: the one of that ID, or the CLI whose
+    /// The provider an agent profile that writes `name` runs on: the one of that ID, or the CLI whose
     /// program has that name.
     #[must_use]
     pub fn provider(&self, name: &str) -> Option<&ConfigProviderChoice> {
@@ -82,22 +82,27 @@ impl ConfigCatalog {
                 })
             })
             .collect();
-        let runners = run
-            .runners
+        let agent_profiles = run
+            .agent_profiles
             .iter()
-            .map(|(name, runner)| ConfigRunnerChoice {
+            .map(|(name, agent_profile)| ConfigAgentProfileChoice {
                 name: name.to_string(),
-                provider: runner.provider.to_string(),
-                model: runner.model.clone(),
-                effort: runner.effort.clone(),
-                fallback: runner.fallback.iter().map(ToString::to_string).collect(),
-                icon: runner.icon,
-                personality: runner.personality.clone(),
+                provider: agent_profile.provider.to_string(),
+                model: agent_profile.model.clone(),
+                effort: agent_profile.effort.clone(),
+                fallback: agent_profile
+                    .fallback
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                icon: agent_profile.icon,
+                personality: agent_profile.personality.clone(),
             })
             .collect();
         Self {
             providers,
-            runners,
+            agent_profiles,
+            assignments: run.assignments.clone(),
             commands: run.commands.keys().map(ToString::to_string).collect(),
             environments: run
                 .workspace
@@ -152,6 +157,7 @@ impl FieldRules {
             _ if key.starts_with("prices.") => Some("Zero is a model that costs nothing."),
             "limits.call_depth" => Some("Zero prevents nested workflow calls."),
             "limits.knowledge_calls_per_session" => Some("Zero prevents knowledge lookups."),
+            "forge.poll" => Some("Zero turns off periodic checks."),
             "merge_queue.max_repairs" => Some("Zero disables repair attempts."),
             _ => None,
         };
@@ -177,6 +183,7 @@ pub(super) fn restrict_choices(
     scope: ConfigScope,
     parents: &[ConfigLayer],
     base: &Config,
+    origin: Option<&str>,
 ) {
     let project = scope == ConfigScope::Project;
     let mut block = |choice: &str, reason: &str| {
@@ -187,17 +194,34 @@ pub(super) fn restrict_choices(
             .insert(choice.into(), reason.into());
     };
     match field.path.join(".").as_str() {
-        "defaults.loads" if project => block("person", "Only a trusted layer can load personal settings. Inherit its choice or isolate this run."),
-        "defaults.ask" if base.run.default_ask == AskPolicy::Always =>
-            block("when_needed", "The inherited policy requires a decision every time."),
-        "limits.strict_budget" if base.run.limits.strict_budget =>
-            block("false", "A parent layer allows only limits a provider holds exactly."),
-        "side_chat.enabled" if !base.host.side_chat.enabled =>
-            block("true", "A parent layer turned the side chat off."),
+        "defaults.loads" if project => {
+            block("person", "Only trusted host settings can enable this.")
+        }
+        "defaults.ask" if base.run.default_ask == AskPolicy::Always => {
+            block("when_needed", "A policy requires a decision every time.")
+        }
+        "limits.strict_budget" if base.run.limits.strict_budget => block(
+            "false",
+            "A policy requires providers to enforce limits exactly.",
+        ),
+        "side_chat.enabled" if !base.host.side_chat.enabled => {
+            let reason = match origin {
+                Some("Shared defaults") => "A shared setting turned the side chat off.",
+                Some("Organization") => "An organization setting turned the side chat off.",
+                Some("Personal") => "A personal setting turned the side chat off.",
+                Some("Machine") => "A machine setting turned the side chat off.",
+                Some("Organization policy") => "Organization policy turned the side chat off.",
+                _ => "Another setting turned the side chat off.",
+            };
+            block("true", reason)
+        }
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
             let mode = base.host.read.mode;
             if mode > ReadMode::Open {
-                block("open", "This layer cannot expand the inherited home access.");
+                block(
+                    "open",
+                    "This layer cannot expand the inherited home access.",
+                );
             }
             if mode > ReadMode::PrivateHome {
                 block("private-home", "A parent layer permits only listed paths.");

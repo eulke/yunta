@@ -91,7 +91,7 @@ impl StateAccess {
 /// the configuration in force, and the machine as values.
 #[derive(Debug, Clone)]
 pub struct ProviderRequest<'a> {
-    /// The provider as a runner or caller names it; a bare CLI bound to one gateway profile
+    /// The provider as an agent profile or caller names it; a bare CLI bound to one gateway profile
     /// resolves to that profile.
     pub provider: &'a ProviderId,
     pub config: &'a Config,

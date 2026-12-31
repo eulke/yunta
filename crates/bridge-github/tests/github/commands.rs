@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::Notify;
 use yunta_bridge::RunningBridge;
+use yunta_connector_github::github::{GitHubForge, GitHubForgeConfig};
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::event::{EventBody, RunStatus};
 use yunta_domain::id::{ProviderId, RunId};
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
-use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_testkit::parity::until;
 

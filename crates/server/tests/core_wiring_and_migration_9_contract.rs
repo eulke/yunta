@@ -39,7 +39,7 @@ use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::document::{PacksLock, Part};
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
-use yunta_domain::id::{OptionId, PackRef, RunId, RunnerName, SessionId, Timestamp};
+use yunta_domain::id::{AgentName, OptionId, PackRef, RunId, SessionId, Timestamp};
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
 use yunta_domain::naming::NamingContext;
@@ -187,7 +187,7 @@ const BASE_CONFIG: &str = r#"version: 1
 commands:
   ok: { cmd: "true" }
   echo-hi: { cmd: "echo hi" }
-runners:
+agent_profiles:
   builder: { provider: claude }
   reviewer: { provider: codex }
 "#;
@@ -243,7 +243,7 @@ defaults:
 nodes:
   work:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     prompt: { file: "prompts/bad.md" }
   review:
@@ -263,7 +263,7 @@ inputs:
 nodes:
   work:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     prompt: { file: "prompts/good.md" }
   review:
@@ -284,7 +284,7 @@ nodes:
     run: ok
   consumer:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     prompt: { file: "prompts/dag-order.md" }
   review:
@@ -329,7 +329,7 @@ inputs:
 nodes:
   work:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     prompt: "Req=${inputs.request} Optional=${work_item.title?}"
   review:
@@ -2185,7 +2185,7 @@ commands:
   ok: { cmd: "true" }
   test: { cmd: "true" }
   blocked: { cmd: "echo secret" }
-runners:
+agent_profiles:
   builder: { provider: claude }
   reviewer: { provider: codex }
   alt: { provider: claude }
@@ -2240,7 +2240,7 @@ nodes:
         "{approver_expiry_wf}  build:
     kind: agent
     after: [approval]
-    runner: builder
+    role: builder
     permissions: read
     prompt: Check deployment.
     on_failure: {{ \"*\": ask }}
@@ -2279,7 +2279,7 @@ defaults:
 nodes:
   work:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     skills: [audit-check]
     prompt: Check repository.
@@ -2720,7 +2720,7 @@ nodes:
         "given_gates must NEVER auto-approve a gate declaring explicit approvers"
     );
 
-    // `ask_always` and `runner_overrides` persist in `RunCreated` and survive workflow replay.
+    // `ask_always` and `agent_profile_overrides` persist in `RunCreated` and survive workflow replay.
     let override_run: RunView = rpc_ok(
         &disp,
         &admin,
@@ -2728,7 +2728,10 @@ nodes:
         json!(RunRequest {
             workflow: "two-node".into(),
             ask_always: true,
-            runners: BTreeMap::from([("default".to_string(), RunnerName::parse("alt").unwrap(),)]),
+            agent_profiles: BTreeMap::from([(
+                "default".to_string(),
+                AgentName::parse("alt").unwrap(),
+            )]),
             ..Default::default()
         }),
     )
@@ -2740,15 +2743,15 @@ nodes:
         .find_map(|e| match e.body {
             EventBody::RunCreated {
                 ask_always,
-                runner_overrides,
+                agent_profile_overrides,
                 ..
-            } => Some((ask_always, runner_overrides)),
+            } => Some((ask_always, agent_profile_overrides)),
             _ => None,
         })
-        .expect("RunCreated must persist ask_always and runner_overrides");
+        .expect("RunCreated must persist ask_always and agent_profile_overrides");
     assert!(override_created.0);
     assert_eq!(
-        override_created.1.get("default").map(RunnerName::as_str),
+        override_created.1.get("default").map(AgentName::as_str),
         Some("alt")
     );
 
@@ -3043,7 +3046,7 @@ nodes:
                 cap: Measure::Tokens,
                 amount: "500".into(),
             }),
-            runner_override: None,
+            agent_profile_override: None,
             model: None,
         }),
     )
@@ -3061,7 +3064,7 @@ nodes:
                 cap: Measure::Tokens,
                 amount: "500".into(),
             }),
-            runner_override: None,
+            agent_profile_override: None,
             model: None,
         }),
     )
@@ -3125,7 +3128,7 @@ nodes:
                 effective_level: None,
                 spend_project: Some("default".into()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -3360,7 +3363,7 @@ async fn merge_queue_round_robin_prevents_waiting_project_starvation_contract() 
         forge_b: Arc<InMemoryForge>,
     }
     impl yunta_forge::port::ForgeFactory for PairFactory {
-        fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort> {
+        fn build_for_project(&self, _: &str, project_root: &Path) -> Arc<dyn ForgePort> {
             if project_root == self.repo_a {
                 Arc::clone(&self.forge_a) as Arc<dyn ForgePort>
             } else {
@@ -3557,7 +3560,7 @@ nodes:
     let ask_override_wf = r#"version: 1
 description: Agent node with ask=when_needed under --ask-always
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   confirm:
@@ -3823,7 +3826,7 @@ nodes:
                 effective_level: None,
                 spend_project: Some("default".into()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: Some(enq.item_id.clone()),
                 workflow_pack: None,
@@ -4111,7 +4114,7 @@ contents:
                 effective_level: None,
                 spend_project: Some("default".into()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -6990,7 +6993,7 @@ nodes:
             &RunResumeParams {
                 run_id: rogue_run.id.clone(),
                 grant: None,
-                runner_override: None,
+                agent_profile_override: None,
                 model: None,
             },
             Actor::engine(),
@@ -8695,7 +8698,7 @@ nodes:
             &RunResumeParams {
                 run_id: rogue_waiting.id.clone(),
                 grant: None,
-                runner_override: None,
+                agent_profile_override: None,
                 model: None,
             },
             Actor::engine(),
@@ -8780,7 +8783,7 @@ nodes:
             &RunResumeParams {
                 run_id: rogue_waiting.id.clone(),
                 grant: None,
-                runner_override: None,
+                agent_profile_override: None,
                 model: None,
             },
             Actor::engine(),
@@ -9515,7 +9518,7 @@ defaults:
 nodes:
   a-first:
     kind: agent
-    runner: builder
+    role: builder
     permissions: read
     prompt: First ready step
     criteria:
@@ -9550,7 +9553,7 @@ nodes:
 
     init_git_repo(
         &project,
-        "version: 1\nmerge_queue:\n  mode: pr_api_strict\n  max_repairs: 2\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-5\n",
+        "version: 1\nmerge_queue:\n  mode: pr_api_strict\n  max_repairs: 2\nlimits:\n  parallel_runs: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-5\n",
         &[
             ("wf-ok", simple_wf),
             ("wf-gate", gated_wf),
@@ -12111,7 +12114,7 @@ nodes:
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
                     grant: None,
-                    runner_override: None,
+                    agent_profile_override: None,
                     model: None,
                 },
                 Actor::engine(),
@@ -12158,7 +12161,7 @@ nodes:
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
                     grant: None,
-                    runner_override: None,
+                    agent_profile_override: None,
                     model: None,
                 },
                 Actor::engine(),
@@ -12198,7 +12201,7 @@ nodes:
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: parked_run.id.clone(),
                     grant: None,
-                    runner_override: None,
+                    agent_profile_override: None,
                     model: None,
                 },
                 Actor::engine(),

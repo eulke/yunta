@@ -104,6 +104,21 @@ pub struct LeewayFiles {
 }
 
 impl LeewaySetting {
+    /// A local reset has no parent file. The first permitted choice is the strictest
+    /// floor, since every choice below that floor is blocked.
+    pub(super) fn follow_restrictions(&mut self, previous: &Self) {
+        self.note.clone_from(&previous.note);
+        let mut follow = self.reset.is_none();
+        for way in &mut self.options {
+            let old = previous.options.iter().find(|other| other.key == way.key);
+            way.blocked = old.and_then(|other| other.blocked.clone());
+            if self.reset.is_none() {
+                way.picked = follow && way.blocked.is_none();
+                follow &= !way.picked;
+            }
+        }
+    }
+
     /// Of the layer of `scope`, which picked `own`. `above` are the choices of the layers it cannot
     /// loosen, and `beside` the one of the layer that counts as much as it does: the project's for a
     /// person, and the person's for a project.
@@ -251,6 +266,7 @@ const fn whom(scope: ConfigScope) -> &'static str {
         ConfigScope::Machine => {
             "For every project on this machine. The others can only be stricter."
         }
+        ConfigScope::Shared => "For projects that share these defaults.",
         ConfigScope::Organization => "For every project. The others can only be stricter.",
         ConfigScope::Person | ConfigScope::RunFlags => "For the runs you start.",
         ConfigScope::Project => "For every run of this project.",

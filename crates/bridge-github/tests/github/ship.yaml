@@ -1,7 +1,7 @@
 version: 1
 description: Plan a change, ship it and say what changed
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:

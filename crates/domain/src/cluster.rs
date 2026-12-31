@@ -821,7 +821,7 @@ mod tests {
         services.insert(
             "postgres".into(),
             EnvServiceSpec {
-                image: format!("ghcr.io/org/postgres@sha256:{digest}"),
+                image: format!("registry.example/org/postgres@sha256:{digest}"),
                 port: 5432,
                 env: BTreeMap::new(),
                 readiness: None,
@@ -835,7 +835,8 @@ mod tests {
             seed_command: None,
             services,
         };
-        let m = generate_k8s_environment_manifests("RUN1", &spec, &["ghcr.io".into()]).unwrap();
+        let m = generate_k8s_environment_manifests("RUN1", &spec, &["registry.example".into()])
+            .unwrap();
         let ns_doc: serde_json::Value = serde_saphyr::from_str(&m.namespace_yaml).unwrap();
         assert_eq!(
             ns_doc["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],

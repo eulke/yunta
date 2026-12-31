@@ -9,7 +9,7 @@ use yunta_domain::id::RunId;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{ConfigGetParams, Method, ProviderModelsParams, Refresh};
 use yunta_protocol::views::{ConfigGetResult, ProviderModelsView};
-use yunta_render::project_runners::ProjectRunners;
+use yunta_render::project_agent_profiles::ProjectAgentProfiles;
 
 use super::DaemonConnection;
 use crate::preview;
@@ -87,14 +87,14 @@ impl DaemonConnection {
         }
     }
 
-    /// Reads the runners of the project the app is on, for who writes a workflow.
-    pub(crate) fn read_project_runners(&self, cx: &mut Context<Self>) {
+    /// Reads the agent profiles of the project the app is on, for who writes a workflow.
+    pub(crate) fn read_project_agent_profiles(&self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let project = store.new_run_place().project;
         if store.active_daemon.is_preview {
-            let runners = preview::models::project_runners();
+            let agent_profiles = preview::models::project_agent_profiles();
             self.store.update(cx, |s, cx| {
-                s.project_runners = Some(runners);
+                s.project_agent_profiles = Some(agent_profiles);
                 cx.notify();
             });
             return;
@@ -118,9 +118,9 @@ impl DaemonConnection {
                     if !stayed {
                         return;
                     }
-                    s.project_runners = match answer {
+                    s.project_agent_profiles = match answer {
                         Ok(ConfigGetResult::Resolved(config)) => {
-                            Some(ProjectRunners::new(project, *config))
+                            Some(ProjectAgentProfiles::new(project, *config))
                         }
                         // Without them the inspector says the names alone.
                         Ok(ConfigGetResult::Source(_)) | Err(_) => None,
@@ -132,13 +132,18 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Opens the runners of the project in Settings.
-    pub(crate) fn open_runners(&self, cx: &mut Context<Self>) {
-        self.open_settings_at(SettingsAt::Runners, cx);
+    /// Opens the agent profiles of the chosen layer in Settings.
+    pub(crate) fn open_agent_profiles(&self, scope: ConfigScope, cx: &mut Context<Self>) {
+        self.open_settings_at(scope, SettingsAt::AgentProfiles, cx);
     }
 
-    /// Opens the list of who takes over from `runner` in Settings, for the project of `run`.
-    pub(crate) fn open_fallbacks(&self, run: &RunId, runner: String, cx: &mut Context<Self>) {
+    /// Opens the list of who takes over from `agent_profile` in Settings, for the project of `run`.
+    pub(crate) fn open_fallbacks(
+        &self,
+        run: &RunId,
+        agent_profile: String,
+        cx: &mut Context<Self>,
+    ) {
         let store = self.store.read(cx);
         let target = store.runs.iter().find(|held| held.id == *run);
         let target = target.and_then(|run| run.target.as_ref());
@@ -149,12 +154,16 @@ impl DaemonConnection {
         {
             self.select_workspace(Some(workspace), Some(project), cx);
         }
-        self.open_settings_at(SettingsAt::FallbacksOf(runner), cx);
+        self.open_settings_at(
+            ConfigScope::Project,
+            SettingsAt::FallbacksOf(agent_profile),
+            cx,
+        );
     }
 
-    fn open_settings_at(&self, at: SettingsAt, cx: &mut Context<Self>) {
+    fn open_settings_at(&self, scope: ConfigScope, at: SettingsAt, cx: &mut Context<Self>) {
         self.store.update(cx, |s, _| s.settings_at = Some(at));
-        self.open_settings(ConfigScope::Project, cx);
+        self.open_settings(scope, cx);
     }
 
     fn ask_provider_models(&self, refresh: Refresh, cx: &mut Context<Self>) {

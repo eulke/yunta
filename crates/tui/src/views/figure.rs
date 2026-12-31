@@ -78,7 +78,7 @@ pub(super) fn rows(
 /// of the models where it fits whole.
 pub(super) fn explained(
     figure: &Figure,
-    runner: Option<String>,
+    agent_profile: Option<String>,
     sign: Span<'static>,
     width: usize,
     inks: Inks,
@@ -86,7 +86,7 @@ pub(super) fn explained(
 ) -> Vec<Line<'static>> {
     let mut rows = rows(figure, width, inks, theme);
     let between = Span::styled(format!(" {} ", theme.sep()), inks.quiet);
-    if let Some(name) = runner {
+    if let Some(name) = agent_profile {
         let name = Span::styled(name, inks.quiet);
         match rows.first_mut() {
             Some(first) if name.width() + between.width() + first.width() <= width => {

@@ -42,7 +42,7 @@ fn main() -> ExitCode {
             effective_level: None,
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,

@@ -237,27 +237,28 @@ impl Dispatcher {
         self.connector_catalog_for(&self.catalog()?, organization)
     }
 
-    fn connector_catalog_for(
+    pub(super) fn connector_projects(
+        &self,
+        catalog: &Catalog,
+        organization: Option<&str>,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        catalog.check_connector_owner(organization)?;
+        let registered = self.engine.store_arc().list_projects().map_err(store_err)?;
+        Ok(registered
+            .into_iter()
+            .map(|(id, _)| id)
+            // The host serves its default root even when no registration names it.
+            .chain(std::iter::once("default".to_owned()))
+            .filter(|id| catalog.owning_organization(id).map(|org| org.id.as_str()) == organization)
+            .collect())
+    }
+
+    pub(super) fn connector_catalog_for(
         &self,
         catalog: &Catalog,
         organization: Option<&str>,
     ) -> Result<ConnectorCatalog, ProtocolError> {
-        catalog.check_connector_owner(organization)?;
-        let registered = self.engine.store_arc().list_projects().map_err(store_err)?;
-        let projects: BTreeSet<_> = registered
-            .into_iter()
-            .map(|(id, _)| id)
-            // The host serves its default root even when no registration names it.
-            .chain(organization.is_none().then(|| "default".to_owned()))
-            .filter(|id| {
-                catalog
-                    .organizations
-                    .iter()
-                    .find(|org| org.projects.contains(id))
-                    .map(|org| org.id.as_str())
-                    == organization
-            })
-            .collect();
+        let projects = self.connector_projects(catalog, organization)?;
         let mut targets: Vec<_> = if catalog.revision == 0 {
             projects
                 .into_iter()

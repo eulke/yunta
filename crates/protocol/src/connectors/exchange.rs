@@ -9,6 +9,18 @@ use zeroize::Zeroize;
 
 pub type Fields = BTreeMap<String, String>;
 
+/// The task that needs a short-lived grant on one linked repository. The connector
+/// selects the minimum permissions its provider needs for this task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "purpose", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForgeAccess {
+    Read,
+    Observe { ci: bool, mergeability: bool },
+    Edit,
+    PublishCheck,
+    Merge,
+}
+
 /// Only the authority process gets the registration. A listener receives just
 /// the runtime fields, with a source-specific access token when required.
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -22,6 +34,8 @@ pub enum Request {
     Scope {
         fields: Fields,
         source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forge: Option<ForgeAccess>,
         now_ms: u64,
     },
     Revoke {

@@ -61,6 +61,44 @@ macro_rules! dispatch_store {
 }
 
 impl ControlStore {
+    /// One read binds the settings to the owner of this registered project.
+    pub fn project_defaults(
+        &self,
+        project: &str,
+        remote: bool,
+    ) -> Result<yunta_domain::settings::ProjectDefaults, StoreError> {
+        #[derive(serde::Deserialize)]
+        struct Directory {
+            #[serde(rename = "revision")]
+            _revision: i64,
+            #[serde(rename = "items")]
+            _items: Vec<serde::de::IgnoredAny>,
+            #[serde(default)]
+            organizations: Vec<yunta_domain::organizations::Organization>,
+            #[serde(default)]
+            defaults: yunta_domain::settings::SharedSettings,
+        }
+        let directory = match self.workspace_head("catalog")? {
+            Some((_, body)) => serde_json::from_str::<Directory>(&body)?,
+            None => {
+                return Ok(
+                    yunta_domain::settings::SharedSettings::default().for_project(
+                        &[],
+                        project,
+                        remote,
+                    ),
+                )
+            }
+        };
+        directory
+            .defaults
+            .validate_directory(&directory.organizations)
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))?;
+        Ok(directory
+            .defaults
+            .for_project(&directory.organizations, project, remote))
+    }
+
     /// Returns the current source allowlist for the recorded workspace and project.
     /// A removed binding permits no sources, including on a resumed run.
     pub fn workspace_knowledge(

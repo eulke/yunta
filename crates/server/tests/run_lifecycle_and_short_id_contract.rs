@@ -49,7 +49,7 @@ use yunta_store::voice::VoiceRecord;
 
 const CONFIG_YAML: &str = r#"commands:
   ok: "printf ok"
-runners:
+agent_profiles:
   builder:
     provider: claude
     model: sonnet
@@ -88,7 +88,7 @@ defaults:
 nodes:
   work:
     kind: agent
-    runner: builder
+    role: builder
     permissions: edit
     scope: tree
     prompt: Work on the task
@@ -300,7 +300,7 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -440,7 +440,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -464,7 +464,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             ask_always: false,
             base: None,
             with_changes: false,
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
             models: Vec::new(),
             idempotency_key: None,
             project: None,
@@ -790,7 +790,7 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         ask_always: false,
         base: None,
         with_changes: false,
-        runners: BTreeMap::new(),
+        agent_profiles: BTreeMap::new(),
         models: Vec::new(),
         idempotency_key: None,
         project: None,
@@ -906,7 +906,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             effective_level: Some(0),
             spend_project: None,
             ask_always: false,
-            runner_overrides: BTreeMap::new(),
+            agent_profile_overrides: BTreeMap::new(),
             models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
@@ -1089,7 +1089,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1208,7 +1208,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1366,7 +1366,11 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         .store_arc()
         .upsert_project("secondary", secondary_repo.to_str().unwrap())
         .unwrap();
-    let secondary_engine = Arc::new(engine.for_project_root(secondary_repo.clone()).unwrap());
+    let secondary_engine = Arc::new(
+        engine
+            .for_project_root("secondary", secondary_repo.clone())
+            .unwrap(),
+    );
 
     let quick_req = RunRequest {
         workspace: None,
@@ -1378,7 +1382,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         ask_always: false,
         base: None,
         with_changes: false,
-        runners: BTreeMap::new(),
+        agent_profiles: BTreeMap::new(),
         models: Vec::new(),
         idempotency_key: None,
         project: None,
@@ -1394,7 +1398,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         ask_always: false,
         base: None,
         with_changes: false,
-        runners: BTreeMap::new(),
+        agent_profiles: BTreeMap::new(),
         models: Vec::new(),
         idempotency_key: None,
         project: None,

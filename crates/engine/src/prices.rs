@@ -43,10 +43,6 @@ use crate::trust::{http_client_builder, DaemonCaBundle};
 /// The file, under the data directory.
 const FILE: &str = "prices.json";
 
-/// The list as LiteLLM publishes it.
-const PUBLIC_LIST: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-
 /// The list a Yunta that never had a network prices with.
 const BUILT_IN: &str = include_str!("../data/prices.json");
 
@@ -107,9 +103,9 @@ impl ListAddress {
         }
     }
 
-    fn as_str(&self) -> &str {
+    fn url<'a>(&'a self, public: &'a str) -> &'a str {
         match &self.0 {
-            Address::Public => PUBLIC_LIST,
+            Address::Public => public,
             Address::Yours(url) => url.as_str(),
         }
     }
@@ -122,8 +118,8 @@ impl ListAddress {
     }
 
     /// What the file knows it by. An address can hold a password.
-    fn digest(&self) -> Digest {
-        Digest::of_bytes(self.as_str().as_bytes())
+    fn digest(&self, public: &str) -> Digest {
+        Digest::of_bytes(self.url(public).as_bytes())
     }
 }
 
@@ -169,6 +165,9 @@ pub enum Answer<List> {
 
 /// Who asks a server for the list.
 pub trait ListClient: Send + Sync {
+    /// The host supplies the public endpoint. Its URL also scopes the cached ETag.
+    fn public_url(&self) -> &str;
+
     /// Asks for the list at `address`. `known` is the ETag of the one the daemon has from there.
     fn ask<'a>(
         &'a self,
@@ -179,6 +178,7 @@ pub trait ListClient: Send + Sync {
 
 /// The client that asks over the network, and only over TLS, wherever a server sends it on to.
 pub struct HttpsListClient {
+    public: &'static str,
     client: Result<reqwest::Client, NoList>,
     largest: usize,
 }
@@ -187,7 +187,7 @@ impl HttpsListClient {
     /// Trusts what the daemon trusts. When it has no trust store, every question is answered with
     /// the reason.
     #[must_use]
-    pub fn new(ca_bundle: &DaemonCaBundle) -> Self {
+    pub fn new(ca_bundle: &DaemonCaBundle, public: &'static str) -> Self {
         let client = ca_bundle
             .bundle()
             .map_err(|refusal| NoList::NoClient(refusal.into_inner().problem))
@@ -197,6 +197,7 @@ impl HttpsListClient {
                     .map_err(|err| NoList::NoClient(root_cause(err)))
             });
         Self {
+            public,
             client,
             largest: LARGEST_LIST,
         }
@@ -236,6 +237,10 @@ impl HttpsListClient {
 }
 
 impl ListClient for HttpsListClient {
+    fn public_url(&self) -> &str {
+        self.public
+    }
+
     fn ask<'a>(
         &'a self,
         address: &'a str,
@@ -276,7 +281,10 @@ pub async fn download(
     address: &ListAddress,
     known: Option<&str>,
 ) -> Result<Answer<PriceList>, NoList> {
-    let answer = tokio::time::timeout(LONGEST_ANSWER, client.ask(address.as_str(), known));
+    let answer = tokio::time::timeout(
+        LONGEST_ANSWER,
+        client.ask(address.url(client.public_url()), known),
+    );
     match answer.await.map_err(|_| NoList::TooSlow)?? {
         Answer::Unchanged if known.is_none() => {
             Err(NoList::Refused(StatusCode::NOT_MODIFIED.as_u16()))
@@ -322,7 +330,7 @@ struct ListInUse {
 impl ListInUse {
     /// The one an earlier daemon left in `file`, unless this Yunta was built with a newer public
     /// one. A file that does not read as a list is as good as none.
-    fn open(file: &Path) -> Self {
+    fn open(file: &Path, public: &str) -> Self {
         let kept = std::fs::read(file)
             .ok()
             .and_then(|json| serde_json::from_slice::<KeptList<PriceList>>(&json).ok())
@@ -336,7 +344,8 @@ impl ListInUse {
         let built_in = Self::from(built_in());
         match kept {
             Some(kept)
-                if kept.origin() == ListOrigin::Yours || kept.checked_at >= built_in.checked_at =>
+                if kept.origin(public) == ListOrigin::Yours
+                    || kept.checked_at >= built_in.checked_at =>
             {
                 kept
             }
@@ -344,17 +353,17 @@ impl ListInUse {
         }
     }
 
-    fn origin(&self) -> ListOrigin {
+    fn origin(&self, public: &str) -> ListOrigin {
         match &self.address {
             None => ListOrigin::BuiltIn,
-            Some(address) if *address == ListAddress::PUBLIC.digest() => ListOrigin::Public,
+            Some(address) if *address == ListAddress::PUBLIC.digest(public) => ListOrigin::Public,
             Some(_) => ListOrigin::Yours,
         }
     }
 
     /// What names this list at `address`. `None` when it comes from elsewhere.
-    fn etag_at(&self, address: &ListAddress) -> Option<String> {
-        let is_from_there = self.address.as_ref() == Some(&address.digest());
+    fn etag_at(&self, address: &Digest) -> Option<String> {
+        let is_from_there = self.address.as_ref() == Some(address);
         self.etag.clone().filter(|_| is_from_there)
     }
 }
@@ -433,7 +442,7 @@ impl PriceFeed {
         clock: Clock,
     ) -> Self {
         let file = data_dir.join(FILE);
-        let list = ListInUse::open(&file);
+        let list = ListInUse::open(&file, client.public_url());
         Self::with(address, list, client, clock, Some(file))
     }
 
@@ -442,6 +451,10 @@ impl PriceFeed {
     pub fn fixed(prices: PriceList) -> Self {
         struct Nobody;
         impl ListClient for Nobody {
+            fn public_url(&self) -> &str {
+                ""
+            }
+
             fn ask<'a>(
                 &'a self,
                 _address: &'a str,
@@ -499,7 +512,7 @@ impl PriceFeed {
     pub(crate) fn list_state(&self) -> ListState {
         let state = self.state();
         ListState {
-            origin: state.list.origin(),
+            origin: state.list.origin(self.0.client.public_url()),
             checked_at: state.list.checked_at,
             asks: state.address.is_some(),
             failed: state.failed.clone(),
@@ -606,7 +619,9 @@ impl PriceFeed {
             let Some(address) = state.address.clone() else {
                 return;
             };
-            let known = state.list.etag_at(&address);
+            let known = state
+                .list
+                .etag_at(&address.digest(self.0.client.public_url()));
             (address, known)
         };
         let answer = download(self.0.client.as_ref(), &address, known.as_deref()).await;
@@ -629,7 +644,7 @@ impl PriceFeed {
             Ok(Answer::Unchanged) => state.list.checked_at = now,
             Ok(Answer::New { list, etag }) => {
                 state.list = ListInUse {
-                    address: Some(address.digest()),
+                    address: Some(address.digest(self.0.client.public_url())),
                     etag,
                     checked_at: now,
                     prices: Arc::new(list),
@@ -763,6 +778,7 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const PUBLIC_LIST: &str = "https://public.example/list.json";
     const OWN: &str = "https://prices.example/list.json";
 
     /// A list in LiteLLM's form where `claude-haiku-5-5` costs `dollars` for a million tokens.
@@ -812,6 +828,10 @@ mod tests {
     }
 
     impl ListClient for Server {
+        fn public_url(&self) -> &str {
+            PUBLIC_LIST
+        }
+
         fn ask<'a>(
             &'a self,
             address: &'a str,
@@ -1038,7 +1058,7 @@ mod tests {
         ] {
             let data = tempfile::tempdir().unwrap();
             let old = KeptList {
-                address: address.digest(),
+                address: address.digest(PUBLIC_LIST),
                 etag: None,
                 checked_at: built_in().checked_at.saturating_add_millis(-1),
                 prices: PriceList::read(&list(7.0)).unwrap(),
@@ -1256,6 +1276,7 @@ mod tests {
     fn local_client(largest: usize) -> HttpsListClient {
         let client = http_client_builder(&CaBundle::default()).unwrap();
         HttpsListClient {
+            public: PUBLIC_LIST,
             client: Ok(client.no_proxy().build().unwrap()),
             largest,
         }
@@ -1344,7 +1365,7 @@ mod tests {
     async fn the_client_of_the_daemon_never_asks_without_tls() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/list.json", listener.local_addr().unwrap());
-        let client = HttpsListClient::new(&DaemonCaBundle::default());
+        let client = HttpsListClient::new(&DaemonCaBundle::default(), PUBLIC_LIST);
         let refused = client.ask(&address, None).await.unwrap_err();
         assert!(matches!(refused, NoList::Unreachable(_)), "{refused}");
         assert!(!refused.to_string().contains("127.0.0.1"), "{refused}");

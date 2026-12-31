@@ -24,7 +24,7 @@ use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_workspace::git::HermeticGit;
 
 const FIX: &str = "version: 1
-defaults: {runner: builder, on_failure: {\"*\": ask}}
+defaults: {role: builder, on_failure: {\"*\": ask}}
 nodes:
   fix: {kind: command, permissions: edit, scope: tree, script: \"if test -f draft.txt; then mv draft.txt fix.txt; else echo draft > draft.txt; exit 1; fi\"}
 ";
@@ -70,7 +70,7 @@ impl Daemon {
     /// Another project of the same daemon.
     fn project(&self, name: &str, folder: &str, branch: &str) -> Engine {
         let root = repository(self.tmp.path(), &self.git, name, folder, branch);
-        self.shop.for_project_root(root).unwrap()
+        self.shop.for_project_root(name, root).unwrap()
     }
 }
 
@@ -81,7 +81,7 @@ fn repository(parent: &Path, git: &HermeticGit, name: &str, folder: &str, branch
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         format!(
-            "version: 1\nrunners: {{builder: {{provider: codex}}}}\nworkspace:\n  worktree: \"{folder}\"\n  branch: {{template: \"{branch}\"}}\n"
+            "version: 1\nagent_profiles: {{builder: {{provider: codex}}}}\nworkspace:\n  worktree: \"{folder}\"\n  branch: {{template: \"{branch}\"}}\n"
         ),
     )
     .unwrap();

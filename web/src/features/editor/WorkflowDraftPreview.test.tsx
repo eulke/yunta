@@ -102,7 +102,7 @@ it("walks local alternatives within the declared limit and resets for a revision
 
 it("keeps access, scope and failure behavior beside the step that declares them", async () => {
   const { click } = preview(`version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   revise:
     kind: agent

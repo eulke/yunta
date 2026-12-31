@@ -30,6 +30,8 @@ interface Project {
 }
 
 export interface Yunta {
+  /** The checkout this test starts in, inside its temporary directory. */
+  readonly checkout: string;
   /** Starts the daemon and opens the app on it. */
   start(clis?: Clis): Promise<void>;
   /** The address of a page of the app. */
@@ -40,8 +42,13 @@ export interface Yunta {
   events(run: string): string;
 }
 
-/** `test` for the walks over `project`. It skips them where the daemon or the doubles are not built. */
+/** A dedicated browser run must exercise its agent walks. Standalone Playwright can skip them. */
 export function testOver({ config, workflows = {}, files = {} }: Project) {
+  if (process.env.YUNTA_E2E_BIN && !HAS_DOUBLES) {
+    throw new Error(
+      "Build the test agents with `cargo build --locked -p yunta-testkit --bins`. Keep fake-claude and fake-codex next to the yunta executable.",
+    );
+  }
   const test = base.extend<{ yunta: Yunta }>({
     yunta: async ({ page }, use, testInfo) => {
       const root = makeShortTmpDir("yunta-own-");
@@ -60,7 +67,7 @@ export function testOver({ config, workflows = {}, files = {} }: Project) {
             path.join(yunta, `workflows/${name}.yaml`),
             `version: 1
 ${nodes.includes("inputs.request") ? "inputs: { request: { type: text } }\n" : ""}defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
 ${nodes}`,
@@ -76,6 +83,7 @@ ${nodes}`,
         };
         if (config !== undefined) commit();
         await use({
+          checkout: repoDir,
           async start(clis) {
             const started = await startLocalDaemon({
               repoDir,

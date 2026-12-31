@@ -1,5 +1,5 @@
 //! Contract tests for multi-repository local routing, strict local-only `project_root`
-//! enforcement, per-project `ForgeFactory` with trusted Machine/Person token scope,
+//! enforcement, trusted connector selection, per-project `ForgeFactory`,
 //! shared runtime state, fail-closed project/run routing with deleted-repo historical
 //! reads, per-project `resume_interrupted_runs`, and paginated `run.events`.
 
@@ -21,8 +21,8 @@ use tempfile::TempDir;
 use yunta_client::core::ClientCore;
 use yunta_client::socket::UnixSocketClient;
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
-use yunta_domain::id::{ProjectId, RunId, Seq, Timestamp, WorkflowName};
-use yunta_engine::engine::{load_trusted_machine_person_config, Clock, Engine};
+use yunta_domain::id::{BridgeName, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+use yunta_engine::engine::{load_trusted_layers, Clock, Engine};
 use yunta_forge::port::{CommitCheckSpec, ForgeFactory, ForgePort, InMemoryForge, PullRequestSpec};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
@@ -71,6 +71,15 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     }
 }
 
+fn git_origin(root: &Path, url: &str) {
+    let git = yunta_workspace::git::HermeticGit::new(
+        root.join(".git/scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(root, &["remote", "add", "origin", url]).unwrap();
+}
+
 /// Test `ForgeFactory` returning an isolated [`InMemoryForge`] per canonicalized project root.
 struct PerProjectMemoryForgeFactory {
     forges: Mutex<BTreeMap<PathBuf, Arc<InMemoryForge>>>,
@@ -94,7 +103,7 @@ impl PerProjectMemoryForgeFactory {
 }
 
 impl ForgeFactory for PerProjectMemoryForgeFactory {
-    fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort> {
+    fn build_for_project(&self, _: &str, project_root: &Path) -> Arc<dyn ForgePort> {
         self.forge_for(project_root)
     }
 }
@@ -348,78 +357,78 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
     daemon.stop().await;
 }
 
+/// A daemon that excludes person settings still respects the organization selection.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[test]
+fn trusted_connector_selection_respects_layer_precedence_and_person_scope() {
+    let tmp = TempDir::new().unwrap();
+    let person = tmp.path().join("person");
+    let machine = tmp.path().join("machine-config.yaml");
+    let data = tmp.path().join("data");
+    let organization = data.join("org-config.yaml");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(&organization, "version: 1\n").unwrap();
+    let selected = || {
+        load_trusted_layers(&machine, &data, Some(&person))
+            .run
+            .forge
+            .connector
+    };
+    assert_eq!(selected(), None);
+
+    std::fs::write(&machine, "version: 1\nforge: {connector: machine}\n").unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("machine").unwrap()));
+    std::fs::write(&organization, "version: 1\nforge: {connector: team}\n").unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("team").unwrap()));
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nforge: {connector: personal}\n",
+    )
+    .unwrap();
+    assert_eq!(selected(), Some(BridgeName::parse("personal").unwrap()));
+    assert_eq!(
+        load_trusted_layers(&machine, &data, None)
+            .run
+            .forge
+            .connector,
+        Some(BridgeName::parse("team").unwrap()),
+        "a daemon without a person uses the organization connector"
+    );
+}
+
+/// The daemon routes PR operations and recovery to the repository that owns the run.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/maintenance.rs`
 #[tokio::test]
-async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() {
+async fn per_project_forge_factory_and_per_project_resume() {
     let tmp = TempDir::new().unwrap();
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
     let person = tmp.path().join("person");
-    let machine_cfg = tmp.path().join("machine-config.yaml");
     let data = tmp.path().join("data");
     let sock = tmp.path().join("daemon.sock");
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-
-    // 1. Verify `forge.token` is rejected in Project scope and strictly read from Machine/Person layers.
-    let proj_tok_err = yunta_domain::config::parse_config(
-        "version: 1\nforge:\n  repo: acme/repo-a\n  token:\n    env: EVIL_PROJECT_TOKEN\n",
-        yunta_domain::config::ConfigScope::Project,
-    )
-    .expect_err("Project `.yunta/config.yaml` must reject forge.token");
-    assert_eq!(proj_tok_err.rule, "config_project_forge_token");
-    std::fs::write(
-        &machine_cfg,
-        "version: 1\nforge:\n  token:\n    env: MACHINE_FORGE_TOKEN\n",
-    )
-    .unwrap();
-    std::fs::write(
-        person.join("config.yaml"),
-        "version: 1\nforge:\n  token:\n    env: PERSON_FORGE_TOKEN\n",
-    )
-    .unwrap();
     init_git_repo(
         &repo_a,
-        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: acme/repo-a\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\n",
         &[("wf-a.yaml", FAST_WF_A)],
     );
     init_git_repo(
         &repo_b,
-        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: acme/repo-b\n",
+        "version: 1\ncommands:\n  ok-b: \"true\"\n",
         &[("gate-b.yaml", GATE_WF_B)],
     );
+    git_origin(&repo_a, "https://git.example/acme/repo-a.git");
+    git_origin(&repo_b, "git@git.example:acme/repo-b.git");
 
-    let trusted = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted.run.forge.token,
-        Some(yunta_domain::config::SecretSource::Env(
-            "PERSON_FORGE_TOKEN".into()
-        )),
-        "trusted config must read forge.token from Person/Machine layers and ignore Project"
-    );
-    std::fs::remove_file(person.join("config.yaml")).unwrap();
-    let trusted_machine_only = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted_machine_only.run.forge.token,
-        Some(yunta_domain::config::SecretSource::Env(
-            "MACHINE_FORGE_TOKEN".into()
-        )),
-        "trusted config must fall back to Machine layer when Person layer is absent"
-    );
-    std::fs::remove_file(&machine_cfg).unwrap();
-    let trusted_none = load_trusted_machine_person_config(&machine_cfg, &person);
-    assert_eq!(
-        trusted_none.run.forge.token, None,
-        "Project `.yunta/config.yaml` forge.token must NEVER be loaded by trusted config"
-    );
-
-    // 2. Per-project ForgeFactory + per-project `resume_interrupted_runs()` + shared runtime maps.
     let factory = Arc::new(PerProjectMemoryForgeFactory::new());
     let engine_a = Arc::new(
         Engine::open(
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -429,7 +438,16 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     engine_a.set_forge_factory(Arc::clone(&factory) as Arc<dyn ForgeFactory>);
 
     // Child engine for repo_b receives repo_b's own forge and shares run-indexed runtime maps.
-    let engine_b = engine_a.for_project_root(repo_b.clone()).unwrap();
+    let engine_b = engine_a.for_project_root("repo-b", repo_b.clone()).unwrap();
+    for (engine, name) in [(engine_a.as_ref(), "repo-a"), (&engine_b, "repo-b")] {
+        assert_eq!(
+            engine.cached_repository_origin(&engine.load_config().run.forge),
+            Some((
+                ProjectId::from_origin(&format!("git.example/acme/{name}")),
+                format!("acme/{name}"),
+            )),
+        );
+    }
     let pr_b = engine_b
         .forge()
         .open_pull_request(
@@ -526,7 +544,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 effective_level: None,
                 spend_project: Some("proj-b".into()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -564,7 +582,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -673,7 +691,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -941,7 +959,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             repo_a.clone(),
             person.clone(),
             data.clone(),
-            factory.build_for_project(&repo_a),
+            factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -987,7 +1005,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     idempotency_key: Some("shared-idem-key".into()),
                     project: None,
@@ -1018,7 +1036,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: BTreeMap::new(),
+                    agent_profiles: BTreeMap::new(),
                     models: Vec::new(),
                     idempotency_key: Some("shared-idem-key".into()),
                     project: None,
@@ -1183,7 +1201,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     effective_level: None,
                     spend_project: Some("proj-b".into()),
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -1445,7 +1463,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 repo_a.clone(),
                 person.clone(),
                 data.clone(),
-                factory.build_for_project(&repo_a),
+                factory.build_for_project("default", &repo_a),
                 fixed_clock(),
                 true,
                 yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -1528,7 +1546,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -1573,7 +1591,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 repo_b.clone(),
                 person.clone(),
                 data.clone(),
-                factory.build_for_project(&repo_b),
+                factory.build_for_project("default", &repo_b),
                 fixed_clock(),
                 true,
                 yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -1625,7 +1643,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
                     ask_always: false,
-                    runner_overrides: BTreeMap::new(),
+                    agent_profile_overrides: BTreeMap::new(),
                     models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
@@ -1882,15 +1900,12 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         );
     }
 
-    // 4. `$HOME/.git` dotfiles repo must still refuse `project.init --force` without overwriting
-    //    personal `~/.yunta/config.yaml`, must not auto-register `$HOME`, and `config.get --scope
-    //    project` must never leak personal `forge.token`.
     let dotfiles_home = tmp.path().join("dotfiles-home");
     let dotfiles_person = dotfiles_home.join(".yunta");
     let dotfiles_data = tmp.path().join("dotfiles-data");
     std::fs::create_dir_all(&dotfiles_person).unwrap();
     std::fs::create_dir_all(&dotfiles_data).unwrap();
-    let personal_cfg = "version: 1\nforge:\n  token: ghp_super_secret_personal_token\n";
+    let personal_cfg = "version: 1\nsecrets:\n  API_KEY: {env: PERSONAL_SECRET_TOKEN}\n";
     init_git_repo(&dotfiles_home, personal_cfg, &[]);
 
     let dot_eng = Arc::new(
@@ -1969,6 +1984,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         .data;
     assert_eq!(cfg_get_err.code, ErrorCode::Refused);
     assert_eq!(cfg_get_err.rule.as_deref(), Some("unsafe_project_root"));
+    assert!(!serde_json::to_string(&cfg_get_err)
+        .unwrap()
+        .contains("PERSONAL_SECRET_TOKEN"));
 
     let wf_save_err = dot_disp
         .handle_with_local_context(
@@ -2253,7 +2271,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         built: Mutex<Vec<Arc<InMemoryForge>>>,
     }
     impl ForgeFactory for FreshPerBuildForgeFactory {
-        fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+        fn build_for_project(&self, _: &str, _project_root: &Path) -> Arc<dyn ForgePort> {
             let f = Arc::new(InMemoryForge::new());
             self.built.lock().unwrap().push(Arc::clone(&f));
             f
@@ -2268,7 +2286,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
     let refresh_factory = Arc::new(FreshPerBuildForgeFactory {
         built: Mutex::new(Vec::new()),
     });
-    let initial_forge = refresh_factory.build_for_project(&refresh_repo);
+    let initial_forge = refresh_factory.build_for_project("default", &refresh_repo);
     let refresh_eng = Arc::new(
         Engine::open(
             refresh_repo.clone(),
@@ -2469,7 +2487,7 @@ server:
             repo_a.clone(),
             person.clone(),
             evict_data,
-            evict_factory.build_for_project(&repo_a),
+            evict_factory.build_for_project("default", &repo_a),
             fixed_clock(),
             true,
             yunta_testkit::host::host_paths(tmp.path().join("home")),
@@ -2871,7 +2889,7 @@ server:
     // `config.project.auto_models`, while the removed non-git `Bound` context does NOT.
     std::fs::write(
         repo_a.join(".yunta/config.yaml"),
-        "version: 1\ncommands:\n  ok-a: \"true\"\nrunners:\n  claude:\n    model: claude-sonnet-4-6\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\nagent_profiles:\n  claude:\n    model: claude-sonnet-4-6\n",
     )
     .unwrap();
     let repo_a_ctx = evict_disp
@@ -3275,7 +3293,7 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
         project_id: proj-a
         workflow: nonexistent-hijack
         priority: low
@@ -3460,9 +3478,11 @@ server:
     assert_eq!(fast_path_err.code, ErrorCode::NotFound);
 }
 
+/// A Git URL stays outside configuration and history. Only its repository
+/// identity reaches a run and the delivery view.
+/// Reached by: `crates/engine/src/target.rs`, `crates/server/src/dispatch/delivery.rs`
 #[tokio::test]
-async fn forge_repo_url_query_markers_are_redacted_across_config_get_run_start_ingestion_and_historical_events(
-) {
+async fn git_origin_is_redacted_across_settings_run_start_ingestion_and_historical_events() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo-private-url");
     let person = tmp.path().join("person");
@@ -3482,11 +3502,12 @@ async fn forge_repo_url_query_markers_are_redacted_across_config_get_run_start_i
 version: 1
 commands:
   ok-a: \"true\"
-forge:
-  repo: \"https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE\"
-  remote: origin
 ",
         &[("wf-a.yaml", FAST_WF_A)],
+    );
+    git_origin(
+        &repo,
+        "https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE",
     );
 
     let engine = Arc::new(
@@ -3529,7 +3550,7 @@ forge:
             !encoded.contains("PROXY_PASS_FIXTURE"),
             "config.get (remote={is_remote}) leaked proxy password: {encoded}"
         );
-        assert_eq!(cfg_val["forge"]["repo"].as_str(), Some("team/review"));
+        assert!(cfg_val["forge"].get("repo").is_none());
         assert_eq!(cfg_val["forge"]["remote"].as_str(), Some("origin"));
         if is_remote {
             assert!(
@@ -3539,6 +3560,21 @@ forge:
         }
     }
 
+    let delivery = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "connector.delivery",
+                json!({"project":"default"}),
+            ),
+            Surface::Web,
+            &local_admin,
+        )
+        .await
+        .result
+        .unwrap();
+    assert_eq!(delivery["repository"], "team/review");
+    assert!(!delivery.to_string().contains("PRIVATE_FIXTURE"));
     let start_val = disp
         .handle_with_auth(
             RpcRequest::new(RpcId::Number(2), "run.start", json!({ "workflow": "wf-a" })),
@@ -3612,7 +3648,6 @@ forge:
             target.as_deref().and_then(|t| t.repository.as_deref()),
             Some("team/review")
         );
-        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
         assert_eq!(config.forge.remote, "origin");
     }
 
@@ -3682,13 +3717,10 @@ forge:
         target.as_deref().and_then(|t| t.repository.as_deref()),
         Some("team/review")
     );
-    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
     assert_eq!(config.forge.remote, "origin");
 
     let historical_run_id = RunId::from_parts(1_760_000_000_200, 0xA201);
     let mut historical_cfg = yunta_domain::config::RunConfig::default();
-    historical_cfg.forge.repo =
-        Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
     historical_cfg.forge.remote = "/private/host/remote".to_string();
     engine
         .store_arc()
@@ -3710,7 +3742,7 @@ forge:
                 effective_level: None,
                 spend_project: Some("default".to_string()),
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -3751,6 +3783,120 @@ forge:
     let EventBody::RunCreated { config, .. } = &hist_page.items[0].body else {
         panic!("historical event must be RunCreated");
     };
-    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
     assert_eq!(config.forge.remote, "<redacted>");
+}
+
+/// Two repositories can both have a PR #1. A workflow edit belongs to the
+/// project, owner, program and repository that opened its draft.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/forge/src/program.rs`
+#[tokio::test]
+async fn a_remote_workflow_draft_stays_with_its_connector_and_repository() {
+    use yunta_forge::program::ProgramForge;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("checkout");
+    init_git_repo(&repo, "version: 1\ncommands:\n  ok-a: \"true\"\n", &[]);
+    let mirror = tmp.path().join("mirror.git");
+    let git = yunta_workspace::git::HermeticGit::new(
+        repo.join(".git/scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(&repo, &["init", "--bare", mirror.to_str().unwrap()])
+        .unwrap();
+    git_origin(&repo, mirror.to_str().unwrap());
+    let backend = InMemoryForge::new();
+    let open =
+        |name: &str, host: &str, repository: &str, owner: Option<&str>, service: InMemoryForge| {
+            let program = ProgramForge::new(
+                BridgeName::parse(name).unwrap(),
+                repository.into(),
+                || Ok(()),
+                move |call| Ok(call.execute(&service)),
+            )
+            .with_organization(owner.map(str::to_owned))
+            .with_repository_id(ProjectId::from_origin(&format!("{host}/{repository}")));
+            let engine = Engine::open(
+                repo.clone(),
+                tmp.path().join("person"),
+                tmp.path().join("data"),
+                Arc::new(program),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
+            )
+            .unwrap();
+            Dispatcher::new(
+                Arc::new(engine),
+                tmp.path().join("daemon.sock"),
+                "alice".into(),
+            )
+            .unwrap()
+        };
+    let auth = AuthContext::remote_principal("alice".into(), Role::Admin, None);
+    let get = || RpcRequest::new(RpcId::Number(1), "workflow.get", json!({"name": "ship"}));
+    let save = |expected: Value| {
+        RpcRequest::new(
+            RpcId::Number(2),
+            "workflow.save",
+            json!({
+                "name": "ship", "place": {"kind": "project"},
+                "source": FAST_WF_A, "expected": expected
+            }),
+        )
+    };
+    let first = open(
+        "forest",
+        "a.test",
+        "acme/shop",
+        Some("north"),
+        backend.clone(),
+    );
+    let saved = first
+        .handle_with_auth(save(json!({"kind": "absent"})), Surface::Web, &auth)
+        .await;
+    let revision = saved
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("opens draft: {:?}", saved.error))["revision"]
+        .clone();
+    drop(first);
+    for (name, host, repo, owner) in [
+        ("meadow", "a.test", "acme/shop", Some("north")),
+        ("forest", "b.test", "acme/shop", Some("north")),
+        ("forest", "a.test", "acme/other", Some("north")),
+        ("forest", "a.test", "acme/shop", Some("south")),
+        ("forest", "a.test", "acme/shop", None),
+    ] {
+        let alternate = InMemoryForge::new();
+        let other = open(name, host, repo, owner, alternate.clone());
+        let read = other.handle_with_auth(get(), Surface::Web, &auth).await;
+        assert_eq!(
+            read.error.expect("no draft here").data.code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(alternate.get_pull_request_calls(1), 0);
+        let created = other
+            .handle_with_auth(save(json!({"kind": "absent"})), Surface::Web, &auth)
+            .await;
+        assert_ne!(created.result.unwrap()["revision"], revision);
+        assert_ne!(
+            backend.get_pull_request(1).unwrap().head_branch,
+            alternate.get_pull_request(1).unwrap().head_branch
+        );
+        let stale = save(json!({"kind": "revision", "sha256": revision}));
+        let write = other.handle_with_auth(stale, Surface::Web, &auth).await;
+        assert_eq!(
+            write.error.expect("unknown revision").data.rule.as_deref(),
+            Some("stale_revision")
+        );
+    }
+    let original = open(
+        "forest",
+        "a.test",
+        "acme/shop",
+        Some("north"),
+        backend.clone(),
+    );
+    let read = original.handle_with_auth(get(), Surface::Web, &auth).await;
+    assert_eq!(read.result.unwrap()["revision"], revision);
 }

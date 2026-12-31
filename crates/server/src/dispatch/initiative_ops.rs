@@ -1609,9 +1609,18 @@ impl Dispatcher {
             }
         });
         let mut milestones = Vec::new();
+        let mut observations = std::collections::BTreeSet::new();
         for ev in &events {
             let at_ms = Some(ev.at.as_millis());
             match &ev.body {
+                EventBody::DecisionOpened {
+                    decision_kind: DecisionKind::PullRequest,
+                    decision,
+                    ..
+                } => {
+                    observations.insert(decision);
+                }
+                EventBody::DecisionResolved { decision, .. } if observations.remove(decision) => {}
                 EventBody::DecisionOpened { decision_kind, .. } => {
                     let kind_label = decision_kind_label(*decision_kind);
                     milestones.push(WorkHistoryEntry {
@@ -2002,6 +2011,7 @@ impl Dispatcher {
 fn decision_kind_label(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
+        DecisionKind::PullRequest => "pull_request",
         DecisionKind::Questions => "questions",
         DecisionKind::OutsidePlan => "outside plan",
         DecisionKind::Contest => "contest",

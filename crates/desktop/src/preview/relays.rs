@@ -14,7 +14,7 @@ use super::run_window::RecordedRun;
 pub(crate) fn session(
     id: &str,
     step: &str,
-    runner: &str,
+    agent_profile: &str,
     cli: KnownCli,
     name: &str,
 ) -> SessionView {
@@ -23,8 +23,8 @@ pub(crate) fn session(
         id: SessionId::parse(id).unwrap_or_else(|_| SessionId::example()),
         node: NodePath::parse(step).unwrap_or_else(|_| NodePath::example()),
         visit: 1,
-        runner: runner.to_owned(),
-        icon: super::models::icon(runner),
+        agent_profile: agent_profile.to_owned(),
+        icon: super::models::icon(agent_profile),
         provider: cli.profile().id.to_owned(),
         cli: Some(cli),
         model: name.to_lowercase().replace(' ', "-"),
@@ -71,7 +71,7 @@ pub(crate) fn stand_in(session: &SessionView, name: &str, because: RelayCause) -
 }
 
 /// `run`, with the three ways another model answers in it: one that answered for a while, one that
-/// is at work since a request was flagged, and a runner that took over from an account out of
+/// is at work since a request was flagged, and an agent profile that took over from an account out of
 /// quota.
 pub(super) fn answered_by_others(mut run: RecordedRun) -> RecordedRun {
     run.state = "another_model".to_owned();

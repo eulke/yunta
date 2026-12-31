@@ -279,6 +279,7 @@ marks! {
     crate::event::DecisionKind {
         Failure => FailedNeedsYou,
         Gate => NeedsYou,
+        PullRequest => Running as "watching the pull request",
         Questions => NeedsYou,
         OutsidePlan => NeedsYou,
         StartStep => NeedsYou,
@@ -457,9 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn every_open_decision_asks() {
+    fn only_a_forge_wait_needs_no_person() {
         for (kind, mark) in DecisionKind::MARKS {
-            assert!(mark.asks(), "{kind}");
+            assert_eq!(mark.asks(), *kind != "PullRequest", "{kind}");
         }
         assert_eq!(DecisionKind::Failure.mark(), Mark::FailedNeedsYou);
         assert_eq!(DecisionKind::Gate.mark(), Mark::NeedsYou);

@@ -13,17 +13,20 @@ use yunta_protocol::connectors::{
 use yunta_protocol::error::ProtocolError;
 use zeroize::Zeroizing;
 
+use super::selection::{DeliveryProposal, ProjectGrants};
 use super::storage::Binding;
 use super::vault::Reference;
 use super::{blocked, conflict, random_id, storage_error, Connectors};
 use yunta_protocol::connectors::exchange::Grant;
 
-const STREAM: &str = "connector-grants";
+pub(super) const STREAM: &str = "connector-grants";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Registry {
     #[serde(skip)]
     revision: i64,
+    #[serde(default)]
+    pub(super) delivery: super::selection::DeliveryChoices,
     pub entries: BTreeMap<BridgeName, Connection>,
     pub staged: BTreeMap<BridgeName, Stage>,
     pub retired: Vec<Retirement>,
@@ -56,6 +59,8 @@ pub(crate) struct Connection {
     pub policy: ConnectorPolicy,
     pub options: ConnectorOptions,
     pub access: ConnectorAccess,
+    #[serde(flatten)]
+    pub projects: ProjectGrants,
     pub bindings: BTreeMap<String, Binding>,
     pub status: Status,
     pub review: Review,
@@ -71,6 +76,8 @@ pub(crate) enum Review {
     Pending {
         by: String,
         access: Option<Box<ConnectorAccess>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<Box<DeliveryProposal>>,
     },
     Approved {
         by: String,
@@ -113,6 +120,10 @@ pub(crate) enum Intent {
 }
 
 impl Connection {
+    pub(crate) fn display_account(&self) -> &str {
+        self.account_label.as_deref().unwrap_or(&self.account)
+    }
+
     pub fn secret(&self) -> Secret {
         Secret {
             provider: self.provider.clone(),
@@ -158,11 +169,20 @@ impl Connection {
                     "Review the pending changes before editing this connection.",
                 ));
             }
+            if let Review::Pending {
+                delivery: Some(proposed),
+                ..
+            } = &mut self.review
+            {
+                // Withdrawing the project proposal cannot approve a separate edit.
+                proposed.previous_approval = None;
+            }
         } else {
             self.review = if limits.require_approval {
                 Review::Pending {
                     by: actor.to_owned(),
                     access: None,
+                    delivery: None,
                 }
             } else {
                 Review::Unreviewed
@@ -188,7 +208,6 @@ impl Connection {
 
     pub fn active(&self, limits: &ConnectorLimits, now: u64) -> bool {
         self.status == Status::Active
-            && !self.bindings.is_empty()
             && self.within_limits(limits, now)
             && now < self.expires_at_ms
             && !self.requires_review(limits)
@@ -196,6 +215,10 @@ impl Connection {
 }
 
 impl Registry {
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision
+    }
+
     pub fn get(&self, id: &BridgeName) -> Result<&Connection, ProtocolError> {
         self.entries.get(id).ok_or_else(blocked)
     }
@@ -286,6 +309,7 @@ impl Connectors {
     ) -> Result<T, ProtocolError> {
         let _writer = self.changes.lock().map_err(|_| storage_error())?;
         let mut registry = self.registry()?;
+        self.require_leader()?;
         let result = edit(&mut registry)?;
         let body = serde_json::to_string(&registry).map_err(|_| storage_error())?;
         let revision = registry.revision.checked_add(1).ok_or_else(storage_error)?;

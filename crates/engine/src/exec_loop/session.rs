@@ -1,7 +1,7 @@
 //! Real `Step::RunAgent` execution loop and core confined session driver:
 //! per-session proxy & 17-tool Unix server, live provider streaming, token cap
-//! enforcement, handover down the runner chain when a session is lost to a cause that hands over
-//! (its account, its model or its request refused), and closing judgment. When every runner of
+//! enforcement, handover down the agent profile chain when a session is lost to a cause that hands over
+//! (its account, its model or its request refused), and closing judgment. When every agent profile of
 //! the chain was refused, the visit fails with the last refusal and its failure decision asks the
 //! person.
 //!
@@ -28,7 +28,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, GateId, NodePath, OptionId, OutputName, RunId, RunnerName, SessionId, StepId, StepKind,
+    AgentName, Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
@@ -74,7 +74,7 @@ use crate::exec_loop::prompt::{
     build_box_rules, build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
     collect_carried_notes, collect_recommended_gate_menus, collect_resolved_parked_context,
     line_of_the_step, load_and_render_prompt, load_node_skills, resolve_context_reads,
-    resolve_line, resolve_scope_patterns, ResolvedRunner,
+    resolve_line, resolve_scope_patterns, ResolvedAgentProfile,
 };
 use crate::exec_loop::session_policy::{SessionPolicy, TurnedDown};
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
@@ -228,7 +228,7 @@ fn undelivered_messages(
     events: &[Event],
     owner: &NodePath,
     task: Option<&yunta_domain::id::TaskId>,
-    role: Option<&yunta_domain::id::RunnerName>,
+    role: Option<&yunta_domain::id::AgentName>,
 ) -> Vec<(Digest, bool)> {
     let events = events
         .rsplit(|event| match &event.body {
@@ -307,7 +307,7 @@ fn undelivered_messages(
 fn review_findings(
     events: &[Event],
     owner: &NodePath,
-    role: &yunta_domain::id::RunnerName,
+    role: &yunta_domain::id::AgentName,
 ) -> BTreeSet<yunta_domain::id::FindingId> {
     let mut senders = BTreeSet::new();
     let mut findings = BTreeSet::new();
@@ -604,8 +604,8 @@ pub async fn execute_run_agent(
     let declared_outputs: BTreeMap<OutputName, OutputType> =
         wf_node.declared_outputs().into_iter().collect();
 
-    // Multi-runner read-only agent node (`runners: [a, b, ...]`) launches one confined
-    // session per declared runner concurrently over the shared read-only tree.
+    // Multi-agent-profile read-only agent node (`roles: [a, b, ...]`) launches one confined
+    // session per declared agent profile concurrently over the shared read-only tree.
     if !writes_tree
         && agent_node
             .context
@@ -629,7 +629,7 @@ pub async fn execute_run_agent(
         )?;
         return Ok(false);
     }
-    if agent_node.runners.len() > 1 {
+    if agent_node.roles.len() > 1 {
         let ensure_candidate = || -> Result<bool, ProtocolError> {
             if matches_review_checkout(engine, &tree, &base_commit) {
                 return Ok(true);
@@ -655,7 +655,7 @@ pub async fn execute_run_agent(
         }
         let (workflow, taken) = (&checked.workflow, &state.taken_seats);
         let place = crate::reach::place(node.clone(), wf_node, workflow, &state.config, taken);
-        let is_whole = |place: &Place| place.seats.len() == agent_node.runners.len();
+        let is_whole = |place: &Place| place.seats.len() == agent_node.roles.len();
         let Some(mut place) = place.filter(is_whole) else {
             return Err(ProtocolError::invalid(
                 "review_role",
@@ -795,7 +795,7 @@ pub async fn execute_run_agent(
                     tree: tree.clone(),
                     base_commit: base_commit.clone(),
                     prior_proof_base: None,
-                    runners: chain.clone(),
+                    agent_profiles: chain.clone(),
                     prompt_body: prompt_body.clone(),
                     context_sections: context_sections.clone(),
                     decision_resolutions: decision_resolutions.clone(),
@@ -923,13 +923,14 @@ pub async fn execute_run_agent(
         return Ok(!completed);
     }
 
-    let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
+    let agent_profiles =
+        line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
     let work = Work {
         step: &node,
         task: None,
         role: None,
     };
-    let cut = CutSession::find(events, work, &runners);
+    let cut = CutSession::find(events, work, &agent_profiles);
 
     let outcome = Box::pin(run_confined_session(
         engine,
@@ -946,7 +947,7 @@ pub async fn execute_run_agent(
             tree: tree.clone(),
             base_commit: base_commit.clone(),
             prior_proof_base: None,
-            runners,
+            agent_profiles,
             prompt_body,
             context_sections,
             decision_resolutions,
@@ -1063,7 +1064,7 @@ pub(crate) struct SessionInvocation {
     /// A revised assignment can already be integrated into its checkout.
     /// Apply its proof against the baseline preceding that implementation.
     pub(crate) prior_proof_base: Option<String>,
-    pub(crate) runners: Vec<ResolvedRunner>,
+    pub(crate) agent_profiles: Vec<ResolvedAgentProfile>,
     pub(crate) prompt_body: String,
     /// A rejected recovered edit consumes the first judgment step but no model turn.
     pub(crate) recovered_feedback: Option<String>,
@@ -1144,7 +1145,7 @@ pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
     live_check_ctx: Arc<Mutex<(String, super::tasks::ClosedTasks)>>,
     session_id: SessionId,
-    runner_name: RunnerName,
+    agent_profile_name: AgentName,
     provider_id: yunta_domain::id::ProviderId,
     /// Whether the model it says is the one its provider runs by default in this run.
     runs_the_default: bool,
@@ -1168,7 +1169,7 @@ pub(crate) struct OpenTaskSession {
     steering_turns: u32,
     /// What its turns that ended used.
     used: Used,
-    review_role: Option<yunta_domain::id::RunnerName>,
+    review_role: Option<yunta_domain::id::AgentName>,
     requested_effort: Option<String>,
     voice_seq: u64,
     voice: crate::voice::Voice,
@@ -1198,7 +1199,7 @@ enum SessionExit {
 }
 
 impl SessionExit {
-    /// The runner would meet again a model that its CLI moved to, so only the next one of the line
+    /// The agent profile would meet again a model that its CLI moved to, so only the next one of the line
     /// can go on. Its own is what the step asks for, so the visit fails when that one is forbidden,
     /// as it does when it cannot open its first session.
     fn turned_down(TurnedDown { cause, detail, .. }: TurnedDown) -> Self {
@@ -1313,7 +1314,7 @@ impl OpenTaskSession {
         tools.is_ok_and(|tools| tools.parked_decision.is_some())
     }
 
-    /// A warm repair belongs to this session. Only the runner chain can hand work to another
+    /// A warm repair belongs to this session. Only the agent profile chain can hand work to another
     /// provider, so a refusal here fails the visit with the account's cause.
     pub(super) async fn repair_integration(
         &mut self,
@@ -1496,9 +1497,10 @@ impl OpenTaskSession {
                     turn_guard.finish().await;
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
-                let message = self
-                    .redactor
-                    .redact(&format!("cannot send turn to {}: {err}", self.runner_name));
+                let message = self.redactor.redact(&format!(
+                    "cannot send turn to {}: {err}",
+                    self.agent_profile_name
+                ));
                 if matches!(err, yunta_providers::port::ProviderError::NotSent(_)) {
                     turn_guard.finish().await;
                     active.finish(
@@ -2748,15 +2750,15 @@ impl SessionKnowledge {
         run_id: &RunId,
         state: &RunState,
         attributes: &BTreeMap<String, Vec<String>>,
-        primary_runners: impl Iterator<Item = &'a ResolvedRunner>,
+        primary_agent_profiles: impl Iterator<Item = &'a ResolvedAgentProfile>,
     ) -> Result<Arc<Self>, Failure> {
         if let Some(policy) = engine.active_policy() {
-            for runner in primary_runners {
+            for agent_profile in primary_agent_profiles {
                 policy
                     .check_provider_and_model(
-                        runner.provider_id.as_str(),
-                        runner.declaration.builtin,
-                        runner.model.as_deref(),
+                        agent_profile.provider_id.as_str(),
+                        agent_profile.declaration.builtin,
+                        agent_profile.model.as_deref(),
                     )
                     .map_err(|(rule, msg)| Failure::Session {
                         cause: DomainSessionFailureCause::PolicyRefused {
@@ -2834,18 +2836,18 @@ impl SessionKnowledge {
 
 struct ReviewAssignment {
     knowledge: Arc<SessionKnowledge>,
-    role: yunta_domain::id::RunnerName,
+    role: yunta_domain::id::AgentName,
     contract: Digest,
     verify_model: bool,
 }
 
-/// Resolves the launch value of `runner`'s provider for one session: the checks, the gateway
+/// Resolves the launch value of `agent_profile`'s provider for one session: the checks, the gateway
 /// URL's host source when the provider names one, then the provider. The outer error is the
 /// engine's own; the inner one is every issue that stops the provider on this machine.
 async fn resolve_session_provider(
     engine: &Engine,
     inv: &SessionInvocation,
-    runner: &ResolvedRunner,
+    agent_profile: &ResolvedAgentProfile,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
     ca_bundle: yunta_sandbox::ca_bundle::CaBundle,
     remote: bool,
@@ -2861,7 +2863,7 @@ async fn resolve_session_provider(
     let denied_loopback_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
     let builtin_gateway = engine.builtin_gateway();
     let request = ProviderRequest {
-        provider: &runner.provider_id,
+        provider: &agent_profile.provider_id,
         config: &inv.launch_config,
         loads: inv.loads,
         state_access: StateAccess::ReadWrite,
@@ -3023,13 +3025,13 @@ async fn run_assigned_session(
     let mut handover: Option<HandoverDigest> = None;
     let mut last_refusal: Option<DomainSessionFailureCause> = None;
     if let Some(CutSession {
-        runner,
+        agent_profile,
         next: Next::After { cause, detail },
         ..
     }) = cut
     {
         last_refusal = Some(cause.clone());
-        let digest = build_handover_digest(engine, &inv, runner, detail, &[], &[], "");
+        let digest = build_handover_digest(engine, &inv, agent_profile, detail, &[], &[], "");
         handover = Some(digest);
     }
     let mut goes_on_from = cut.map(|cut| cut.session.clone());
@@ -3043,7 +3045,7 @@ async fn run_assigned_session(
             &inv.run_id,
             &inv.state,
             &inv.node_attributes,
-            inv.runners.get(start).into_iter(),
+            inv.agent_profiles.get(start).into_iter(),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => return Ok(VisitOutcome::Failed(failure)),
@@ -3060,9 +3062,10 @@ async fn run_assigned_session(
         .is_ok_and(|sources| !sources.is_empty())
         || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
 
-    for (runner_idx, runner) in inv.runners.iter().enumerate().skip(start) {
+    for (agent_profile_idx, agent_profile) in inv.agent_profiles.iter().enumerate().skip(start) {
+        let agent_profile_label = inv.state.config.agent_profile_label(&agent_profile.name);
         // Authoritative fail-closed organization policy enforcement right before opening
-        // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
+        // every provider session (primary, fallback hops, and `run.resume --agent-profile` overrides).
         // Read for each one: an organization can change it while the one before works.
         let active_policy = engine.active_policy();
         let redaction_patterns = active_policy
@@ -3070,9 +3073,9 @@ async fn run_assigned_session(
             .map_or(&[][..], |p| p.redaction_patterns.as_slice());
         if let Some(pol) = active_policy.as_ref() {
             if let Err((rule, msg)) = pol.check_provider_and_model(
-                runner.provider_id.as_str(),
-                runner.declaration.builtin,
-                runner.model.as_deref(),
+                agent_profile.provider_id.as_str(),
+                agent_profile.declaration.builtin,
+                agent_profile.model.as_deref(),
             ) {
                 return Ok(VisitOutcome::Failed(Failure::Session {
                     cause: DomainSessionFailureCause::PolicyRefused {
@@ -3106,7 +3109,7 @@ async fn run_assigned_session(
         let resolved = match resolve_session_provider(
             engine,
             &inv,
-            runner,
+            agent_profile,
             active_policy.as_ref(),
             ca_bundle.clone(),
             remote,
@@ -3132,7 +3135,7 @@ async fn run_assigned_session(
                 None
             }
         };
-        // A refused launch ends the visit at once: the runners after this one in the fallback
+        // A refused launch ends the visit at once: the agent profiles after this one in the fallback
         // chain are not tried, because what stops the launch is this machine's.
         let Some(resolved) = resolved.filter(|_| issues.is_empty()) else {
             return Ok(VisitOutcome::Failed(Failure::LaunchRefused { issues }));
@@ -3153,7 +3156,7 @@ async fn run_assigned_session(
                     list.push((capability.to_string(), why));
                 }
             };
-        if let Some(cut) = cut.filter(|_| runner_idx == start && handover.is_none()) {
+        if let Some(cut) = cut.filter(|_| agent_profile_idx == start && handover.is_none()) {
             // A reviewer starts another conversation: what the one before read can be of other
             // inputs than the ones its review is counted on.
             let is_a_review = review.is_some();
@@ -3172,14 +3175,14 @@ async fn run_assigned_session(
                     }
                     "its conversation does not go on"
                 }
-                Next::Rebound => "the runner's configuration changed",
-                Next::Other | Next::After { .. } => "another runner goes on",
+                Next::Rebound => "the agent profile's configuration changed",
+                Next::Other | Next::After { .. } => "another agent profile goes on",
             };
             if pending_native_handle.is_none() {
                 handover = Some(build_handover_digest(
                     engine,
                     &inv,
-                    &cut.runner,
+                    &cut.agent_profile,
                     why,
                     &[],
                     &[],
@@ -3753,8 +3756,8 @@ async fn run_assigned_session(
                 engine
                     .mint_gateway_session_token(&crate::engine::GatewayTokenRequest {
                         run: &inv.run_id,
-                        provider: &runner.provider_id,
-                        cli: runner.declaration.builtin,
+                        provider: &agent_profile.provider_id,
+                        cli: agent_profile.declaration.builtin,
                         project: &knowledge.project_id,
                         actor: &run_starter_actor,
                         max_tokens: {
@@ -3897,7 +3900,7 @@ async fn run_assigned_session(
                     engine.data_dir(),
                     &inv.run_id,
                     &run_events,
-                    &runner.provider_id,
+                    &agent_profile.provider_id,
                     resume_handle.as_deref().zip(cut.map(|cut| &cut.session)),
                     &session_id,
                 );
@@ -3943,22 +3946,25 @@ async fn run_assigned_session(
                 .await;
             }
 
-            let driver = (engine.provider_factory())(runner.kind);
+            let driver = (engine.provider_factory())(agent_profile.kind);
             let requested_effort = super::prompt::task_effort(
-                runner,
+                agent_profile,
                 inv.current_task.as_ref(),
                 inv.repairing_integration || inv.recovered_feedback.is_some() || handover.is_some(),
             );
-            let when_flagged = if runner_idx + 1 < inv.runners.len() {
+            let when_flagged = if agent_profile_idx + 1 < inv.agent_profiles.len() {
                 WhenFlagged::HandsOver
             } else {
                 WhenFlagged::CliChooses
             };
-            let model = runner.model.clone().unwrap_or_else(|| UNSAID.to_owned());
-            let model_name = engine.name_of_asked_model(&inv.launch_config, runner);
+            let model = agent_profile
+                .model
+                .clone()
+                .unwrap_or_else(|| UNSAID.to_owned());
+            let model_name = engine.name_of_asked_model(&inv.launch_config, agent_profile);
             let asked = asked_model(
-                &runner.provider_id,
-                runner.declaration.builtin,
+                &agent_profile.provider_id,
+                agent_profile.declaration.builtin,
                 &model,
                 model_name.as_deref(),
                 requested_effort.clone(),
@@ -3968,7 +3974,7 @@ async fn run_assigned_session(
                 Arc::clone(&policy),
                 tool_server.gate(),
                 asked.clone(),
-                offered.of(&inv.launch_config.host, &runner.provider_id),
+                offered.of(&inv.launch_config.host, &agent_profile.provider_id),
                 engine.runtime_handle().active_policy,
                 when_flagged,
             ));
@@ -3986,7 +3992,7 @@ async fn run_assigned_session(
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
                 provider: resolved.clone(),
                 launch,
-                model: runner.model.clone(),
+                model: agent_profile.model.clone(),
                 effort: requested_effort.clone(),
                 system_prompt: Some(system_rules),
                 tree: inv.tree.clone(),
@@ -3997,7 +4003,7 @@ async fn run_assigned_session(
                 reading_tools: Vec::new(),
                 already_counted: resume_handle
                     .as_deref()
-                    .map(|handle| already_counted(&run_events, &runner.provider_id, handle))
+                    .map(|handle| already_counted(&run_events, &agent_profile.provider_id, handle))
                     .unwrap_or_default(),
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
@@ -4024,13 +4030,13 @@ async fn run_assigned_session(
                         "resume",
                         format!(
                             "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
-                            runner.name
+                            agent_profile_label
                         ),
                     );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        runner.name.as_str(),
+                        agent_profile_label.as_str(),
                         "provider does not support session resume",
                         &[],
                         &[],
@@ -4056,13 +4062,13 @@ async fn run_assigned_session(
                         "resume",
                         format!(
                             "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
-                            runner.name
+                            agent_profile_label
                         ),
                     );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        runner.name.as_str(),
+                        agent_profile_label.as_str(),
                         &format!("native resume failed: {err}"),
                         &[],
                         &[],
@@ -4103,7 +4109,7 @@ async fn run_assigned_session(
                         other => DomainSessionFailureCause::RefusedFinal {
                             detail: format!(
                                 "failed to open `{}` session: {}",
-                                runner.name,
+                                agent_profile_label,
                                 summarize_session_error(&other.to_string())
                             ),
                         },
@@ -4126,12 +4132,12 @@ async fn run_assigned_session(
                 session: session_id.clone(),
                 node: inv.node.clone(),
                 visit: inv.visit,
-                provider: runner.provider_id.clone(),
+                provider: agent_profile.provider_id.clone(),
                 model,
                 model_name,
-                cli: runner.declaration.builtin,
+                cli: agent_profile.declaration.builtin,
                 effort: requested_effort.clone(),
-                runner_name: Some(runner.name.clone()),
+                agent_profile_name: Some(agent_profile.name.clone()),
                 resume_handle: opened_handle,
                 launch: session_launch,
             }];
@@ -4228,7 +4234,7 @@ async fn run_assigned_session(
                 // `SessionSpec.system_prompt` above).
                 build_compiled_visit_prompt(
                     &inv,
-                    &runner.name,
+                    &agent_profile.name,
                     draft.as_deref(),
                     &knowledge.markdown,
                     handover.as_ref(),
@@ -4242,9 +4248,9 @@ async fn run_assigned_session(
                 inv: inv.clone(),
                 live_check_ctx,
                 session_id,
-                runner_name: runner.name.clone(),
-                provider_id: runner.provider_id.clone(),
-                runs_the_default: runner.model.is_none()
+                agent_profile_name: agent_profile_label.clone(),
+                provider_id: agent_profile.provider_id.clone(),
+                runs_the_default: agent_profile.model.is_none()
                     && inv.loads == inv.state.config.default_loads,
                 model,
                 policy,
@@ -4305,7 +4311,7 @@ async fn run_assigned_session(
             }
 
             // If an operator stopped or closed the run while this session was live,
-            // exit cleanly without triggering native-resume retry or fallback runners.
+            // exit cleanly without triggering native-resume retry or fallback agent profiles.
             if let Ok(latest) = engine.fold_run_state(&inv.run_id) {
                 if latest.status.is_final() {
                     let end = open.teardown_without_event(engine).await;
@@ -4331,7 +4337,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
-                        runner.name.as_str(),
+                        agent_profile_label.as_str(),
                         &detail,
                         &open.last_green_criteria,
                         &open.last_red_criteria,
@@ -4365,7 +4371,7 @@ async fn run_assigned_session(
                 handover = Some(build_handover_digest(
                     engine,
                     &open.inv,
-                    runner.name.as_str(),
+                    agent_profile_label.as_str(),
                     &format!("native resume failed on first turn: {err_detail}"),
                     &open.last_green_criteria,
                     &open.last_red_criteria,
@@ -4376,7 +4382,7 @@ async fn run_assigned_session(
                     "resume",
                     format!(
                         "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
-                        runner.name
+                        agent_profile_label
                     ),
                 );
                 let end = open
@@ -4465,12 +4471,12 @@ async fn run_assigned_session(
         }
     }
 
-    // The account of every runner in the chain refused the session: the visit fails with the
+    // The account of every agent profile in the chain refused the session: the visit fails with the
     // last refusal over an intact worktree, and its decision asks the person.
     Ok(VisitOutcome::Failed(match last_refusal {
         Some(cause) => Failure::Session { cause },
         None => Failure::Infra {
-            cause: InfraCause::RunnerMissing,
+            cause: InfraCause::AgentProfileMissing,
             retries: 0,
         },
     }))
@@ -4520,7 +4526,7 @@ mod tests {
                     cli: None,
                     effort: None,
                     review_role: None,
-                    runner_name: None,
+                    agent_profile_name: None,
                     launch: yunta_domain::launch::SessionLaunch::example(),
                 },
             )
@@ -4573,8 +4579,8 @@ mod tests {
     #[test]
     fn only_the_issuing_role_inherits_messages_and_open_findings() {
         let node = NodePath::example();
-        let owner = RunnerName::parse("first").unwrap();
-        let other = RunnerName::parse("second").unwrap();
+        let owner = AgentName::parse("first").unwrap();
+        let other = AgentName::parse("second").unwrap();
         let session = SessionId::from_parts(1, 1);
         let sibling = SessionId::from_parts(1, 2);
         let message = Digest::example();
@@ -4705,7 +4711,7 @@ mod tests {
                 cli: None,
                 effort: None,
                 review_role: Some(owner.clone()),
-                runner_name: Some(owner.clone()),
+                agent_profile_name: Some(owner.clone()),
                 launch: yunta_domain::launch::SessionLaunch::example(),
             },
         );

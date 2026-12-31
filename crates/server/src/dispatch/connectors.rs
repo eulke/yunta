@@ -143,7 +143,11 @@ impl Dispatcher {
                 .connector_permissions(auth, entry)
                 .ok_or_else(denied)?;
             entry.at(revision)?;
-            edit(entry, permissions, &directory)
+            edit(entry, permissions, &directory)?;
+            if entry.revision != revision {
+                self.connectors.rebind(entry)?;
+            }
+            Ok(())
         })
     }
 
@@ -157,6 +161,9 @@ impl Dispatcher {
         if method == "connector.list" {
             let request = private_params(params)?;
             return self.connector_list(auth, request).await;
+        }
+        if method == "connector.project_sources" {
+            return self.project_sources(auth, private_params(params)?).await;
         }
         if auth.transport != Transport::Protected || auth.project.is_some() {
             return Err(denied());
@@ -187,6 +194,20 @@ impl Dispatcher {
                     }
                     Completion::Reply(reply) => to_val(reply),
                 }
+            }
+            "connector.set_project_sources" => {
+                let p: SetProjectSourcesParams = private_params(params)?;
+                self.edit_connection(
+                    auth,
+                    &p.connection,
+                    p.revision,
+                    |entry, rights, directory| {
+                        self.set_project_sources(
+                            auth, entry, rights, directory, p.target, p.sources,
+                        )
+                    },
+                )?;
+                Some(p.connection)
             }
             "connector.configure" => {
                 let p: ConnectorConfigureParams = private_params(params)?;
@@ -241,10 +262,6 @@ impl Dispatcher {
                         if entry.policy.sources != found.sources {
                             entry.account_label = found.account_label;
                             entry.policy.sources = found.sources;
-                            entry.bindings.retain(|s, _| {
-                                s.is_empty()
-                                    || entry.policy.sources.iter().any(|source| source.id == *s)
-                            });
                             entry.propose(&auth.actor_id, &service.limits())?;
                             entry.bump()?;
                         }

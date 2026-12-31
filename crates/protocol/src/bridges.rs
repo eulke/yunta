@@ -81,6 +81,7 @@ impl Method {
             | Self::EventsSince
             | Self::EventsAck
             | Self::RunSync
+            | Self::ConnectorPullRequestChanged
             | Self::WorkspaceEnabled
             | Self::IngestionSubmit
             | Self::BridgeRegister => Some(BridgeUse::Itself),

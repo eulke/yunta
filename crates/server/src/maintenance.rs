@@ -227,6 +227,7 @@ impl SharedDaemonState {
 /// boot and during an atomic `Maintenance -> Ready` transition.
 pub struct DaemonRuntimeConfig {
     pub connector_installer: Option<crate::connectors::Installer>,
+    pub connector_forges: crate::connectors::ForgeRegistry,
     pub build_id: Option<String>,
     pub exe_path: Option<String>,
     pub exe_fingerprint: Option<String>,
@@ -250,6 +251,7 @@ impl Default for DaemonRuntimeConfig {
     fn default() -> Self {
         Self {
             connector_installer: None,
+            connector_forges: Default::default(),
             build_id: None,
             exe_path: None,
             exe_fingerprint: None,
@@ -281,6 +283,7 @@ pub fn configure_dispatcher(
         dispatcher
             .connectors
             .enable(install, &cfg.ca_bundle, dispatcher)?;
+        cfg.connector_forges.attach(dispatcher);
     }
     if let Some(ref renderer) = cfg.receipt_renderer {
         engine.set_receipt_renderer(Arc::clone(renderer));

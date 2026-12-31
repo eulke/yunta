@@ -440,7 +440,7 @@ fn merge_daemon_and_local_diagnostics(
 }
 
 fn locate_fallback_span(source: &str, message: &str) -> (usize, usize, usize) {
-    // Extract first backtick-quoted token (e.g. runner/node/command name) to locate its line cleanly.
+    // Extract first backtick-quoted token (e.g. agent profile/node/command name) to locate its line cleanly.
     if let Some(start) = message.find('`') {
         if let Some(rest) = message.get(start + 1..) {
             if let Some(end) = rest.find('`') {
@@ -511,7 +511,8 @@ pub fn extract_config_span_diagnostics(
     scope: SettingsScope,
 ) -> Vec<EditorSpanDiagnostic> {
     let cfg_scope = match scope {
-        SettingsScope::Project => ConfigScope::Project,
+        SettingsScope::Project | SettingsScope::Registration => ConfigScope::Project,
+        SettingsScope::Shared => ConfigScope::Shared,
         SettingsScope::Person => ConfigScope::Person,
         SettingsScope::Organization => ConfigScope::Organization,
     };

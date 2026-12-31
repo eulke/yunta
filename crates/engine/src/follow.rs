@@ -118,6 +118,10 @@ impl Engine {
         project: &str,
     ) -> Result<FollowedRun, ProtocolError> {
         let mut followed = self.run_to_follow(follows, req, project)?;
+        // The launch report and merge lookup both precede the final target check.
+        // Neither may look up the previous change in a different repository.
+        let (repository, _) = self.remote_or_local_origin(&self.load_config_arc().run.forge);
+        followed.check_repository(&repository)?;
         if named_base(req.base.as_deref()).is_none() {
             if let Some(change) = &mut followed.change {
                 // Boxed because every start has room for this question, also the ones that follow
@@ -239,6 +243,8 @@ impl Engine {
         let remote = cfg.run.forge.remote.clone();
         let auth = self.remote_git_auth();
         let fetch = tokio::task::spawn_blocking(move || {
+            // Without a named remote Git treats the alias as a path.
+            git.run(&root, &["remote", "get-url", "--", &remote])?;
             git.fetch_branch_with_auth(&root, &remote, &base, &auth)
         });
         // best-effort: without the merge, the run starts from the change itself.

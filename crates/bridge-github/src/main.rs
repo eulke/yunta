@@ -2,6 +2,7 @@
 
 mod authorization;
 mod discover;
+mod forge;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ use clap::Parser;
 use yunta_bridge::program::{self, said, BridgeOptions, NotStarted};
 use yunta_bridge::RunningBridge;
 use yunta_bridge_github::{description, AppRepository, GitHubBridgeConfig, Repository};
-use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
+use yunta_connector_github::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
 use yunta_forge::port::{ForgePort, UnconfiguredForge};
 
 /// Connects GitHub with Yunta. Issues and `/yunta` commands in comments start runs, and comments tell
@@ -57,6 +58,9 @@ struct Options {
 #[tokio::main]
 async fn main() -> ExitCode {
     use discover::Credentials;
+    if std::env::var("YUNTA_CONNECTOR_MODE").as_deref() == Ok("forge") {
+        return forge::serve().await;
+    }
     yunta_bridge::managed::launch(
         start,
         Credentials::discover,
@@ -69,19 +73,23 @@ async fn main() -> ExitCode {
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     let (repository, forge) = forge_of(&options).await?;
     let installation = if let Some(binding) = options.binding {
-        let (Some(base), Some(repo), Some(token)) =
-            (&options.github_api_url, &repository, &options.github_token)
-        else {
+        let (Some(base), Some(repo)) = (&options.github_api_url, &repository) else {
             return Err(NotStarted::option("incomplete GitHub App installation"));
         };
-        let lookup = yunta_bridge::managed::client()
-            .await?
-            .get(format!("{base}/repos/{repo}"))
-            .bearer_auth(token);
+        let lookup = match &options.github_token {
+            Some(token) => Some(Arc::new(
+                yunta_bridge::managed::client()
+                    .await?
+                    .get(format!("{base}/repos/{repo}"))
+                    .bearer_auth(token),
+            )),
+            None => None,
+        };
         Some(AppRepository {
             installation_id: binding.installation,
             repository_id: binding.repository,
-            lookup: Arc::new(lookup),
+            purpose: binding.purpose,
+            lookup,
         })
     } else {
         None
@@ -124,9 +132,21 @@ async fn forge_of(
         let why = format!("`--repo {repo}` is not a repository, such as `acme/shop`");
         return Err(NotStarted::option(why));
     };
+    let repository = Repository::parse(&format!("{owner}/{name}"));
+    if options
+        .binding
+        .as_ref()
+        .is_some_and(|binding| !binding.purpose.accepts_work())
+    {
+        return Ok((
+            repository,
+            Arc::new(UnconfiguredForge::new(
+                "This listener only forwards pull request changes.",
+            )),
+        ));
+    }
     let token = said(options.github_token.clone())
         .ok_or_else(|| NotStarted::option("`--repo` needs `--github-token` or `GITHUB_TOKEN`"))?;
-    let repository = Repository::parse(&format!("{owner}/{name}"));
     let mut config = GitHubForgeConfig::new(owner, name, token);
     if let Some(address) = said(options.github_api_url.clone()) {
         config = config.with_api_base_url(address);

@@ -1,8 +1,11 @@
 //! Layered Yunta configuration model, parsing, and ceiling-preserving resolution.
 //!
-//! Layers merge from most general to nearest: machine -> organization -> person ->
+//! Layers merge from most general to nearest: machine -> operator -> shared -> person ->
 //! project -> run flags. Ceilings (`limits`, `network`, `permissions`, allowed
 //! providers/models) only shrink on the way down, and `ask` only rises.
+//! A project's starter profiles fill gaps in the resolved catalog. They stay
+//! separate from explicit definitions because a nearer definition of an
+//! assigned profile changes what the assigning owner authorized.
 //!
 //! Provider profiles resolve before built-in aliases. The provider catalog
 //! supplies the same CLI facts to offline checks and execution.
@@ -16,9 +19,9 @@
 //! host keys and re-recording them at each resume is rejected: it writes credentials and paths
 //! into the log and still leaves every launch between two resumes with stale values.
 
-mod runner;
+mod agent_profile;
 
-pub use runner::{RunnerIcon, RunnerPersonality};
+pub use agent_profile::{AgentProfileIcon, AgentProfilePersonality};
 pub use yunta_provider_catalog::KnownCli;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,8 +38,8 @@ use crate::environment::{
 };
 use crate::expr::LiteralSepGlob;
 use crate::id::{
-    BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName, ProjectId,
-    ProviderId, RunnerName, SecretName, SkillName, SourceId,
+    AgentName, BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName,
+    ProjectId, ProviderId, SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
     IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, MAX_ADOPTION_LEVEL,
@@ -48,6 +51,7 @@ use crate::merge_queue::{
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
 use crate::network::{parse_network_words, NetworkSpec};
 use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
+use crate::roles::{self, FrozenRoles, RoleAssignment};
 use crate::spend::{Rate, SpendLimit};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -128,9 +132,26 @@ impl PricesConfig {
 pub enum ConfigScope {
     Machine,
     Organization,
+    /// Defaults a person or organization shares with all callers, including bridges.
+    Shared,
     Person,
     Project,
     RunFlags,
+}
+
+impl ConfigScope {
+    /// Whose choice an inherited setting is, in words for the person reading it.
+    #[must_use]
+    pub const fn adjective(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Organization => "organization",
+            Self::Shared => "shared",
+            Self::Person => "personal",
+            Self::Project => "project",
+            Self::RunFlags => "run",
+        }
+    }
 }
 
 /// Gate asking dial (`when_needed` < `always`). Only rises across layers.
@@ -292,7 +313,7 @@ pub enum CliGatewayResolution {
         source_scope: Option<ConfigScope>,
     },
     /// Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;
-    /// runners must select an explicit profile id.
+    /// agent profiles must select an explicit profile id.
     Ambiguous {
         profiles: Vec<ProviderId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,9 +370,9 @@ pub struct ConfigGatewayIssue {
     pub fix: String,
     /// The provider the issue is about.
     pub provider: String,
-    /// The runner whose check gave the issue. `None` for an issue no runner's check gives: a
+    /// The agent profile whose check gave the issue. `None` for an issue no agent profile's check gives: a
     /// project entry that rebinds a gateway-bound provider, and a provider checked on its own.
-    pub runner: Option<RunnerName>,
+    pub agent_profile: Option<AgentName>,
 }
 
 /// A named ACP command takes precedence even if its name matches a built-in.
@@ -426,7 +447,7 @@ pub fn knows_effort(cli: KnownCli, level: &str) -> bool {
     effort_choices(cli).any(|known| known == level)
 }
 
-pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
+pub fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
     let levels = cli.profile().efforts;
     let adaptive = levels.contains(&"medium") && !levels.contains(&"adaptive");
     levels.iter().copied().chain(adaptive.then_some("adaptive"))
@@ -445,7 +466,7 @@ pub fn provider_name(provider: &ProviderId, cli: Option<KnownCli>) -> String {
 }
 
 /// Validate the effort against the effective binding, preserving custom ACP values.
-pub fn validate_runner_effort(
+pub fn validate_agent_profile_effort(
     provider: &str,
     configured: Option<&ProviderConfig>,
     raw_effort: &str,
@@ -453,7 +474,7 @@ pub fn validate_runner_effort(
     let trimmed = raw_effort.trim();
     if trimmed.is_empty() {
         return Err((
-            "runner `effort` cannot be empty".to_string(),
+            "agent profile `effort` cannot be empty".to_string(),
             "omit `effort` or set a valid reasoning effort level".to_string(),
         ));
     }
@@ -475,18 +496,19 @@ pub fn validate_runner_effort(
     }
 }
 
-/// [`validate_runner_effort`] for the level `model` asks for in the list of a runner. The level
-/// it takes from the runner is no mistake of the list, and is left out where the model lacks it.
+/// [`validate_agent_profile_effort`] for the level `model` asks for in the list of an agent profile. The level
+/// it takes from the agent profile is no mistake of the list, and is left out where the model lacks it.
 pub fn validate_fallback_effort(
     model: &FallbackModel,
     configured: Option<&ProviderConfig>,
 ) -> Result<(), (String, String)> {
     let provider = model.provider.as_str();
-    let valid = (model.level()).map(|level| validate_runner_effort(provider, configured, level));
+    let valid =
+        (model.level()).map(|level| validate_agent_profile_effort(provider, configured, level));
     valid.transpose().map(drop)
 }
 
-impl RunnerConfig {
+impl AgentProfile {
     /// The fields a layer may set or an editor may copy from a parent layer.
     pub const KEYS: &'static [&'static str] = &[
         "provider",
@@ -497,7 +519,7 @@ impl RunnerConfig {
         "personality",
     ];
 
-    /// A bare provider uses its own model and carries no runner instructions.
+    /// A bare provider uses its own model and carries no agent profile instructions.
     #[must_use]
     pub fn new(provider: ProviderId) -> Self {
         Self {
@@ -524,7 +546,7 @@ impl RunnerConfig {
     ) -> impl Iterator<Item = (String, String)> + 'a {
         let own = self.effort.as_deref().and_then(|level| {
             let configured = providers.get(&self.provider);
-            validate_runner_effort(self.provider.as_str(), configured, level).err()
+            validate_agent_profile_effort(self.provider.as_str(), configured, level).err()
         });
         let listed = self.fallback_models().filter_map(|model| {
             validate_fallback_effort(model, providers.get(&model.provider)).err()
@@ -536,7 +558,7 @@ impl RunnerConfig {
 /// Who a step can run with: a provider, the rule for its model, how much effort it asks for, and
 /// who takes over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunnerConfig {
+pub struct AgentProfile {
     pub provider: ProviderId,
     /// Absent or `auto` for the CLI's own default, a family such as `opus` for its newest
     /// version, or an ID such as `claude-opus-5-6` to stay on it.
@@ -548,12 +570,12 @@ pub struct RunnerConfig {
     /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
     pub fallback: Vec<Fallback>,
-    /// The face of this runner, independent of the provider and model.
+    /// The face of this agent profile, independent of the provider and model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
-    /// The working style applied to visits this runner starts.
+    pub icon: Option<AgentProfileIcon>,
+    /// The working style applied to visits this agent profile starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personality: Option<RunnerPersonality>,
+    pub personality: Option<AgentProfilePersonality>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -819,47 +841,95 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// Forge connection settings (token never enters session `secrets`).
+/// Pull request settings. Only Git supplies the project's repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ForgeConfig {
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<BridgeName>,
+    /// The host records the project owner with the selected connector. YAML cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    /// A Git remote alias in this checkout. URLs and paths belong to Git.
     pub remote: String,
-    #[serde(default)]
-    pub repo: Option<String>,
+    /// Receipt verification reserializes stored events byte for byte. Preserve a
+    /// recorded name or null in its original position, without adding the field
+    /// to a new run. No configuration layer or delivery path uses this value.
+    #[serde(
+        default,
+        rename = "repo",
+        with = "serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(skip)]
+    recorded_repository: Option<Option<String>>,
     pub poll: DurationSpec,
-    #[serde(default)]
-    pub token: Option<SecretSource>,
 }
 
 impl Default for ForgeConfig {
     fn default() -> Self {
         Self {
-            kind: "github".to_string(),
+            connector: None,
+            organization: None,
             title: None,
             remote: "origin".to_string(),
-            repo: None,
+            recorded_repository: None,
             poll: DurationSpec(DEFAULT_FORGE_POLL_SECS),
-            token: None,
         }
     }
 }
 
 impl ForgeConfig {
-    /// Resolves the configured forge name or the selected Git remote. Only explicit
-    /// `forge.repo` accepts a bare owner/repository pair. In Git it can be a local path.
-    pub fn repository_origin(&self, remote_url: Option<&str>) -> Option<(ProjectId, String)> {
-        let raw = self.repo.as_deref().or(remote_url)?.trim();
+    /// Git accepts a URL or path in many positions that also accept a remote alias.
+    /// Limit the setting to a single name, including when read from older events.
+    pub fn valid_remote_alias(remote: &str) -> bool {
+        !remote.is_empty()
+            && !remote.starts_with(['-', '.'])
+            && !remote.ends_with('.')
+            && !remote.ends_with(".lock")
+            && !remote.contains("..")
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    /// Identifies a connector source from its canonical authority and repository path.
+    /// A host must exclude URLs, user information and path components.
+    pub fn repository_id(host: &str, name: &str) -> Option<ProjectId> {
+        if !name.contains('/') || !safe_repository_path(name) {
+            return None;
+        }
+        let authority = url::Url::parse(&format!("git://{host}")).ok()?;
+        let mut canonical = authority.host_str()?.to_ascii_lowercase();
+        if let Some(port) = authority.port() {
+            if port == 0 {
+                return None;
+            }
+            canonical.push_str(&format!(":{port}"));
+        }
+        if !canonical.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        Some(ProjectId::from_origin(&format!("{canonical}/{name}")))
+    }
+
+    /// Identifies an authority-bearing URL returned by Git. Only the origin digest and
+    /// repository path survive. A bare path can name a local directory.
+    pub fn repository_origin(remote_url: &str) -> Option<(ProjectId, String)> {
+        let raw = remote_url.trim();
         let parsed = if raw.contains("://") {
             url::Url::parse(raw).ok()?
         } else if let Some((authority, path)) = raw.split_once(':') {
-            if !authority.contains('@') || authority.contains('/') {
+            // SCP syntax accepts a host without a user. Require a DNS name in
+            // that case to keep drive letters and local URI schemes out.
+            if !authority.contains(['@', '.'])
+                || authority.contains(['/', '\\'])
+                || path.starts_with(':')
+            {
                 return None;
             }
             url::Url::parse(&format!("ssh://{authority}/{path}")).ok()?
-        } else if self.repo.is_some() && raw.split('/').count() == 2 && safe_repository_path(raw) {
-            url::Url::parse(&format!("https://github.com/{raw}")).ok()?
         } else {
             return None;
         };
@@ -868,16 +938,12 @@ impl ForgeConfig {
         }
         let path = parsed.path().trim_matches('/');
         let name = path.strip_suffix(".git").unwrap_or(path);
-        if !name.contains('/') || !safe_repository_path(name) {
-            return None;
-        }
         let mut host = parsed.host_str()?.to_ascii_lowercase();
         match (parsed.scheme(), parsed.port()) {
             ("ssh", Some(22)) | ("git", Some(9418)) | (_, None) => {}
             (_, Some(port)) => host.push_str(&format!(":{port}")),
         }
-        let origin = format!("{host}/{name}");
-        Some((ProjectId::from_origin(&origin), name.to_owned()))
+        Some((Self::repository_id(&host, name)?, name.to_owned()))
     }
 }
 
@@ -934,6 +1000,15 @@ impl Config {
 /// What the work is. Frozen in `run_created`: replay and judgment depend on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunConfig {
+    /// The registered project's owner when the run begins. Replay never consults today's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_owner: Option<crate::settings::SettingsOwner>,
+    /// Distinguishes two organizations that use the same ID at different times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_generation: Option<u64>,
+    /// Explicitly choosing main keeps the forge from substituting its detected default branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_project_base: bool,
     pub project_base: String,
     #[serde(default)]
     pub commands: BTreeMap<CommandName, CommandSpec>,
@@ -944,7 +1019,13 @@ pub struct RunConfig {
     #[serde(default)]
     pub silencers: Vec<String>,
     #[serde(default)]
-    pub runners: BTreeMap<RunnerName, RunnerConfig>,
+    pub agent_profiles: BTreeMap<AgentName, AgentProfile>,
+    /// The assignments in force. Targets name actual agent profiles and never resolve through this map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assignments: BTreeMap<AgentName, RoleAssignment>,
+    /// What the run fixes in addition to configured agent profiles when it uses a role binding.
+    #[serde(default, skip_serializing_if = "FrozenRoles::is_empty")]
+    pub role_plan: FrozenRoles,
     pub default_ask: AskPolicy,
     pub default_loads: LoadsPolicy,
     pub limits: LimitsConfig,
@@ -977,55 +1058,54 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// The runners that a session which starts from any of `roots` can go through, each once:
+    /// The agent profiles that a session which starts from any of `roots` can go through, each once:
     /// those, then the ones in their lists, then the ones in the lists of these. A name of no
-    /// runner is left out.
+    /// agent profile is left out.
     #[must_use]
-    pub fn runners_from<'a>(
+    pub fn agent_profiles_from<'a>(
         &'a self,
-        roots: impl IntoIterator<Item = &'a RunnerName>,
-    ) -> Vec<(&'a RunnerName, &'a RunnerConfig)> {
-        let mut found: Vec<(&RunnerName, &RunnerConfig)> = Vec::new();
-        let mut names: VecDeque<&RunnerName> = roots.into_iter().collect();
+        roots: impl IntoIterator<Item = &'a AgentName>,
+    ) -> Vec<(&'a AgentName, &'a AgentProfile)> {
+        let mut found: Vec<(&AgentName, &AgentProfile)> = Vec::new();
+        let mut names: VecDeque<&AgentName> = roots.into_iter().collect();
         while let Some(name) = names.pop_front() {
             if found.iter().any(|(known, _)| *known == name) {
                 continue;
             }
-            if let Some(runner) = self.runners.get_key_value(name) {
-                names.extend(runner.1.fallback_runners());
-                found.push(runner);
+            if let Some(agent_profile) = self.agent_profiles.get_key_value(name) {
+                names.extend(agent_profile.1.fallback_agent_profiles());
+                found.push(agent_profile);
             }
         }
         found
     }
 
-    /// What `name` is of when a step, a resume or a list asks for it: the runner called so, or
+    /// What `name` is of when a step, a resume or a list asks for it: the agent profile called so, or
     /// the provider called so with its own model and level. `None` for a name no provider can
     /// have.
     #[must_use]
-    pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
-        self.runners
+    pub fn definition_of(&self, name: &AgentName) -> Option<AgentProfile> {
+        self.agent_profiles
             .get(name)
             .cloned()
-            .or_else(|| ProviderId::parse(name.as_str()).ok().map(RunnerConfig::new))
+            .or_else(|| ProviderId::parse(name.as_str()).ok().map(AgentProfile::new))
     }
 
-    /// Remote readers can identify the runner without receiving its prompt instructions.
+    /// Remote readers can identify the agent profile without receiving its prompt instructions.
     pub(crate) fn redacted_for_remote_wire(&self) -> Self {
         let mut out = self.redacted_for_wire();
-        for runner in out.runners.values_mut() {
-            runner.personality = None;
+        for agent_profile in out.agent_profiles.values_mut() {
+            agent_profile.personality = None;
         }
         out
     }
 
-    /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
-    /// embedded credentials or local paths in repository URLs and remote names.
+    /// Keeps paths and credentials in a stored remote field out of RPC responses.
     #[must_use]
     pub fn redacted_for_wire(&self) -> Self {
         let mut out = self.clone();
-        out.forge.repo = self.forge.repository_origin(None).map(|(_, name)| name);
-        if !safe_repository_path(&out.forge.remote) {
+        out.forge.recorded_repository = None;
+        if !ForgeConfig::valid_remote_alias(&out.forge.remote) {
             out.forge.remote = "<redacted>".to_owned();
         }
         out
@@ -1038,10 +1118,10 @@ impl RunConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SideChatConfig {
     pub enabled: bool,
-    /// The runner that answers. Without it, the provider the run already uses, on its light
+    /// The agent profile that answers. Without it, the provider the run already uses, on its light
     /// choice, so what the run holds reaches no other provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<RunnerName>,
+    pub agent_profile: Option<AgentName>,
     /// What one person may use over the last 24 hours, in all runs: `cost_per_day`,
     /// `tokens_per_day`.
     #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
@@ -1052,7 +1132,7 @@ impl Default for SideChatConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            runner: None,
+            agent_profile: None,
             per_day: SpendLimit::NONE,
         }
     }
@@ -1138,7 +1218,7 @@ impl HostConfig {
         ids.find(|id| !self.providers.contains_key(id))
     }
 
-    /// The provider whose session a runner that writes `provider` opens, by the ID that lists,
+    /// The provider whose session an agent profile that writes `provider` opens, by the ID that lists,
     /// sessions and the organization's policy have it by: the profile of that name, the one that
     /// binds the CLI of that name, or the CLI by its [`Self::builtin_id`]. A name nothing
     /// answers to stands for itself.
@@ -1172,7 +1252,7 @@ impl HostConfig {
 
     /// The provider that has `name`, also when several profiles bind it and its launch has to
     /// say so. `None` when no provider has it.
-    fn provider_called(&self, name: &RunnerName) -> Option<ProviderId> {
+    fn provider_called(&self, name: &AgentName) -> Option<ProviderId> {
         let id = ProviderId::parse(name.as_str()).ok()?;
         let resolved = self.resolve_provider_config(&id);
         let is_one = !matches!(resolved, Err(ProviderLookupError::UnknownProvider(_)));
@@ -1316,12 +1396,17 @@ const fn default_true() -> bool {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
+            settings_owner: None,
+            settings_generation: None,
+            explicit_project_base: false,
             project_base: "main".to_string(),
             commands: BTreeMap::new(),
             guards: Vec::new(),
             judges: Vec::new(),
             silencers: Vec::new(),
-            runners: BTreeMap::new(),
+            agent_profiles: BTreeMap::new(),
+            assignments: BTreeMap::new(),
+            role_plan: FrozenRoles::default(),
             default_ask: AskPolicy::WhenNeeded,
             default_loads: LoadsPolicy::Run,
             limits: LimitsConfig::default(),
@@ -1348,6 +1433,8 @@ impl Default for RunConfig {
 pub struct ConfigLayer {
     pub scope: Option<ConfigScope>,
     pub config: Config,
+    /// Project setup supplies these only when no layer defines the name.
+    pub starter_agent_profiles: BTreeMap<AgentName, AgentProfile>,
     pub explicit_limits: BTreeSet<String>,
     pub explicit_network_hosts: bool,
     pub explicit_read_mode: bool,
@@ -1359,6 +1446,7 @@ pub struct ConfigLayer {
     pub explicit_env_pass: bool,
     pub explicit_forge_fields: BTreeSet<String>,
     pub explicit_metrics_enabled: bool,
+    pub explicit_side_chat_enabled: bool,
     pub explicit_merge_queue_fields: BTreeSet<String>,
     pub explicit_adoption_level: bool,
     pub explicit_project_base: bool,
@@ -1381,7 +1469,9 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "judges",
         "silencers",
         "providers",
-        "runners",
+        "agent_profiles",
+        "starter_agent_profiles",
+        "assignments",
         "defaults",
         "limits",
         "network",
@@ -1402,7 +1492,22 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "side_chat",
     ];
     refuse_renamed(Place::Config, map)?;
-    reject_unknown_keys(map, ROOT_KEYS, "config")?;
+    if scope == ConfigScope::Shared {
+        reject_unknown_keys(
+            map,
+            &[
+                "version",
+                "agent_profiles",
+                "assignments",
+                "side_chat",
+                "forge",
+                "merge_queue",
+            ],
+            "shared settings",
+        )?;
+    } else {
+        reject_unknown_keys(map, ROOT_KEYS, "config")?;
+    }
 
     let mut layer = ConfigLayer {
         scope: Some(scope),
@@ -1529,13 +1634,43 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
-    if let Some((_, runners)) = map.get("runners") {
-        let rmap = runners.as_mapping("runners")?;
-        for (name, (kspan, node)) in rmap {
-            let id = RunnerName::parse(name)
+    for (key, profiles) in [
+        ("agent_profiles", &mut layer.config.run.agent_profiles),
+        ("starter_agent_profiles", &mut layer.starter_agent_profiles),
+    ] {
+        let Some((span, node)) = map.get(key) else {
+            continue;
+        };
+        if key == "starter_agent_profiles" && scope != ConfigScope::Project {
+            return Err(YamlError::at(
+                "starter-profiles-scope",
+                *span,
+                "Starter agent profiles belong to the project layer.",
+                Some("Use `agent_profiles` to set defaults for an owner.".to_owned()),
+            ));
+        }
+        for (name, (kspan, node)) in node.as_mapping(key)? {
+            let id = AgentName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
-            let runner = parse_runner_config(node, &layer.config.host.providers)?;
-            layer.config.run.runners.insert(id, runner);
+            let agent_profile = parse_agent_profile_config(node, &layer.config.host.providers)?;
+            profiles.insert(id, agent_profile);
+        }
+    }
+
+    if let Some((_, assignments)) = map.get("assignments") {
+        for (key, (span, value)) in assignments.as_mapping("assignments")? {
+            let role = AgentName::parse(key)
+                .map_err(|e| YamlError::at("invalid-id", *span, e.to_string(), None))?;
+            let agent_profile = AgentName::parse(value.as_str("assigned agent profile")?)
+                .map_err(|e| YamlError::at("invalid-id", value.span, e.to_string(), None))?;
+            layer.config.run.assignments.insert(
+                role,
+                RoleAssignment {
+                    agent_profile,
+                    source: scope,
+                    problem: None,
+                },
+            );
         }
     }
 
@@ -2423,27 +2558,32 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
     })
 }
 
-fn parse_runner_config(
+fn parse_agent_profile_config(
     node: &YamlNode,
     providers: &BTreeMap<ProviderId, ProviderConfig>,
-) -> Result<RunnerConfig, YamlError> {
-    let map = node.as_mapping("runner")?;
-    reject_unknown_keys(map, RunnerConfig::KEYS, "runner")?;
+) -> Result<AgentProfile, YamlError> {
+    let map = node.as_mapping("agent_profile")?;
+    reject_unknown_keys(map, AgentProfile::KEYS, "agent_profile")?;
     let provider_node = map.get("provider").ok_or_else(|| {
-        YamlError::at("missing-key", node.span, "runner requires `provider`", None)
+        YamlError::at(
+            "missing-key",
+            node.span,
+            "agent profile requires `provider`",
+            None,
+        )
     })?;
-    let provider = ProviderId::parse(provider_node.1.as_str("runner.provider")?)
+    let provider = ProviderId::parse(provider_node.1.as_str("agent_profile.provider")?)
         .map_err(|e| YamlError::at("invalid-id", provider_node.1.span, e.to_string(), None))?;
     let model = match map.get("model") {
         None => None,
         Some((_, m)) => {
-            let raw = m.as_str("runner.model")?;
+            let raw = m.as_str("agent_profile.model")?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err(YamlError::at(
                     "invalid-model",
                     m.span,
-                    "runner `model` cannot be empty; omit `model` or set `model: auto` to use the provider default",
+                    "agent profile `model` cannot be empty; omit `model` or set `model: auto` to use the provider default",
                     None,
                 ));
             }
@@ -2456,8 +2596,8 @@ fn parse_runner_config(
     };
     let effort = match map.get("effort") {
         Some((_, e)) => {
-            let raw = e.as_str("runner.effort")?;
-            match validate_runner_effort(provider.as_str(), providers.get(&provider), raw) {
+            let raw = e.as_str("agent_profile.effort")?;
+            match validate_agent_profile_effort(provider.as_str(), providers.get(&provider), raw) {
                 Ok(valid) => Some(valid),
                 Err((msg, fix)) => {
                     return Err(YamlError::at("invalid-effort", e.span, msg, Some(fix)));
@@ -2468,9 +2608,9 @@ fn parse_runner_config(
     };
     let mut fallback = Vec::new();
     if let Some((_, fb)) = map.get("fallback") {
-        for item in fb.as_seq("runner.fallback")? {
+        for item in fb.as_seq("agent_profile.fallback")? {
             let each: Fallback =
-                (item.as_str("runner.fallback")?.parse()).map_err(|e: NotAFallback| {
+                (item.as_str("agent_profile.fallback")?.parse()).map_err(|e: NotAFallback| {
                     YamlError::at("invalid-fallback", item.span, e.to_string(), None)
                 })?;
             if let Fallback::Model(model) = &each {
@@ -2485,27 +2625,27 @@ fn parse_runner_config(
         .get("icon")
         .map(|(_, value)| {
             value
-                .as_str("runner.icon")?
+                .as_str("agent_profile.icon")?
                 .parse()
                 .map_err(|error: String| {
-                    YamlError::at("invalid-runner-icon", value.span, error, None)
+                    YamlError::at("invalid-agent-profile-icon", value.span, error, None)
                 })
         })
         .transpose()?;
     let personality = match map.get("personality") {
         Some((_, value)) => {
-            let text = value.as_str("runner.personality")?;
+            let text = value.as_str("agent_profile.personality")?;
             if text.trim().is_empty() {
                 None
             } else {
                 Some(text.parse().map_err(|error: String| {
-                    YamlError::at("invalid-runner-personality", value.span, error, None)
+                    YamlError::at("invalid-agent-profile-personality", value.span, error, None)
                 })?)
             }
         }
         None => None,
     };
-    Ok(RunnerConfig {
+    Ok(AgentProfile {
         provider,
         model,
         effort,
@@ -3257,30 +3397,33 @@ fn parse_side_chat_config(
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("side_chat")?;
     refuse_renamed(Place::SideChat, map)?;
-    reject_unknown_keys(
-        map,
-        &["enabled", "runner", "cost_per_day", "tokens_per_day"],
-        "side_chat",
-    )?;
+    let allowed: &[&str] = if scope == ConfigScope::Shared {
+        &["agent_profile", "enabled"]
+    } else {
+        &["enabled", "agent_profile", "cost_per_day", "tokens_per_day"]
+    };
+    reject_unknown_keys(map, allowed, "side_chat")?;
     let side_chat = &mut layer.config.host.side_chat;
     if let Some((_, enabled)) = map.get("enabled") {
         side_chat.enabled = enabled.as_bool("side_chat.enabled")?;
+        layer.explicit_side_chat_enabled = true;
     }
-    if let Some((key_span, runner)) = map.get("runner") {
+    if let Some((key_span, agent_profile)) = map.get("agent_profile") {
         if scope == ConfigScope::Project {
             return Err(YamlError::at(
-                "config_project_side_chat_runner",
+                "config_project_side_chat_agent_profile",
                 *key_span,
-                "project configuration cannot set `side_chat.runner`",
+                "project configuration cannot set `side_chat.agent_profile`",
                 Some(
-                    "name the runner that answers in machine, organization, or person config instead"
+                    "choose the agent profile in shared settings or in machine, organization, or person config"
                         .to_string(),
                 ),
             ));
         }
-        side_chat.runner = Some(
-            RunnerName::parse(runner.as_str("side_chat.runner")?)
-                .map_err(|e| YamlError::at("invalid-id", runner.span, e.to_string(), None))?,
+        side_chat.agent_profile = Some(
+            AgentName::parse(agent_profile.as_str("side_chat.agent_profile")?).map_err(|e| {
+                YamlError::at("invalid-id", agent_profile.span, e.to_string(), None)
+            })?,
         );
     }
     side_chat.per_day = LimitKeys::SIDE_CHAT_DAY.read(map, "side_chat.")?;
@@ -3573,45 +3716,53 @@ fn parse_forge(
     layer: &mut ConfigLayer,
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("forge")?;
-    reject_unknown_keys(
-        map,
-        &["kind", "title", "remote", "repo", "poll", "token"],
-        "forge",
-    )?;
-    if let Some((_, k)) = map.get("kind") {
-        layer.config.run.forge.kind = k.as_str("forge.kind")?.to_string();
-        layer.explicit_forge_fields.insert("kind".to_string());
+    if scope == ConfigScope::Shared {
+        reject_unknown_keys(map, &["title", "poll"], "shared forge settings")?;
+    } else {
+        reject_unknown_keys(map, &["connector", "title", "remote", "poll"], "forge")?;
+    }
+    if let Some((span, connector)) = map.get("connector") {
+        layer.config.run.forge.connector = match &connector.value {
+            YamlValue::Null => None,
+            _ if scope_rank(Some(scope)) == 0 => {
+                return Err(YamlError::at(
+                    "config_untrusted_forge_connector",
+                    *span,
+                    "only trusted configuration can select a pull request connector",
+                    Some("Choose the provider in Settings → Delivery. A project can set `forge.connector` to null to turn off pull requests.".into()),
+                ));
+            }
+            _ => Some(
+                BridgeName::parse(connector.as_str("forge.connector")?).map_err(|e| {
+                    YamlError::at("invalid-value", connector.span, e.to_string(), None)
+                })?,
+            ),
+        };
+        layer.explicit_forge_fields.insert("connector".into());
     }
     if let Some((_, t)) = map.get("title") {
         layer.config.run.forge.title = Some(t.as_str("forge.title")?.to_string());
         layer.explicit_forge_fields.insert("title".to_string());
     }
     if let Some((_, r)) = map.get("remote") {
-        layer.config.run.forge.remote = r.as_str("forge.remote")?.to_string();
+        let alias = r.as_str("forge.remote")?;
+        if !ForgeConfig::valid_remote_alias(alias) {
+            return Err(YamlError::at(
+                "invalid-value",
+                r.span,
+                "forge.remote must name a Git remote alias",
+                Some(
+                    "Use an alias such as origin or upstream. Configure the remote URL in Git."
+                        .into(),
+                ),
+            ));
+        }
+        layer.config.run.forge.remote = alias.to_owned();
         layer.explicit_forge_fields.insert("remote".to_string());
-    }
-    if let Some((_, r)) = map.get("repo") {
-        layer.config.run.forge.repo = Some(r.as_str("forge.repo")?.to_string());
-        layer.explicit_forge_fields.insert("repo".to_string());
     }
     if let Some((_, p)) = map.get("poll") {
         layer.config.run.forge.poll = parse_duration_node(p, "forge.poll")?;
         layer.explicit_forge_fields.insert("poll".to_string());
-    }
-    if let Some((key_span, tok)) = map.get("token") {
-        if scope == ConfigScope::Project {
-            return Err(YamlError::at(
-                "config_project_forge_token",
-                *key_span,
-                "project configuration cannot set `forge.token`",
-                Some(
-                    "configure `forge.token` in machine, organization, or person config instead"
-                        .to_string(),
-                ),
-            ));
-        }
-        layer.config.run.forge.token = Some(parse_secret_source(tok)?);
-        layer.explicit_forge_fields.insert("token".to_string());
     }
     Ok(())
 }
@@ -4166,14 +4317,14 @@ fn merge_u32_ceiling(
     }
 }
 
-/// Returns the trust precedence rank of a configuration layer (`Machine(3) > Organization(2) > Person(1) > Project/None(0)`).
+/// Trust rank for host capabilities. Shared defaults can only refer to existing providers.
 #[must_use]
 pub const fn scope_rank(scope: Option<ConfigScope>) -> u8 {
     match scope {
         Some(ConfigScope::Machine) => 3,
         Some(ConfigScope::Organization) => 2,
         Some(ConfigScope::Person) => 1,
-        Some(ConfigScope::Project | ConfigScope::RunFlags) | None => 0,
+        Some(ConfigScope::Shared | ConfigScope::Project | ConfigScope::RunFlags) | None => 0,
     }
 }
 
@@ -4232,6 +4383,13 @@ pub fn provider_aliased_clis(id: &ProviderId, cfg: &ProviderConfig) -> Vec<Known
 /// enforcing shrinking ceilings, monotonically rising `ask`, and 4-tier provider gateway lock-in.
 /// A gateway's rank is the rank of the layer that declares its provider.
 pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
+    let mut config = resolve_settings(layers);
+    config.run.assignments = roles::assignments(layers, &config);
+    config
+}
+
+/// Resolve the catalog first. Assignments refer to the catalog of their own layer and above.
+pub(super) fn resolve_settings(layers: &[ConfigLayer]) -> Config {
     let mut out = Config::default();
     let mut had_limit_ceiling: BTreeSet<String> = BTreeSet::new();
     let mut had_network_ceiling = false;
@@ -4252,6 +4410,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         let is_project_layer = layer_scope == Some(ConfigScope::Project);
         if layer.explicit_project_base || c.run.project_base != "main" {
             out.run.project_base = c.run.project_base.clone();
+            out.run.explicit_project_base = true;
         }
         out.run.commands.extend(c.run.commands.clone());
         if !c.run.guards.is_empty() {
@@ -4540,7 +4699,13 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
 
-        out.run.runners.extend(c.run.runners.clone());
+        for (name, starter) in &layer.starter_agent_profiles {
+            out.run
+                .agent_profiles
+                .entry(name.clone())
+                .or_insert_with(|| starter.clone());
+        }
+        out.run.agent_profiles.extend(c.run.agent_profiles.clone());
         out.run.mcp.extend(c.run.mcp.clone());
         out.run
             .knowledge_sources
@@ -4913,8 +5078,10 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 had_env_pass_ceiling = true;
             }
         }
-        if layer.explicit_forge_fields.contains("kind") {
-            out.run.forge.kind = c.run.forge.kind.clone();
+        if layer.explicit_forge_fields.contains("connector")
+            && (layer_rank > 0 || c.run.forge.connector.is_none())
+        {
+            out.run.forge.connector = c.run.forge.connector.clone();
         }
         if layer.explicit_forge_fields.contains("title") {
             out.run.forge.title = c.run.forge.title.clone();
@@ -4922,16 +5089,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if layer.explicit_forge_fields.contains("remote") {
             out.run.forge.remote = c.run.forge.remote.clone();
         }
-        if layer.explicit_forge_fields.contains("repo") {
-            out.run.forge.repo = c.run.forge.repo.clone();
-        }
         if layer.explicit_forge_fields.contains("poll") {
             out.run.forge.poll = c.run.forge.poll;
-        }
-        if layer.scope != Some(ConfigScope::Project)
-            && layer.explicit_forge_fields.contains("token")
-        {
-            out.run.forge.token = c.run.forge.token.clone();
         }
 
         // Nearest layer skills_paths searched first; project layers may only name repo-relative paths.
@@ -5003,8 +5162,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
         // A layer says no for every layer under it, and none under it can say yes again.
         out.host.side_chat.enabled &= c.host.side_chat.enabled;
-        if !is_project_layer && c.host.side_chat.runner.is_some() {
-            out.host.side_chat.runner = c.host.side_chat.runner.clone();
+        if !is_project_layer && c.host.side_chat.agent_profile.is_some() {
+            out.host.side_chat.agent_profile = c.host.side_chat.agent_profile.clone();
         }
         out.host.side_chat.per_day = (out.host.side_chat.per_day).tighter(c.host.side_chat.per_day);
         if layer.explicit_merge_queue_fields.contains("mode") {
@@ -5050,20 +5209,22 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
     // A layer reads its levels without the profiles of the others, so it is known here which CLI
     // spells each one. One that CLI lacks stays as written for the check that refuses it.
-    for runner in out.run.runners.values_mut() {
-        let profile = out.host.providers.get(&runner.provider);
-        let spelled = (runner.effort.as_deref())
-            .map(|level| validate_runner_effort(runner.provider.as_str(), profile, level));
+    for agent_profile in out.run.agent_profiles.values_mut() {
+        let profile = out.host.providers.get(&agent_profile.provider);
+        let spelled = (agent_profile.effort.as_deref()).map(|level| {
+            validate_agent_profile_effort(agent_profile.provider.as_str(), profile, level)
+        });
         if let Some(Ok(level)) = spelled {
-            runner.effort = Some(level);
+            agent_profile.effort = Some(level);
         }
     }
 
-    // Any layer can define a runner, so it is known here which names of a list are of none.
-    let names: BTreeSet<RunnerName> = out.run.runners.keys().cloned().collect();
-    let lists = (out.run.runners.values_mut()).flat_map(|runner| &mut runner.fallback);
+    // Any layer can define an agent profile, so it is known here which names of a list are of none.
+    let names: BTreeSet<AgentName> = out.run.agent_profiles.keys().cloned().collect();
+    let lists =
+        (out.run.agent_profiles.values_mut()).flat_map(|agent_profile| &mut agent_profile.fallback);
     for each in lists {
-        let Fallback::Runner(name) = &*each else {
+        let Fallback::AgentProfile(name) = &*each else {
             continue;
         };
         let provider = out.host.provider_called(name);
@@ -5091,7 +5252,7 @@ pub fn validate_provider_gateway(
         message,
         fix: fix.to_string(),
         provider: pid.to_string(),
-        runner: None,
+        agent_profile: None,
     };
     if let Some(ref env_var) = gw.base_url_env {
         if !is_safe_provider_env_var(env_var) {
@@ -5145,7 +5306,7 @@ pub fn validate_provider_gateway(
 ///   `project_scoped == true` violations, and scopes `project_scoped == false` violations and
 ///   gateway checks strictly to the providers the sessions can launch on.
 /// - `launches: None` (`yunta check --config`): validates all layer violations, all configured
-///   runners (including fallback targets), and all providers.
+///   agent profiles (including fallback targets), and all providers.
 pub fn validate_effective_config_gateways(
     config: &Config,
     launches: Option<&[Candidate]>,
@@ -5162,7 +5323,7 @@ pub fn validate_effective_config_gateways(
             fix: "remove the conflicting provider entry from project `.yunta/config.yaml`"
                 .to_string(),
             provider: v.provider.to_string(),
-            runner: None,
+            agent_profile: None,
         });
     }
 
@@ -5174,20 +5335,23 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
-                runner: None,
+                agent_profile: None,
             });
         }
-        for (runner_name, runner_cfg) in &config.run.runners {
-            let listed = runner_cfg.fallback_models().map(|model| &model.provider);
-            for provider in std::iter::once(&runner_cfg.provider).chain(listed) {
+        for (agent_profile_name, agent_profile_cfg) in &config.run.agent_profiles {
+            let listed = agent_profile_cfg
+                .fallback_models()
+                .map(|model| &model.provider);
+            for provider in std::iter::once(&agent_profile_cfg.provider).chain(listed) {
                 if let Err(err) = config.host.resolve_provider_config(provider) {
-                    return Err(provider_lookup_error_to_issue(runner_name, err));
+                    return Err(provider_lookup_error_to_issue(agent_profile_name, err));
                 }
             }
-            let mut names = runner_cfg.fallback_runners();
-            if let Some(nobody) = names.find(|name| !config.run.runners.contains_key(*name)) {
+            let mut names = agent_profile_cfg.fallback_agent_profiles();
+            if let Some(nobody) = names.find(|name| !config.run.agent_profiles.contains_key(*name))
+            {
                 let unknown = ProviderLookupError::UnknownProvider(nobody.to_string());
-                return Err(provider_lookup_error_to_issue(runner_name, unknown));
+                return Err(provider_lookup_error_to_issue(agent_profile_name, unknown));
             }
         }
         for (pid, pcfg) in &config.host.providers {
@@ -5198,7 +5362,9 @@ pub fn validate_effective_config_gateways(
 
     let mut validated_providers: BTreeSet<ProviderId> = BTreeSet::new();
     for Candidate {
-        runner, provider, ..
+        agent_profile,
+        provider,
+        ..
     } in launches
     {
         if let Some(v) = config
@@ -5213,18 +5379,18 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
-                runner: Some(runner.clone()),
+                agent_profile: Some(agent_profile.clone()),
             });
         }
         let resolved = config
             .host
             .resolve_provider_config(provider)
-            .map_err(|err| provider_lookup_error_to_issue(runner, err))?;
+            .map_err(|err| provider_lookup_error_to_issue(agent_profile, err))?;
         if let Some((canonical_id, pcfg)) = resolved {
             if validated_providers.insert(canonical_id.clone()) {
                 validate_provider_gateway(config, canonical_id, pcfg).map_err(|issue| {
                     ConfigGatewayIssue {
-                        runner: Some(runner.clone()),
+                        agent_profile: Some(agent_profile.clone()),
                         ..issue
                     }
                 })?;
@@ -5234,13 +5400,13 @@ pub fn validate_effective_config_gateways(
     Ok(())
 }
 
-/// The issue of `runner_name` naming a provider that does not resolve.
+/// The issue of `agent_profile_name` naming a provider that does not resolve.
 fn provider_lookup_error_to_issue(
-    runner_name: &RunnerName,
+    agent_profile_name: &AgentName,
     err: ProviderLookupError,
 ) -> ConfigGatewayIssue {
-    let prefix = format!("runner `{runner_name}`: ");
-    let runner = Some(runner_name.clone());
+    let prefix = format!("agent profile `{agent_profile_name}`: ");
+    let agent_profile = Some(agent_profile_name.clone());
     match err {
         ProviderLookupError::UnknownProvider(p) => ConfigGatewayIssue {
             rule: "unknown_provider",
@@ -5249,7 +5415,7 @@ fn provider_lookup_error_to_issue(
             ),
             fix: "configure the provider under `providers:` or select a built-in CLI".to_string(),
             provider: p,
-            runner,
+            agent_profile,
         },
         ProviderLookupError::AmbiguousCliGateway { cli, profiles } => ConfigGatewayIssue {
             rule: "ambiguous_cli_gateway_binding",
@@ -5262,7 +5428,7 @@ fn provider_lookup_error_to_issue(
                 profiles.join(", ")
             ),
             provider: cli,
-            runner,
+            agent_profile,
         },
     }
 }
@@ -5396,42 +5562,189 @@ mod tests {
     use crate::model::RunModels;
     use crate::spend::{parse_tokens, Measure, Usd};
 
+    /// Configuration cannot select a built-in provider or send credentials through the run.
+    #[test]
+    fn forge_requires_an_explicit_trusted_connector() {
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Person,
+            ConfigScope::Project,
+            ConfigScope::RunFlags,
+        ] {
+            for field in ["kind: service", "token: { env: SERVICE_TOKEN }"] {
+                let yaml = format!("version: 1\nforge:\n  {field}\n");
+                assert_eq!(parse_config(&yaml, scope).unwrap_err().rule, "unknown-key");
+            }
+        }
+        let yaml = "version: 1\nforge:\n  connector: team\n";
+        let trusted = parse_config(yaml, ConfigScope::Person).unwrap();
+        for scope in [ConfigScope::Project, ConfigScope::RunFlags] {
+            assert_eq!(
+                parse_config(yaml, scope).unwrap_err().rule,
+                "config_untrusted_forge_connector"
+            );
+        }
+        for scope in [
+            Some(ConfigScope::Project),
+            Some(ConfigScope::RunFlags),
+            None,
+        ] {
+            let mut untrusted = trusted.clone();
+            untrusted.scope = scope;
+            assert!(resolve_layers(&[untrusted]).run.forge.connector.is_none());
+        }
+        let off = parse_config(
+            "version: 1\nforge:\n  connector: null\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_layers(&[trusted, off]).run.forge,
+            ForgeConfig::default()
+        );
+        assert!(parse_config(&yaml.replace("team", "../bin"), ConfigScope::Machine).is_err());
+        let empty = serde_json::to_value(ForgeConfig::default()).unwrap();
+        assert!(empty.get("kind").is_none() && empty.get("token").is_none());
+    }
+
+    /// A receipt keeps the exact stored event, but readers never receive a repository
+    /// override from the log. A new run has no slot for that setting on the wire.
+    /// Reached by: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
+    #[test]
+    fn a_recorded_repository_survives_only_inside_the_log() {
+        let mut config = RunConfig::default();
+        let fresh = serde_json::to_value(&config.forge).unwrap();
+        assert!(fresh.get("repo").is_none());
+        for value in ["null", r#""https://example.test/team/app?private""#] {
+            let stored = format!(r#"{{"title":null,"remote":"origin","repo":{value},"poll":60}}"#);
+            config.forge = serde_json::from_str(&stored).unwrap();
+            assert_eq!(serde_json::to_string(&config.forge).unwrap(), stored);
+            for safe in [
+                config.redacted_for_wire(),
+                config.redacted_for_remote_wire(),
+            ] {
+                assert_eq!(serde_json::to_value(safe.forge).unwrap(), fresh);
+            }
+        }
+    }
+
+    #[test]
+    fn only_git_can_name_the_repository_in_every_layer() {
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Person,
+            ConfigScope::Project,
+            ConfigScope::RunFlags,
+        ] {
+            for repo in ["org/app", "https://example.test/org/app", "null"] {
+                let source = format!("version: 1\nforge: {{repo: {repo}}}\n");
+                assert!(parse_config(&source, scope).is_err());
+            }
+            for remote in [
+                "",
+                ".",
+                "..",
+                ".hidden",
+                "-p",
+                "two names",
+                "app.lock",
+                "a..b",
+                "a.",
+                "org/app",
+                "/tmp/repo",
+                "../app",
+                r"c:\repo",
+                "ssh://example.test/org/repo",
+                "git@example.test:org/app",
+            ] {
+                let source = format!("version: 1\nforge: {{remote: '{remote}'}}\n");
+                assert!(
+                    parse_config(&source, scope).is_err(),
+                    "{scope:?} {remote:?}"
+                );
+            }
+            for remote in ["origin", "upstream", "team-work_2.mirror"] {
+                let source = format!("version: 1\nforge: {{remote: {remote}}}\n");
+                assert_eq!(
+                    parse_config(&source, scope)
+                        .unwrap()
+                        .config
+                        .run
+                        .forge
+                        .remote,
+                    remote
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_identity_includes_the_git_authority_and_nested_groups() {
+        let name = "org/platform/app";
+        let expected = ForgeConfig::repository_id("git.example", name).unwrap();
+        for remote in [
+            "https://alice:secret@GIT.EXAMPLE/org/platform/app.git?token=sensitive#ref",
+            "git@git.example:org/platform/app.git",
+            "git.example:org/platform/app.git",
+            "ssh://git@git.example:22/org/platform/app.git",
+            "git://git.example:9418/org/platform/app",
+        ] {
+            let (id, path) = ForgeConfig::repository_origin(remote).unwrap();
+            assert_eq!(path, name);
+            assert_eq!(id, expected);
+        }
+        let (custom, _) =
+            ForgeConfig::repository_origin("ssh://git@git.example:2022/org/platform/app.git")
+                .unwrap();
+        assert_ne!(custom, expected);
+        assert_eq!(
+            Some(custom),
+            ForgeConfig::repository_id("git.example:2022", name)
+        );
+        assert_ne!(
+            Some(expected),
+            ForgeConfig::repository_id("other.example", name)
+        );
+        for host in [
+            "",
+            "git.example:bad",
+            "git.example:0",
+            "git.example/user",
+            "git@git.example",
+            "https://git.example",
+            "git.example?hint",
+            "git.example#hint",
+        ] {
+            assert!(ForgeConfig::repository_id(host, name).is_none(), "{host}");
+        }
+        for path in ["", "../app", "org/../app", "org/app?hint", "org/app#hint"] {
+            assert!(
+                ForgeConfig::repository_id("git.example", path).is_none(),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {
-        let mut cfg = Config::default();
         for local in [
             "/Users/private",
             "file:///home/private",
             "../repo",
             "org/repo",
+            "git.example::org/repo",
+            "file:/home/private",
+            "C:/Users/private",
             r"C:\Users\private",
         ] {
-            assert!(cfg.run.forge.repository_origin(Some(local)).is_none());
+            assert!(ForgeConfig::repository_origin(local).is_none());
         }
-        cfg.run.forge.repo =
-            Some("https://alice:secret@github.com/team/service.git?token=sensitive#ref".into());
-        let expected = cfg.run.forge.repository_origin(None).unwrap();
-        let wire = cfg.redacted_for_remote_wire();
-        assert_eq!(wire.run.forge.repo.as_deref(), Some("team/service"));
-        assert_eq!(
-            wire.run.forge.repository_origin(None),
-            Some(expected.clone())
-        );
-        cfg.run.forge.repo = None;
-        assert_eq!(
-            cfg.run
-                .forge
-                .repository_origin(Some("git@github.com:team/service.git")),
-            Some(expected)
-        );
-        cfg.run.forge.repo = Some("/Users/private".into());
+        let mut cfg = Config::default();
         cfg.run.forge.remote = "/Users/private".into();
-        let wire = cfg.redacted_for_wire();
-        assert!(wire.run.forge.repo.is_none());
-        assert!(!wire.run.forge.remote.contains("/Users/"));
-        let run_wire = cfg.run.redacted_for_wire();
-        assert!(run_wire.forge.repo.is_none());
-        assert!(!run_wire.forge.remote.contains("/Users/"));
+        assert_eq!(cfg.redacted_for_wire().run.forge.remote, "<redacted>");
+        assert_eq!(cfg.run.redacted_for_wire().forge.remote, "<redacted>");
     }
 
     #[test]
@@ -5525,22 +5838,29 @@ mod tests {
 
     #[test]
     fn the_project_file_cannot_name_what_answers_the_side_chat() {
-        let named = "version: 1\nside_chat: {runner: peer}\n";
+        let named = "version: 1\nside_chat: {agent_profile: peer}\n";
         let refused = parse_config(named, ConfigScope::Project).unwrap_err();
-        assert_eq!(refused.rule, "config_project_side_chat_runner");
+        assert_eq!(refused.rule, "config_project_side_chat_agent_profile");
         let fix = refused.fix.unwrap();
-        assert!(fix.contains("person config"), "{fix}");
+        assert!(
+            fix.contains("person config") && fix.contains("shared settings"),
+            "{fix}"
+        );
 
-        let trusted = [ConfigScope::Organization, ConfigScope::Person]
-            .into_iter()
-            .zip(["shared", "mine"])
-            .map(|(scope, runner)| {
-                let keys = format!("version: 1\nside_chat: {{runner: {runner}}}\n");
-                parse_config(&keys, scope).unwrap()
-            })
-            .collect::<Vec<_>>();
-        let runner = resolve_layers(&trusted).host.side_chat.runner;
-        assert_eq!(runner, Some(RunnerName::parse("mine").unwrap()));
+        let trusted = [
+            ConfigScope::Organization,
+            ConfigScope::Shared,
+            ConfigScope::Person,
+        ]
+        .into_iter()
+        .zip(["organization", "shared", "mine"])
+        .map(|(scope, agent_profile)| {
+            let keys = format!("version: 1\nside_chat: {{agent_profile: {agent_profile}}}\n");
+            parse_config(&keys, scope).unwrap()
+        })
+        .collect::<Vec<_>>();
+        let agent_profile = resolve_layers(&trusted).host.side_chat.agent_profile;
+        assert_eq!(agent_profile, Some(AgentName::parse("mine").unwrap()));
     }
 
     #[test]
@@ -5629,7 +5949,7 @@ mod tests {
         let org = parse_config(
             r#"version: 1
 network:
-  hosts: ["*.crates.io", "api.github.com"]
+  hosts: ["*.crates.io", "api.git.example"]
 merge_queue:
   mode: pr_api_strict
   on_stale_approval: require_reapproval
@@ -5644,7 +5964,7 @@ workspace:
         let proj = parse_config(
             r#"version: 1
 network:
-  hosts: ["index.crates.io", "static.crates.io", "*.evil.example", "*.github.com"]
+  hosts: ["index.crates.io", "static.crates.io", "*.evil.example", "*.git.example"]
 merge_queue:
   max_repairs: 2
 workspace:
@@ -5682,11 +6002,9 @@ env:
 network:
   upstream_proxy: "http://proxy.corp:8080"
 forge:
-  kind: github
+  connector: team
   remote: upstream
-  repo: acme/yunta
   poll: 30s
-  token: { env: GH_TOKEN }
 permissions:
   read:
     mode: allowlist
@@ -5721,15 +6039,14 @@ permissions:
             Some("http://proxy.corp:8080")
         );
         assert_eq!(resolved.run.forge.remote, "upstream");
-        assert_eq!(resolved.run.forge.repo.as_deref(), Some("acme/yunta"));
         assert_eq!(resolved.run.forge.poll, DurationSpec(30));
         assert_eq!(
             resolved.run.forge.title.as_deref(),
             Some("[yunta] ${inputs.request}")
         );
         assert_eq!(
-            resolved.run.forge.token,
-            Some(SecretSource::Env("GH_TOKEN".to_string()))
+            resolved.run.forge.connector,
+            Some(BridgeName::parse("team").unwrap())
         );
         assert_eq!(resolved.host.read.allow, vec!["~/.cargo/registry"]);
         #[cfg(feature = "full")]
@@ -5882,7 +6199,69 @@ permissions:
     }
 
     #[test]
-    fn cli_profiles_round_trip_and_validate_named_runners() {
+    fn starter_profiles_use_the_project_parser_and_yield_to_explicit_profiles() {
+        let starters = "starter_agent_profiles: {builder: {provider: codex}}\n";
+        for scope in [
+            ConfigScope::Machine,
+            ConfigScope::Organization,
+            ConfigScope::Shared,
+            ConfigScope::Person,
+            ConfigScope::RunFlags,
+        ] {
+            assert!(parse_config(starters, scope).is_err(), "{scope:?}");
+        }
+        for invalid in ["model: opus", "provider: codex, typo: high"] {
+            let yaml = format!("starter_agent_profiles: {{builder: {{{invalid}}}}}");
+            assert!(parse_config(&yaml, ConfigScope::Project).is_err());
+        }
+        let source = format!("{starters}agent_profiles: {{builder: {{provider: claude}}}}");
+        let project = parse_config(&source, ConfigScope::Project).unwrap();
+        let effective = resolve_layers(std::slice::from_ref(&project));
+        assert_eq!(
+            effective.run.agent_profiles,
+            project.config.run.agent_profiles
+        );
+    }
+
+    /// A project may supply names for its workflows, never a target or route for an owner.
+    /// Reached by: `crates/domain/src/roles.rs`, `crates/engine/src/workflows.rs`
+    #[test]
+    fn starter_profiles_cannot_redirect_or_repair_a_shared_assignment() {
+        let project = parse_config(
+            "starter_agent_profiles: {builder: {provider: codex}, spare: {provider: codex}}",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let shared = |profiles: &str| {
+            let source = format!("assignments: {{lead: builder}}\nagent_profiles: {{{profiles}}}");
+            parse_config(&source, ConfigScope::Shared).unwrap()
+        };
+        let owner =
+            shared("builder: {provider: claude, fallback: [spare]}, spare: {provider: claude}");
+        let expected = resolve_layers(std::slice::from_ref(&owner));
+        let resolved = resolve_layers(&[owner, project.clone()]);
+        let role = AgentName::parse("lead").unwrap();
+        assert_eq!(resolved.run.agent_profiles, expected.run.agent_profiles);
+        assert!(resolved.run.assignments[&role].problem.is_none());
+        for incomplete in ["", "builder: {provider: claude, fallback: [spare]}"] {
+            let config = resolve_layers(&[shared(incomplete), project.clone()]);
+            assert!(
+                config.run.assignments[&role].problem.is_some(),
+                "{incomplete}"
+            );
+        }
+        let owner = shared("builder: {provider: claude, fallback: [codex]}");
+        let alias = parse_config(
+            "starter_agent_profiles: {codex: {provider: claude}}",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let changed = resolve_layers(&[owner, alias]);
+        assert!(changed.run.assignments[&role].problem.is_some());
+    }
+
+    #[test]
+    fn cli_profiles_round_trip_and_validate_named_agent_profiles() {
         let mut names = BTreeSet::new();
         for &cli in KnownCli::ALL {
             let profile = cli.profile();
@@ -5894,53 +6273,57 @@ permissions:
             assert_eq!(serde_json::to_value(cli).unwrap(), id);
             assert_eq!(serde_json::from_value::<KnownCli>(id.into()).unwrap(), cli);
             assert_eq!(KnownCli::lookup(profile.binary), Some(cli));
-            let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nrunners: {{dev: {{provider: team}}}}\n");
+            let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nagent_profiles: {{dev: {{provider: team}}}}\n");
             let config = parse_config(&yaml, ConfigScope::Project).unwrap().config;
-            let runner = config.run.runners.values().next().unwrap().clone();
-            assert_eq!(runner.known_cli(&config), Some(cli));
-            let configured = config.host.providers.get(&runner.provider);
+            let agent_profile = config.run.agent_profiles.values().next().unwrap().clone();
+            assert_eq!(agent_profile.known_cli(&config), Some(cli));
+            let configured = config.host.providers.get(&agent_profile.provider);
             for &level in profile.efforts {
                 assert_eq!(
-                    validate_runner_effort("team", configured, &level.to_uppercase()).unwrap(),
+                    validate_agent_profile_effort("team", configured, &level.to_uppercase())
+                        .unwrap(),
                     level
                 );
             }
-            assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
+            assert!(validate_agent_profile_effort("team", configured, "unknown-tier").is_err());
         }
     }
 
     #[test]
-    fn runner_identity_round_trips_and_only_the_local_record_keeps_instructions() {
-        let source = "runners:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
+    fn agent_profile_identity_round_trips_and_only_the_local_record_keeps_instructions() {
+        let source = "agent_profiles:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
         let config = parse_config(source, ConfigScope::Project).unwrap().config;
         let saved = serde_json::to_value(config.run.redacted_for_wire()).unwrap();
-        let runner = &saved["runners"]["check"];
-        assert_eq!(runner["icon"], "owl");
-        assert_eq!(runner["personality"], "Ask for evidence.\nState any gaps.");
+        let agent_profile = &saved["agent_profiles"]["check"];
+        assert_eq!(agent_profile["icon"], "owl");
+        assert_eq!(
+            agent_profile["personality"],
+            "Ask for evidence.\nState any gaps."
+        );
         assert_eq!(
             serde_json::from_value::<RunConfig>(saved).unwrap(),
             config.run
         );
         let remote = serde_json::to_value(config.redacted_for_remote_wire()).unwrap();
-        let public = &remote["runners"]["check"];
+        let public = &remote["agent_profiles"]["check"];
         assert_eq!(public["icon"], "owl");
         assert!(public.get("personality").is_none());
     }
 
     #[test]
-    fn absent_runner_identity_keeps_receipt_bytes() {
+    fn absent_agent_profile_identity_keeps_receipt_bytes() {
         let original = r#"{"provider":"codex","effort":null,"fallback":[]}"#;
-        let old: RunnerConfig = serde_json::from_str(original).unwrap();
+        let old: AgentProfile = serde_json::from_str(original).unwrap();
         assert_eq!(serde_json::to_string(&old).unwrap(), original);
-        let source = "runners:\n  check:\n    provider: codex\n    personality: '   '\n";
+        let source = "agent_profiles:\n  check:\n    provider: codex\n    personality: '   '\n";
         let config = parse_config(source, ConfigScope::Project).unwrap().config;
-        assert_eq!(config.run.runners.values().next(), Some(&old));
+        assert_eq!(config.run.agent_profiles.values().next(), Some(&old));
     }
 
     #[test]
-    fn runner_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
+    fn agent_profile_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
         let read = |field: &str| {
-            let source = format!("runners:\n  check:\n    provider: codex\n    {field}\n");
+            let source = format!("agent_profiles:\n  check:\n    provider: codex\n    {field}\n");
             parse_config(&source, ConfigScope::Project)
         };
         for field in [
@@ -5957,9 +6340,9 @@ permissions:
     }
 
     #[test]
-    fn runner_model_auto_and_per_provider_effort_validation_hold() {
+    fn agent_profile_model_auto_and_per_provider_effort_validation_hold() {
         let ok_yaml = r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     effort: xhigh
@@ -5983,8 +6366,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("builder").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("builder").unwrap())
                 .unwrap()
                 .model,
             None
@@ -5993,8 +6376,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("reviewer").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("reviewer").unwrap())
                 .unwrap()
                 .model,
             None
@@ -6003,8 +6386,8 @@ runners:
             parsed
                 .config
                 .run
-                .runners
-                .get(&RunnerName::parse("pinned").unwrap())
+                .agent_profiles
+                .get(&AgentName::parse("pinned").unwrap())
                 .unwrap()
                 .model
                 .as_deref(),
@@ -6012,14 +6395,14 @@ runners:
         );
 
         let empty_model = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: claude\n    model: \"   \"\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: claude\n    model: \"   \"\n",
             ConfigScope::Project,
         )
         .unwrap_err();
         assert_eq!(empty_model.rule, "invalid-model");
 
         let bad_claude_effort = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: claude\n    effort: ultra\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: claude\n    effort: ultra\n",
             ConfigScope::Project,
         )
         .unwrap_err();
@@ -6031,7 +6414,7 @@ runners:
             .contains("xhigh"));
 
         let bad_agy_effort = parse_config(
-            "version: 1\nrunners:\n  b:\n    provider: antigravity\n    effort: max\n",
+            "version: 1\nagent_profiles:\n  b:\n    provider: antigravity\n    effort: max\n",
             ConfigScope::Project,
         )
         .unwrap_err();
@@ -6049,37 +6432,40 @@ runners:
     fn a_level_is_spelled_as_its_cli_does_whichever_layer_says_the_cli() {
         let person =
             "version: 1\nproviders:\n  team: { cli: claude }\n  mine: { acp: [\"mine\"] }\n";
-        let project = "version: 1\nrunners:\n  builder: { provider: team, effort: HIGH }\n  \
+        let project =
+            "version: 1\nagent_profiles:\n  builder: { provider: team, effort: HIGH }\n  \
                        other: { provider: mine, effort: HIGH }\n";
         let effective = resolve_layers(&[
             parse_config(person, ConfigScope::Person).unwrap(),
             parse_config(project, ConfigScope::Project).unwrap(),
         ]);
-        let effort = |runner: &str| {
-            let runner = RunnerName::parse(runner).unwrap();
-            effective.run.runners[&runner].effort.as_deref()
+        let effort = |agent_profile: &str| {
+            let agent_profile = AgentName::parse(agent_profile).unwrap();
+            effective.run.agent_profiles[&agent_profile]
+                .effort
+                .as_deref()
         };
         assert_eq!(effort("builder"), Some("high"));
         assert_eq!(effort("other"), Some("HIGH"));
     }
 
-    /// In a list, a name is of a runner that any layer defines. The name of a provider alone
+    /// In a list, a name is of an agent profile that any layer defines. The name of a provider alone
     /// stands for what that provider runs by default, as any model of a list. What nothing is
     /// called stays as it was written, for the refusal that names it.
     #[test]
-    fn a_list_tells_a_runner_from_a_provider_once_every_layer_is_in() {
-        let person = "version: 1\nproviders:\n  team: { cli: claude }\nrunners:\n  \
+    fn a_list_tells_an_agent_profile_from_a_provider_once_every_layer_is_in() {
+        let person = "version: 1\nproviders:\n  team: { cli: claude }\nagent_profiles:\n  \
                       codex: { provider: claude }\n";
-        let project = "version: 1\nrunners:\n  builder:\n    provider: claude\n    \
+        let project = "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    \
                        fallback: [codex, antigravity, agy, team, opsu]\n";
         let layers = [
             parse_config(person, ConfigScope::Person).unwrap(),
             parse_config(project, ConfigScope::Project).unwrap(),
         ];
         let list = |layers: &[ConfigLayer]| -> Vec<String> {
-            let builder = RunnerName::parse("builder").unwrap();
-            let runners = resolve_layers(layers).run.runners;
-            runners[&builder]
+            let builder = AgentName::parse("builder").unwrap();
+            let agent_profiles = resolve_layers(layers).run.agent_profiles;
+            agent_profiles[&builder]
                 .fallback
                 .iter()
                 .map(ToString::to_string)
@@ -6099,13 +6485,13 @@ runners:
         let unknown = validate_effective_config_gateways(&resolve_layers(&layers), None);
         assert_eq!(
             unknown.unwrap_err().message,
-            "runner `builder`: unknown provider `opsu`; configure it under `providers:` or use a \
+            "agent profile `builder`: unknown provider `opsu`; configure it under `providers:` or use a \
              built-in CLI"
         );
     }
 
     #[test]
-    fn project_scope_forbids_exec_file_secrets_and_forge_token_and_narrows_env_pass() {
+    fn project_scope_forbids_exec_file_secrets_and_narrows_env_pass() {
         let exec_err = parse_config(
             "version: 1\nsecrets:\n  PWN: { exec: [\"sh\", \"-c\", \"id\"] }\n",
             ConfigScope::Project,
@@ -6127,18 +6513,11 @@ runners:
         .expect_err("project config must reject env secret source definitions");
         assert_eq!(env_err.rule, "config_project_secret_source");
 
-        let token_err = parse_config(
-            "version: 1\nforge:\n  token: { env: GH_TOKEN }\n",
-            ConfigScope::Project,
-        )
-        .expect_err("project config must reject forge.token");
-        assert_eq!(token_err.rule, "config_project_forge_token");
-
         let person = parse_config(
-            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\n  API_KEY: { env: API_KEY }\nforge:\n  token: { exec: [\"gh\", \"auth\", \"token\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
+            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\n  API_KEY: { env: API_KEY }\n  KEY_FROM_COMMAND: { exec: [\"read-key\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
             ConfigScope::Person,
         )
-        .expect("person config may declare env/file/exec secrets and forge.token");
+        .expect("person config may declare env/file/exec secrets");
         let project = parse_config(
             "version: 1\nenv:\n  pass: [CARGO_HOME, AWS_SECRET_ACCESS_KEY]\n",
             ConfigScope::Project,
@@ -6158,12 +6537,11 @@ runners:
             Some(&SecretSource::Env("API_KEY".to_string()))
         );
         assert_eq!(
-            resolved.run.forge.token,
-            Some(SecretSource::Exec(vec![
-                "gh".into(),
-                "auth".into(),
-                "token".into()
-            ]))
+            resolved
+                .host
+                .secrets
+                .get(&SecretName::parse("KEY_FROM_COMMAND").unwrap()),
+            Some(&SecretSource::Exec(vec!["read-key".into()]))
         );
 
         // Project layer cannot establish a fresh env.pass ceiling when no upper layer set one.
@@ -6477,7 +6855,7 @@ runners:
             "/dev/cu.usbserial-10",
             "com.apple.MTLCompilerService",
             "AGXDeviceUserClient",
-            "com.github.Electron.*",
+            "org.example.Desktop.*",
         ];
         let of_a_person = layer(ConfigScope::Person, &parts).unwrap();
         assert_eq!(of_a_person.config.host.system.allow, parts);
@@ -7314,7 +7692,7 @@ providers:
   claude-eu:
     cli: claude
     gateway: "https://eu.gw.example.com"
-runners:
+agent_profiles:
   us-dev:
     provider: claude-us
   chain-bad:
@@ -7337,15 +7715,15 @@ providers:
 
         let resolved = resolve_layers(&[org, person]);
         // Explicit profile `us-dev` validates cleanly despite unrelated `stale-alias`.
-        let launches = |runner: &str| {
-            let runner = RunnerName::parse(runner).unwrap();
+        let launches = |agent_profile: &str| {
+            let agent_profile = AgentName::parse(agent_profile).unwrap();
             let loads = resolved.run.default_loads;
-            RunModels::default().line_of_a_runner(&resolved, loads, &runner)
+            RunModels::default().line_of_an_agent_profile(&resolved, loads, &agent_profile)
         };
         let us_only = launches("us-dev");
         assert!(validate_effective_config_gateways(&resolved, Some(&us_only)).is_ok());
 
-        // Bare `claude` runner fails closed as ambiguous.
+        // Bare `claude` agent profile fails closed as ambiguous.
         let bare_claude = launches("claude");
         assert_eq!(
             validate_effective_config_gateways(&resolved, Some(&bare_claude))
@@ -7511,7 +7889,7 @@ providers:
   claude-plain:
     cli: claude
     hosts: ["extra.example"]
-runners:
+agent_profiles:
   dev:
     provider: claude-us
     fallback: [claude]
@@ -7536,7 +7914,7 @@ runners:
             merged.host.gateway_violations
         );
 
-        // Unscoped `validate_effective_config_gateways(&cfg, None)` must also check runner
+        // Unscoped `validate_effective_config_gateways(&cfg, None)` must also check agent profile
         // fallbacks (`dev.fallback: [claude]` is ambiguous across `claude-us` and `claude-eu`).
         let err = validate_effective_config_gateways(&merged, None).unwrap_err();
         assert_eq!(err.rule, "ambiguous_cli_gateway_binding");

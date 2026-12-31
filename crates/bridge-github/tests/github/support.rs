@@ -257,7 +257,7 @@ impl App {
                 ("README.md", "hello\n"),
                 (
                     ".yunta/config.yaml",
-                    "version: 1\nrunners:\n  builder: {provider: codex, model: gpt-5.3-codex}\n",
+                    "version: 1\nagent_profiles:\n  builder: {provider: codex, model: gpt-5.3-codex}\n",
                 ),
                 (".yunta/workflows/ship.yaml", include_str!("ship.yaml")),
             ],

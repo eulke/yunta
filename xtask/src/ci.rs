@@ -297,7 +297,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-blocking yunta-provider-catalog yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-environments yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-tui yunta-mcp yunta-bridge yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-blocking yunta-provider-catalog yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-environments yunta-providers yunta-workspace yunta-exec yunta-forge yunta-connector-github yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-tui yunta-mcp yunta-bridge yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
@@ -441,7 +441,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "web",
         os: Os::Linux,
-        timeout_minutes: 30,
+        // A hosted build takes seven minutes before Chromium starts. The three viewports
+        // run serially for 23 to 28 minutes. Leave room for slower builds and the manual checks.
+        timeout_minutes: 45,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Action {

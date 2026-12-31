@@ -18,11 +18,12 @@ use crate::expr::{
     collect_refs, eval_expr, eval_fits, expr_calls_open, extract_templates, gate_enum_type,
     type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
-use crate::id::{FactName, NodeId, NodePath, OptionId, OutputName, RunnerName};
+use crate::id::{AgentName, FactName, NodeId, NodePath, OptionId, OutputName};
 use crate::network::NetworkSpec;
 use crate::workflow::{
-    FailureRoute, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion, NodeKind,
-    OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
+    FailureRoute, GateNode, GateOption, IfMissing, Independence, InputType, Node, NodeCriterion,
+    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource,
+    Workflow,
 };
 use crate::yaml::SourceSpan;
 
@@ -279,14 +280,16 @@ pub struct CheckContext {
     pub call_stack: Vec<String>,
     /// Preloaded workflows reachable via `NodeKind::Call`, keyed by workflow name.
     pub called_workflows: BTreeMap<String, Workflow>,
+    /// The source revisions that supplied the preloaded definitions, when read from a store.
+    pub called_revisions: BTreeMap<String, String>,
     /// Prompt file validation metadata per called workflow name.
     pub called_workflow_prompts: BTreeMap<String, PromptFilesMetadata>,
     /// Parse errors for reachable called workflows that exist on disk but failed YAML parsing.
     pub called_workflow_errors: BTreeMap<String, String>,
     /// Current hierarchical call path prefix when statically checking a called sub-workflow.
     pub call_path_prefix: Option<NodePath>,
-    /// Run-level runner overrides (including hierarchical `call/node` keys) applied per invocation path.
-    pub runner_overrides: BTreeMap<String, RunnerName>,
+    /// Run-level agent profile overrides (including hierarchical `call/node` keys) applied per invocation path.
+    pub agent_profile_overrides: BTreeMap<String, AgentName>,
     /// Rehydrated called workflows pinned by exact invocation [`NodePath`] (takes precedence over
     /// `called_workflows` by name during replay when two calls resolved different digests).
     pub called_workflows_by_path: BTreeMap<NodePath, Workflow>,
@@ -313,7 +316,7 @@ pub fn check_recorded_workflow(
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
-    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(CheckedCallMemo::default());
     let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<true>(
         &workflow,
@@ -348,7 +351,7 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
-    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(CheckedCallMemo::default());
     let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<WITH_CALLEES>(
         &workflow,
@@ -363,6 +366,9 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
 }
 
 struct WorkflowAnalysis {
+    pull_request: PullRequestUse,
+    calls_without_publication: BTreeSet<NodeId>,
+    calls_needing_publication: BTreeSet<NodeId>,
     writing_calls: BTreeSet<NodeId>,
     asking_calls: BTreeSet<NodeId>,
     building_calls: BTreeSet<NodeId>,
@@ -376,7 +382,24 @@ struct WorkflowAnalysis {
     call_non_scalar_outputs: BTreeMap<NodeId, BTreeSet<OutputName>>,
 }
 
+/// A call can need a PR from its caller, publish one for later steps, or do both.
+/// Its caller supplies the incoming dependency, so this summary also holds on a memo hit.
+#[derive(Clone, Copy, Default)]
+struct PullRequestUse {
+    needs_existing: bool,
+    publishes: bool,
+}
+
 impl WorkflowAnalysis {
+    fn record_publication(&mut self, id: &NodeId, usage: PullRequestUse) {
+        if !usage.publishes {
+            self.calls_without_publication.insert(id.clone());
+        }
+        if usage.needs_existing {
+            self.calls_needing_publication.insert(id.clone());
+        }
+    }
+
     fn bind(self, workflow: Workflow) -> CheckedWorkflow {
         CheckedWorkflow {
             workflow,
@@ -474,6 +497,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 
 #[derive(Clone)]
 struct CachedCallCheck {
+    pull_request: PullRequestUse,
     can_edit: bool,
     can_ask: bool,
     can_build: bool,
@@ -483,7 +507,11 @@ struct CachedCallCheck {
     required_ancestors: BTreeSet<String>,
 }
 
-type CheckedCallMemo = MemoTable<CachedCallCheck>;
+#[derive(Default)]
+struct CheckedCallMemo {
+    calls: MemoTable<CachedCallCheck>,
+    roles: crate::roles::RoleChoices,
+}
 
 fn has_path_specific_called_workflow(
     child_path: &NodePath,
@@ -510,7 +538,7 @@ fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> 
     {
         return true;
     }
-    ctx.runner_overrides.keys().any(|k| {
+    ctx.agent_profile_overrides.keys().any(|k| {
         let trimmed = k.trim();
         trimmed != "*"
             && trimmed != "default"
@@ -715,6 +743,9 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
     }
 
     let analysis = WorkflowAnalysis {
+        pull_request: PullRequestUse::default(),
+        calls_without_publication: BTreeSet::new(),
+        calls_needing_publication: BTreeSet::new(),
         writing_calls: BTreeSet::new(),
         asking_calls: BTreeSet::new(),
         building_calls: BTreeSet::new(),
@@ -787,7 +818,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
             &mut cycle_targets,
             &mut diags,
         );
-        check_gate_rules(id, node, workflow, &checked_stub, ctx, &mut diags);
+        check_gate_rules(id, node, workflow, &checked_stub, &mut diags);
         check_failure_routed::<WITH_CALLEES>(id, node, workflow, ctx, frame, &mut diags);
     }
     check_workflow_outputs(workflow, &mut checked_stub, &type_env, &mut diags);
@@ -868,7 +899,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
-    check_walks(
+    let (publishes, needs_existing) = check_walks(
         workflow,
         &checked_stub,
         config,
@@ -877,6 +908,24 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         &standby_routes,
         &mut diags,
     );
+    checked_stub.pull_request = PullRequestUse {
+        publishes,
+        needs_existing: !needs_existing.is_empty(),
+    };
+    if frame.call_depth == 0 && frame.call_path_prefix.is_none() {
+        for id in needs_existing {
+            let Some(node) = workflow.nodes.get(&id) else {
+                continue;
+            };
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ReadsResolve,
+                span: node.common.span,
+                message: format!("step `{id}` needs a pull request but no earlier step publishes one on this path"),
+                fix: "use `after` to depend on a publication step and guard both steps on the same path".to_string(),
+                node: Some(id),
+            });
+        }
+    }
 
     // 7. Call depth cap.
     if frame.call_depth > config.limits.call_depth {
@@ -1563,6 +1612,24 @@ fn check_node_expressions<const WITH_CALLEES: bool>(
         check_bool_expr(expr, base_env, *span, id, "when", diags);
     }
 
+    let outside_session = match &node.kind {
+        NodeKind::Command(command) => command.context.as_slice(),
+        NodeKind::Gate(gate) => gate.shows.as_slice(),
+        _ => &[],
+    };
+    for read in outside_session
+        .iter()
+        .filter(|read| read.kind == ReadKind::PullRequest)
+    {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::ReadsResolve,
+            span: read.span,
+            node: Some(id.clone()),
+            message: format!("step `{id}` cannot read pull request evidence here"),
+            fix: "use `context: [pull_request]` on an `agent` or `tasks` step".to_string(),
+        });
+    }
+
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
@@ -1671,6 +1738,15 @@ fn check_node_expressions<const WITH_CALLEES: bool>(
             }
         }
         NodeKind::PullRequest(pr) => {
+            if pr.enables_auto_merge() && node.auto_merge_approval(base_env.workflow).is_none() {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ExternalOptions,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("`auto_merge: true` on `{id}` needs one direct human approval"),
+                    fix: "name a gate with `ask: always` and option `enable_auto_merge` in `after` or `when`".to_string(),
+                });
+            }
             if let Some(title) = &pr.title {
                 check_prompt_templates(title, &env, node.common.span, id, diags);
             }
@@ -1791,88 +1867,107 @@ fn check_known_names<const WITH_CALLEES: bool>(
     cycle_targets: &mut BTreeSet<String>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let check_runner =
-        |r: &crate::id::RunnerName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
-            if !config.runners.contains_key(r) {
+    let path = frame
+        .call_path_prefix
+        .map_or_else(|| NodePath::from_node(id), |prefix| prefix.join(id));
+    let mut call_default_agent_profile_override = None;
+    let mut call_node_agent_profile_override = None;
+    for (key, name) in &ctx.agent_profile_overrides {
+        match key.trim() {
+            "*" | "default" => call_default_agent_profile_override = Some(name),
+            target if target == path.as_str() => call_node_agent_profile_override = Some(name),
+            _ => {}
+        }
+    }
+    let effective_default_agent_profile =
+        call_default_agent_profile_override.or(workflow.defaults.role.as_ref());
+    let literal = node.agent_profile_overridden(&workflow.defaults)
+        || call_node_agent_profile_override.is_some()
+        || node.inherits_role() && call_default_agent_profile_override.is_some();
+    let check_agent_profile = |name: &AgentName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
+        let selected = if literal {
+            Ok(Some(name.clone()))
+        } else if !WITH_CALLEES {
+            crate::roles::RoleChoice::of(name, &workflow.defaults, config, host).selected()
+        } else {
+            checked_memo
+                .borrow_mut()
+                .roles
+                .observe(name, &workflow.defaults, &path, config, host)
+        };
+        let agent_profile = match selected {
+            Ok(Some(agent_profile)) => agent_profile,
+            Ok(None) => return,
+            Err(message) => {
                 d.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span,
                     node: Some(id.clone()),
-                    message: format!("unknown runner `{r}`"),
-                    fix: format!("define runner `{r}` under `runners:` in config"),
+                    message,
+                    fix: format!(
+                        "assign `{name}` to an available agent profile under `assignments:`"
+                    ),
                 });
                 return;
             }
-            let Some(host) = host else {
-                return;
-            };
-            for (name, runner) in config.runners_from([r]) {
-                for (message, fix) in runner.level_mistakes(&host.providers) {
-                    d.push(CheckDiagnostic {
-                        rule: CheckRule::KnownNames,
-                        span,
-                        node: Some(id.clone()),
-                        message: format!("runner `{name}`: {message}"),
-                        fix,
-                    });
-                }
-            }
         };
-
-    let (call_default_runner_override, call_node_runner_override) =
-        if let Some(prefix) = frame.call_path_prefix {
-            if !ctx.runner_overrides.is_empty() {
-                let target_path = format!("{}/{}", prefix.as_str(), id.as_str());
-                let mut def_ov = None;
-                let mut node_ov = None;
-                for (node_key, runner_name) in &ctx.runner_overrides {
-                    let trimmed = node_key.trim();
-                    if trimmed == "*" || trimmed == "default" {
-                        def_ov = Some(runner_name);
-                    } else if trimmed == target_path {
-                        node_ov = Some(runner_name);
-                    }
-                }
-                (def_ov, node_ov)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
+        let r = &agent_profile;
+        if !config.configured_agent_profile(r) {
+            d.push(CheckDiagnostic {
+                rule: CheckRule::KnownNames,
+                span,
+                node: Some(id.clone()),
+                message: format!("unknown agent profile `{r}`"),
+                fix: format!("define agent profile `{r}` under `agent_profiles:` in config"),
+            });
+            return;
+        }
+        let Some(host) = host else {
+            return;
         };
-    let effective_default_runner =
-        call_default_runner_override.or(workflow.defaults.runner.as_ref());
+        for (name, agent_profile) in config.agent_profiles_from([r]) {
+            for (message, fix) in agent_profile.level_mistakes(&host.providers) {
+                d.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span,
+                    node: Some(id.clone()),
+                    message: format!("agent profile `{name}`: {message}"),
+                    fix,
+                });
+            }
+        }
+    };
 
     match &node.kind {
         NodeKind::Agent(a) => {
-            if a.independence != Independence::Session && a.runners.len() < 2
-                || a.runners.len() > 1 && call_node_runner_override.is_some()
+            if a.independence != Independence::Session && a.roles.len() < 2
+                || a.roles.len() > 1 && call_node_agent_profile_override.is_some()
             {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
                     message: format!("agent node {id} needs at least two independent reviewers"),
-                    fix: "declare multiple runners to check their independence".into(),
+                    fix: "declare multiple agent profiles to check their independence".into(),
                 });
             }
-            if let Some(r) = call_node_runner_override {
-                check_runner(r, node.common.span, diags);
-            } else if !a.runners.is_empty() {
-                for r in &a.runners {
-                    check_runner(r, node.common.span, diags);
+            if let Some(r) = call_node_agent_profile_override {
+                check_agent_profile(r, node.common.span, diags);
+            } else if !a.roles.is_empty() {
+                for r in &a.roles {
+                    check_agent_profile(r, node.common.span, diags);
                 }
-            } else if let Some(r) = a.runner.as_ref().or(effective_default_runner) {
-                check_runner(r, node.common.span, diags);
+            } else if let Some(r) = a.role.as_ref().or(effective_default_agent_profile) {
+                check_agent_profile(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
                     message: format!(
-                        "agent node `{id}` has no `runner`, `runners`, or `defaults.runner`"
+                        "agent node `{id}` has no `role`, `roles`, or `defaults.role`"
                     ),
-                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                    fix: "set `role: <name>` on the node or under `defaults`".to_string(),
                 });
             }
             for s in &a.secrets {
@@ -2087,18 +2182,18 @@ fn check_known_names<const WITH_CALLEES: bool>(
             }
         }
         NodeKind::Tasks(t) => {
-            if let Some(r) = call_node_runner_override
-                .or(t.runner.as_ref())
-                .or(effective_default_runner)
+            if let Some(r) = call_node_agent_profile_override
+                .or(t.role.as_ref())
+                .or(effective_default_agent_profile)
             {
-                check_runner(r, node.common.span, diags);
+                check_agent_profile(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
-                    message: format!("tasks node `{id}` has no `runner` or `defaults.runner`"),
-                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                    message: format!("tasks node `{id}` has no `role` or `defaults.role`"),
+                    fix: "set `role: <name>` on the node or under `defaults`".to_string(),
                 });
             }
             for s in &t.secrets {
@@ -2425,7 +2520,15 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         });
                         continue;
                     };
-                    if !raw_opt.contains("${")
+                    if g.observes_pull_request() {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::ExternalOptions,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!("call `{id}` cannot supply an answer to pull request gate `{gate_id}`"),
+                            fix: format!("remove `{gate_id}` from `gates` so the forge supplies the evidence"),
+                        });
+                    } else if !raw_opt.contains("${")
                         && !g.options.iter().any(|o| o.id.as_str() == raw_opt)
                     {
                         diags.push(CheckDiagnostic {
@@ -2446,22 +2549,27 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     None
                 };
                 let cache_key = call_memo_key(cache_path_key, target, next_depth);
-                let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|cached| {
-                            cached
-                                .required_ancestors
-                                .iter()
-                                .all(|req| active_stack.iter().any(|w| w == req))
-                                && active_stack.iter().all(|w| {
-                                    cached.required_ancestors.contains(w)
-                                        || !cached.reachable.contains(w)
-                                })
-                        })
-                        .cloned()
-                });
+                let cached_hit = checked_memo
+                    .borrow()
+                    .calls
+                    .get(&cache_key)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|cached| {
+                                cached
+                                    .required_ancestors
+                                    .iter()
+                                    .all(|req| active_stack.iter().any(|w| w == req))
+                                    && active_stack.iter().all(|w| {
+                                        cached.required_ancestors.contains(w)
+                                            || !cached.reachable.contains(w)
+                                    })
+                            })
+                            .cloned()
+                    });
                 if let Some(cached) = cached_hit {
+                    checked.record_publication(id, cached.pull_request);
                     // Any diagnostics for `cache_key` under this equivalent ancestor context were
                     // already emitted on its first (uncached) visit and propagated up to the
                     // top-level check result; skip re-wrapping on duplicate diamond arms to avoid
@@ -2516,6 +2624,11 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     );
                 child_reachable.insert(target.to_string());
                 subtree_reachable.extend(child_reachable.iter().cloned());
+                let pull_request = child_res
+                    .as_ref()
+                    .map(|child| child.pull_request)
+                    .unwrap_or_default();
+                checked.record_publication(id, pull_request);
                 let can_edit = child_res.as_ref().is_ok_and(|child| {
                     callee.nodes.iter().any(|(name, step)| {
                         !step.common.standby
@@ -2587,11 +2700,12 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 }
                 {
                     let mut memo_guard = checked_memo.borrow_mut();
-                    let entries = memo_guard.bucket_mut(cache_key);
+                    let entries = memo_guard.calls.bucket_mut(cache_key);
                     if !entries.iter().any(|e| {
                         e.required_ancestors == required_ancestors && e.reachable == child_reachable
                     }) {
                         entries.push(CachedCallCheck {
+                            pull_request,
                             can_edit,
                             can_ask,
                             can_build,
@@ -2620,12 +2734,108 @@ fn check_known_names<const WITH_CALLEES: bool>(
     }
 }
 
+fn check_external_options(
+    id: &NodeId,
+    span: SourceSpan,
+    gate: &GateNode,
+    option_ids: &BTreeSet<&OptionId>,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let mut refuse = |span, message: String, fix: &str| {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::ExternalOptions,
+            span,
+            node: Some(id.clone()),
+            message,
+            fix: fix.to_string(),
+        });
+    };
+    if gate.external.is_none() {
+        if let Some(option) = gate.options.iter().find(|option| !option.on.is_empty()) {
+            refuse(
+                option.span,
+                format!(
+                    "option `{}` on gate `{id}` reads pull request signals",
+                    option.id
+                ),
+                "declare `external: pull_request` on the gate or remove `on`",
+            );
+        }
+        return;
+    }
+
+    let observes = gate.observes_pull_request();
+    let timeout = gate
+        .on_expiry
+        .as_ref()
+        .is_some_and(|(_, option)| option.as_str() == "timeout");
+    if observes {
+        if let Some((span, _)) = gate.recommended_by.as_ref() {
+            refuse(
+                *span,
+                format!("pull request gate `{id}` cannot take a recommendation"),
+                "remove `recommended_by` so the forge supplies the evidence",
+            );
+        }
+        if gate.expires.is_some() != timeout || (gate.on_expiry.is_some() && !timeout) {
+            refuse(
+                gate.on_expiry.as_ref().map_or(span, |(at, _)| *at),
+                format!("only a timeout may answer pull request gate `{id}` on expiry"),
+                "declare `expires`, `on_expiry: timeout` and an option `{id: timeout}` together",
+            );
+        }
+    }
+    if observes && option_ids.len() != gate.options.len() {
+        refuse(
+            span,
+            format!("pull request gate `{id}` repeats an option id"),
+            "give each route a distinct option id",
+        );
+    }
+    for option in &gate.options {
+        let name = option.id.as_str();
+        let terminal = matches!(name, "merged" | "closed");
+        let reserved = terminal || name == "timeout" && observes && timeout;
+        if reserved && (!option.on.is_empty() || observes && option.to.is_some()) {
+            refuse(
+                option.span,
+                format!("option `{name}` on gate `{id}` must always be available"),
+                "remove `on` and `to` from the option",
+            );
+        } else if !reserved
+            && (name == "timeout"
+                || option.on.is_empty() && !matches!(name, "approved" | "changes_requested"))
+        {
+            refuse(option.span, format!("external gate `{id}` declares invalid option `{name}`"),
+                "use `on` to name the signals for a custom route and reserve `timeout` for `on_expiry: timeout`");
+        }
+        if observes && (option.requires.is_some() || option.fits.is_some()) {
+            refuse(option.span, format!("pull request gate `{id}` cannot filter option `{name}` with a workflow expression"),
+                "remove `requires` and `fits` and express the condition in `on`");
+        }
+    }
+    let offers = |name: &str| gate.options.iter().any(|option| option.id.as_str() == name);
+    if !offers("merged") || !offers("closed") {
+        refuse(
+            span,
+            format!("external gate `{id}` must declare both `merged` and `closed` options"),
+            "add both `{ id: merged }` and `{ id: closed }`",
+        );
+    }
+    if gate.ask == Some(AskPolicy::Always) || !gate.approvers.is_empty() {
+        refuse(
+            span,
+            format!("external gate `{id}` cannot declare `ask: always` or `approvers`"),
+            "remove `ask: always` and `approvers` so the forge enforces PR approval rules",
+        );
+    }
+}
+
 fn check_gate_rules(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
     checked: &WorkflowAnalysis,
-    _ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let NodeKind::Gate(g) = &node.kind else {
@@ -2647,46 +2857,7 @@ fn check_gate_rules(
         }
     }
 
-    // `external-options`
-    if g.external.is_some() {
-        const ALLOWED_EXT: &[&str] = &["approved", "changes_requested", "merged", "closed"];
-        for opt in &g.options {
-            if !ALLOWED_EXT.contains(&opt.id.as_str()) {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::ExternalOptions,
-                    span: opt.span,
-                    node: Some(id.clone()),
-                    message: format!("external gate `{id}` declares invalid option `{}`", opt.id),
-                    fix: "external gates accept only `approved`, `changes_requested`, `merged`, and `closed`".to_string(),
-                });
-            }
-        }
-        let has_merged = g.options.iter().any(|o| o.id.as_str() == "merged");
-        let has_closed = g.options.iter().any(|o| o.id.as_str() == "closed");
-        if !has_merged || !has_closed {
-            diags.push(CheckDiagnostic {
-                rule: CheckRule::ExternalOptions,
-                span: node.common.span,
-                node: Some(id.clone()),
-                message: format!(
-                    "external gate `{id}` must declare both `merged` and `closed` options"
-                ),
-                fix: "add both `{ id: merged }` and `{ id: closed }`".to_string(),
-            });
-        }
-        if g.ask == Some(AskPolicy::Always) || !g.approvers.is_empty() {
-            diags.push(CheckDiagnostic {
-                rule: CheckRule::ExternalOptions,
-                span: node.common.span,
-                node: Some(id.clone()),
-                message: format!(
-                    "external gate `{id}` cannot declare `ask: always` or `approvers`"
-                ),
-                fix: "remove `ask: always` and `approvers`; the forge enforces PR approval rules"
-                    .to_string(),
-            });
-        }
-    }
+    check_external_options(id, node.common.span, g, &opt_ids, diags);
 
     // `recommender-matches`
     if let Some((span, rec_id)) = &g.recommended_by {
@@ -3317,7 +3488,41 @@ fn check_walks(
     gate_combos: &[GateAssignment],
     standby_routes: &StandbyRoutes,
     diags: &mut Vec<CheckDiagnostic>,
-) {
+) -> (bool, BTreeSet<NodeId>) {
+    let mut publishers = BTreeSet::new();
+    let mut consumers = Vec::new();
+    for (id, node) in &workflow.nodes {
+        match &node.kind {
+            NodeKind::PullRequest(pr) if pr.publishes() => {
+                publishers.insert(id.clone());
+            }
+            NodeKind::PullRequest(_) => consumers.push(id),
+            NodeKind::Gate(gate) if gate.observes_pull_request() => consumers.push(id),
+            NodeKind::Call(_) => {
+                // A single-file check cannot rule out publication inside an unloaded call.
+                if !checked.calls_without_publication.contains(id) {
+                    publishers.insert(id.clone());
+                }
+                if checked.calls_needing_publication.contains(id) {
+                    consumers.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let dependencies: Vec<_> = consumers
+        .into_iter()
+        .map(|id| {
+            let earlier: Vec<_> = checked
+                .ancestors(id)
+                .into_iter()
+                .filter(|id| publishers.contains(id))
+                .collect();
+            (id, earlier)
+        })
+        .collect();
+    let mut publishes = false;
+    let mut needs_existing = BTreeSet::new();
     let mut reported_unsettled: BTreeSet<NodeId> = BTreeSet::new();
     let mut reported_fits: BTreeSet<(NodeId, OptionId)> = BTreeSet::new();
     // Keep the structural walks intact. For authorization, discard impossible
@@ -3361,6 +3566,12 @@ fn check_walks(
             &checked.required_reads,
             combo,
         );
+        publishes |= publishers.iter().any(|node| walk.contains(node));
+        for (id, earlier) in &dependencies {
+            if walk.contains(*id) && !earlier.iter().any(|node| walk.contains(node)) {
+                needs_existing.insert((*id).clone());
+            }
+        }
 
         // 1. `findings-are-settled`: every read-only agent node with no outputs (or reviewer)
         //    that can post findings must be followed by either an `open(...)` criterion with a
@@ -3630,6 +3841,7 @@ fn check_walks(
             }
         }
     }
+    (publishes, needs_existing)
 }
 
 fn requires_human_approval(node: &Node, workflow: &Workflow, config: &RunConfig) -> bool {
@@ -4150,23 +4362,24 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                 if a.permissions == PermissionsMode::Edit {
                     changed_tree = true;
                 }
-                if !a.runners.is_empty() {
+                if !a.roles.is_empty() {
                     note = format!(
                         "agent [{}]",
-                        a.runners
+                        a.roles
                             .iter()
-                            .map(crate::id::RunnerName::as_str)
+                            .map(crate::id::AgentName::as_str)
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
                 }
             }
-            NodeKind::PullRequest(_) => {
+            NodeKind::PullRequest(pr) if pr.publishes() => {
                 if changed_tree {
                     delivery_invs.clone_from(&checked.invariants);
                 }
                 note = "pull_request".to_string();
             }
+            NodeKind::PullRequest(_) => note = "pull_request (set)".to_string(),
             NodeKind::Command(_) | NodeKind::Call(_) => {}
         }
 
@@ -4213,11 +4426,239 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
 mod tests {
     use super::*;
 
+    fn pr_workflow(nodes: &str) -> Workflow {
+        crate::workflow::parse_workflow(&format!(
+            "version: 1\ndefaults: {{on_failure: {{\"*\": ask}}}}\nnodes:\n{nodes}\n"
+        ))
+        .unwrap()
+    }
+
+    fn pr_config() -> Config {
+        let mut config = Config::default();
+        config.run.agent_profiles.insert(
+            AgentName::parse("builder").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
+        );
+        config
+    }
+
+    /// A run may wait for one signal, several together or the whole readiness policy.
+    /// Reached by: `crates/domain/src/workflow.rs`, `crates/domain/src/pull_request.rs`, `crates/domain/src/scheduler.rs`
+    #[test]
+    fn pull_request_signals_and_settings_follow_publication() {
+        let workflow = pr_workflow(
+            r#"  write: {kind: agent, permissions: edit, scope: tree, role: builder, prompt: Build}
+  verify: {kind: command, script: "true", invariant: true}
+  open: {kind: pull_request, after: [write], draft: true}
+  submit: {kind: pull_request, after: [open], set: {draft: false, wip: false}}
+  watch:
+    kind: gate
+    after: [submit]
+    external: pull_request
+    expires: 2h
+    on_expiry: timeout
+    options:
+      - {id: ship, on: ready}
+      - {id: review, on: [ci_passed, approved]}
+      - {id: tested, on: ci_passed}
+      - {id: changes_requested}
+      - {id: timeout}
+      - {id: merged}
+      - {id: closed}
+  stop: {kind: pull_request, after: [watch], set: {auto_merge: false, queued: false}}"#,
+        );
+        let plan = check_workflow(workflow, &pr_config(), &CheckContext::default()).unwrap();
+        let trace = simulate_walk(&plan, &WalkOptions::default());
+        let deliveries: Vec<_> = trace
+            .entries
+            .iter()
+            .filter(|step| !step.delivery_invariants.is_empty())
+            .map(|step| step.node.as_str())
+            .collect();
+        assert_eq!(deliveries, ["open"]);
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_evidence_cannot_come_from_a_person_timer_or_recommendation() {
+        let watch = r#"  open: {kind: pull_request}
+  watch:
+    kind: gate
+    after: [open]
+    external: pull_request
+    expires: 1h
+    on_expiry: timeout
+    options: [{id: success, on: ready}, {id: merged}, {id: closed}, {id: timeout}]"#;
+        for (from, to) in [
+            ("external: pull_request", ""),
+            (
+                "external: pull_request",
+                "external: pull_request\n    recommended_by: open",
+            ),
+            ("on_expiry: timeout", "on_expiry: success"),
+            ("on_expiry: timeout", "on_expiry: merged"),
+            ("on_expiry: timeout", ""),
+            ("expires: 1h", ""),
+            ("id: timeout", "id: timeout, on: ci_passed"),
+            ("id: merged", "id: merged, on: ready"),
+            ("id: closed", "id: closed, requires: 'false'"),
+            ("id: success", "id: success, fits: 'true'"),
+            ("id: success", "id: success, requires: 'true'"),
+            ("id: success", "id: success, on: ci_passed}, {id: success"),
+            ("id: success", "id: surprise}, {id: success"),
+        ] {
+            let source = watch.replace(from, to);
+            let errors = check_workflow(
+                pr_workflow(&source),
+                &Config::default(),
+                &CheckContext::default(),
+            )
+            .unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ExternalOptions),
+                "{source}\n{errors:?}"
+            );
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_consumers_need_a_predecessor_and_calls_can_supply_it() {
+        let watch = r#"  watch: {kind: gate, external: pull_request, options: [{id: good, on: ready}, {id: merged}, {id: closed}]}"#;
+        let set = "  mark: {kind: pull_request, set: {wip: true}}";
+        let config = Config::default();
+        for consumer in [watch, set] {
+            let source = format!("  unrelated: {{kind: pull_request}}\n{consumer}");
+            let errors = check_workflow(pr_workflow(&source), &config, &CheckContext::default())
+                .unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+                "{errors:?}"
+            );
+            let ctx = CheckContext {
+                called_workflows: [("child".into(), pr_workflow(consumer))].into(),
+                ..CheckContext::default()
+            };
+            let caller =
+                "  open: {kind: pull_request}\n  use: {kind: call, after: [open], workflow: child}";
+            check_workflow(pr_workflow(caller), &config, &ctx).unwrap();
+            let second = format!("{caller}\n  other: {{kind: call, workflow: child}}");
+            let errors = check_workflow(pr_workflow(&second), &config, &ctx).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve
+                    && d.node.as_ref().is_some_and(|id| id.as_str() == "other")),
+                "{errors:?}"
+            );
+            if consumer == watch {
+                let fake =
+                    caller.replace("workflow: child", "workflow: child, gates: {watch: good}");
+                let errors = check_workflow(pr_workflow(&fake), &config, &ctx).unwrap_err();
+                assert!(
+                    errors.iter().any(|d| d.rule == CheckRule::ExternalOptions),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_publication_in_a_call_must_be_on_the_consumers_path() {
+        let source = r#"  decide: {kind: gate, options: [{id: publish}, {id: keep}]}
+  open: {kind: call, workflow: child, when: 'gates.decide == "publish"'}
+  update: {kind: pull_request, after: [open], set: {wip: false}}"#;
+        let ctx = CheckContext {
+            called_workflows: [(
+                "child".into(),
+                pr_workflow("  publish: {kind: pull_request}"),
+            )]
+            .into(),
+            ..CheckContext::default()
+        };
+        let check = |source: &str| check_workflow(pr_workflow(source), &Config::default(), &ctx);
+        let errors = check(source).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+            "{errors:?}"
+        );
+        check(&source.replace(
+            "after: [open]",
+            "after: [open], when: 'gates.decide == \"publish\"'",
+        ))
+        .unwrap();
+    }
+
+    /// An explicit dependency identifies the approval that has to come from a person at run time.
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_auto_merge_requires_a_direct_human_approval() {
+        let source = r#"  open: {kind: pull_request}
+  consent:
+    kind: gate
+    after: [open]
+    ask: always
+    options: [{id: enable_auto_merge}, {id: decline}]
+  enable: {kind: pull_request, when: 'gates.consent == "enable_auto_merge"', set: {auto_merge: true}}"#;
+        let check = |yaml: &str| {
+            check_workflow(
+                pr_workflow(yaml),
+                &Config::default(),
+                &CheckContext::default(),
+            )
+        };
+        check(source).unwrap();
+        let after = source.replace(
+            "when: 'gates.consent == \"enable_auto_merge\"'",
+            "after: [consent]",
+        );
+        check(&after).unwrap();
+        for invalid in [
+            after.replace("after: [consent]", "after: [open]"),
+            after.replace("ask: always", ""),
+            after.replace("enable_auto_merge", "accept"),
+            after.replace(
+                "ask: always",
+                "ask: always\n    expires: 1h\n    on_expiry: enable_auto_merge",
+            ),
+            after.replace("ask: always", "ask: always\n    recommended_by: open"),
+        ] {
+            let errors = check(&invalid).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.message.contains("auto_merge")),
+                "{invalid}\n{errors:?}"
+            );
+        }
+    }
+
+    /// Reached by: `crates/domain/src/workflow.rs`
+    #[test]
+    fn pull_request_context_belongs_to_sessions() {
+        let config = pr_config();
+        let check = |step: &str| {
+            let source =
+                format!("  open: {{kind: pull_request}}\n  follow: {{after: [open], {step}}}");
+            check_workflow(pr_workflow(&source), &config, &CheckContext::default())
+        };
+        check("kind: agent, role: builder, prompt: Inspect, outputs: {note: text}, context: [pull_request]").unwrap();
+        check("kind: tasks, role: builder, plan: self, prompt: Inspect, context: [pull_request]")
+            .unwrap();
+        for step in [
+            "kind: command, script: test, context: [pull_request]",
+            "kind: gate, shows: [pull_request], options: [{id: continue}]",
+        ] {
+            let errors = check(step).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::ReadsResolve),
+                "{errors:?}"
+            );
+        }
+    }
+
     /// Reached by: `crates/domain/src/scheduler.rs`
     #[test]
     fn untrusted_standby_routes_require_approval_on_every_path() {
         let source = r#"version: 1
-defaults: {runner: inspect, on_failure: {"*": ask}}
+defaults: {role: inspect, on_failure: {"*": ask}}
 nodes:
   inspect:
     kind: agent
@@ -4232,9 +4673,9 @@ nodes:
     script: "true"
 "#;
         let mut config = Config::default();
-        config.run.runners.insert(
-            crate::id::RunnerName::parse("inspect").unwrap(),
-            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        config.run.agent_profiles.insert(
+            crate::id::AgentName::parse("inspect").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         let check = |yaml: &str, profile| {
             check_workflow(
@@ -4263,7 +4704,7 @@ nodes:
         accept(&reviewed);
         reject(&reviewed.replace(
             "    prompt: Inspect\n",
-            "    prompt: Inspect\n    runners: [inspect, inspect]\n    independence: model\n",
+            "    prompt: Inspect\n    roles: [inspect, inspect]\n    independence: model\n",
         ));
         let disabled_branch = source.replace(
             "  inspect:\n",
@@ -4573,7 +5014,7 @@ nodes:
             let _ = writeln!(leaf_wf_outs, "  o-{i}: nodes.w.o-{i}");
         }
         let leaf_yaml = format!(
-            "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\noutputs:\n{leaf_wf_outs}nodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n{leaf_outs}"
+            "version: 1\ndescription: Leaf\ndefaults:\n  role: r\n  on_failure: {{ \"*\": ask }}\noutputs:\n{leaf_wf_outs}nodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n{leaf_outs}"
         );
         let mk_fwd = |next_wf: &str| {
             let mut outs = String::new();
@@ -4604,11 +5045,11 @@ nodes:
 
         let root_wf = crate::workflow::parse_workflow(&mk_fwd("l1")).unwrap();
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        cfg.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 5;
@@ -4636,7 +5077,7 @@ nodes:
 
         // 4-level diamond DAG with 40 calls per level (40^4 = 2.56M distinct call paths if unmemoized).
         let width = 40usize;
-        let leaf_yaml = "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n";
+        let leaf_yaml = "version: 1\ndescription: Leaf\ndefaults:\n  role: r\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n";
         let mk_diamond = |next_wf: &str| {
             let mut nodes = String::new();
             for i in 0..width {
@@ -4665,11 +5106,11 @@ nodes:
         );
         let root_wf = crate::workflow::parse_workflow(&mk_diamond("d1")).unwrap();
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        cfg.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 4;
@@ -4683,13 +5124,13 @@ nodes:
             Some(&OutputType::Text)
         );
 
-        // Failing 40-wide 4-level diamond (unknown runner in leaf `d4`) MUST NOT multiply
+        // Failing 40-wide 4-level diamond (unknown agent profile in leaf `d4`) MUST NOT multiply
         // diagnostics exponentially (must stay O(1)/O(W*D), never 40^4 = 2.56M).
         let mut failing_ctx = ctx.clone();
         failing_ctx.called_workflows.insert(
             "d4".into(),
             crate::workflow::parse_workflow(
-                "version: 1\ndescription: Bad Leaf\ndefaults:\n  runner: missing-runner\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n",
+                "version: 1\ndescription: Bad Leaf\ndefaults:\n  role: missing-agent-profile\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n",
             )
             .unwrap(),
         );
@@ -4701,10 +5142,10 @@ nodes:
             fail_diags.len()
         );
         assert!(
-            fail_diags
-                .iter()
-                .any(|d| d.message.contains("unknown runner `missing-runner`")),
-            "expected unknown runner diagnostic, got: {fail_diags:?}"
+            fail_diags.iter().any(|d| d
+                .message
+                .contains("unknown agent profile `missing-agent-profile`")),
+            "expected unknown agent profile diagnostic, got: {fail_diags:?}"
         );
 
         // Depth-capped 40-wide 4-level diamond (`limits.call_depth = 3`) must stay bounded too.
@@ -5008,7 +5449,7 @@ nodes:
         };
         let runs = |nodes: &str| {
             crate::workflow::parse_workflow(&format!(
-                "version: 1\ndescription: Runs\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\nnodes:\n{nodes}"
+                "version: 1\ndescription: Runs\ndefaults:\n  role: r\n  on_failure: {{ \"*\": ask }}\nnodes:\n{nodes}"
             ))
             .unwrap()
         };
@@ -5018,11 +5459,11 @@ nodes:
             "{plans}  work:\n    kind: tasks\n    plan: nodes.plan.tasks\n    prompt: Build it\n"
         );
         let mut config = Config::default();
-        config.run.runners.insert(
-            crate::id::RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
+        config.run.agent_profiles.insert(
+            crate::id::AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile {
                 model: Some("claude-sonnet-4-6".into()),
-                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
+                ..crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         for (leaf, expected) in [(builds.as_str(), true), (plans, false)] {
@@ -5039,16 +5480,16 @@ nodes:
     #[test]
     fn checked_workflow_classifies_scalar_and_non_scalar_outputs_across_expressions_and_calls() {
         let mut cfg = Config::default();
-        cfg.run.runners.insert(
-            RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
+        cfg.run.agent_profiles.insert(
+            AgentName::parse("r").unwrap(),
+            crate::config::AgentProfile::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         cfg.run.limits.call_depth = 3;
 
         let child_yaml = r#"version: 1
 description: Child exporting scalar and non-scalar outputs
 defaults:
-  runner: r
+  role: r
   on_failure: { "*": ask }
 inputs:
   request: { type: text, required: true }

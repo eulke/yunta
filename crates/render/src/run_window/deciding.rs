@@ -20,7 +20,7 @@ use super::writing::{
     addressed, inner, key, place_label, AmountField, Button, Press, Quoted, Unsent, READING_OPTIONS,
 };
 use super::*;
-use crate::plan::runner_change_line;
+use crate::plan::agent_profile_change_line;
 
 /// What a question says while nothing goes out without its answer.
 const REQUIRED: &str = "Required";
@@ -1136,9 +1136,9 @@ pub(super) fn open_major_findings(view: &DecisionView) -> impl Iterator<Item = &
 
 /// What the configuration says that differs from what the run froze, in the engine's words.
 pub(super) fn drift_lines(drift: &ConfigDriftView) -> Vec<TonedLine> {
-    let runners = drift.runners.iter().map(runner_change_line);
+    let agent_profiles = drift.agent_profiles.iter().map(agent_profile_change_line);
     std::iter::once(drift.heading.clone())
-        .chain(runners)
+        .chain(agent_profiles)
         .chain(drift.kept.clone())
         .map(TonedLine::plain)
         .collect()

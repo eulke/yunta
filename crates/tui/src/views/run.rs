@@ -458,7 +458,7 @@ impl Window<'_, '_> {
         let title = match model.filter(|model| model.icon.is_some()) {
             Some(model) => format!(
                 "Model for {}",
-                crate::theme::with_runner_icon(model.runner.as_str(), model.icon)
+                crate::theme::with_agent_profile_icon(model.role.as_str(), model.icon)
             ),
             None => "Model".to_string(),
         };

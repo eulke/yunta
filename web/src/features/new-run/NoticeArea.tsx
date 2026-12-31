@@ -4,7 +4,7 @@ import { Words } from "../../components/Words";
 import type { RemediationAction } from "../../protocol/generated";
 import { useProjectInitMutation } from "../../protocol/queries";
 import type { Draft } from "./draft";
-import { type Notice, type WayOut, wayOutLabel } from "./newRun";
+import { type Notice, noticeButtonLabel, type WayOut, wayOutLabel } from "./newRun";
 import { ProjectSetup } from "./ProjectSetup";
 
 /** What stops the start and the ways out of it, read out once when it comes. */
@@ -82,13 +82,10 @@ export function NoticeArea({
                     onTake={() => draft.startIn(id)}
                   />
                 ))}
-                {others.map((wayOut) => (
-                  <WayOutButton
-                    key={wayOutLabel(wayOut)}
-                    label={wayOutLabel(wayOut)}
-                    onTake={() => take(wayOut)}
-                  />
-                ))}
+                {others.map((wayOut) => {
+                  const label = noticeButtonLabel(wayOut, notice);
+                  return <WayOutButton key={label} label={label} onTake={() => take(wayOut)} />;
+                })}
                 {more}
               </div>
             ) : null}

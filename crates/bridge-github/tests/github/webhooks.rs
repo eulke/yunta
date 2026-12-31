@@ -1,6 +1,7 @@
 //! What GitHub sends that is no command: what counts, what it starts, and what it wakes.
 
 use serde_json::{json, Value};
+use yunta_bridge::RunningBridge;
 use yunta_bridge_github::{GitHubBridgeConfig, Repository};
 use yunta_domain::event::{EventBody, RunStatus};
 use yunta_domain::id::RunId;
@@ -142,6 +143,41 @@ async fn what_the_bridge_does_itself_is_left_out() {
     }
 }
 
+async fn waiting_for_pull_request_review(
+    app: &App,
+    bridge: &RunningBridge,
+    github: &GitHub,
+    issue: u64,
+) -> RunId {
+    knows(&app.forge, issue);
+    let run = app.run_of(issue).await.id;
+    let approve = comment(
+        "acme/app",
+        &json!({"number": issue, "title": "Fix the cart"}),
+        issue,
+        "/yunta decide approve",
+        ALICE,
+    );
+    let (status, answer) = github
+        .sends(bridge, "issue_comment", &issue.to_string(), &approve)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    until("the run waiting for its pull request", || {
+        let run = app.read(&run);
+        run.pull_request.is_some() && run.status == RunStatus::Waiting
+    })
+    .await;
+    assert_eq!(app.read(&run).pull_request.unwrap().number, issue + 1);
+    run
+}
+
+fn for_app() -> GitHubBridgeConfig {
+    GitHubBridgeConfig {
+        repository: Repository::parse("acme/app"),
+        ..config()
+    }
+}
+
 /// A run that waits for its pull request looks at it when GitHub says that it changed, once for each
 /// event, also after the bridge starts again. An event that is not about it changes nothing: one of a
 /// fork, where anybody can push, one that only names the run, and one of another repository.
@@ -150,30 +186,13 @@ async fn what_the_bridge_does_itself_is_left_out() {
 #[tokio::test]
 async fn a_change_of_a_pull_request_has_its_run_look_at_it_once() {
     let app = App::start().await;
-    knows(&app.forge, 41);
-    let run = app.run_of(41).await.id;
     let of_app = GitHubBridgeConfig {
-        repository: Repository::parse("acme/app"),
         deliveries: Some(app.file("deliveries.log")),
-        ..config()
+        ..for_app()
     };
     let bridge = app.bridge(of_app.clone(), app.forge.clone()).await;
     let github = GitHub::new();
-    let approve = comment(
-        "acme/app",
-        &json!({"number": 41, "title": "Fix the cart"}),
-        1,
-        "/yunta decide approve",
-        ALICE,
-    );
-    let (status, answer) = github.sends(&bridge, "issue_comment", "1", &approve).await;
-    assert_eq!(status, 200, "{answer}");
-    until("the run waiting for its pull request", || {
-        let run = app.read(&run);
-        run.pull_request.is_some() && run.status == RunStatus::Waiting
-    })
-    .await;
-    assert_eq!(app.read(&run).pull_request.unwrap().number, 42);
+    let run = waiting_for_pull_request_review(&app, &bridge, &github, 41).await;
 
     let changed = |repository: &str, number: u64, head: Value, (id, login, _): Who| {
         json!({
@@ -244,4 +263,189 @@ async fn a_change_of_a_pull_request_has_its_run_look_at_it_once() {
     let after_a_restart = github.sends(&again, "pull_request", "sync", &event).await;
     assert_eq!(after_a_restart, seen());
     assert_eq!(app.forge.get_pull_request_calls(42), asked + 1);
+}
+
+/// An ordinary comment on the pull request wakes its run. Inline comments have their own numbers
+/// and never give commands. Resolving or reopening the thread also asks for a fresh read.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/bridge/src/deliveries.rs`
+#[tokio::test]
+async fn a_conversation_on_a_pull_request_wakes_its_run_without_giving_commands() {
+    let app = App::start().await;
+    let bridge = app.bridge(for_app(), app.forge.clone()).await;
+    let github = GitHub::new();
+    let run = waiting_for_pull_request_review(&app, &bridge, &github, 41).await;
+    let pr = app.read(&run).pull_request.unwrap();
+    let issue = json!({"number": pr.number, "html_url": pr.url, "pull_request": {}});
+    let mut conversation = issue.clone();
+    conversation["pull_request"]["html_url"] = json!(pr.url);
+    conversation["html_url"] = json!("https://github.com/acme/app/issues/42");
+    let ordinary = comment("acme/app", &conversation, 2, "What's left?", OUTSIDER);
+    let here = json!({"repo": {"full_name": "acme/app"}});
+    let review = json!({
+        "repository": {"full_name": "acme/app"}, "sender": {"login": "alice"},
+        "pull_request": {"number": pr.number, "html_url": pr.url, "head": here, "base": here},
+    });
+    let mut inline = review.clone();
+    inline["action"] = json!("created");
+    inline["comment"] = json!({"id": 2, "body": "/yunta stop", "user": {"login": "alice"}});
+    let mut thread = review.clone();
+    thread["action"] = json!("resolved");
+    for (kind, event, reads) in [
+        ("issue_comment", ordinary, 2),
+        ("pull_request_review_comment", inline.clone(), 1),
+        ("pull_request_review_thread", thread, 1),
+    ] {
+        let before = app.forge.get_pull_request_calls(42);
+        let sent = github.sends(&bridge, kind, kind, &event).await;
+        assert_eq!(
+            sent,
+            (200, json!({"ok": true, "synced": true, "run_id": run})),
+            "{kind}"
+        );
+        let again = if event.get("comment").is_some() {
+            "another-delivery"
+        } else {
+            kind
+        };
+        assert_eq!(github.sends(&bridge, kind, again, &event).await, seen());
+        assert_eq!(app.forge.get_pull_request_calls(42), before + reads);
+        assert_eq!(app.read(&run).status, RunStatus::Waiting);
+    }
+    let mut another = review.clone();
+    another["pull_request"]["number"] = json!(99);
+    let mut other_repo = review.clone();
+    other_repo["pull_request"]["html_url"] = json!("https://github.com/acme/other/pull/42");
+    let mut other_host = review.clone();
+    other_host["repository"]["html_url"] = json!("https://github.example/acme/app");
+    let mut foreign = review;
+    foreign["pull_request"]["head"]["repo"]["full_name"] = json!("other/app");
+    foreign["pull_request"]["base"]["repo"]["full_name"] = json!("other/app");
+    let mut marked = inline.clone();
+    marked["comment"] = json!({"id": 3, "body": "<!-- yunta:bridge-github -->"});
+    let mut bot = inline;
+    bot["comment"] = json!({"id": 4, "user": {"login": "yunta-bot"}});
+    for (delivery, event, why) in [
+        ("another", another, "invalid_pull_request"),
+        ("other-repo", other_repo, "invalid_pull_request"),
+        ("other-host", other_host, "invalid_pull_request"),
+        ("foreign", foreign, "fork_pull_request"),
+        ("marked", marked, "bridge_marker"),
+        ("bot", bot, "bot_commenter"),
+    ] {
+        let before = app.forge.get_pull_request_calls(42);
+        let (status, answer) = github
+            .sends(&bridge, "pull_request_review_comment", delivery, &event)
+            .await;
+        assert_eq!((status, &answer["ignored"]), (200, &json!(why)), "{answer}");
+        assert_eq!(app.forge.get_pull_request_calls(42), before);
+    }
+    let unknown = json!({
+        "number": 99, "html_url": "https://github.com/acme/app/pull/99", "pull_request": {}
+    });
+    let elsewhere = comment("acme/app", &unknown, 6, "Ready?", OUTSIDER);
+    let (_, answer) = github
+        .sends(&bridge, "issue_comment", "unknown", &elsewhere)
+        .await;
+    assert_eq!(answer["ignored"], "untracked_pr", "{answer}");
+    assert_eq!(app.forge.get_pull_request_calls(99), 0);
+    app.forge.set_is_fork(42, true).unwrap();
+    let from_fork = comment("acme/app", &issue, 5, "Pending", OUTSIDER);
+    let (_, answer) = github
+        .sends(&bridge, "issue_comment", "fork", &from_fork)
+        .await;
+    assert_eq!(answer["ignored"], "fork_pull_request", "{answer}");
+    knows(&app.forge, 42);
+    let before = app.forge.get_pull_request_calls(42);
+    let different = comment("acme/app", &issue, 7, "Pending", OUTSIDER);
+    let (_, answer) = github
+        .sends(&bridge, "issue_comment", "different", &different)
+        .await;
+    assert_eq!(answer["ignored"], "fork_pull_request", "{answer}");
+    assert_eq!(app.forge.get_pull_request_calls(42), before + 1);
+}
+
+/// A check names pull requests by number and repository IDs. Their API addresses cannot name a run,
+/// and success in the payload cannot approve a pull request. Some checks name no pull request.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/bridge/src/deliveries.rs`
+#[tokio::test]
+async fn checks_wake_only_the_runs_of_pull_requests_from_the_same_repository() {
+    let app = App::start().await;
+    let bridge = app.bridge(for_app(), app.forge.clone()).await;
+    let github = GitHub::new();
+    let run = waiting_for_pull_request_review(&app, &bridge, &github, 41).await;
+    let pr = |number: u64, head: u64, base: u64| {
+        json!({
+            "number": number, "url": "https://api.github.com/repos/acme/app/pulls/42",
+            "head": {"repo": {"id": head}}, "base": {"repo": {"id": base}},
+        })
+    };
+    let sent = |kind: &str, prs: Value| {
+        json!({
+            "action": "completed", "sender": {"login": "github-actions[bot]"},
+            "repository": {"id": 7, "full_name": "Acme/App", "html_url": "https://github.com/acme/app"},
+            (kind): {"conclusion": "success", "pull_requests": prs},
+        })
+    };
+    let own = pr(42, 7, 7);
+    for kind in ["check_run", "check_suite"] {
+        let before = app.forge.get_pull_request_calls(42);
+        let event = sent(kind, json!([own]));
+        let (status, answer) = github.sends(&bridge, kind, "", &event).await;
+        assert_eq!(status, 400, "{answer}");
+        let mut bot = event.clone();
+        bot["sender"]["login"] = json!("Yunta-Bot");
+        let (_, answer) = github
+            .sends(&bridge, kind, &format!("{kind}-bot"), &bot)
+            .await;
+        assert_eq!(answer["ignored"], "bot_sender", "{answer}");
+        let mut other = event;
+        other["repository"]["html_url"] = json!("https://github.com/other/app");
+        let (_, answer) = github
+            .sends(&bridge, kind, &format!("{kind}-other"), &other)
+            .await;
+        assert!(answer["ignored"].is_string(), "{answer}");
+        for (name, prs) in [
+            ("unknown", json!([])),
+            ("fork", json!([pr(42, 8, 7)])),
+            ("elsewhere", json!([pr(42, 8, 8)])),
+            ("untracked", json!([pr(99, 7, 7)])),
+            ("missing", json!([{"number":42}])),
+        ] {
+            let event = sent(kind, prs);
+            let (status, answer) = github
+                .sends(&bridge, kind, &format!("{kind}-{name}"), &event)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer["ignored"].is_string(), "{answer}");
+        }
+        assert_eq!(app.forge.get_pull_request_calls(42), before);
+        let event = sent(kind, json!([pr(99, 7, 7), pr(42, 8, 7), own, own]));
+        let synced = json!({"ok": true, "synced": true, "run_id": run});
+        assert_eq!(
+            github.sends(&bridge, kind, kind, &event).await,
+            (200, synced)
+        );
+        assert_eq!(github.sends(&bridge, kind, kind, &event).await, seen());
+        assert_eq!(app.forge.get_pull_request_calls(42), before + 1);
+        assert_eq!(app.read(&run).status, RunStatus::Waiting);
+    }
+    let second = waiting_for_pull_request_review(&app, &bridge, &github, 43).await;
+    let both = sent("check_suite", json!([pr(44, 7, 7), own, own]));
+    let synced = json!({"ok": true, "synced": true, "run_ids": [run, second]});
+    assert_eq!(
+        github.sends(&bridge, "check_suite", "both", &both).await,
+        (200, synced)
+    );
+    let pr = app.read(&run).pull_request.unwrap();
+    let status = json!({
+        "repository": {"id": 7, "full_name": "acme/app"}, "state": "success",
+        "sha": "abc123", "branches": [{"name": pr.head_branch, "commit": {"sha": "abc123"}}],
+        "target_url": pr.url,
+    });
+    let before = app.forge.get_pull_request_calls(42);
+    let (_, answer) = github.sends(&bridge, "status", "status", &status).await;
+    assert!(answer["ignored"].is_string(), "{answer}");
+    assert_eq!(app.forge.get_pull_request_calls(42), before);
 }

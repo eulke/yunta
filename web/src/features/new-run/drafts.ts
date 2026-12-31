@@ -1,7 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { ProjectTarget } from "../../components/projectTargets";
 import type { RunView } from "../../protocol/generated";
 import { Draft } from "./draft";
-import { NewRun, type Target } from "./newRun";
+import { NewRun } from "./newRun";
 
 /**
  * The drafts one person has: one per project and workspace, and one per run they follow, so none
@@ -17,7 +18,7 @@ export class Drafts {
   ) {}
 
   /** The draft of a run in `target`. */
-  of(target: Target): Draft {
+  of(target: ProjectTarget): Draft {
     return kept(this.runs, targetKey(target), () => this.draft(NewRun.of(target)));
   }
 
@@ -25,9 +26,9 @@ export class Drafts {
    * The draft that follows `earlier`. It keeps one idempotency key until its run starts, so a
    * start sent again never starts two, and the next one after the same run is another.
    */
-  following(earlier: RunView, target: Target): Draft {
+  following(earlier: RunView): Draft {
     return kept(this.next, earlier.id, () => {
-      const model = NewRun.following(target, earlier, crypto.randomUUID());
+      const model = NewRun.following(earlier, crypto.randomUUID());
       const draft = this.draft(model);
       draft.onStarted(() => this.next.delete(earlier.id));
       return draft;
@@ -39,13 +40,13 @@ export class Drafts {
   }
 
   /** Forgets what is held for `target`, or for the run that follows `follows`. */
-  discard(target: Target, follows: string | null): void {
+  discard(target: Pick<ProjectTarget, "project" | "workspace">, follows: string | null): void {
     if (follows === null) this.runs.delete(targetKey(target));
     else this.next.delete(follows);
   }
 }
 
-function targetKey({ workspace, project }: Target): string {
+function targetKey({ workspace, project }: Pick<ProjectTarget, "project" | "workspace">): string {
   return JSON.stringify([workspace, project]);
 }
 

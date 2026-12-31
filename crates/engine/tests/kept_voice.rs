@@ -33,13 +33,13 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const CONFIG: &str = "version: 1
 limits:
   tokens_per_session: 500
-runners:
+agent_profiles:
   builder: { provider: claude, model: sonnet }
 ";
 
 const WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   read:

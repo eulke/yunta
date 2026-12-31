@@ -157,14 +157,15 @@ impl NewRuns {
         let unlisted = unlisted.filter(|_| !self.projects.iter().any(|p| p.name == opened));
         let listed = unlisted.chain(&self.projects).cloned().collect();
         let in_use = self.chosen.as_deref().unwrap_or(opened);
-        projects_to_pick(listed, in_use)
-            .into_iter()
+        let projects = projects_to_pick(listed, in_use);
+        projects
+            .iter()
             .map(|listed| {
                 let project = (listed.name != opened).then(|| listed.name.clone());
                 Row {
                     sign: RowSign::Choice(self.chosen == project),
                     takes: Some(Take::Project(project)),
-                    ..Row::of(listed.label())
+                    ..Row::of(listed.picker_label(&projects))
                 }
             })
             .collect()
@@ -1178,7 +1179,7 @@ impl TuiApp {
 
     /// The words of a way out in the terminal, which has no Workflow Studio: a workflow is its
     /// YAML in the editor, and the first one comes from a pack.
-    pub(crate) fn way_out_label(way_out: &WayOut) -> String {
+    pub(crate) fn way_out_label(way_out: &WayOut, offered: &[WayOut]) -> String {
         match way_out {
             WayOut::Elsewhere(RemediationAction::InspectWorkflow { workflow }) => {
                 if workflow.is_empty() {
@@ -1187,7 +1188,7 @@ impl TuiApp {
                     format!("Edit {workflow}.yaml")
                 }
             }
-            _ => way_out.to_string(),
+            _ => way_out.label_in(offered),
         }
     }
 
@@ -1490,17 +1491,24 @@ impl TuiApp {
             WayOut::Elsewhere(action) => action,
         };
         let project = self.new_runs.current().project.clone();
+        let agents = matches!(action, RemediationAction::EditExecution { .. });
         match action {
             RemediationAction::InitProject => self.arm_project_init_confirm(project),
             RemediationAction::CheckProviders => self.jump_cockpit_screen('7'),
             RemediationAction::RunMigrate => self.jump_cockpit_screen('M'),
-            RemediationAction::EditConfig { scope } => {
+            RemediationAction::EditConfig { scope }
+            | RemediationAction::EditExecution { scope } => {
                 let scope = Self::editable_settings_scope(&scope);
                 match (scope, project) {
                     (Some(SettingsScope::Project), Some(project)) => {
                         self.only_from(&project, "settings")
                     }
-                    (Some(scope), _) => self.open_settings_scope(scope),
+                    (Some(scope), _) => {
+                        if agents {
+                            self.config_state_mut(scope).fields.show_agent_profiles();
+                        }
+                        self.open_settings_scope(scope)
+                    }
                     (None, _) => UpdateOutcome::handled(Vec::new()),
                 }
             }

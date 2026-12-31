@@ -79,7 +79,7 @@ mod unix_process_marks {
             write(
                 &proj.join(".yunta/config.yaml"),
                 &format!(
-                    "version: 1\nproviders:\n  claude:\n    cli: claude\n    command: [\"{double}\", \"--script\", \"{script}\"]\nrunners:\n  builder:\n    provider: claude\n",
+                    "version: 1\nproviders:\n  claude:\n    cli: claude\n    command: [\"{double}\", \"--script\", \"{script}\"]\nagent_profiles:\n  builder:\n    provider: claude\n",
                     double = env!("CARGO_BIN_EXE_fake-claude"),
                     script = script.display(),
                 ),
@@ -106,7 +106,7 @@ mod unix_process_marks {
                 .save(
                     "wait",
                     &WorkflowPlace::Project,
-                    "version: 1\ndescription: Waits in its turn until the test lets it go\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  wait:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    prompt: Wait until you are let go.\n",
+                    "version: 1\ndescription: Waits in its turn until the test lets it go\ndefaults:\n  role: builder\n  on_failure: { \"*\": ask }\nnodes:\n  wait:\n    kind: agent\n    permissions: edit\n    scope: [notes/**]\n    prompt: Wait until you are let go.\n",
                     &ExpectedRevision::Absent,
                 )
                 .unwrap();

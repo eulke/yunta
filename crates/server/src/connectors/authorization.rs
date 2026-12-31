@@ -268,6 +268,7 @@ impl Program {
                 routes,
             },
             access: current.map(|e| e.access.clone()).unwrap_or_default(),
+            projects: current.map(|e| e.projects.clone()).unwrap_or_default(),
             bindings: current.map(|e| e.bindings.clone()).unwrap_or_default(),
             status: if current.is_some_and(|old| old.status == Status::Suspended) {
                 Status::Suspended
@@ -277,7 +278,7 @@ impl Program {
             review: current.map(|e| e.review.clone()).unwrap_or_default(),
         };
         entry.bump()?;
-        entry.bindings = self.bindings(&entry, &entry.policy, true)?;
+        entry.bindings = self.bindings(&entry, true)?;
         Ok(entry)
     }
 }

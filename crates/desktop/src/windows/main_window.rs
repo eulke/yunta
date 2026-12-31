@@ -271,6 +271,7 @@ impl MainWindow {
                 initial_theme,
                 cx,
             )
+            .into_form_field("Local repository path")
         });
 
         let conn_submit_url = connection.clone();
@@ -1745,9 +1746,9 @@ impl MainWindow {
                             div()
                                 .text_size(theme.scaled(12.5))
                                 .text_color(theme.ink_muted())
-                                .child("Enter a local git repository path or drop a project folder onto the left dock."),
+                                .child("Enter the absolute path of a local Git checkout or drop the folder on the left dock. The folder name becomes the project name."),
                         )
-                        .child(self.project_path_input.clone())
+                        .child(div().debug_selector(|| "project-picker-path".into()).child(self.project_path_input.clone()))
                         .child(
                             div()
                                 .flex()
@@ -1756,17 +1757,30 @@ impl MainWindow {
                                 .child(
                                     div()
                                         .id("project-picker-cancel")
+                                        .role(gpui::Role::Button)
+                                        .tab_index(0)
                                         .cursor_pointer()
                                         .px(theme.scaled(10.))
                                         .py(theme.scaled(5.))
                                         .text_color(theme.ink_muted())
                                         .text_size(theme.scaled(12.5))
                                         .child("Cancel")
-                                        .on_click(cx.listener(|this, _, w, cx| this.show_inbox(None, w, cx))),
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            if this.store.read(cx).main_window_shows_new_run() {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.needs_project_picker = false;
+                                                    cx.notify();
+                                                });
+                                            } else {
+                                                this.show_inbox(None, w, cx);
+                                            }
+                                        })),
                                 )
                                 .child(
                                     div()
                                         .id("project-picker-open-btn")
+                                        .role(gpui::Role::Button)
+                                        .tab_index(0)
                                         .cursor_pointer()
                                         .px(theme.space(Space::Md))
                                         .py(theme.space(Space::Xs))

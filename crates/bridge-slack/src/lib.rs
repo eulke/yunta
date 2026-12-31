@@ -746,7 +746,7 @@ async fn message_of_run(
         run_id: run_id.clone(),
     };
     let run: RunView = person.call("run.get", &of_run).await?;
-    let asks: Option<DecisionView> = match run.decisions.iter().find(|held| held.open) {
+    let asks: Option<DecisionView> = match run.decisions.iter().find(|held| held.asks_person()) {
         Some(held) => {
             let wanted = decision_params(run_id, &held.id);
             Some(person.call("decision.get", &wanted).await?)
@@ -1052,7 +1052,7 @@ async fn open_decision(
         run_id: run_id.clone(),
     };
     let run: RunView = person.bridge().call("run.get", &of_run).await?;
-    let mut open = run.decisions.into_iter().filter(|held| held.open);
+    let mut open = run.decisions.into_iter().filter(|held| held.asks_person());
     match (open.next(), open.next()) {
         (Some(only), None) => Ok(only.id),
         _ => Err(unknown),

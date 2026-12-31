@@ -1,4 +1,4 @@
-//! Who runs a step, in the inspector of a workflow: the runners of the project the app is on, and
+//! Who runs a step, in the inspector of a workflow: the roles of the project the app is on, and
 //! what each edit leaves in the draft.
 
 use yunta_domain::config::{parse_config, ConfigScope};
@@ -11,7 +11,7 @@ const WORKFLOW: &str = "flow";
 
 const SOURCE: &str = "version: 1
 defaults:
-  runner: builder
+  role: builder
 nodes:
   change:
     kind: agent
@@ -23,25 +23,31 @@ nodes:
     prompt: Look at it
   sort:
     kind: agent
-    runner: sorter
+    role: sorter
     after: [look]
     prompt: Sort it
 ";
 
 const PROJECT: &str = "version: 1
-runners:
+agent_profiles:
   builder: { provider: claude, model: opus }
   reviewer: { provider: codex, model: gpt-6.2-sol, effort: high }
   triage: { provider: claude, model: haiku }
 ";
 
-/// The window on [`SOURCE`], in a project with the runners of [`PROJECT`].
+/// The window on [`SOURCE`], in a project with the agent profiles of [`PROJECT`].
 fn studio(cx: &mut TestAppContext) -> Desk {
-    let project = parse_config(PROJECT, ConfigScope::Project).unwrap().config;
+    studio_with(cx, SOURCE, PROJECT.to_string())
+}
+
+fn studio_with(cx: &mut TestAppContext, source: &str, settings: String) -> Desk {
+    let project = parse_config(&settings, ConfigScope::Project)
+        .unwrap()
+        .config;
     let workflow = WorkflowSourceView {
         name: WORKFLOW.to_string(),
         place: WorkflowPlace::Project,
-        source: SOURCE.to_string(),
+        source: source.to_string(),
         revision: "rev-1".to_string(),
         inputs: Vec::new(),
         gates: BTreeMap::default(),
@@ -53,10 +59,10 @@ fn studio(cx: &mut TestAppContext) -> Desk {
         }
         Method::ConfigGet => Some(json!(ConfigGetResult::Source(ConfigSourceView {
             scope: params["scope"].as_str()?.to_string(),
-            source: PROJECT.to_string(),
+            source: settings.clone(),
             revision: Some("rev-1".to_string()),
         }))),
-        Method::ConfigEdit => Some(json!(form(PROJECT, ConfigScope::Project, &[], None).ok()?)),
+        Method::ConfigEdit => Some(json!(form(&settings, ConfigScope::Project, &[], None).ok()?)),
         Method::WorkflowGet => Some(json!(workflow)),
         _ => None,
     }));
@@ -88,7 +94,7 @@ impl Desk {
         let depth = head.len() - head.trim_start().len();
         let lines = source.lines().skip_while(|line| *line != head).skip(1);
         let lines = lines.take_while(|line| line.len() - line.trim_start().len() > depth);
-        let about = ["runner", "independence"];
+        let about = ["role", "independence"];
         let lines = lines.map(str::trim);
         lines
             .filter(|line| about.iter().any(|key| line.starts_with(key)))
@@ -108,7 +114,7 @@ impl Desk {
     }
 
     fn hint(&mut self) -> Option<String> {
-        self.find("wf-runner-hint").map(|at| at.says().to_string())
+        self.find("wf-role-hint").map(|at| at.says().to_string())
     }
 }
 
@@ -119,32 +125,32 @@ fn hint(runs: &str) -> Option<String> {
     ))
 }
 
-/// A step says the runner in force and what it runs in this project, and its list offers the
-/// runners of the project by the keys alone. Going back to the default of the workflow takes the
+/// A step says the role in force and what it runs in this project, and its list offers the
+/// roles of the project by the keys alone. Going back to the default of the workflow takes the
 /// name out of the step.
 ///
-/// Reached by: `crates/desktop/src/views/canvas/runners.rs`,
-/// `crates/render/src/project_runners.rs`, `crates/domain/src/edit.rs`
+/// Reached by: `crates/desktop/src/views/canvas/roles.rs`,
+/// `crates/render/src/project_agent_profiles.rs`, `crates/domain/src/edit.rs`
 #[gpui::test]
-fn a_step_picks_among_the_runners_of_the_project(cx: &mut TestAppContext) {
+fn a_step_picks_among_the_roles_of_the_project(cx: &mut TestAppContext) {
     let mut desk = studio(cx);
-    let control = desk.at("wf-default-runner");
+    let control = desk.at("wf-default-role");
     assert_eq!(
         control.label,
-        "Default runner: builder, Opus 5.6 · High, Claude Code"
+        "Default role: builder, Opus 5.6 · High, Claude Code"
     );
     assert_eq!(desk.hint(), hint("it runs Opus 5.6"));
 
     desk.select("change");
     assert_eq!(
-        desk.at("wf-runner").label,
-        "Runner: builder, the workflow's default, Opus 5.6 · High, Claude Code"
+        desk.at("wf-role").label,
+        "Role: builder, the workflow's default, Opus 5.6 · High, Claude Code"
     );
     assert!(
         desk.find("wf-add-reviewer").is_none(),
         "a step that writes has no reviewers"
     );
-    desk.click("wf-runner");
+    desk.click("wf-role");
     let (rows, picked) = desk.offers();
     assert_eq!(
         rows,
@@ -158,11 +164,11 @@ fn a_step_picks_among_the_runners_of_the_project(cx: &mut TestAppContext) {
     assert_eq!(picked.as_deref(), Some("Workflow default"));
     assert_eq!(desk.focused().id, "wf-pick-none");
     desk.press("down down enter");
-    assert_eq!(desk.says_in_yaml(Some("change")), ["runner: reviewer"]);
+    assert_eq!(desk.says_in_yaml(Some("change")), ["role: reviewer"]);
     let control = desk.focused();
-    assert_eq!(control.label, "Runner: reviewer, GPT 6.2 Sol · High, Codex");
+    assert_eq!(control.label, "Role: reviewer, GPT 6.2 Sol · High, Codex");
     assert_eq!(desk.hint(), hint("it runs GPT 6.2 Sol"));
-    desk.click("wf-runner");
+    desk.click("wf-role");
     desk.click("wf-pick-none");
     assert!(desk.says_in_yaml(Some("change")).is_empty());
 
@@ -171,26 +177,26 @@ fn a_step_picks_among_the_runners_of_the_project(cx: &mut TestAppContext) {
         cx.notify();
     });
     desk.settle();
-    desk.click("wf-default-runner");
+    desk.click("wf-default-role");
     desk.click("wf-pick-triage");
-    assert_eq!(desk.says_in_yaml(None), ["runner: triage"]);
+    assert_eq!(desk.says_in_yaml(None), ["role: triage"]);
     assert_eq!(desk.hint(), hint("it runs Haiku 5.5"));
 }
 
-/// A step that only reads takes reviewers. Two of them are a list in place of the runner, which
-/// one undo takes back, and one of them is the runner again.
+/// A step that only reads takes reviewers. Two of them are a list in place of the role, which
+/// one undo takes back, and one of them is the role again.
 ///
-/// Reached by: `crates/desktop/src/views/canvas/runners.rs`,
-/// `crates/render/src/project_runners.rs`, `crates/domain/src/edit.rs`
+/// Reached by: `crates/desktop/src/views/canvas/roles.rs`,
+/// `crates/render/src/project_agent_profiles.rs`, `crates/domain/src/edit.rs`
 #[gpui::test]
 fn a_step_that_reads_takes_reviewers(cx: &mut TestAppContext) {
     let mut desk = studio(cx);
     desk.select("look");
-    desk.click("wf-runner");
+    desk.click("wf-role");
     desk.click("wf-pick-triage");
     desk.click("wf-add-reviewer");
     desk.click("wf-pick-reviewer");
-    let two = ["runners: [\"triage\", \"reviewer\"]"];
+    let two = ["roles: [\"triage\", \"reviewer\"]"];
     assert_eq!(desk.says_in_yaml(Some("look")), two);
     assert_eq!(desk.hint(), hint("they run Haiku 5.5 and GPT 6.2 Sol"));
     let reviewers = [0, 1].map(|at| desk.at(&format!("wf-reviewer-{at}")).label);
@@ -206,35 +212,59 @@ fn a_step_that_reads_takes_reviewers(cx: &mut TestAppContext) {
         cx.notify();
     });
     desk.settle();
-    assert_eq!(desk.says_in_yaml(Some("look")), ["runner: triage"]);
+    assert_eq!(desk.says_in_yaml(Some("look")), ["role: triage"]);
 
     desk.click("wf-add-reviewer");
     desk.click("wf-pick-reviewer");
     desk.click("wf-remove-reviewer-0");
-    assert_eq!(desk.says_in_yaml(Some("look")), ["runner: reviewer"]);
+    assert_eq!(desk.says_in_yaml(Some("look")), ["role: reviewer"]);
 }
 
-/// A runner the project lacks stays in the step as it is written, marked, since the workflow can
-/// be right for another project. The list goes to the runners in Settings.
+/// A role the project lacks stays in the step as it is written, marked, since the workflow can
+/// be right for another project. The list goes to the agent profiles in Settings.
 ///
-/// Reached by: `crates/desktop/src/views/canvas/runners.rs`,
-/// `crates/render/src/project_runners.rs`
+/// Reached by: `crates/desktop/src/views/canvas/roles.rs`,
+/// `crates/render/src/project_agent_profiles.rs`
 #[gpui::test]
-fn a_runner_the_project_lacks_stays_marked(cx: &mut TestAppContext) {
+fn a_role_the_project_lacks_stays_marked(cx: &mut TestAppContext) {
     let mut desk = studio(cx);
     desk.select("sort");
     assert_eq!(
-        desk.at("wf-runner").label,
-        "Runner: sorter. Not in this project"
+        desk.at("wf-role").label,
+        "Role: sorter. Not in this project"
     );
     assert_eq!(desk.hint(), None);
-    desk.click("wf-runner");
+    desk.click("wf-role");
     let picked = desk.offers().1;
     assert_eq!(picked.as_deref(), Some("sorter. Not in this project"));
     desk.press("escape");
-    assert_eq!(desk.focused().id, "wf-runner", "Escape goes back");
-    assert_eq!(desk.says_in_yaml(Some("sort")), ["runner: sorter"]);
-    desk.click("wf-runner");
+    assert_eq!(desk.focused().id, "wf-role", "Escape goes back");
+    assert_eq!(desk.says_in_yaml(Some("sort")), ["role: sorter"]);
+    desk.click("wf-role");
     desk.click("wf-open-settings");
-    desk.at("runners-lead");
+    desk.at("agent-profiles-lead");
+}
+
+/// The picker shows what fills each role in this project and records the role in the workflow.
+/// Reached by: `crates/desktop/src/views/canvas/roles.rs`, `crates/render/src/project_agent_profiles.rs`, `crates/domain/src/roles.rs`
+#[gpui::test]
+fn an_assignment_takes_priority_over_a_workflow_default(cx: &mut TestAppContext) {
+    let source = SOURCE.replace("role: builder",
+        "role: writer\n  roles:\n    writer: {cli: codex, model: gpt-6.2-sol}\n    looker: {cli: codex, model: gpt-6.2-sol}");
+    let mut desk = studio_with(
+        cx,
+        &source,
+        format!("{PROJECT}assignments:\n  writer: triage\n"),
+    );
+    assert!(desk.at("wf-default-role").label.contains("Haiku 5.5"));
+    assert_eq!(
+        desk.hint().as_deref(),
+        Some("writer → triage, project assignment")
+    );
+    desk.click("wf-default-role");
+    desk.click("wf-pick-looker");
+    assert!(desk
+        .says_in_yaml(None)
+        .contains(&"role: looker".to_string()));
+    assert_eq!(desk.hint().as_deref(), Some("looker, workflow default"));
 }

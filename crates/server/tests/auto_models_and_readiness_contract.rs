@@ -105,7 +105,7 @@ fn init_empty_git_repo(tmp: &TempDir, name: &str) -> PathBuf {
     repo
 }
 
-fn simple_agent_workflow(runner: &str) -> String {
+fn simple_agent_workflow(agent_profile: &str) -> String {
     format!(
         r#"version: 1
 description: Simple agent workflow
@@ -114,7 +114,7 @@ defaults:
 nodes:
   work:
     kind: agent
-    runner: {runner}
+    role: {agent_profile}
     permissions: read
     prompt: Do the work.
     criteria:
@@ -294,7 +294,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     // Corrupt project YAML (invalid effort on claude).
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    effort: ultra\n",
+        "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    effort: ultra\n",
     )
     .unwrap();
     // Corrupt person YAML as well.
@@ -302,7 +302,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
 
     // Daemon boot config loading stays tolerant so clients can connect and repair config.
     let boot_cfg = load_effective_config(&repo, &person, &tmp.path().join("home"));
-    assert!(boot_cfg.run.runners.is_empty());
+    assert!(boot_cfg.run.agent_profiles.is_empty());
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Engine::open(
@@ -474,8 +474,8 @@ async fn org_policy_enforces_models_and_providers_across_primary_fallback_call_r
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
-  auto-runner:
+agent_profiles:
+  auto-agent-profile:
     provider: claude
   pinned-ok:
     provider: claude
@@ -491,7 +491,7 @@ runners:
     .unwrap();
     std::fs::write(
         repo.join(".yunta/workflows/auto-wf.yaml"),
-        simple_agent_workflow("auto-runner"),
+        simple_agent_workflow("auto-agent-profile"),
     )
     .unwrap();
     std::fs::write(
@@ -502,7 +502,7 @@ runners:
     std::fs::write(
         repo.join(".yunta/workflows/parent-call.yaml"),
         r#"version: 1
-description: Calls child workflow with disallowed runner
+description: Calls child workflow with disallowed agent profile
 defaults:
   on_failure: { "*": ask }
 nodes:
@@ -519,7 +519,7 @@ nodes:
     .unwrap();
     std::fs::write(
         repo.join(".yunta/workflows/merge-repair.yaml"),
-        simple_agent_workflow("auto-runner"),
+        simple_agent_workflow("auto-agent-profile"),
     )
     .unwrap();
 
@@ -576,7 +576,7 @@ nodes:
         .unwrap();
     engine.set_active_policy(Some(policy));
 
-    // 1. Primary auto runner (`model: None`) refused in BOTH `run.preflight` AND `run.start`.
+    // 1. Primary auto agent profile (`model: None`) refused in BOTH `run.preflight` AND `run.start`.
     let pf_auto: PreflightReport = serde_json::from_value(
         call_rpc(
             &disp,
@@ -600,14 +600,14 @@ nodes:
         json!({ "workflow": "auto-wf" }),
     )
     .await
-    .expect_err("auto runner under models_allow must be refused");
+    .expect_err("auto agent profile under models_allow must be refused");
     assert_eq!(start_auto_err.code, ErrorCode::Refused);
     assert_eq!(
         PreflightReport::of_refusal(&start_auto_err).as_ref(),
         Some(&pf_auto)
     );
 
-    // 2. Transitive `RunnerConfig.fallback` chain refused in BOTH `run.preflight` AND `run.start`.
+    // 2. Transitive `AgentProfile.fallback` chain refused in BOTH `run.preflight` AND `run.start`.
     let pf_fb: PreflightReport = serde_json::from_value(
         call_rpc(
             &disp,
@@ -636,7 +636,7 @@ nodes:
         json!({ "workflow": "fallback-wf" }),
     )
     .await
-    .expect_err("disallowed transitive fallback runner must be refused");
+    .expect_err("disallowed transitive fallback agent profile must be refused");
     assert_eq!(start_fb_err.code, ErrorCode::Refused);
     assert_eq!(
         PreflightReport::of_refusal(&start_fb_err).as_ref(),
@@ -667,14 +667,14 @@ nodes:
         json!({ "workflow": "parent-call" }),
     )
     .await
-    .expect_err("disallowed called child workflow runner must be refused");
+    .expect_err("disallowed called child workflow agent profile must be refused");
     assert_eq!(start_call_err.code, ErrorCode::Refused);
     assert_eq!(
         PreflightReport::of_refusal(&start_call_err).as_ref(),
         Some(&pf_call)
     );
 
-    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed, for a
+    // 4. Bare-provider `run.resume --agent-profile codex` (not in `config.agent_profiles`) fails closed, for a
     //    run whose step failed and is there to take.
     let quota = ProtocolTestMode::AlwaysQuotaExhausted;
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -694,10 +694,10 @@ nodes:
         &disp,
         &local_admin(),
         "run.resume",
-        json!({ "run_id": failed_run["id"], "runner_override": "codex" }),
+        json!({ "run_id": failed_run["id"], "agent_profile_override": "codex" }),
     )
     .await
-    .expect_err("bare-provider run.resume --runner codex must fail closed");
+    .expect_err("bare-provider run.resume --agent-profile codex must fail closed");
     assert_eq!(resume_err.code, ErrorCode::Refused);
     assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
 
@@ -847,7 +847,7 @@ nodes:
   work:
     kind: agent
     after: [approve]
-    runner: auto-runner
+    role: auto-agent-profile
     permissions: read
     prompt: Execute after approval.
     criteria:
@@ -1073,7 +1073,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
         std::fs::write(
             repo.join(".yunta/config.yaml"),
             format!(
-                "version: 1\nrunners:\n  builder:\n    provider: claude\n{cfg_model_line}    effort: high\n"
+                "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n{cfg_model_line}    effort: high\n"
             ),
         )
         .unwrap();
@@ -1211,7 +1211,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
     }
 }
 
-/// Provider status carries the runner's icon and keeps its instructions private.
+/// Provider status carries the agent profile's icon and keeps its instructions private.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
@@ -1227,7 +1227,7 @@ async fn config_save_rbac_remote_viewer_provider_models_and_lossless_config_migr
 version: 1
 providers:
   local: { acp: [/private/path/to/agent, private-argument], hosts: [api.example.com, "https://secret@private.invalid"] }
-runners:
+agent_profiles:
   specialist: { provider: local, model: custom-fixed, icon: fox, personality: Check edge cases. }
   builder:
     # Starter pin to remove
@@ -1245,7 +1245,7 @@ commands:
     std::fs::write(repo.join(".yunta/config.yaml"), project_yaml).unwrap();
     std::fs::write(
         person.join("config.yaml"),
-        "version: 1\nrunners:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        "version: 1\nagent_profiles:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
     )
     .unwrap();
 
@@ -1265,7 +1265,7 @@ commands:
 providers:
   claude: {acp: [/private/agent, private-argument], hosts: [api.example.com]}
   team: {cli: claude, command: [/private/wrapper, private-argument], hosts: [api.example.com, api.anthropic.com]}
-runners:
+agent_profiles:
   custom: {provider: claude, model: haiku}
   fast: {provider: team, model: haiku}
 "#,
@@ -1277,10 +1277,10 @@ runners:
     let custom = statuses.iter().find(|p| p.id == "claude").unwrap();
     assert_eq!(custom.binary, "agent");
     // An agent the profile names has no families: its `haiku` is one model.
-    assert_eq!(custom.runner_models["custom"].label, "haiku");
+    assert_eq!(custom.agent_profile_models["custom"].label, "haiku");
     let team = statuses.iter().find(|p| p.id == "team").unwrap();
     assert_eq!(team.binary, "wrapper");
-    assert_eq!(team.runner_models["fast"].label, "Latest Haiku");
+    assert_eq!(team.agent_profile_models["fast"].label, "Latest Haiku");
     assert_eq!(custom.hosts, ["api.example.com"]);
     assert!(team.hosts.iter().any(|h| h == "api.example.com"));
     assert_eq!(
@@ -1434,7 +1434,7 @@ runners:
             .iter()
             .find(|p| p["id"] == "local")
             .unwrap();
-        let specialist = &custom["runner_models"]["specialist"];
+        let specialist = &custom["agent_profile_models"]["specialist"];
         assert_eq!(specialist["rule"]["id"], "custom-fixed");
         assert_eq!(specialist["icon"], "fox");
         assert!(!report.to_string().contains("Check edge cases."));
@@ -1592,7 +1592,8 @@ fn sanitize_config_layer_error_redacts_server_layers_and_project_abs_paths_remot
 }
 
 #[tokio::test]
-async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_runner_errors() {
+async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_agent_profile_errors(
+) {
     let tmp = TempDir::new().unwrap();
     let repo = init_empty_git_repo(&tmp, "io-and-ingest");
     let person = tmp.path().join("person");
@@ -1707,7 +1708,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
     std::fs::remove_dir_all(repo.join(".yunta/config.yaml")).unwrap();
 
     // 3. Cross-layer custom provider `cli: antigravity` in person config + invalid effort `max` on
-    //    a fallback-only runner, and on a model of a list, in project config is caught by BOTH
+    //    a fallback-only agent profile, and on a model of a list, in project config is caught by BOTH
     //    `config.check` AND `run.preflight`.
     std::fs::write(
         person.join("config.yaml"),
@@ -1717,7 +1718,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: claude
     fallback: [backup, corp-agy/gemini-4-neon:max]
@@ -1734,13 +1735,13 @@ runners:
     )
     .unwrap();
     assert!(!cross_chk.ok);
-    for runner in ["`backup`", "`builder`"] {
+    for agent_profile in ["`backup`", "`builder`"] {
         assert!(
             cross_chk
                 .diagnostics
                 .iter()
-                .any(|d| d.rule == "invalid-effort" && d.message.contains(runner)),
-            "config.check must catch the cross-layer invalid effort of {runner}: {:?}",
+                .any(|d| d.rule == "invalid-effort" && d.message.contains(agent_profile)),
+            "config.check must catch the cross-layer invalid effort of {agent_profile}: {:?}",
             cross_chk.diagnostics
         );
     }
@@ -1765,10 +1766,10 @@ runners:
         cross_pf.issues
     );
 
-    // 4. Preflight populates `errors` alongside `MissingRunners` and ignores unused `runners` overrides.
+    // 4. Preflight populates `errors` alongside `MissingAgentProfiles` and ignores unused `agent_profiles` overrides.
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  other:\n    provider: claude\n",
+        "version: 1\nagent_profiles:\n  other:\n    provider: claude\n",
     )
     .unwrap();
     let missing_pf: PreflightReport = serde_json::from_value(
@@ -1786,7 +1787,7 @@ runners:
     assert!(missing_pf
         .issues
         .iter()
-        .any(|i| matches!(&i.kind, PreflightIssueKind::MissingRunners { runners } if runners == &vec!["builder".to_string()])));
+        .any(|i| matches!(&i.kind, PreflightIssueKind::MissingAgentProfiles { agent_profiles } if agent_profiles == &vec!["builder".to_string()])));
 }
 
 /// The CLIs of the server's machine start for its own people and for an administrator of the whole
@@ -1954,12 +1955,12 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
     let passes = [
         (
             "stale-valid",
-            "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
-            "version: 1\nrunners:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+            "version: 1\nagent_profiles:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
         ),
         (
             "invalid-layers",
-            "version: 1\nrunners:\n  builder:\n    provider: claude\n    effort: bogus-level\n",
+            "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    effort: bogus-level\n",
             "version: 1\nunknown_person_top_key: 42\n",
         ),
     ];

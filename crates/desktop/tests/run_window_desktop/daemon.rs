@@ -544,7 +544,7 @@ impl ScriptDaemon {
             }
             Method::ConfigGet if !sent.params["scope"].is_null() => Ok(json!({
                 "scope": sent.params["scope"],
-                "source": runners()?.source,
+                "source": agent_profiles()?.source,
                 "revision": "rev",
             })),
             Method::ConfigEdit => {
@@ -674,13 +674,13 @@ impl DesktopTransport for ScriptDaemon {
     }
 }
 
-/// The runners of the project, as its Settings read them.
-fn runners() -> Result<ConfigForm, ProtocolError> {
-    let runners = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
-        path: vec!["runners".into(), name.into()],
+/// The agent profiles of the project, as its Settings read them.
+fn agent_profiles() -> Result<ConfigForm, ProtocolError> {
+    let agent_profiles = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
+        path: vec!["agent_profiles".into(), name.into()],
         value: json!({ "provider": "claude", "model": "opus" }),
     });
-    form("", ConfigScope::Project, &runners, None)
+    form("", ConfigScope::Project, &agent_profiles, None)
         .map_err(|error| refusal(ErrorCode::Internal, &error.to_string()))
 }
 

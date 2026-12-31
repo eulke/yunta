@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_domain::event::{Event, EventBody, RunStatus, StopReason, Surface};
-use yunta_domain::id::{OptionId, RunnerName, Timestamp};
+use yunta_domain::id::{AgentName, OptionId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -778,14 +778,14 @@ nodes:
 }
 
 #[tokio::test]
-async fn org_policy_denies_called_workflow_runner_at_preflight_start_and_continuation() {
+async fn org_policy_denies_called_workflow_agent_profile_at_preflight_start_and_continuation() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let data = tmp.path().join("data");
     let person = tmp.path().join("person");
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   allowed-claude:
     provider: claude
     model: claude-sonnet-4-6
@@ -794,13 +794,13 @@ runners:
     model: gpt-5-codex
 "#;
     let sub_denied = r#"version: 1
-description: Child workflow using a policy-denied provider runner
+description: Child workflow using a policy-denied provider agent profile
 defaults:
   on_failure: { "*": ask }
 nodes:
   work:
     kind: agent
-    runner: denied-codex
+    role: denied-codex
     permissions: read
     prompt: "inspect"
   settle:
@@ -832,7 +832,7 @@ nodes:
   work:
     kind: agent
     after: [approve]
-    runner: denied-codex
+    role: denied-codex
     permissions: read
     prompt: "inspect"
   settle:
@@ -879,7 +879,7 @@ nodes:
     )
     .await;
 
-    // 1. Preflight and run.start both refuse the called workflow's disallowed runner.
+    // 1. Preflight and run.start both refuse the called workflow's disallowed agent profile.
     let preflight: PreflightReport = rpc_ok(
         &disp,
         &admin,
@@ -890,7 +890,10 @@ nodes:
         }),
     )
     .await;
-    assert!(!preflight.ok(), "preflight must reject denied child runner");
+    assert!(
+        !preflight.ok(),
+        "preflight must reject denied child agent profile"
+    );
 
     let start_err = rpc_call(
         &disp,
@@ -902,7 +905,7 @@ nodes:
         }),
     )
     .await
-    .expect_err("run.start must reject denied child runner");
+    .expect_err("run.start must reject denied child agent profile");
     assert_eq!(start_err.code, ErrorCode::Refused);
 
     // 2. Policy tightened while paused inside a called workflow gate blocks continuation.
@@ -954,7 +957,7 @@ nodes:
         }),
     )
     .await
-    .expect_err("tightened org policy must refuse continuing into denied child runner");
+    .expect_err("tightened org policy must refuse continuing into denied child agent profile");
     assert_eq!(cont_err.code, ErrorCode::Refused);
 }
 
@@ -1722,14 +1725,14 @@ nodes:
 }
 
 #[tokio::test]
-async fn hierarchical_runner_overrides_apply_per_call_path_and_enforce_org_policy() {
+async fn hierarchical_agent_profile_overrides_apply_per_call_path_and_enforce_org_policy() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let data = tmp.path().join("data");
     let person = tmp.path().join("person");
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   allowed-claude:
     provider: claude
     model: claude-sonnet-4-6
@@ -1738,7 +1741,7 @@ runners:
     model: gpt-5.3-codex
 "#;
     let worker_wf = r#"version: 1
-description: Worker with undeclared runner that must be overridden per call path
+description: Worker with undeclared agent profile that must be overridden per call path
 defaults:
   on_failure: { "*": ask }
 nodes:
@@ -1750,7 +1753,7 @@ nodes:
   build:
     kind: agent
     after: [gate]
-    runner: missing-runner
+    role: missing-agent-profile
     permissions: edit
     scope: ["*"]
     prompt: "noop"
@@ -1773,7 +1776,7 @@ nodes:
     let disp = build_dispatcher(&repo, &data, &person);
     let admin = AuthContext::local_admin("alice".into());
 
-    // Without overrides, preflight rejects `missing-runner` in called workflow.
+    // Without overrides, preflight rejects `missing-agent-profile` in called workflow.
     let raw_pre: PreflightReport = rpc_ok(
         &disp,
         &admin,
@@ -1786,15 +1789,15 @@ nodes:
     .await;
     assert!(!raw_pre.ok());
 
-    // Overriding both call paths to `allowed-claude` resolves the undeclared runner at preflight.
-    let mut good_runners = BTreeMap::new();
-    good_runners.insert(
+    // Overriding both call paths to `allowed-claude` resolves the undeclared agent profile at preflight.
+    let mut good_agent_profiles = BTreeMap::new();
+    good_agent_profiles.insert(
         "sub-a/build".to_string(),
-        RunnerName::parse("allowed-claude").unwrap(),
+        AgentName::parse("allowed-claude").unwrap(),
     );
-    good_runners.insert(
+    good_agent_profiles.insert(
         "sub-b/build".to_string(),
-        RunnerName::parse("allowed-claude").unwrap(),
+        AgentName::parse("allowed-claude").unwrap(),
     );
     let good_pre: PreflightReport = rpc_ok(
         &disp,
@@ -1802,7 +1805,7 @@ nodes:
         "run.preflight",
         json!(RunRequest {
             workflow: "parent".into(),
-            runners: good_runners,
+            agent_profiles: good_agent_profiles,
             ..Default::default()
         }),
     )
@@ -1811,21 +1814,21 @@ nodes:
         !good_pre
             .issues
             .iter()
-            .any(|issue| matches!(issue.kind, PreflightIssueKind::MissingRunners { .. })),
-        "per-call-path runner overrides should replace undeclared child runner, got: {:?}",
+            .any(|issue| matches!(issue.kind, PreflightIssueKind::MissingAgentProfiles { .. })),
+        "per-call-path agent profile overrides should replace undeclared child agent profile, got: {:?}",
         good_pre.issues
     );
 
-    // Start a run with `--runner sub-a/build=denied-codex --runner sub-b/build=allowed-claude`
+    // Start a run with `--agent-profile sub-a/build=denied-codex --agent-profile sub-b/build=allowed-claude`
     // before tightening org policy; it pauses at `sub-a/gate`.
-    let mut mixed_runners = BTreeMap::new();
-    mixed_runners.insert(
+    let mut mixed_agent_profiles = BTreeMap::new();
+    mixed_agent_profiles.insert(
         "sub-a/build".to_string(),
-        RunnerName::parse("denied-codex").unwrap(),
+        AgentName::parse("denied-codex").unwrap(),
     );
-    mixed_runners.insert(
+    mixed_agent_profiles.insert(
         "sub-b/build".to_string(),
-        RunnerName::parse("allowed-claude").unwrap(),
+        AgentName::parse("allowed-claude").unwrap(),
     );
     let paused: RunView = rpc_ok(
         &disp,
@@ -1833,7 +1836,7 @@ nodes:
         "run.start",
         json!(RunRequest {
             workflow: "parent".into(),
-            runners: mixed_runners.clone(),
+            agent_profiles: mixed_agent_profiles.clone(),
             ..Default::default()
         }),
     )
@@ -1856,7 +1859,7 @@ nodes:
         "run.preflight",
         json!(RunRequest {
             workflow: "parent".into(),
-            runners: mixed_runners.clone(),
+            agent_profiles: mixed_agent_profiles.clone(),
             ..Default::default()
         }),
     )
@@ -1868,7 +1871,7 @@ nodes:
         "run.start",
         json!(RunRequest {
             workflow: "parent".into(),
-            runners: mixed_runners,
+            agent_profiles: mixed_agent_profiles,
             ..Default::default()
         }),
     )
@@ -2195,7 +2198,7 @@ async fn recursive_call_outputs_doc_expressions_and_adoption_level_call_tasks_ho
     let person = tmp.path().join("person");
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   dev:
     provider: claude
     model: claude-sonnet-4-6
@@ -2242,7 +2245,7 @@ defaults:
 nodes:
   planner:
     kind: agent
-    runner: dev
+    role: dev
     outputs:
       tasks: tasks
     prompt: "plan"
@@ -2256,7 +2259,7 @@ defaults:
 nodes:
   planner:
     kind: agent
-    runner: dev
+    role: dev
     outputs:
       tasks: tasks
     prompt: "plan"
@@ -2624,7 +2627,7 @@ async fn adoption_level_0_enforces_test_paths_on_forwarded_plan_at_consuming_chi
 workspace:
   test_paths:
     - "tests/**"
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -2639,7 +2642,7 @@ inputs:
 nodes:
   run-tasks:
     kind: tasks
-    runner: coder
+    role: coder
     plan: inputs.plan
 "#;
     let root_wf = r#"version: 1
@@ -2649,7 +2652,7 @@ defaults:
 nodes:
   planner:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Produce a plan"
     outputs:
@@ -2730,7 +2733,7 @@ async fn agent_evidence_error_stops_run_durably_without_dangling_node_started() 
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -2742,7 +2745,7 @@ defaults:
 nodes:
   planner:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Produce a plan"
     outputs:
@@ -2755,7 +2758,7 @@ nodes:
       - { id: go, label: Continue }
   worker:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     after: [pause]
     prompt: "Review work"
@@ -2867,7 +2870,7 @@ async fn restored_middle_call_discovers_unentered_leaf_after_middle_deleted_on_d
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -2987,7 +2990,7 @@ async fn byte_identical_sibling_plans_deliver_notes_only_to_reviewed_producer() 
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -3001,7 +3004,7 @@ outputs:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Produce plan"
     outputs:
@@ -3028,12 +3031,12 @@ nodes:
       - { id: approve, label: Approve }
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-b]
     plan: nodes.call-a.tasks
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     after: [exec-a]
     plan: nodes.call-b.tasks
 "#;
@@ -3135,7 +3138,7 @@ async fn policy_enabled_interrupted_run_recovery_stops_on_missing_call_blob() {
     let cfg = r#"version: 1
 commands:
   noop: "true"
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -3276,7 +3279,7 @@ async fn child_prompt_file_is_cited_in_receipt_and_fails_run_verify_when_missing
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -3288,7 +3291,7 @@ defaults:
 nodes:
   worker:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: { file: prompts/child.md }
     outputs:
@@ -3424,7 +3427,7 @@ async fn qualified_shown_notes_route_per_slot_across_byte_identical_sibling_plan
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -3438,7 +3441,7 @@ outputs:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Produce plan"
     outputs:
@@ -3465,12 +3468,12 @@ nodes:
       - { id: approve, label: Approve }
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-both]
     plan: nodes.call-a.tasks
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     after: [exec-a]
     plan: nodes.call-b.tasks
 "#;
@@ -3829,7 +3832,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn policy_enabled_root_runner_override_survives_first_drive_and_continuation() {
+async fn policy_enabled_root_agent_profile_override_survives_first_drive_and_continuation() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let data = tmp.path().join("data");
@@ -3839,23 +3842,23 @@ async fn policy_enabled_root_runner_override_survives_first_drive_and_continuati
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
-  denied-runner:
+agent_profiles:
+  denied-agent-profile:
     provider: codex
     model: gpt-5.3-codex
-  allowed-runner:
+  allowed-agent-profile:
     provider: claude
     model: claude-sonnet-4-6
 "#;
     let root_wf = r#"version: 1
-description: Root workflow declaring a policy-denied runner overridden at start
+description: Root workflow declaring a policy-denied agent profile overridden at start
 defaults:
-  runner: denied-runner
+  role: denied-agent-profile
   on_failure: { "*": ask }
 nodes:
   work-a:
     kind: agent
-    runner: denied-runner
+    role: denied-agent-profile
     permissions: read
     prompt: "First step"
     outputs:
@@ -3886,14 +3889,14 @@ nodes:
     disp.engine().set_active_policy(Some(pol));
     let admin = AuthContext::local_admin("alice".into());
 
-    let mut runners = BTreeMap::new();
-    runners.insert(
+    let mut agent_profiles = BTreeMap::new();
+    agent_profiles.insert(
         "*".to_string(),
-        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+        yunta_domain::id::AgentName::parse("allowed-agent-profile").unwrap(),
     );
-    runners.insert(
+    agent_profiles.insert(
         "work-a".to_string(),
-        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+        yunta_domain::id::AgentName::parse("allowed-agent-profile").unwrap(),
     );
     let paused: RunView = rpc_ok(
         &disp,
@@ -3901,7 +3904,7 @@ nodes:
         "run.start",
         json!(RunRequest {
             workflow: "root-wf".into(),
-            runners,
+            agent_profiles,
             ..Default::default()
         }),
     )
@@ -3909,7 +3912,7 @@ nodes:
     assert_eq!(
         paused.status,
         RunStatus::Waiting,
-        "root workflow with allowed runner override must pass start and first drive under policy"
+        "root workflow with allowed agent profile override must pass start and first drive under policy"
     );
     let dec_id = paused
         .decisions
@@ -3940,7 +3943,7 @@ nodes:
     assert_eq!(
         finished.status,
         RunStatus::Finished,
-        "policy-enabled continuation must preserve root runner overrides and finish cleanly"
+        "policy-enabled continuation must preserve root agent profile overrides and finish cleanly"
     );
 }
 
@@ -4151,7 +4154,7 @@ async fn qualified_shown_notes_validate_quote_and_route_disjoint_sibling_plans()
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -4165,7 +4168,7 @@ outputs:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "PLAN_ALPHA"
     outputs:
@@ -4180,7 +4183,7 @@ outputs:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "PLAN_BETA"
     outputs:
@@ -4207,12 +4210,12 @@ nodes:
       - { id: approve, label: Approve }
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-both]
     plan: nodes.call-a.tasks
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     after: [exec-a]
     plan: nodes.call-b.tasks
 "#;
@@ -4419,7 +4422,7 @@ async fn byte_identical_sibling_specs_isolate_qualified_proof_file_notes() {
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -4436,7 +4439,7 @@ outputs:
 nodes:
   write-spec:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "WRITE_SPEC"
     outputs:
@@ -4449,7 +4452,7 @@ defaults:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "WRITE_SHARED_PLAN"
     outputs:
@@ -4476,14 +4479,14 @@ nodes:
       - { id: approve-b, label: Approve B }
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-specs]
     when: gates.review-specs == "approve-a"
     plan: nodes.plan.tasks
     spec: nodes.spec-a.spec
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-specs]
     when: gates.review-specs == "approve-b"
     plan: nodes.plan.tasks
@@ -4651,7 +4654,7 @@ async fn explicit_revision_route_delivers_qualified_proof_file_notes_only_to_own
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -4670,7 +4673,7 @@ outputs:
 nodes:
   write-spec:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "WRITE_SPEC ${inputs.tag}"
     outputs:
@@ -4683,7 +4686,7 @@ defaults:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "WRITE_PLAN"
     outputs:
@@ -4872,7 +4875,7 @@ async fn spec_only_gate_with_distinct_plans_delivers_continuing_proof_file_notes
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -4890,14 +4893,14 @@ outputs:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "PLAN_${inputs.tag}"
     outputs:
       tasks: tasks
   write-spec:
     kind: agent
-    runner: coder
+    role: coder
     after: [plan]
     permissions: read
     prompt: "SPEC_${inputs.tag}"
@@ -4916,7 +4919,7 @@ inputs:
 nodes:
   work:
     kind: tasks
-    runner: coder
+    role: coder
     plan: inputs.plan
     spec: inputs.spec
 "#;
@@ -4945,7 +4948,7 @@ nodes:
       - { id: approve, label: Approve }
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     after: [review-specs]
     plan: nodes.call-a.tasks
     spec: nodes.call-a.spec
@@ -5134,35 +5137,35 @@ async fn continuation_policy_resolves_distinct_recorded_definitions_per_call_pat
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
-  denied-runner:
+agent_profiles:
+  denied-agent-profile:
     provider: codex
     model: gpt-5.3-codex
-  allowed-runner:
+  allowed-agent-profile:
     provider: claude
     model: claude-sonnet-4-6
 "#;
     let worker_allowed = r#"version: 1
-description: Worker using allowed runner
+description: Worker using allowed agent profile
 defaults:
   on_failure: { "*": ask }
 nodes:
   step:
     kind: agent
-    runner: allowed-runner
+    role: allowed-agent-profile
     permissions: read
     prompt: "Run allowed step"
     outputs:
       note: text
 "#;
     let worker_denied = r#"version: 1
-description: Worker changed to denied runner
+description: Worker changed to denied agent profile
 defaults:
   on_failure: { "*": ask }
 nodes:
   step:
     kind: agent
-    runner: denied-runner
+    role: denied-agent-profile
     permissions: read
     prompt: "Run denied step"
     outputs:
@@ -5194,7 +5197,7 @@ nodes:
       - { id: done, label: Done }
   finish:
     kind: agent
-    runner: allowed-runner
+    role: allowed-agent-profile
     permissions: read
     after: [final-gate]
     prompt: "Finish"
@@ -5220,10 +5223,10 @@ nodes:
     let admin = AuthContext::local_admin("alice".into());
 
     // Override ONLY `call-b/step` (NOT `call-a/step`).
-    let mut runners = BTreeMap::new();
-    runners.insert(
+    let mut agent_profiles = BTreeMap::new();
+    agent_profiles.insert(
         "call-b/step".to_string(),
-        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+        yunta_domain::id::AgentName::parse("allowed-agent-profile").unwrap(),
     );
     let paused_1: RunView = rpc_ok(
         &disp,
@@ -5231,7 +5234,7 @@ nodes:
         "run.start",
         json!(RunRequest {
             workflow: "root-wf".into(),
-            runners,
+            agent_profiles,
             ..Default::default()
         }),
     )
@@ -5246,7 +5249,7 @@ nodes:
         .clone();
 
     // While paused between `call-a` and `call-b`, update `worker-wf.yaml` on disk to declare
-    // `denied-runner`. `call-a` already recorded the allowed definition; `call-b` has an override.
+    // `denied-agent-profile`. `call-a` already recorded the allowed definition; `call-b` has an override.
     std::fs::write(repo.join(".yunta/workflows/worker-wf.yaml"), worker_denied)
         .expect("update worker-wf on disk");
 
@@ -5326,7 +5329,7 @@ async fn explicit_revision_of_call_with_two_spec_writers_isolates_notes_and_quot
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -5344,14 +5347,14 @@ outputs:
 nodes:
   writer-a:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "TAG_WRITER_A"
     outputs:
       spec: spec
   writer-b:
     kind: agent
-    runner: coder
+    role: coder
     after: [writer-a]
     permissions: read
     prompt: "TAG_WRITER_B"
@@ -5370,7 +5373,7 @@ outputs:
 nodes:
   solo-writer:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "TAG_SOLO_WRITER"
     outputs:
@@ -5383,7 +5386,7 @@ defaults:
 nodes:
   plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "TAG_PLAN"
     outputs:
@@ -5688,7 +5691,7 @@ async fn explicit_revision_traces_forwarded_input_exports_and_plan_section_notes
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -5728,7 +5731,7 @@ outputs:
 nodes:
   planner-a:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "TAG_PLANNER_A"
     outputs:
@@ -5741,7 +5744,7 @@ nodes:
       plan-in: "${nodes.planner-a.tasks}"
   planner-b:
     kind: agent
-    runner: coder
+    role: coder
     after: [fwd]
     permissions: read
     prompt: "TAG_PLANNER_B"
@@ -5755,7 +5758,7 @@ defaults:
 nodes:
   ext-planner:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "TAG_EXT_PLANNER"
     outputs:
@@ -6060,7 +6063,7 @@ async fn missing_child_workflow_blob_refuses_notes_and_isolates_colliding_root_g
     std::fs::create_dir_all(&person).unwrap();
 
     let cfg = r#"version: 1
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -6072,7 +6075,7 @@ defaults:
 nodes:
   work:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "child work"
     outputs:
@@ -6185,7 +6188,7 @@ adoption:
   level: 1
 limits:
   call_depth: 5
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -6199,7 +6202,7 @@ outputs:
 nodes:
   make-plan:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "plan"
     outputs:
@@ -6423,12 +6426,12 @@ nodes:
         preflight.issues
     );
 
-    // Part 4: Hierarchical `--runner` override exceeding `limits.call_depth` must fail fast with
+    // Part 4: Hierarchical `--agent-profile` override exceeding `limits.call_depth` must fail fast with
     // `call_depth_exceeded` in both `run.start` and `run.preflight` before loading depth 6.
-    let mut deep_runners = BTreeMap::new();
-    deep_runners.insert(
+    let mut deep_agent_profiles = BTreeMap::new();
+    deep_agent_profiles.insert(
         "left/left/left/left/left/left/done".to_string(),
-        yunta_domain::id::RunnerName::parse("coder").unwrap(),
+        yunta_domain::id::AgentName::parse("coder").unwrap(),
     );
     let override_err = rpc_err(
         &disp,
@@ -6436,7 +6439,7 @@ nodes:
         "run.start",
         json!(RunRequest {
             workflow: "d-root".into(),
-            runners: deep_runners.clone(),
+            agent_profiles: deep_agent_profiles.clone(),
             ..Default::default()
         }),
     )
@@ -6449,7 +6452,7 @@ nodes:
         "run.preflight",
         json!(RunRequest {
             workflow: "d-root".into(),
-            runners: deep_runners,
+            agent_profiles: deep_agent_profiles,
             ..Default::default()
         }),
     )
@@ -6462,7 +6465,7 @@ nodes:
                 PreflightIssueKind::OverrideInvalid { rule } if rule == "call_depth_exceeded"
             )
         }),
-        "preflight must report call_depth_exceeded for deep runner override, got: {:?}",
+        "preflight must report call_depth_exceeded for deep agent profile override, got: {:?}",
         override_pf.issues
     );
     assert_eq!(
@@ -6492,7 +6495,7 @@ async fn continuation_pack_policy_isolates_recorded_call_definitions_by_path() {
     let cfg = r#"version: 1
 limits:
   call_depth: 2
-runners:
+agent_profiles:
   coder:
     provider: claude
     model: claude-sonnet-4-6
@@ -6515,7 +6518,7 @@ defaults:
 nodes:
   done:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "initial sub"
     outputs:

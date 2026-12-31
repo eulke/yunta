@@ -35,7 +35,7 @@ mod unix_mcp_stdio_e2e {
     use yunta_server::socket::LocalDaemon;
 
     const CFG_YAML: &str = r#"version: 1
-runners:
+agent_profiles:
   builder:
     provider: codex
     model: gpt-5.3-codex
@@ -44,7 +44,7 @@ runners:
     const GATED_WF: &str = r#"version: 1
 description: Gated workflow for real stdio MCP end-to-end verification
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -371,7 +371,7 @@ nodes:
                     ask_always: false,
                     base: None,
                     with_changes: false,
-                    runners: Default::default(),
+                    agent_profiles: Default::default(),
                     limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,

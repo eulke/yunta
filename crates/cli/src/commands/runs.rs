@@ -252,13 +252,16 @@ pub(super) fn terminal_summary(
             format!("PR #{}  {}  {}", pr.number, pr.state, pr.url),
         );
     }
+    for (node, wait) in run.pull_request_waits() {
+        line(Tone::Info, format!("{node}  {wait}"));
+    }
     if method == Method::RunGet {
         out.push_str(&ctx.draw(&render_run_usage(&run), false));
     } else if let Some(cost) = what_it_cost(&run) {
         out.push_str(&painted(Tone::Default, format!("Cost  {cost}")));
     }
     let mut line = |tone, text| out.push_str(&painted(tone, text));
-    let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
+    let open: Vec<_> = run.decisions.iter().filter(|d| d.asks_person()).collect();
     if !open.is_empty() {
         if open.iter().all(|d| d.can_resolve == Some(false)) || !ctx.can(Method::DecisionResolve) {
             line(
@@ -300,7 +303,7 @@ pub(super) fn terminal_summary(
         }
     } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
         line(Tone::Accent, format!("  yunta verify {id}"));
-    } else if run.status.goes_on_by_itself() {
+    } else if run.goes_on_by_itself() {
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
@@ -321,8 +324,12 @@ pub(super) fn append_next_command(
             let Some(run) = run_from_result(method, val) else {
                 return;
             };
-            let id = run.id;
-            let open = run.decisions.iter().filter(|d| d.open).collect::<Vec<_>>();
+            let id = &run.id;
+            let open = run
+                .decisions
+                .iter()
+                .filter(|d| d.asks_person())
+                .collect::<Vec<_>>();
             if !open.is_empty() {
                 out.push_str("Inspect the waiting decision.\n");
                 for decision in &open {
@@ -334,7 +341,7 @@ pub(super) fn append_next_command(
                 }
             } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
                 out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
-            } else if run.status.goes_on_by_itself() {
+            } else if run.goes_on_by_itself() {
                 out.push_str(&format!(
                     "Follow progress with yunta status {id} --follow\n"
                 ));
@@ -392,8 +399,8 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         .into_iter()
         .map(|kv| (kv.key, kv.value))
         .collect();
-    let runners: BTreeMap<String, String> = args
-        .runners
+    let agent_profiles: BTreeMap<String, String> = args
+        .agent_profiles
         .into_iter()
         .map(|kv| (kv.key, kv.value))
         .collect();
@@ -426,7 +433,7 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "ask_always": ask_always,
         "base": args.base,
         "with_changes": args.with_changes,
-        "runners": runners,
+        "agent_profiles": agent_profiles,
         "models": args.models,
         "idempotency_key": args.idempotency_key,
     });
@@ -453,7 +460,7 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
             let steps = result.pointer("/execution/steps").and_then(Value::as_array);
             let last = steps.and_then(|steps| steps.last());
             if let Some(step) = last.and_then(|step| step.pointer("/path")?.as_str()) {
-                out.stdout.push_str(&format!("Pick models for this run only with --model, as opus:high for every step or {step}=codex/gpt-6.3-astra for one. List them with yunta provider models. To use another configured runner, repeat --runner PATH=RUNNER or use --runner default=RUNNER.\n"));
+                out.stdout.push_str(&format!("Pick models for this run only with --model, as opus:high for every step or {step}=codex/gpt-6.3-astra for one. List them with yunta provider models. To use another configured agent profile, repeat --agent-profile PATH=PROFILE or use --agent-profile default=PROFILE.\n"));
             }
             if out.exit_code == 0 {
                 out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
@@ -762,7 +769,7 @@ async fn follow_until_settled(
     let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
         return Ok(FollowResult::Settled(current));
     };
-    if !initial_view.status.goes_on_by_itself() {
+    if !initial_view.goes_on_by_itself() {
         return Ok(FollowResult::Settled(current));
     }
 
@@ -807,7 +814,7 @@ async fn follow_until_settled(
                                     break Some(Ok(current));
                                 };
                                 progress.say(ctx, &view);
-                                if !view.status.goes_on_by_itself() {
+                                if !view.goes_on_by_itself() {
                                     break Some(Ok(current));
                                 }
                             }
@@ -824,7 +831,7 @@ async fn follow_until_settled(
                                         break Some(Ok(current));
                                     };
                                     progress.say(ctx, &view);
-                                    if !view.status.goes_on_by_itself() {
+                                    if !view.goes_on_by_itself() {
                                         break Some(Ok(current));
                                     }
                                 }
@@ -854,7 +861,7 @@ async fn follow_until_settled(
             return Ok(FollowResult::Settled(current));
         };
         progress.say(ctx, &view);
-        if !view.status.goes_on_by_itself() {
+        if !view.goes_on_by_itself() {
             progress.end();
             return Ok(FollowResult::Settled(current));
         }
@@ -1164,22 +1171,22 @@ pub(super) async fn handle_resume(
     ctx: &CommandCtx<'_>,
     run: String,
     grant: Option<(CapKind, String)>,
-    runner: Option<String>,
+    agent_profile: Option<String>,
     model: Option<ModelPick>,
 ) -> CliOutput {
-    // Validate `--runner` up front so an invalid runner name never commits a
+    // Validate `--agent-profile` up front so an invalid agent profile name never commits a
     // partial `GrantRecorded` before `run.resume` rejects the parameter.
-    if let Some(ref runner_name) = runner {
-        if let Err(err) = yunta_domain::id::RunnerName::parse(runner_name) {
+    if let Some(ref agent_profile_name) = agent_profile {
+        if let Err(err) = yunta_domain::id::AgentName::parse(agent_profile_name) {
             let proto = ProtocolError::invalid(
-                "invalid_runner",
-                format!("invalid runner name `{runner_name}`: {err}"),
+                "invalid_agent_profile",
+                format!("invalid agent profile name `{agent_profile_name}`: {err}"),
             );
             return ctx.render_error(&proto);
         }
     }
-    // The daemon refuses a runner and a model together. It answers that before anything is granted.
-    let refused = runner.is_some() && model.is_some();
+    // The daemon refuses an agent profile and a model together. It answers that before anything is granted.
+    let refused = agent_profile.is_some() && model.is_some();
     let mut carried = None;
     let mut granted = None;
     if let Some((cap, amount)) = grant.filter(|_| !refused) {
@@ -1194,7 +1201,8 @@ pub(super) async fn handle_resume(
             }
         }
     }
-    let params = json!({ "run_id": run, "grant": carried, "runner_override": runner });
+    let params =
+        json!({ "run_id": run, "grant": carried, "agent_profile_override": agent_profile });
     let answer = match go_on(ctx, Method::RunResume, params, model).await {
         Ok(answer) => answer,
         Err(mut err) => {
@@ -1695,7 +1703,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             .any(|item| item.offered && item.option.as_str() == option)
     };
     let may_answer = decision.open
-        && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
+        && summary.is_some_and(|d| d.asks_person() && d.can_resolve != Some(false))
         && ctx.can(Method::DecisionResolve);
     if decision.kind == DecisionKind::Failure {
         if decision.about_the_checks {
@@ -1761,7 +1769,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             ));
         }
     } else {
-        if decision.open && summary.is_some_and(|d| d.open) {
+        if decision.open && summary.is_some_and(DecisionSummaryView::asks_person) {
             out.stdout
                 .push_str("Waiting for an approver. Ask one to review it.\n");
         }

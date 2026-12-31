@@ -2,10 +2,11 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useLayoutEffect, useRef } from "react";
 import { PickerList } from "../../components/Picker";
 import { Words } from "../../components/Words";
+import { AgentName } from "../models/AgentName";
 import { ModelList, ModelsFooter } from "../models/ModelList";
 import { providerName, spokenModel } from "../models/model";
 import { ProviderMark } from "../models/ProviderMark";
-import { RunnerName } from "../models/RunnerName";
+import { spokenAgentProfile } from "../models/roleBinding";
 import type { Draft } from "./draft";
 import {
   BACK_TO_DEFAULTS,
@@ -30,11 +31,11 @@ export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models })
   if (picker.kind === "steps") {
     return <Steps steps={picker} left={left.current} act={act} />;
   }
-  const { title, runner, goesBack, byStep, models } = picker;
+  const { title, profile, goesBack, byStep, models } = picker;
   left.current = title;
   return (
     <>
-      {goesBack || byStep || runner ? (
+      {goesBack || byStep || profile ? (
         <div className="picker-back step-target">
           {goesBack ? (
             <button
@@ -47,9 +48,9 @@ export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models })
             </button>
           ) : null}
           {goesBack && <h2>{title}</h2>}
-          {runner && (
-            <small>
-              <RunnerName name={runner.name} icon={runner.icon} />
+          {profile && (
+            <small data-binding={profile.binding?.source}>
+              <AgentName {...profile} />
             </small>
           )}
           {byStep ? (
@@ -140,7 +141,7 @@ function Steps({
 
 /** Some steps and their model, which opens to change it. */
 function Step({
-  row: { label, runner, model, reads, changed, stop },
+  row: { label, profile, model, reads, changed, stop },
   onEnter,
 }: {
   row: StepRow;
@@ -148,7 +149,9 @@ function Step({
 }) {
   const provider = model && providerName(model.model.provider, model.cli);
   const runs = model && provider ? spokenModel(model, provider) : reads;
-  const spoken = [runs, changed ? "changed" : null, stop, runner && `runner ${runner.name}`];
+  const spoken = profile?.binding
+    ? [reads, spokenAgentProfile(profile), stop, provider, changed ? "changed" : null]
+    : [runs, changed ? "changed" : null, stop, profile && spokenAgentProfile(profile)];
   return (
     <button
       type="button"
@@ -159,16 +162,16 @@ function Step({
       aria-label={`${label}: ${spoken.filter(Boolean).join(", ").replaceAll("`", "")}`}
       onClick={onEnter}
     >
-      <span>{label}</span>
-      {runner && (
-        <small>
-          <RunnerName name={runner.name} icon={runner.icon} />
-        </small>
-      )}
+      <span>{label}</span>{" "}
       <b>
         {model ? <ProviderMark cli={model.cli} /> : null}
         {reads}
-      </b>
+      </b>{" "}
+      {profile && (
+        <small data-binding={profile.binding?.source}>
+          <AgentName {...profile} />
+        </small>
+      )}
       <ChevronRight aria-hidden />
       {stop ? (
         <em>

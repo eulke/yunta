@@ -427,7 +427,6 @@ impl Engine {
             },
             redact: &redact,
             forecast: &|| self.how_plans_go(run, &plan),
-            project_base: &|| self.project_base(),
             found: &|state| self.found_by(run, state),
             text_found: &|state, path| self.text_found_by(run, state, path),
             remote: *remote,
@@ -505,7 +504,6 @@ impl Engine {
                 changes: &|_| None,
                 redact: &str::to_owned,
                 forecast: &|| None,
-                project_base: &|| None,
                 found: &|_| None,
                 text_found: &|_, _| None,
                 remote: false,
@@ -675,14 +673,14 @@ mod tests {
 
     /// A question to wait at, so that no agent starts and the test writes the rest of the log.
     const LONG: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 nodes:
   ready: { kind: gate, ask: always, message: Is it ready?, options: [{ id: yes, label: It is }] }
   look: { kind: agent, permissions: read, after: [ready], prompt: Look., outputs: { summary: text } }
 ";
 
     const BUILDS: &str = "version: 1
-defaults: { runner: builder, on_failure: { \"*\": ask } }
+defaults: { role: builder, on_failure: { \"*\": ask } }
 nodes:
   ready: { kind: gate, ask: always, message: Is it ready?, options: [{ id: yes, label: It is }] }
   plan: { kind: agent, permissions: read, after: [ready], prompt: Plan., outputs: { tasks: tasks } }
@@ -708,7 +706,7 @@ nodes:
             std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
             std::fs::write(
                 project.join(".yunta/config.yaml"),
-                "version: 1\nrunners: { builder: { provider: claude, model: opus } }\n",
+                "version: 1\nagent_profiles: { builder: { provider: claude, model: opus } }\n",
             )
             .unwrap();
             std::fs::write(project.join(".yunta/workflows/long.yaml"), workflow).unwrap();
@@ -897,7 +895,7 @@ nodes:
                 cli: None,
                 effort: None,
                 review_role: None,
-                runner_name: None,
+                agent_profile_name: None,
                 goes_on_from: None,
                 launch: SessionLaunch::example(),
             },

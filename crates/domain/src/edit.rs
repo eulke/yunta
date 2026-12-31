@@ -49,9 +49,14 @@ pub enum WorkflowEdit {
     },
     /// Removes one key from the workflow root (`node: None`) or from a node (`node: Some(id)`).
     RemoveKey { node: Option<String>, key: String },
-    /// Makes `runner` the one of every step that names none, or leaves the workflow without one.
+    /// Makes `role` the one of every step that names none, or leaves the workflow without one.
     /// The rest of its `defaults:` stays as it is written.
-    SetDefaultRunner { runner: Option<String> },
+    SetDefaultRole { role: Option<String> },
+    /// Give one role a portable default, or remove only that default.
+    SetRole {
+        role: String,
+        agent_profile: Option<crate::roles::PortableAgentProfile>,
+    },
     /// Connects `from` -> `to` by adding `from` to `to`'s `after` list.
     Connect { from: String, to: String },
     /// Disconnects `from` -> `to` by removing `from` from `to`'s `after` list.
@@ -74,6 +79,12 @@ pub enum WorkflowEdit {
         max: Option<u32>,
         requires: Option<String>,
         fits: Option<String>,
+    },
+    /// Changes only the conditions on an option. An empty list removes `on`.
+    SetOptionSignals {
+        gate: String,
+        id: String,
+        on: Vec<crate::pull_request::PullRequestSignal>,
     },
     /// Adds a failure rule, or changes the named rule when `from` is present.
     /// A missing route removes the named rule.
@@ -139,7 +150,7 @@ pub fn starter_inherited_pin(model: &str) -> bool {
     PRIOR_STARTER_PINNED_MODELS.contains(&model.trim())
 }
 
-/// Inspects a config YAML document and returns sorted `(runner_name, pinned_model)` pairs
+/// Inspects a config YAML document and returns sorted `(agent_profile_name, pinned_model)` pairs
 /// whose `model:` matches strictly one of [`PRIOR_STARTER_PINNED_MODELS`].
 ///
 /// Invalid YAML or configs with custom user pins return an empty vector.
@@ -151,41 +162,41 @@ pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)>
     let Ok(map) = root.as_mapping("config") else {
         return Vec::new();
     };
-    let Some((_, runners_node)) = map.get("runners") else {
+    let Some((_, agent_profiles_node)) = map.get("agent_profiles") else {
         return Vec::new();
     };
-    let Ok(runners_map) = runners_node.as_mapping("runners") else {
+    let Ok(agent_profiles_map) = agent_profiles_node.as_mapping("agent_profiles") else {
         return Vec::new();
     };
     let mut matches = Vec::new();
-    for (runner_name, (_, runner_val)) in runners_map {
-        let Ok(rmap) = runner_val.as_mapping("runner") else {
+    for (agent_profile_name, (_, agent_profile_val)) in agent_profiles_map {
+        let Ok(rmap) = agent_profile_val.as_mapping("agent_profile") else {
             continue;
         };
         let Some((_, model_node)) = rmap.get("model") else {
             continue;
         };
-        let Ok(model_str) = model_node.as_str("runner.model") else {
+        let Ok(model_str) = model_node.as_str("agent_profile.model") else {
             continue;
         };
         let trimmed = model_str.trim();
         if starter_inherited_pin(trimmed) {
-            matches.push((runner_name.clone(), trimmed.to_string()));
+            matches.push((agent_profile_name.clone(), trimmed.to_string()));
         }
     }
     matches.sort();
     matches
 }
 
-/// Takes the version an earlier starter wrote out of `runner_names`, so each follows the default
+/// Takes the version an earlier starter wrote out of `agent_profile_names`, so each follows the default
 /// of its provider. An entry a comment belongs to keeps its line, as `model: auto`. Uses
 /// lossless `yaml-edit` CST mutation, preserving comments, blank lines, quote style,
 /// `effort`, `fallback`, `commands`, `permissions`, and key order.
 pub fn migrate_config_remove_pinned_models(
     source: &str,
-    runner_names: &[&str],
+    agent_profile_names: &[&str],
 ) -> Result<String, EditError> {
-    if runner_names.is_empty() {
+    if agent_profile_names.is_empty() {
         return Ok(source.to_string());
     }
     let parsed = parse_yaml(source).map_err(|e| EditError::InvalidYaml(e.to_string()))?;
@@ -200,24 +211,24 @@ pub fn migrate_config_remove_pinned_models(
     let root_map = doc
         .as_mapping()
         .ok_or_else(|| EditError::InvalidYaml("config root must be a mapping".to_string()))?;
-    let Some(runners_map) = root_map.get_mapping("runners") else {
+    let Some(agent_profiles_map) = root_map.get_mapping("agent_profiles") else {
         return Ok(source.to_string());
     };
 
-    for runner in runner_names {
-        if let Some(runner_map) = runners_map.get_mapping(*runner) {
-            if runner_map
+    for agent_profile in agent_profile_names {
+        if let Some(agent_profile_map) = agent_profiles_map.get_mapping(*agent_profile) {
+            if agent_profile_map
                 .get("model")
                 .and_then(|value| value.as_scalar().map(|s| s.as_string()))
                 .is_some_and(|model| starter_inherited_pin(&model))
             {
-                if let Some(entry) = runner_map
+                if let Some(entry) = agent_profile_map
                     .find_entry_by_key("model")
                     .filter(|entry| entry.to_string().contains('#'))
                 {
                     entry.set_value("auto", false);
                 } else {
-                    runner_map.remove("model");
+                    agent_profile_map.remove("model");
                 }
             }
         }
@@ -306,22 +317,84 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             target.remove(key.as_str());
             Ok(yaml_file.to_string())
         }
-        WorkflowEdit::SetDefaultRunner { runner } => {
+        WorkflowEdit::SetDefaultRole { role } => {
             let defaults = root_map.get_mapping("defaults");
-            match (defaults, runner) {
-                (Some(defaults), Some(runner)) => map_set(&defaults, &"runner", &runner.as_str()),
-                (None, Some(runner)) => {
+            match (defaults, role) {
+                (Some(defaults), Some(role)) => map_set(&defaults, &"role", &role.as_str()),
+                (None, Some(role)) => {
                     let defaults = Mapping::new();
-                    map_set(&defaults, &"runner", &runner.as_str());
+                    map_set(&defaults, &"role", &role.as_str());
                     map_set(&root_map, &"defaults", &defaults);
                 }
                 (Some(defaults), None) => {
-                    defaults.remove("runner");
+                    defaults.remove("role");
                     if defaults.is_empty() {
                         root_map.remove("defaults");
                     }
                 }
                 (None, None) => {}
+            }
+            Ok(yaml_file.to_string())
+        }
+        WorkflowEdit::SetRole {
+            role,
+            agent_profile,
+        } => {
+            let role = crate::id::AgentName::parse(role)
+                .map_err(|err| EditError::InvalidYaml(format!("invalid role name: {err}")))?;
+            let key = role.as_str();
+            let defaults = root_map.get_mapping("defaults");
+            let roles = defaults
+                .as_ref()
+                .and_then(|group| group.get_mapping("roles"));
+            if let Some(agent_profile) = agent_profile {
+                let agent_profile = agent_profile
+                    .clone()
+                    .normalized(parsed.span, parsed.span)
+                    .map_err(|e| EditError::InvalidYaml(e.message))?;
+                let existing = roles.as_ref().and_then(|group| group.get_mapping(key));
+                let recipe = existing.clone().unwrap_or_else(Mapping::new_flow);
+                for (field, value) in [
+                    ("cli", Some(agent_profile.cli.profile().id)),
+                    ("model", Some(agent_profile.model.as_str())),
+                    ("effort", agent_profile.effort.as_deref()),
+                ] {
+                    let old = recipe
+                        .get(field)
+                        .and_then(|v| v.as_scalar().map(|s| s.as_string()));
+                    if old.as_deref() == value {
+                        continue;
+                    }
+                    if let Some(value) = value {
+                        map_set(&recipe, &field, &value);
+                    } else {
+                        recipe.remove(field);
+                    }
+                }
+                if existing.is_some() {
+                    return Ok(yaml_file.to_string());
+                }
+                if let Some(roles) = roles {
+                    map_set(&roles, &key, &recipe);
+                } else {
+                    let roles = Mapping::new_flow();
+                    map_set(&roles, &key, &recipe);
+                    if let Some(defaults) = defaults {
+                        map_set(&defaults, &"roles", &roles);
+                    } else {
+                        let defaults = Mapping::new_flow();
+                        map_set(&defaults, &"roles", &roles);
+                        map_set(&root_map, &"defaults", &defaults);
+                    }
+                }
+            } else if let (Some(defaults), Some(roles)) = (defaults, roles) {
+                roles.remove(key);
+                if roles.is_empty() {
+                    defaults.remove("roles");
+                }
+                if defaults.is_empty() {
+                    root_map.remove("defaults");
+                }
             }
             Ok(yaml_file.to_string())
         }
@@ -455,6 +528,35 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             crate::workflow::parse_workflow(&updated)
                 .map_err(|err| EditError::InvalidYaml(err.to_string()))?;
             Ok(updated)
+        }
+        WorkflowEdit::SetOptionSignals { gate, id, on } => {
+            let node = find_node_mapping(&root_map, gate)?;
+            let option = node
+                .get_sequence("options")
+                .and_then(|opts| opts.get(find_option_index(&opts, id)?))
+                .ok_or_else(|| EditError::OptionNotFound {
+                    gate: gate.clone(),
+                    option: id.clone(),
+                })?;
+            let map = option
+                .as_mapping()
+                .ok_or_else(|| EditError::InvalidYaml("expected a gate option".into()))?;
+            if on.is_empty() {
+                map.remove("on");
+            } else {
+                crate::pull_request::PullRequestSignal::validate_all(on)
+                    .map_err(EditError::InvalidYaml)?;
+                if let [only] = on.as_slice() {
+                    map_set(map, &"on", &only.as_str());
+                } else {
+                    let signals = Sequence::new_flow();
+                    for signal in on {
+                        seq_push(&signals, &signal.as_str());
+                    }
+                    map_set(map, &"on", &signals);
+                }
+            }
+            Ok(yaml_file.to_string())
         }
         WorkflowEdit::EditFailureRoute {
             node,
@@ -720,7 +822,7 @@ const STRING_TYPED_WORKFLOW_KEYS: &[&str] = &[
     "spec",
     "id",
     "name",
-    "runner",
+    "role",
     "environment",
     "recommended_by",
     "on_expiry",
@@ -1127,7 +1229,7 @@ mod tests {
 version: 1
 description: Commented workflow for span-preserving edit tests
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   # Planning node comment
@@ -1149,7 +1251,7 @@ nodes:
 version: 1
 description: Block style test
 defaults:
-  runner: builder
+  role: builder
   on_failure:
     "*": ask
 nodes:
@@ -1371,31 +1473,31 @@ nodes: { plan: { kind: agent, prompt: "hi", outputs: { tasks: tasks } }, gate: {
             .contains_key(&crate::id::NodeId::parse("step-one").unwrap()));
     }
 
-    /// Reached by: `crates/desktop/src/views/canvas/runners.rs`
+    /// Reached by: `crates/desktop/src/views/canvas/roles.rs`
     #[test]
-    fn the_default_runner_changes_alone() {
-        let runner = |source: &str, runner: Option<&str>| {
-            let runner = runner.map(str::to_owned);
-            apply_edits(source, &[WorkflowEdit::SetDefaultRunner { runner }]).unwrap()
+    fn the_default_agent_profile_changes_alone() {
+        let role = |source: &str, role: Option<&str>| {
+            let role = role.map(str::to_owned);
+            apply_edits(source, &[WorkflowEdit::SetDefaultRole { role }]).unwrap()
         };
         let node = "nodes:\n  plan:\n    kind: agent\n    prompt: Plan it\n";
         let has_more = format!(
-            "version: 1\ndefaults:\n  # Every step.\n  runner: builder\n  loads: run\n{node}"
+            "version: 1\ndefaults:\n  # Every step.\n  role: builder\n  loads: run\n{node}"
         );
-        let changed = runner(&has_more, Some("fixer"));
+        let changed = role(&has_more, Some("fixer"));
         assert_eq!(changed, has_more.replace("builder", "fixer"));
-        let gone = runner(&has_more, None);
+        let gone = role(&has_more, None);
         assert!(gone.contains("loads: run"), "{gone}");
-        assert!(parse_workflow(&gone).unwrap().defaults.runner.is_none());
+        assert!(parse_workflow(&gone).unwrap().defaults.role.is_none());
 
-        let alone = format!("version: 1\ndefaults: {{ runner: builder }}\n{node}");
-        assert!(!runner(&alone, None).contains("defaults"));
+        let alone = format!("version: 1\ndefaults: {{ role: builder }}\n{node}");
+        assert!(!role(&alone, None).contains("defaults"));
 
         let without = format!("version: 1\n{node}");
-        let named = parse_workflow(&runner(&without, Some("builder"))).unwrap();
-        let named = named.defaults.runner.map(|runner| runner.to_string());
+        let named = parse_workflow(&role(&without, Some("builder"))).unwrap();
+        let named = named.defaults.role.map(|role| role.to_string());
         assert_eq!(named.as_deref(), Some("builder"));
-        assert_eq!(runner(&without, None), without);
+        assert_eq!(role(&without, None), without);
     }
 
     #[test]
@@ -1468,8 +1570,8 @@ version: 1
 commands:
   test: "cargo test" # keep inline comment
 
-runners:
-  # Primary builder runner
+agent_profiles:
+  # Primary builder agent profile
   builder:
     provider: claude
     model: claude-sonnet-4-6
@@ -1514,8 +1616,8 @@ version: 1
 commands:
   test: "cargo test" # keep inline comment
 
-runners:
-  # Primary builder runner
+agent_profiles:
+  # Primary builder agent profile
   builder:
     provider: claude
     effort: high
@@ -1546,8 +1648,8 @@ permissions:
             reparsed
                 .config
                 .run
-                .runners
-                .get(&crate::id::RunnerName::parse("builder").unwrap())
+                .agent_profiles
+                .get(&crate::id::AgentName::parse("builder").unwrap())
                 .unwrap()
                 .model,
             None
@@ -1556,8 +1658,8 @@ permissions:
             reparsed
                 .config
                 .run
-                .runners
-                .get(&crate::id::RunnerName::parse("custom").unwrap())
+                .agent_profiles
+                .get(&crate::id::AgentName::parse("custom").unwrap())
                 .unwrap()
                 .model
                 .as_deref(),
@@ -1570,7 +1672,7 @@ permissions:
         let src = r#"version: 1
 description: Initial
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 outputs:
   summary: nodes.plan.notes

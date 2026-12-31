@@ -31,7 +31,7 @@ fn fixture() -> TuiApp {
     app.connected_role = Some(Role::Admin);
     app.screen = ScreenId::Settings;
     app.settings_scope = SettingsScope::Project;
-    let source = "# layer\nversion: 1\nrunners:\n  build:\n    provider: team\n    model: sonnet\n    effort: high\n    fallback: [stale, rescue]\ncommands:\n  lint: cargo check\nlimits:\n  visits: 3\n";
+    let source = "# layer\nversion: 1\nagent_profiles:\n  build:\n    provider: team\n    model: sonnet\n    effort: high\n    fallback: [stale, rescue]\ncommands:\n  lint: cargo check\nlimits:\n  visits: 3\n";
     app.apply_news(News::ConfigLoaded {
         scope: Some(SettingsScope::Project),
         source: source.into(),
@@ -43,7 +43,7 @@ fn fixture() -> TuiApp {
         "providers":[{"id":"team","cli":"claude","efforts":["medium","high","adaptive"]},
                      {"id":"codex","cli":"codex","efforts":["low","high"]},
                      {"id":"custom","cli":null,"efforts":[]}],
-        "runners":[{"name":"build","provider":"team","model":"sonnet","effort":"high","fallback":["stale","rescue"]},
+        "agent_profiles":[{"name":"build","provider":"team","model":"sonnet","effort":"high","fallback":["stale","rescue"]},
                    {"name":"rescue","provider":"codex","model":"test-pin","effort":null,"fallback":[],
                     "icon":"owl","personality":"Read the failing test."},
                    {"name":"other","provider":"team","model":null,"effort":null,"fallback":[]}],
@@ -71,14 +71,331 @@ fn values(app: &TuiApp) -> &Value {
     &app.project_config.fields.form.as_ref().unwrap().values
 }
 
-/// Editing identity keeps the model and fallback list, and sends only the checked layer on save.
-/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`, `crates/tui/src/state.rs`
+fn resolve(app: &mut TuiApp, parent: &str) {
+    let parent = yunta_domain::config::parse_config(parent, ConfigScope::Person).unwrap();
+    let preview = yunta_domain::settings::layered_form(
+        &app.project_config.source,
+        ConfigScope::Project,
+        &[],
+        vec![parent],
+        None,
+        |_| {},
+    )
+    .unwrap();
+    app.apply_news(News::SettingsPreviewed {
+        scope: SettingsScope::Project,
+        generation: app.project_config.fields.generation,
+        result: Ok(preview),
+    });
+}
+
+/// The picker shows each value once. Accepting the current choice keeps the parent in charge.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/tui/src/state/settings/controls.rs`, `crates/tui/src/views/settings.rs`
 #[test]
-fn runner_identity_uses_the_settings_draft() {
+fn settings_picker_keeps_the_inherited_choice_until_a_real_change() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    let parent = "version: 1\ndefaults: { ask: when_needed }\n";
+    resolve(&mut app, parent);
+    let source = app.project_config.source.clone();
+    find(&mut app, "defaults.ask");
+    key(&mut app, KeyCode::Enter);
+    let menu = app
+        .settings_menu(app.editing_field.as_ref().unwrap())
+        .unwrap();
+    let labels: Vec<_> = menu.rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(labels, ["When needed", "Always"], "{}", screen(&mut app));
+    let open = screen(&mut app);
+    assert!(
+        open.contains("▸ ● When needed") && open.contains("○ Always"),
+        "{open}"
+    );
+    let picker = open.split_once("defaults.ask").unwrap().1;
+    assert!(
+        !picker.contains("Inherit") && !picker.contains("Use default"),
+        "{open}"
+    );
+    assert!(key(&mut app, KeyCode::Enter).is_empty());
+    assert!(!app.project_config.dirty);
+    assert_eq!(app.project_config.source, source);
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["defaults"]["ask"], "always");
+    resolve(&mut app, parent);
+    let shown = screen(&mut app);
+    assert!(shown.contains("x Use default"), "{shown}");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(values(&app).get("defaults").is_none());
+}
+
+/// A preview can arrive after the picker opens. A moving cursor does not change the mark.
+/// Reached by: `crates/tui/src/state/settings/controls.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_picker_follows_a_late_preview_without_copying_it() {
+    let mut app = fixture();
+    find(&mut app, "defaults.ask");
+    key(&mut app, KeyCode::Enter);
+    resolve(&mut app, "version: 1\ndefaults: { ask: always }\n");
+    let shown = screen(&mut app);
+    assert!(shown.contains("▸ ● Always"), "{shown}");
+    key(&mut app, KeyCode::Up);
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("▸ ○ Blocked") && shown.contains("● Always"),
+        "{shown}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editing_settings);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editing_settings && !app.project_config.dirty);
+    assert!(values(&app).get("defaults").is_none());
+}
+
+/// Following a boolean disables the switch. Leaving the default pins its current state.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_switch_separates_the_default_from_on_and_off() {
+    for (enabled, label) in [(true, "On"), (false, "Off")] {
+        let mut app = fixture();
+        let parent = format!("version: 1\nmetrics: {{ enabled: {enabled} }}\n");
+        resolve(&mut app, &parent);
+        find(&mut app, "metrics.enabled");
+        let shown = screen(&mut app);
+        let row = shown
+            .lines()
+            .find(|line| line.contains("Collect metrics"))
+            .unwrap();
+        assert!(
+            row.contains(label) && row.contains("[x] Use default"),
+            "{shown}"
+        );
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            assert!(key(&mut app, code).is_empty());
+            assert!(!app.editing_settings && !app.project_config.dirty);
+        }
+        key(&mut app, KeyCode::Char('d'));
+        assert_eq!(values(&app)["metrics"]["enabled"], enabled);
+        resolve(&mut app, &parent);
+        let shown = screen(&mut app);
+        assert!(shown.contains("[ ] Use default"), "{shown}");
+        key(&mut app, KeyCode::Char(' '));
+        assert_eq!(values(&app)["metrics"]["enabled"], !enabled);
+        resolve(&mut app, &parent);
+        key(&mut app, KeyCode::Char('d'));
+        assert!(values(&app).get("metrics").is_none());
+    }
+}
+
+/// A stricter parent changes what runs without rewriting a project's saved request.
+/// Reached by: `crates/domain/src/settings/controls.rs`, `crates/render/src/settings_switch.rs`, `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_switch_shows_the_restriction_and_keeps_the_saved_request_until_reset() {
+    let mut app = fixture();
+    resolve(&mut app, "side_chat: { enabled: true }");
+    find(&mut app, "side_chat.enabled");
+    key(&mut app, KeyCode::Char('d'));
+    assert_eq!(values(&app)["side_chat"]["enabled"], true);
+    let off = "side_chat: { enabled: false }";
+    resolve(&mut app, off);
+    let shown = screen(&mut app);
+    let row = shown
+        .lines()
+        .find(|s| s.contains("Answer questions"))
+        .unwrap();
+    assert!(
+        row.contains("Off") && row.contains("[ ] Use default"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Requested On") && !shown.contains("Space toggle"),
+        "{shown}"
+    );
+    assert!(shown.contains("turned the side chat off"), "{shown}");
+    for code in [KeyCode::Char(' '), KeyCode::Enter] {
+        assert!(key(&mut app, code).is_empty());
+        assert_eq!(values(&app)["side_chat"]["enabled"], true);
+    }
+    key(&mut app, KeyCode::Char('d'));
+    assert!(values(&app).get("side_chat").is_none());
+    resolve(&mut app, off);
+    let shown = screen(&mut app);
+    let row = shown
+        .lines()
+        .find(|s| s.contains("Answer questions"))
+        .unwrap();
+    assert!(
+        row.contains("Off") && !row.contains("Use default"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("turned the side chat off") && !shown.contains("d pin value"),
+        "{shown}"
+    );
+    assert!(key(&mut app, KeyCode::Char('d')).is_empty());
+    assert!(values(&app).get("side_chat").is_none());
+    resolve(&mut app, "side_chat: { enabled: true }");
+    let shown = screen(&mut app);
+    assert!(
+        shown.lines().any(|line| line.contains("Answer questions")
+            && line.contains("On")
+            && line.contains("[x] Use default")),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Requested On") && shown.contains("d pin value"),
+        "{shown}"
+    );
+}
+
+/// A missing or invalid boolean is never guessed, and pinning observes the same policy as editing.
+/// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_switch_checks_values_policy_and_access_before_writing() {
+    let mut app = fixture();
+    find(&mut app, "metrics.enabled");
+    let check = |app: &mut TuiApp| {
+        for code in [KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Enter] {
+            assert!(key(app, code).is_empty());
+            assert!(!app.editing_settings && !app.project_config.dirty);
+        }
+    };
+    check(&mut app);
+    let fields = &mut app.project_config.fields;
+    let selected = &mut fields.form.as_mut().unwrap().fields[fields.cursor];
+    selected.effective = Some("unknown".into());
+    selected.rules = Some(serde_json::from_value(json!({"inherited": "true"})).unwrap());
+    check(&mut app);
+    let fields = &mut app.project_config.fields;
+    let selected = &mut fields.form.as_mut().unwrap().fields[fields.cursor];
+    selected.effective = Some("false".into());
+    selected.rules = Some(
+        serde_json::from_value(json!({
+            "inherited":"true", "blocked":{"false":"A policy blocks this value."}
+        }))
+        .unwrap(),
+    );
+    check(&mut app);
+    let shown = screen(&mut app);
+    assert!(shown.contains("A policy blocks this value."), "{shown}");
+    resolve(&mut app, "version: 1\n");
+    app.apply_news(News::ConnectedRole(Some(Role::Approver)));
+    check(&mut app);
+}
+
+/// A command flag has a built-in default but no parent to follow.
+/// Reached by: `crates/domain/src/config.rs`, `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_command_switch_has_no_checkbox_or_picker() {
+    let mut app = fixture();
+    find(&mut app, "commands.lint.repeatable");
+    let shown = screen(&mut app);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Repeatable"))
+        .unwrap();
+    assert!(
+        row.contains("Off") && !row.contains("Use default"),
+        "{shown}"
+    );
+    assert!(key(&mut app, KeyCode::Char('d')).is_empty());
+    assert!(!app.project_config.dirty);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["commands"]["lint"]["repeatable"], true);
+    assert!(!app.editing_settings);
+    key(&mut app, KeyCode::Char('x'));
+    let lint = &values(&app)["commands"]["lint"];
+    assert_eq!(lint["cmd"], "cargo check");
+    assert!(lint.get("repeatable").is_none());
+}
+
+/// The provider CLI is required. Gateway access has a real default and no third option.
+/// Reached by: `crates/domain/src/config.rs`, `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_provider_resets_only_optional_choices() {
+    let mut app = fixture();
+    app.settings_scope = SettingsScope::Person;
+    let source = "version: 1\nproviders:\n  team:\n    cli: claude\n    gateway: {url: 'https://gateway.example.com'}\n";
+    app.apply_news(News::ConfigLoaded {
+        scope: Some(SettingsScope::Person),
+        source: source.into(),
+        revision: Some("rev".into()),
+        req_id: 0,
+    });
+    find(&mut app, "providers.team.cli");
+    assert!(!screen(&mut app).contains("x Use default"));
+    assert!(key(&mut app, KeyCode::Char('x')).is_empty());
+    assert!(screen(&mut app).contains("requires a CLI"));
+    find(&mut app, "providers.team.gateway.access");
+    key(&mut app, KeyCode::Enter);
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("▸ ● public") && shown.contains("○ private"),
+        "{shown}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.person_config.dirty);
+    assert_eq!(app.person_config.source, source);
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("x Use default"));
+    key(&mut app, KeyCode::Char('x'));
+    let values = &app.person_config.fields.form.as_ref().unwrap().values;
+    assert!(values.pointer("/providers/team/gateway/access").is_none());
+    assert_eq!(values["providers"]["team"]["cli"], "claude");
+}
+
+/// A search with no words jumps between sections. Typing still finds individual fields, and
+/// neither action changes the layer, even with read-only access.
+/// Reached by: `crates/render/src/settings_navigation.rs`, `crates/tui/src/state/settings/controls.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_search_visits_sections_and_fields() {
+    let mut app = fixture();
+    let source = app.project_config.source.clone();
+    for role in [Role::Admin, Role::Approver] {
+        app.apply_news(News::ConnectedRole(Some(role)));
+        let before = screen(&mut app);
+        assert!(before.contains("/ find or jump"), "{before}");
+        assert!(
+            before.lines().last().unwrap_or_default().contains("? keys"),
+            "{before}"
+        );
+        type_text(&mut app, "/");
+        let open = screen(&mut app);
+        assert!(open.contains("Choose a section"), "{open}");
+        assert!(
+            open.contains("Commands") && open.contains("Environment"),
+            "{open}"
+        );
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        let seen = screen(&mut app);
+        assert!(seen.contains("commands.lint"), "{seen}");
+        type_text(&mut app, "/");
+        key(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app).contains("commands.lint"));
+        find(&mut app, "limits.visits");
+        let seen = screen(&mut app);
+        assert!(seen.contains("limits.visits"), "{seen}");
+        assert!(!app.project_config.dirty);
+        assert_eq!(app.project_config.source, source);
+        assert_eq!(app.settings_scope, SettingsScope::Project);
+    }
+}
+
+/// Editing identity keeps the model and fallback list, and sends only the checked layer on save.
+/// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/tui/src/views/agent_profiles.rs`, `crates/tui/src/state.rs`
+#[test]
+fn agent_profile_identity_uses_the_settings_draft() {
+    let mut app = fixture();
+    find(&mut app, "agent_profiles.build");
     let before = screen(&mut app);
     assert!(before.contains("f identity"), "{before}");
+    assert!(
+        before.contains("Tab scope") && before.contains("? keys"),
+        "{before}"
+    );
     type_text(&mut app, "f");
     let open = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_ascii());
     assert!(open.contains("Edit identity for build"), "{open}");
@@ -95,7 +412,7 @@ fn runner_identity_uses_the_settings_draft() {
     assert!(closed.contains("[Helmet] build"), "{closed}");
     assert!(!closed.contains("Check  every test."), "{closed}");
     assert_eq!(
-        values(&app)["runners"]["build"],
+        values(&app)["agent_profiles"]["build"],
         json!({
             "provider": "team", "model": "sonnet", "effort": "high",
             "fallback": ["stale", "rescue"], "icon": "helmet",
@@ -116,11 +433,11 @@ fn runner_identity_uses_the_settings_draft() {
 }
 
 /// A named fallback keeps its own identity. Only an edit copies it into the selected layer.
-/// Reached by: `crates/render/src/runner_settings.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/render/src/agent_profile_settings.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn inherited_runner_identity_stays_private_until_edited() {
+fn inherited_agent_profile_identity_stays_private_until_edited() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    find(&mut app, "agent_profiles.build");
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     let fallbacks = screen(&mut app);
@@ -144,7 +461,7 @@ fn inherited_runner_identity_stays_private_until_edited() {
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     assert_eq!(
-        values(&app)["runners"]["rescue"],
+        values(&app)["agent_profiles"]["rescue"],
         json!({"provider":"codex","model":"test-pin","icon":"fox","personality":"Read the failing test."})
     );
     type_text(&mut app, "f");
@@ -156,17 +473,17 @@ fn inherited_runner_identity_stays_private_until_edited() {
     );
     key(&mut app, KeyCode::Enter);
     assert_eq!(
-        values(&app)["runners"]["rescue"],
+        values(&app)["agent_profiles"]["rescue"],
         json!({"provider":"codex","model":"test-pin"})
     );
 }
 
 /// Losing access closes an open personality, including the unsaved text.
-/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn runner_identity_closes_as_soon_as_edit_access_ends() {
+fn agent_profile_identity_closes_as_soon_as_edit_access_ends() {
     let mut app = fixture();
-    find(&mut app, "runners.rescue");
+    find(&mut app, "agent_profiles.rescue");
     type_text(&mut app, "f");
     let before = screen(&mut app);
     assert!(before.contains("Read the failing test."), "{before}");
@@ -180,24 +497,26 @@ fn runner_identity_closes_as_soon_as_edit_access_ends() {
 }
 
 /// A refused paste or an overlong personality leaves the editor open and the draft intact.
-/// Reached by: `crates/domain/src/config/runner.rs`, `crates/tui/src/intent.rs`, `crates/tui/src/views/runners.rs`
+/// Reached by: `crates/domain/src/config/agent_profile.rs`, `crates/tui/src/intent.rs`, `crates/tui/src/views/agent_profiles.rs`
 #[test]
-fn runner_identity_recovers_from_bad_input() {
+fn agent_profile_identity_recovers_from_bad_input() {
     let mut app = fixture();
-    find(&mut app, "runners.build");
+    find(&mut app, "agent_profiles.build");
     type_text(&mut app, "f");
     key(&mut app, KeyCode::Tab);
     app.handle_paste("unsafe\x1b[2J");
     assert!(screen(&mut app).contains("unsafe terminal controls"));
-    app.handle_paste(&"é".repeat(yunta_domain::config::RunnerPersonality::MAX_CHARS + 1));
+    app.handle_paste(&"é".repeat(yunta_domain::config::AgentProfilePersonality::MAX_CHARS + 1));
     assert!(!screen(&mut app).contains("unsafe terminal controls"));
     key(&mut app, KeyCode::Enter);
     let refused = screen(&mut app);
-    assert!(refused.contains("2000 characters"), "{refused}");
+    // At 60 columns a border can separate the count from its unit.
+    let words: Vec<_> = refused.split('│').flat_map(str::split_whitespace).collect();
+    assert!(words.join(" ").contains("2000 characters"), "{refused}");
     assert!(!app.project_config.dirty);
     key(&mut app, KeyCode::Backspace);
     key(&mut app, KeyCode::Enter);
-    let text = values(&app)["runners"]["build"]["personality"]
+    let text = values(&app)["agent_profiles"]["build"]["personality"]
         .as_str()
         .unwrap();
     assert_eq!(text.chars().count(), 2000);
@@ -390,4 +709,50 @@ fn a_person_prices_a_model_by_its_input_and_its_output() {
     assert!(screen(&mut app).contains("Remove prices.models.org/coder?"));
     key(&mut app, KeyCode::Enter);
     assert_eq!(price(&app), Some(Value::Null));
+}
+
+/// The role editor can override a personal choice and return to it without copying its profile.
+/// Reached by: `crates/render/src/role_assignments.rs`, `crates/tui/src/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn workflow_roles_edit_only_the_assignment_in_this_layer() {
+    let mut app = fixture();
+    let profiles = values(&app)["agent_profiles"].clone();
+    let fields = &mut app.project_config.fields;
+    let catalog = fields.form.as_mut().unwrap().catalog.as_mut().unwrap();
+    catalog.assignments = serde_json::from_value(json!({
+        "reader": {"agent_profile":"rescue", "source":"person"}
+    }))
+    .unwrap();
+    fields.place_agent_profiles();
+    find(&mut app, "assignments.reader");
+    let inherited = screen(&mut app);
+    assert!(inherited.contains("rescue"), "{inherited}");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(!app.project_config.dirty);
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "other");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["assignments"]["reader"], "other");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(values(&app)["assignments"]["reader"].is_null());
+    find(&mut app, "assign role");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "writer");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "rescue");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(values(&app)["assignments"]["writer"], "rescue");
+    assert_eq!(values(&app)["agent_profiles"], profiles);
+}
+
+#[test]
+fn a_bad_role_name_keeps_the_draft_intact() {
+    let mut app = fixture();
+    find(&mut app, "assign role");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "bad role");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editing_settings);
+    assert!(!app.project_config.dirty);
+    assert!(screen(&mut app).contains("Enter a workflow role"));
 }

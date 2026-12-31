@@ -76,7 +76,7 @@ const READY_STATUS: DaemonStatusView = {
 const SAMPLE_CONFIG = {
   project_base: "main",
   commands: { test: { cmd: "cargo test" } },
-  runners: { builder: { provider: "claude" } },
+  agent_profiles: { builder: { provider: "claude" } },
   workspace: {
     branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
     edit_branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
@@ -303,15 +303,15 @@ describe("WorkflowStudioPage", () => {
     setDomainWasmEngineForTest(
       makeFakeEngine((yaml) => ({
         ok: false,
-        diagnostics: yaml.includes("missing-runner")
+        diagnostics: yaml.includes("missing-profile")
           ? [
               {
                 rule: "known-names",
                 node: "plan",
                 start_line: 6,
                 start_col: 1,
-                message: "runner `missing-runner` is not configured",
-                fix: "add runner to config.yaml",
+                message: "agent profile `missing-profile` is not configured",
+                fix: "add an agent profile to config.yaml",
               },
             ]
           : [],
@@ -349,7 +349,7 @@ describe("WorkflowStudioPage", () => {
           name: "fragua",
           place: { kind: "person" },
           revision: "rev-person-1",
-          source: "version: 1\nnodes:\n  plan:\n    runner: missing-runner\n",
+          source: "version: 1\nnodes:\n  plan:\n    role: missing-profile\n",
           gates: {},
           inputs: [],
         } as never;
@@ -422,6 +422,7 @@ describe("WorkflowStudioPage", () => {
         } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "provider.models") return [] as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get")
         return {
@@ -441,6 +442,65 @@ describe("WorkflowStudioPage", () => {
     );
     await screen.findByRole("option", { name: "plan" });
   }
+
+  // The role form participates in Studio's pending edits and shared undo history.
+  // Reached by: `web/src/features/editor/WorkflowRoles.tsx`, `web/src/features/editor/NodeInspector.tsx`.
+  it("opens roles from a step, keeps a rejected draft, and applies it in one undo step", async () => {
+    const engine = makeFakeEngine();
+    const parse = engine.parseAndCheckWorkflow;
+    const reviewer = { cli: "codex", model: "gpt-5.3-codex" } as const;
+    engine.parseAndCheckWorkflow = (source) => {
+      const result = parse(source);
+      const graph = result.graph;
+      const step = graph?.nodes[0];
+      if (!graph || !step) throw new Error("Expected the plan fixture");
+      step.kind = "agent";
+      step.properties = [["role", "builder"]];
+      graph.properties = [["defaults", null]];
+      graph.role_clis = [{ cli: "codex", efforts: ["high"] }];
+      if (source.includes("reviewer:")) {
+        graph.roles = { reviewer };
+        graph.role_bindings = [{ role: "reviewer", source: "workflow", agent_profile: "reviewer" }];
+      }
+      return result;
+    };
+    engine.applyWorkflowEdit = (source, edit) =>
+      "op" in edit && edit.op === "set_role" && edit.agent_profile?.model === reviewer.model
+        ? {
+            ok: true,
+            source: source.replace(
+              "nodes:",
+              "defaults:\n  roles:\n    reviewer: {cli: codex, model: gpt-5.3-codex}\nnodes:",
+            ),
+          }
+        : { ok: false, error: "Enter a fixed model ID." };
+    await openWorkflow(engine);
+    const button = (name: string | RegExp) => screen.getByRole("button", { name });
+    fireEvent.click(await screen.findByRole("button", { name: /^Role: builder/ }));
+    fireEvent.click(button("Manage roles"));
+    await waitFor(() => expect(document.activeElement).toBe(button("Add role")));
+    fireEvent.click(button("Add role"));
+    const change = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    change("Role name", "reviewer");
+    change("CLI", "codex");
+    change("Model ID", "auto");
+    change("Select node", "plan");
+    expect(screen.getByText(/Apply or cancel the workflow role before continuing/)).toBeTruthy();
+    expect(button("Save").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button("Create role"));
+    expect(screen.getByRole("alert").textContent).toContain("Enter a fixed model ID.");
+    expect((screen.getByLabelText("Model ID") as HTMLInputElement).value).toBe("auto");
+    change("Model ID", reviewer.model);
+    fireEvent.click(button("Create role"));
+    expect(button("Edit role reviewer")).toBeTruthy();
+    fireEvent.click(button("Undo"));
+    expect(screen.queryByRole("button", { name: "Edit role reviewer" })).toBeNull();
+    fireEvent.click(button("Redo"));
+    change("Select node", "plan");
+    fireEvent.click(button(/^Role: builder/));
+    expect(screen.getByRole("radio", { name: /^reviewer/ })).toBeTruthy();
+  });
 
   it("follows actual links in a read-only graph while keeping the same source", async () => {
     const engine = makeFakeEngine();

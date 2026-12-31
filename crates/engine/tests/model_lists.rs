@@ -379,7 +379,7 @@ async fn callers_at_once_wait_for_one_question() {
     assert_eq!((starts(&claude), starts(&codex)), (1, 1));
 }
 
-/// What a runner writes is not always the name of a list: a profile takes the runners of the CLI
+/// What an agent profile writes is not always the name of a list: a profile takes the agent profiles of the CLI
 /// it binds, and a CLI answers to the name of its program. A name the configuration gives to
 /// another provider is not one of them.
 ///

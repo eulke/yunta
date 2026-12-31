@@ -4,8 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod access;
+mod delivery_provider;
+mod delivery_settings;
 mod fixture;
+mod forge;
+mod project_sources;
 mod rotation;
+mod selection;
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt as _};
@@ -14,6 +19,7 @@ use serde_json::json;
 use tempfile::{tempdir, TempDir};
 use yunta_domain::event::Surface;
 use yunta_domain::id::Timestamp;
+use yunta_domain::settings::SettingsOwner;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::connectors::exchange::Grant;
@@ -21,6 +27,7 @@ use yunta_protocol::connectors::ConnectorAuthentication::{
     AuthorizationCode, Installation, ServiceAccount,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_workspace::git::HermeticGit;
 
 use super::records::Intent;
 use super::storage::Owner;
@@ -60,6 +67,34 @@ fn name(id: &str) -> BridgeName {
     BridgeName::parse(id).unwrap()
 }
 
+fn checkout(root: &Path, repository: &str) -> HermeticGit {
+    let git = HermeticGit::new(
+        root.with_extension("git-control"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    fs::create_dir_all(root).unwrap();
+    git.run(root, &["init", "-b", "main"]).unwrap();
+    let url = format!("https://example.test/{repository}.git");
+    git.run(root, &["remote", "add", "origin", &url]).unwrap();
+    git
+}
+
+fn default_delivery(d: &Dispatcher) -> DeliverySelection {
+    let root = d.engine().project_root();
+    let config = d.engine().read_project_forge_at(root).unwrap();
+    let origin = config
+        .repository_origin(root, &d.engine().host_paths().path_var)
+        .map(|origin| ProjectRepository::new(&root.canonicalize().unwrap(), origin));
+    d.delivery_selection(
+        &d.connectors.registry().unwrap(),
+        "default",
+        &d.delivery_owner("default").unwrap(),
+        &config,
+        origin.as_ref(),
+    )
+}
+
 fn stores(root: &Path) -> PathBuf {
     let tool = root.join("keys");
     write(&tool, VENDOR, 0o700);
@@ -72,6 +107,10 @@ fn stores(root: &Path) -> PathBuf {
 }
 
 fn open(root: &Path) -> Arc<Dispatcher> {
+    open_with(root, |_| {})
+}
+
+fn without_installer(root: &Path) -> Dispatcher {
     let data = root.join("data");
     let engine = Engine::open(
         root.join("app"),
@@ -83,7 +122,13 @@ fn open(root: &Path) -> Arc<Dispatcher> {
         yunta_testkit::host::host_paths(root.join("home")),
     )
     .unwrap();
-    let mut d = Dispatcher::new(Arc::new(engine), data.join("d.sock"), "owner".into()).unwrap();
+    Dispatcher::new(Arc::new(engine), data.join("d.sock"), "owner".into()).unwrap()
+}
+
+fn open_with(root: &Path, setup: impl FnOnce(&mut Connectors)) -> Arc<Dispatcher> {
+    let data = root.join("data");
+    let mut d = without_installer(root);
+    setup(&mut d.connectors);
     d.connectors.vault = vault::Vault::configured(&data, Some(&stores(root)));
     let d = Arc::new(d);
     d.attach_self(&d);
@@ -194,11 +239,12 @@ async fn create_entry(d: &Dispatcher, id: &str, org: Option<&str>) -> Connection
             .into(),
         },
         access: ConnectorAccess::default(),
+        projects: Default::default(),
         bindings: BTreeMap::new(),
         status: Status::Active,
         review: Review::default(),
     };
-    entry.bindings = program.bindings(&entry, &entry.policy, true).unwrap();
+    entry.bindings = program.bindings(&entry, true).unwrap();
     all.update(|book| book.publish(entry.clone())).unwrap();
     entry
 }
@@ -254,8 +300,8 @@ async fn one_listener_cannot_speak_for_another_or_outlive_its_revision() {
             &json!({"envelope":{"payload":{"facts":{(fact):id}}}}),
         )
     };
-    submit("alpha").unwrap();
-    assert!(submit("beta").is_err());
+    submit("org/alpha").unwrap();
+    assert!(submit("org/beta").is_err());
     for method in [
         Method::WorkSubmit,
         Method::ConnectorChoices,
@@ -263,8 +309,8 @@ async fn one_listener_cannot_speak_for_another_or_outlive_its_revision() {
         Method::WorkDiagnose,
     ] {
         let request = |source: &str| all.admit(&alpha, method, &json!({"facts":{(fact):source}}));
-        request("alpha").unwrap();
-        assert!(request("beta").is_err());
+        request("org/alpha").unwrap();
+        assert!(request("org/beta").is_err());
     }
     assert!(all
         .forget(&entry.id, |_| panic!("connection is active"))
@@ -283,7 +329,7 @@ async fn one_listener_cannot_speak_for_another_or_outlive_its_revision() {
     )
     .await
     .unwrap();
-    assert!(submit("alpha").is_err());
+    assert!(submit("org/alpha").is_err());
     for id in ["alpha", "beta"] {
         assert!(program.root.join(format!("released-{id}")).is_file());
     }

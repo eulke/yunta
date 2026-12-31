@@ -93,16 +93,18 @@ prices:
 
 Write a cost as `$25` or `0.50`, and tokens as `600K`, `40M` or `600,000`. With both, the first one reached stops the run. To have no limit, leave both out.
 
+For project limits, open **Settings → Projects** and choose the checkout.
+
 | What you limit | In the web app | In the shell or a file |
 | --- | --- | --- |
 | One run | **New run**, the button that says **No limit** | `yunta run … --max-cost 25 --max-tokens 40M` |
-| Every run | **Settings → Limits → Each run** | `limits.cost_per_run`, `limits.tokens_per_run` |
+| Every run | **Limits → Each run** | `limits.cost_per_run`, `limits.tokens_per_run` |
 | Every run of one workflow | **Studio**, with no step selected | `max_cost`, `max_tokens` at the top of the workflow |
 | Each session of one step | **Studio**, on the step | `max_cost`, `max_tokens` in the step |
-| Each session of any step | **Settings → Limits → Each session of an agent** | `limits.cost_per_session`, `limits.tokens_per_session` |
-| What a plan must leave for what comes after it | **Settings → Limits → Kept for after the plan** | `limits.downstream_cost`, `limits.downstream_tokens` |
-| Questions about runs, for each person in 24 hours | **Settings → Limits → Side chat, each day** | `side_chat.cost_per_day`, `side_chat.tokens_per_day` |
-| Each project of an organization, by run, day or month | **Settings → Organization → Limits** | [The organization's policy](organizations.md#limit-what-projects-spend) |
+| Each session of any step | **Limits → Each session of an agent** | `limits.cost_per_session`, `limits.tokens_per_session` |
+| What a plan must leave for what comes after it | **Limits → Kept for after the plan** | `limits.downstream_cost`, `limits.downstream_tokens` |
+| Questions about runs, for each person in 24 hours | **Limits → Side chat, each day** | `side_chat.cost_per_day`, `side_chat.tokens_per_day` |
+| Each project of an organization, by run, day or month | **Settings → Server policy → Limits** | [The organization's policy](organizations.md#limit-what-projects-spend) |
 
 The desktop app and the terminal have the same fields in New run and Settings. They show the limits of an organization, which change in the web app or with [`yunta policy save`](organizations.md#limit-what-projects-spend). A coding assistant [connected through MCP](mcp.md) can set the limit of a run when you ask for one.
 

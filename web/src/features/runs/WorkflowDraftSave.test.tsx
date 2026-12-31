@@ -157,10 +157,12 @@ it("checks the project again before writing and allows a retry after a name coll
   await screen.findByRole("textbox", { name: "Workflow name" });
   check.mockReturnValueOnce({
     ok: false,
-    diagnostics: [{ message: "Missing runner.", fix: "Configure it." }],
+    diagnostics: [{ message: "Missing agent profile.", fix: "Configure it." }],
   });
   await submit();
-  expect((await screen.findByRole("alert")).textContent).toContain("Missing runner. Configure it.");
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Missing agent profile. Configure it.",
+  );
   expect(save).not.toHaveBeenCalled();
   save.mockImplementationOnce(() => {
     throw new YuntaRpcError({

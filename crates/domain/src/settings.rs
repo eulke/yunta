@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use crate::config::{
-    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, PriceSource, RunnerIcon,
-    RunnerPersonality,
+    parse_config, resolve_layers, AgentProfileIcon, AgentProfilePersonality, Config, ConfigLayer,
+    ConfigScope, PriceSource,
 };
 use crate::limit_keys::LimitKeys;
 use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
@@ -18,6 +18,11 @@ use serde_json::Value;
 
 mod controls;
 mod leeway;
+mod shared;
+
+pub use shared::{
+    owning_organization, validate_shared, ProjectDefaults, SettingsOwner, SharedSettings,
+};
 
 pub use leeway::{LeewayChoice, LeewayFiles, LeewayPlaces, LeewaySetting};
 
@@ -49,7 +54,9 @@ pub struct ConfigForm {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigCatalog {
     pub providers: Vec<ConfigProviderChoice>,
-    pub runners: Vec<ConfigRunnerChoice>,
+    pub agent_profiles: Vec<ConfigAgentProfileChoice>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub assignments: std::collections::BTreeMap<crate::id::AgentName, crate::roles::RoleAssignment>,
     pub commands: Vec<String>,
     pub environments: Vec<String>,
     pub secrets: Vec<String>,
@@ -63,16 +70,16 @@ pub struct ConfigProviderChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ConfigRunnerChoice {
+pub struct ConfigAgentProfileChoice {
     pub name: String,
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fallback: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<RunnerIcon>,
+    pub icon: Option<AgentProfileIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personality: Option<RunnerPersonality>,
+    pub personality: Option<AgentProfilePersonality>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -167,15 +174,40 @@ impl ConfigForm {
     /// Keeps what the daemon said of the other layers in `before`, until it answers for this one. A
     /// form read from a draft knows its layer alone, and would open for a moment what they close.
     pub fn keep_the_other_layers(&mut self, before: &Self) {
-        let said = before.fields.iter().find_map(|field| field.leeway.as_ref());
-        let held = (self.fields.iter_mut()).find_map(|field| field.leeway.as_mut());
-        let (Some(said), Some(held)) = (said, held) else {
-            return;
-        };
-        held.note.clone_from(&said.note);
-        for way in &mut held.options {
-            let said = said.options.iter().find(|said| said.key == way.key);
-            way.blocked = said.and_then(|said| said.blocked.clone());
+        fn at<'a>(values: &'a Value, path: &[String]) -> Option<&'a Value> {
+            path.iter().try_fold(values, |v, k| v.get(k))
+        }
+        let old: std::collections::BTreeMap<_, _> = before
+            .fields
+            .iter()
+            .map(|field| (&field.path, field))
+            .collect();
+        for field in &mut self.fields {
+            let Some(previous) = old.get(&field.path) else {
+                continue;
+            };
+            let value = at(&self.values, &field.path);
+            let same = value == at(&before.values, &field.path);
+            if same {
+                field.effective.clone_from(&previous.effective);
+                field.leeway.clone_from(&previous.leeway);
+                field.rules.clone_from(&previous.rules);
+                continue;
+            }
+            if let Some(parent) = &previous.rules {
+                let blocked =
+                    value.is_some_and(|v| parent.blocked.contains_key(&field.option_of(v)));
+                let rules = field.rules.get_or_insert_default();
+                rules.inherited.clone_from(&parent.inherited);
+                rules.origin.clone_from(&parent.origin);
+                rules.blocked.clone_from(&parent.blocked);
+                if value.is_none() || blocked {
+                    field.effective.clone_from(&parent.inherited);
+                }
+            }
+            if let (Some(held), Some(said)) = (field.leeway.as_mut(), previous.leeway.as_ref()) {
+                held.follow_restrictions(said);
+            }
         }
     }
 }
@@ -280,6 +312,7 @@ pub fn layered_form(
         let name = match parent.scope {
             Some(ConfigScope::Machine) => "Machine",
             Some(ConfigScope::Organization) => "Organization",
+            Some(ConfigScope::Shared) => "Shared defaults",
             Some(ConfigScope::Person) => "Personal",
             _ => continue,
         };
@@ -289,7 +322,13 @@ pub fn layered_form(
         base = resolve_layers(prefix);
         let next = of(&draft.values, Some(&base));
         for (before, after) in parent_fields.iter().zip(&next) {
-            if before.effective != after.effective {
+            // A default may be pinned even when it agrees with the built-in value.
+            // A layer that tries to lift a restriction never owns the result.
+            let pinned = after.path == ["metrics", "enabled"] && parent.explicit_metrics_enabled
+                || after.path == ["side_chat", "enabled"]
+                    && parent.explicit_side_chat_enabled
+                    && parent.config.host.side_chat.enabled == base.host.side_chat.enabled;
+            if before.effective != after.effective || pinned {
                 origins.insert(after.path.clone(), name);
             }
         }
@@ -321,7 +360,8 @@ pub fn layered_form(
         .zip(requested)
         .zip(inherited.into_iter().zip(local))
     {
-        controls::restrict_choices(field, scope, &layers, &base);
+        let origin = origins.get(&field.path).copied();
+        controls::restrict_choices(field, scope, &layers, &base, origin);
         let overridden = field
             .path
             .iter()
@@ -329,12 +369,11 @@ pub fn layered_form(
             .is_some();
         let rules = field.rules.get_or_insert_default();
         rules.inherited.clone_from(&parent.effective);
-        rules.origin = origins.get(&field.path).map(|s| (*s).to_string());
-        if field.effective != before.effective {
-            rules.impact = Some("Organization policy changes the effective value.".into());
-            field
-                .description
-                .push_str(" Organization policy changes the effective value.");
+        rules.origin = origin.map(str::to_owned);
+        let policy_note = (field.effective != before.effective)
+            .then_some("Organization policy changes the effective value.");
+        if let Some(note) = policy_note {
+            rules.impact = Some(note.into());
         } else if overridden && field.effective != local.effective {
             rules.impact = Some(controls::explain_limit(
                 &field.path,
@@ -342,7 +381,14 @@ pub fn layered_form(
                 field.effective.as_deref(),
             ));
         }
-        if let Some(name) = origins.get(&field.path) {
+        if field.kind == "toggle" {
+            continue;
+        }
+        if let Some(note) = policy_note {
+            field.description.push(' ');
+            field.description.push_str(note);
+        }
+        if let Some(name) = origin {
             if !overridden {
                 field
                     .description
@@ -854,7 +900,7 @@ fn fields(
         "defaults.loads",
         "Session settings",
         Select(&["run", "person"]),
-        "Run isolates CLI settings. Person loads personal settings.",
+        "Choose how agents load CLI settings.",
         json!(run.default_loads),
     );
     form.add(
@@ -892,14 +938,14 @@ fn fields(
         "Ask about a run without touching it.",
         json!(side_chat.enabled),
     );
-    if scope == ConfigScope::Person {
+    if matches!(scope, ConfigScope::Person | ConfigScope::Shared) {
         form.add(
             "Side chat",
-            "side_chat.runner",
-            "Runner",
+            "side_chat.agent_profile",
+            "Agent profile",
             Text,
-            "Runner that answers. Without one, the provider of the run answers.",
-            json!(side_chat.runner),
+            "Agent profile that answers. Without one, the provider of the run answers.",
+            json!(side_chat.agent_profile),
         );
     }
 
@@ -1170,29 +1216,13 @@ fn fields(
             Value::Null,
         );
     }
-    let f = run.redacted_for_wire().forge;
-    form.add(
-        "Delivery",
-        "forge.remote",
-        "Git remote",
-        Text,
-        "Remote for pull requests.",
-        json!(f.remote),
-    );
-    form.add(
-        "Delivery",
-        "forge.repo",
-        "Repository",
-        Text,
-        "Repository on the selected remote.",
-        json!(f.repo),
-    );
+    let f = &run.forge;
     form.add(
         "Delivery",
         "forge.title",
         "Pull request title",
         Text,
-        "Template for the pull request title.",
+        "Default title when the workflow leaves it open.",
         json!(f.title),
     );
     form.add(
@@ -1200,7 +1230,7 @@ fn fields(
         "forge.poll",
         "Polling interval",
         Quantity(ConfigQuantity::Duration),
-        "Time between checks, such as 30s.",
+        "How often Yunta checks for pull request updates.",
         json!(format!("{}s", f.poll.0)),
     );
     form.add(
@@ -1246,6 +1276,13 @@ fn fields(
             form.rates(model, prices.models.get(model));
         }
     }
+    if scope == ConfigScope::Shared {
+        form.fields.retain(|field| {
+            field.path == ["side_chat", "enabled"]
+                || field.path == ["side_chat", "agent_profile"]
+                || field.section == "Delivery"
+        });
+    }
     form.fields
 }
 
@@ -1286,16 +1323,16 @@ mod tests {
 
     #[test]
     fn choices_follow_the_draft_and_resolved_provider_not_the_saved_layer() {
-        let parent = parse_config("providers: { team: { cli: claude } }\nrunners: { peer: {provider: team, model: sonnet} }\ncommands: { check: echo }\n", ConfigScope::Person).unwrap();
+        let parent = parse_config("providers: { team: { cli: claude } }\nagent_profiles: { peer: {provider: team, model: sonnet} }\ncommands: { check: echo }\n", ConfigScope::Person).unwrap();
         let draft = layered_form(
-            "runners: { obsolete: {provider: codex} }\n",
+            "agent_profiles: { obsolete: {provider: codex} }\n",
             ConfigScope::Project,
             &[
                 ConfigEdit::Unset {
-                    path: vec!["runners".into(), "obsolete".into()],
+                    path: vec!["agent_profiles".into(), "obsolete".into()],
                 },
                 set(
-                    "runners.worker",
+                    "agent_profiles.worker",
                     json!({"provider":"team","fallback":["peer"]}),
                 ),
             ],
@@ -1307,7 +1344,7 @@ mod tests {
         let choices = draft.catalog.unwrap();
         assert_eq!(
             choices
-                .runners
+                .agent_profiles
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>(),
@@ -1324,7 +1361,7 @@ mod tests {
         assert!(choices.provider("nobody").is_none());
         for effort in &team.efforts {
             assert!(parse_config(
-                &format!("runners: {{ builder: {{provider: claude, effort: {effort} }} }}"),
+                &format!("agent_profiles: {{ builder: {{provider: claude, effort: {effort} }} }}"),
                 ConfigScope::Project
             )
             .is_ok());
@@ -1355,6 +1392,11 @@ mod tests {
             Some(ConfigQuantity::Bytes)
         );
         assert_eq!(rules("limits.judgment_timeout").min, Some(1));
+        assert_eq!(rules("forge.poll").min, Some(0));
+        assert_eq!(
+            rules("forge.poll").zero.as_deref(),
+            Some("Zero turns off periodic checks.")
+        );
         for field in draft.fields.iter().filter(|f| f.section == "Limits") {
             if let Some(rules) = &field.rules {
                 if rules.min == Some(0) {
@@ -1380,7 +1422,7 @@ mod tests {
         assert!(unknown.catalog.is_none());
         assert!(unknown.fields.iter().all(|f| f.effective.is_none()));
         let trusted = layered_form(
-            "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nrunners: {custom: {provider: agent, effort: custom-tier}}\n",
+            "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nagent_profiles: {custom: {provider: agent, effort: custom-tier}}\n",
             ConfigScope::Person, &[], vec![], None, |_| {}
         ).unwrap();
         let access = trusted
@@ -1394,6 +1436,147 @@ mod tests {
         let custom = acp.providers.iter().find(|p| p.id == "agent").unwrap();
         assert!(custom.cli.is_none());
         assert!(custom.efforts.is_empty());
+    }
+
+    /// A client can edit again before it receives a new resolved form.
+    /// Reached by: `crates/desktop/src/workspace.rs`, `crates/tui/src/state/settings.rs`
+    #[test]
+    fn optimistic_controls_keep_the_default_and_cannot_offer_a_forbidden_choice() {
+        let org = parse_config(
+            "side_chat: {enabled: false}\npermissions: {outside_plan: ask}\ndefaults: {ask: always}\n",
+            ConfigScope::Organization,
+        ).unwrap();
+        let scope = ConfigScope::Project;
+        let previous = layered_form(
+            "permissions: {outside_plan: never}\nside_chat: {enabled: false}\n",
+            scope,
+            &[],
+            vec![org],
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let mut draft = form("project: {base: main}", scope, &[], None).unwrap();
+        draft.keep_the_other_layers(&previous);
+        let find = |name: &str| {
+            draft
+                .fields
+                .iter()
+                .find(|f| f.path.join(".") == name)
+                .unwrap()
+        };
+        let answers = find("side_chat.enabled");
+        assert_eq!(answers.effective.as_deref(), Some("false"));
+        let rules = answers.rules.as_ref().unwrap();
+        assert_eq!(rules.inherited.as_deref(), Some("false"));
+        assert_eq!(rules.origin.as_deref(), Some("Organization"));
+        assert!(rules.blocked.contains_key("true"));
+        let ask = find("defaults.ask");
+        assert_eq!(ask.effective.as_deref(), Some("always"));
+        assert!(ask
+            .rules
+            .as_ref()
+            .unwrap()
+            .blocked
+            .contains_key("when_needed"));
+        let leeway = find("permissions.outside_plan").leeway.as_ref().unwrap();
+        assert!(leeway.reset.is_none());
+        assert_eq!(leeway.options.iter().filter(|item| item.picked).count(), 1);
+        let chosen = leeway.options.iter().find(|item| item.picked).unwrap();
+        assert_eq!(chosen.key, "ask");
+        assert!(chosen.blocked.is_none());
+        assert_eq!(draft.values, json!({"project":{"base":"main"}}));
+    }
+
+    #[test]
+    fn a_switch_can_follow_pin_or_restore_the_same_value_without_writing_other_fields() {
+        for scope in [ConfigScope::Person, ConfigScope::Project] {
+            let initial = layered_form("", scope, &[], vec![], None, |_| {}).unwrap();
+            for field in initial.fields.into_iter().filter(|f| f.kind == "toggle") {
+                let inherited = field.rules.as_ref().unwrap().inherited.as_deref().unwrap();
+                assert_eq!(field.effective.as_deref(), Some(inherited));
+                let state = inherited.parse::<bool>().unwrap();
+                let path = field.path;
+                let edit = ConfigEdit::Set {
+                    path: path.clone(),
+                    value: json!(state),
+                };
+                let pinned = layered_form("", scope, &[edit], vec![], None, |_| {}).unwrap();
+                let value = path.iter().try_fold(&pinned.values, |v, k| v.get(k));
+                assert_eq!(value, Some(&json!(state)));
+                let restored = layered_form(
+                    &pinned.source,
+                    scope,
+                    &[ConfigEdit::Unset { path: path.clone() }],
+                    vec![],
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+                assert!(path
+                    .iter()
+                    .try_fold(&restored.values, |v, k| v.get(k))
+                    .is_none());
+                let again = restored.fields.iter().find(|f| f.path == path).unwrap();
+                assert_eq!(again.effective, field.effective);
+            }
+        }
+    }
+
+    /// A switch can follow an explicit setting equal to the product default.
+    /// An owner cannot use that setting to undo a host restriction.
+    /// Reached by: `crates/domain/src/config.rs`, `crates/domain/src/settings/controls.rs`
+    #[test]
+    fn shared_chat_names_the_source_and_respects_the_host() {
+        let chat = |scope, enabled| {
+            parse_config(&format!("side_chat: {{enabled: {enabled}}}"), scope).unwrap()
+        };
+        let switch = |scope, source: &str, parents| {
+            layered_form(source, scope, &[], parents, None, |_| {})
+                .unwrap()
+                .fields
+                .into_iter()
+                .find(|f| f.path == ["side_chat", "enabled"])
+                .unwrap()
+        };
+        let on = chat(ConfigScope::Shared, true);
+        let description = switch(ConfigScope::Project, "", vec![]).description;
+        let inherited = switch(ConfigScope::Project, "", vec![on.clone()]);
+        assert_eq!(inherited.effective.as_deref(), Some("true"));
+        assert_eq!(inherited.description, description);
+        let rules = inherited.rules.unwrap();
+        assert_eq!(rules.origin.as_deref(), Some("Shared defaults"));
+        assert!(rules.blocked.is_empty());
+        let local = switch(
+            ConfigScope::Project,
+            "side_chat: {enabled: false}",
+            vec![on.clone()],
+        );
+        assert_eq!(local.effective.as_deref(), Some("false"));
+        assert_eq!(local.rules.unwrap().inherited.as_deref(), Some("true"));
+        let off = switch(
+            ConfigScope::Project,
+            "",
+            vec![chat(ConfigScope::Shared, false)],
+        );
+        assert_eq!(off.description, description);
+        let reason = &off.rules.unwrap().blocked["true"];
+        assert_eq!(reason, "A shared setting turned the side chat off.");
+        let host = chat(ConfigScope::Organization, false);
+        for field in [
+            switch(
+                ConfigScope::Shared,
+                "side_chat: {enabled: true}",
+                vec![host.clone()],
+            ),
+            switch(ConfigScope::Project, "", vec![host, on]),
+        ] {
+            assert_eq!(field.effective.as_deref(), Some("false"));
+            assert_eq!(field.description, description);
+            let rules = field.rules.unwrap();
+            assert_eq!(rules.origin.as_deref(), Some("Organization"));
+            assert!(rules.blocked.contains_key("true"));
+        }
     }
 
     #[test]
@@ -1426,8 +1609,8 @@ mod tests {
         assert_eq!(answers.effective.as_deref(), Some("false"));
         assert!(answers.rules.unwrap().blocked.contains_key("true"));
 
-        assert!(field(ConfigScope::Person, "side_chat.runner").is_some());
-        assert!(field(ConfigScope::Project, "side_chat.runner").is_none());
+        assert!(field(ConfigScope::Person, "side_chat.agent_profile").is_some());
+        assert!(field(ConfigScope::Project, "side_chat.agent_profile").is_none());
     }
 
     /// Reached by: `crates/domain/src/outside_plan.rs`
@@ -1843,6 +2026,17 @@ mod tests {
     }
 
     #[test]
+    fn forms_leave_the_git_remote_and_repository_to_each_checkout() {
+        for scope in [ConfigScope::Project, ConfigScope::Person] {
+            let editor = form("", scope, &[], Some(&Config::default())).unwrap();
+            assert!(!editor.fields.iter().any(|field| matches!(
+                field.path.join(".").as_str(),
+                "forge.remote" | "forge.repo"
+            )));
+        }
+    }
+
+    #[test]
     fn each_control_supplies_a_value_the_layer_accepts() {
         for scope in [ConfigScope::Project, ConfigScope::Person] {
             let initial = form("", scope, &[], Some(&Config::default())).unwrap();
@@ -1945,10 +2139,10 @@ mod tests {
         let edits = [
             set("metrics.enabled", json!(false)),
             set(
-                "runners.writer",
+                "agent_profiles.writer",
                 json!({"provider":"claude", "model":"auto"}),
             ),
-            set("runners.writer.effort", json!("high")),
+            set("agent_profiles.writer.effort", json!("high")),
             set("network.hosts", json!(["example.com", "localhost"])),
             set("limits.parallel_runs", json!(2)),
             ConfigEdit::Unset {
@@ -1957,7 +2151,7 @@ mod tests {
         ];
         let after = form("# Personal", ConfigScope::Person, &edits, None).unwrap();
         assert!(after.source.starts_with("# Personal\n"));
-        assert_eq!(after.values["runners"]["writer"]["effort"], "high");
+        assert_eq!(after.values["agent_profiles"]["writer"]["effort"], "high");
         assert_eq!(after.values["limits"]["parallel_runs"], 2);
         assert_eq!(
             after.values["network"]["hosts"],
@@ -2000,9 +2194,9 @@ mod tests {
 
     #[test]
     fn setting_one_role_leaves_comments_and_unrelated_layers_alone() {
-        let src = "# owned locally\nversion: 1\nrunners:\n  builder: { provider: codex, model: old } # local\n  reviewer: { provider: claude }\n";
+        let src = "# owned locally\nversion: 1\nagent_profiles:\n  builder: { provider: codex, model: old } # local\n  reviewer: { provider: claude }\n";
         let change = ConfigEdit::Set {
-            path: vec!["runners".into(), "builder".into(), "model".into()],
+            path: vec!["agent_profiles".into(), "builder".into(), "model".into()],
             value: json!("new"),
         };
         let after = form(
@@ -2012,17 +2206,17 @@ mod tests {
             Some(&Config::default()),
         )
         .unwrap();
-        assert_eq!(after.values["runners"]["builder"]["model"], "new");
+        assert_eq!(after.values["agent_profiles"]["builder"]["model"], "new");
         assert!(after.source.contains("# local"));
         assert!(after.source.contains("# owned locally"));
         assert!(after.source.contains("  reviewer: { provider: claude }"));
         assert!(!after.source.contains("limits:"));
         let reset = ConfigEdit::Unset {
-            path: vec!["runners".into(), "builder".into(), "model".into()],
+            path: vec!["agent_profiles".into(), "builder".into(), "model".into()],
         };
         let after = form(&after.source, ConfigScope::Project, &[reset], None).unwrap();
         assert_eq!(
-            after.values["runners"]["builder"],
+            after.values["agent_profiles"]["builder"],
             json!({"provider":"codex"})
         );
     }

@@ -88,20 +88,6 @@ export function withScope(routes: Routes, source: string, scope: ConnectorScope 
   return remaining;
 }
 
-/** A reverse edit replaces just the pairs for this project, across all sources. */
-export function withSources(routes: Routes, target: ConnectorTarget, sources: Set<string>): Routes {
-  const next = new Map(Object.entries(routes));
-  for (const id of new Set([...next.keys(), ...sources])) {
-    const scope = next.get(id);
-    if (scope && scope.kind !== "projects") continue;
-    const items = (scope?.items ?? []).filter((item) => targetKey(item) !== targetKey(target));
-    if (sources.has(id)) items.push(target);
-    if (items.length) next.set(id, { kind: "projects", items });
-    else next.delete(id);
-  }
-  return Object.fromEntries(next);
-}
-
 export function routeSummary(
   description: ConnectorDescription,
   routes: Routes,

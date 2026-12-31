@@ -1,4 +1,4 @@
-// Models as the web reads them: the name and the family an ID says, and what a runner's `model:`
+// Models as the web reads them: the name and the family an ID says, and what an agent profile's `model:`
 // stands for. `crates/domain/src/model.rs` is the twin that every other program reads.
 //
 // The daemon sorts the lists and names every model on them. What is read here is the rest: a
@@ -117,28 +117,28 @@ export function effortFor(
   return keeps ? wanted : (default_effort ?? null);
 }
 
-/** What an entry of a runner's `fallback` says takes over from it. */
+/** What an entry of an agent profile's `fallback` says takes over from it. */
 export type Fallback =
-  /** Another runner, with the model it stands for. */
-  { readonly kind: "runner"; readonly name: string } | FallbackModel;
+  /** Another profile, with the model it stands for. */
+  { readonly kind: "agent_profile"; readonly name: string } | FallbackModel;
 
-/** One model in the runner's own place: `codex/gpt-6.3-astra:high`. */
+/** One model in the profile's own place: `codex/gpt-6.3-astra:high`. */
 export interface FallbackModel {
   readonly kind: "model";
   readonly provider: string;
-  /** As the `model:` of a runner: an ID, a family for its newest version, or `auto`. */
+  /** As the `model:` of an agent profile: an ID, a family for its newest version, or `auto`. */
   readonly model: string;
   /**
-   * `OWN_EFFORT` for the model's own. `null` for the level of the runner it takes over from, when
+   * `OWN_EFFORT` for the model's own. `null` for the level of the profile it takes over from, when
    * the model has it.
    */
   readonly effort: string | null;
 }
 
 /**
- * The entry `text` is, or `null` for a text the configuration does not take. The name of a runner
- * holds no `/`, so a text with one is a model. An ID can have a `:` of its own, so what follows the
- * last one is an effort only when it is a level some CLI knows, `ADAPTIVE` or `OWN_EFFORT`.
+ * A slash distinguishes an inline model from an agent profile name. A model ID can
+ * contain a colon, so the final suffix counts as effort only for a known level,
+ * `ADAPTIVE` or `OWN_EFFORT`.
  */
 export function fallbackOf(text: string): Fallback | null {
   const [, provider, rest = ""] = /^([^/]+)(?:\/(.*))?$/.exec(text.trim()) ?? [];
@@ -146,7 +146,7 @@ export function fallbackOf(text: string): Fallback | null {
     return null;
   }
   if (!text.includes("/")) {
-    return { kind: "runner", name: provider };
+    return { kind: "agent_profile", name: provider };
   }
   const colon = rest.lastIndexOf(":");
   const level = colon < 0 ? "" : rest.slice(colon + 1).toLowerCase();
@@ -163,7 +163,7 @@ export function defaultOf(provider: string): FallbackModel {
 
 /** The text `fallbackOf` reads as `fallback`. */
 export function fallbackText(fallback: Fallback): string {
-  if (fallback.kind === "runner") {
+  if (fallback.kind === "agent_profile") {
     return fallback.name;
   }
   const { provider, model, effort } = fallback;
@@ -183,13 +183,13 @@ export interface Offered {
   readonly models: ReadonlyArray<Model>;
 }
 
-/** Whether `text`, a runner's `model:`, leaves the model to the provider. */
+/** Whether `text`, an agent profile's `model:`, leaves the model to the provider. */
 export function saysDefault(text: string): boolean {
   return text === "" || text.toLowerCase() === "auto";
 }
 
 /**
- * What `text`, a runner's `model:`, says for a provider that offers `offered`. A provider that
+ * What `text`, an agent profile's `model:`, says for a provider that offers `offered`. A provider that
  * lists nothing is read by the text alone: a family has no version in it.
  */
 export function ruleOf(text: string | null, offered: Offered): ModelRule {

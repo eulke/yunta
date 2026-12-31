@@ -100,7 +100,7 @@ impl Project {
 /// Plans, asks, builds one step at a time, and asks whether to plan more. A step that needs a file
 /// its plan does not name waits for a person.
 const GROWS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: Write the plan of it., outputs: { tasks: tasks } }
   approve:
@@ -306,7 +306,7 @@ async fn a_pull_request_says_what_its_run_cost() {
 
 /// A review that fails until somebody fixes the guide, which takes no agent.
 const TRIES: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   review:
     kind: agent
@@ -362,7 +362,7 @@ async fn each_visit_says_what_it_cost() {
 
 /// One step that always works and one that works when it is asked for.
 const DIGS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { deep: { type: bool, default: false } }
 nodes:
   read: { kind: agent, permissions: read, prompt: Read it., criteria: [{ expect: 'open("major") == 0', proves: nothing is wrong }] }
@@ -371,7 +371,7 @@ nodes:
 
 /// The same as `read` of [`DIGS`] in another workflow.
 const READS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   read: { kind: agent, permissions: read, prompt: Read it., criteria: [{ expect: 'open("major") == 0', proves: nothing is wrong }] }
 "#;

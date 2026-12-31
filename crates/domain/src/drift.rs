@@ -1,8 +1,8 @@
 //! What a person's configuration says now that differs from what a run froze at its start.
 //!
 //! A run freezes its configuration when it starts, and a live run never rereads a file. When a
-//! session node fails, its decision lists `rebind`, which applies to the run only the runner
-//! definitions the configuration now gives that node's runners and their fallbacks; every other
+//! session node fails, its decision lists `rebind`, which applies to the run only the agent profile
+//! definitions the configuration now gives that node's agent profiles and their fallbacks; every other
 //! difference is named, so the person knows a new run takes it. Both come from two values, the
 //! frozen [`RunConfig`] and the one a start would freeze now: the engine reads the files once to
 //! build the second, and replay reads neither, because `rebind` records each definition it
@@ -20,22 +20,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::config::{ConfigScope, RunConfig, RunnerConfig};
-use crate::id::RunnerName;
+use crate::config::{AgentProfile, ConfigScope, RunConfig};
+use crate::id::AgentName;
 
-/// The words of the option that applies the runner definitions the configuration now gives.
-pub const REBIND_LABEL: &str = "Apply the new runner from here";
+/// The words of the option that applies the agent profile definitions the configuration now gives.
+pub const REBIND_LABEL: &str = "Apply the new agent profile from here";
 
-/// The words of `retry` when `rebind` is on offer: a retry keeps the runner the run has.
+/// The words of `retry` when `rebind` is on offer: a retry keeps the agent profile the run has.
 pub const RETRY_AS_IT_WAS_LABEL: &str = "Retry as it was";
 
-/// The first line of a drift: the file that defines the changed runners now, named as the
+/// The first line of a drift: the file that defines the changed agent profiles now, named as the
 /// project names it, or the configuration when no one file does:
 /// `Your .yunta/config.yaml changed since this run started:`.
 #[must_use]
 pub fn heading(defined_in: Option<ConfigScope>) -> String {
     let what = match defined_in {
         Some(ConfigScope::Project) => ".yunta/config.yaml",
+        Some(ConfigScope::Shared) => "shared configuration",
         Some(ConfigScope::Person) => "~/.yunta/config.yaml",
         Some(ConfigScope::Machine | ConfigScope::Organization | ConfigScope::RunFlags) | None => {
             "configuration"
@@ -46,72 +47,80 @@ pub fn heading(defined_in: Option<ConfigScope>) -> String {
 
 /// The sentence that names what else the configuration changed, which a live run keeps:
 /// `It also changed commands, guards: a live run keeps what it started with. Start a new run to
-/// take them.` Without `also` when no runner changed, and `None` when nothing else did.
+/// take them.` Without `also` when no agent profile changed, and `None` when nothing else did.
 #[must_use]
-pub fn kept(keys: &[String], runners_changed: bool) -> Option<String> {
+pub fn kept(keys: &[String], agent_profiles_changed: bool) -> Option<String> {
     if keys.is_empty() {
         return None;
     }
-    let also = if runners_changed { " also" } else { "" };
+    let also = if agent_profiles_changed { " also" } else { "" };
     Some(format!(
         "It{also} changed {}: a live run keeps what it started with. Start a new run to take them.",
         keys.join(", ")
     ))
 }
 
-/// The [`RunConfig`] key that holds runner definitions, which `rebind` applies and
+/// The [`RunConfig`] key that holds agent profile definitions, which `rebind` applies and
 /// [`frozen_keys`] therefore never names.
-const RUNNERS_KEY: &str = "runners";
+const AGENT_PROFILES_KEY: &str = "agent_profiles";
 
-/// Why the configuration holds no runner change for `rebind` to apply.
+/// Why the configuration holds no agent profile change for `rebind` to apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoRunnerChange {
-    /// The configuration defines every runner the node starts from as the run has it.
+pub enum NoAgentProfileChange {
+    /// The configuration defines every agent profile the node starts from as the run has it.
     Unchanged,
-    /// The configuration no longer defines a runner the node starts from.
-    Undefined { runner: RunnerName },
+    /// The configuration no longer defines an agent profile the node starts from.
+    Undefined { agent_profile: AgentName },
 }
 
-impl fmt::Display for NoRunnerChange {
+impl fmt::Display for NoAgentProfileChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unchanged => f.write_str(
-                "the configuration defines the runner as the run has it; change the runner in \
+                "the configuration defines the agent profile as the run has it; change the agent profile in \
                  the configuration, then apply it",
             ),
-            Self::Undefined { runner } => write!(
+            Self::Undefined { agent_profile } => write!(
                 f,
-                "the configuration no longer defines runner `{runner}`; define it again, then \
+                "the configuration no longer defines agent profile `{agent_profile}`; define it again, then \
                  apply it"
             ),
         }
     }
 }
 
-/// The runner definitions `rebind` applies: for each runner in `roots`, and each runner the
+/// The agent profile definitions `rebind` applies: for each agent profile in `roots`, and each agent profile the
 /// fallbacks of `now` reach from them, the definition `now` gives when the run has another or
-/// none. With no roots, the node takes the run's first runner, so that runner is the root.
+/// none. With no roots, the node takes the run's first agent profile, so that agent profile is the root.
 ///
 /// # Errors
 ///
-/// [`NoRunnerChange`] when no definition differs, or when `now` no longer defines a root.
-pub fn runner_change(
+/// [`NoAgentProfileChange`] when no definition differs, or when `now` no longer defines a root.
+pub fn agent_profile_change(
     frozen: &RunConfig,
     now: &RunConfig,
-    roots: &[RunnerName],
-) -> Result<BTreeMap<RunnerName, RunnerConfig>, NoRunnerChange> {
-    let first = frozen.runners.keys().take(usize::from(roots.is_empty()));
-    let roots: Vec<&RunnerName> = roots.iter().chain(first).collect();
-    if let Some(runner) = roots.iter().find(|r| !now.runners.contains_key(**r)) {
-        return Err(NoRunnerChange::Undefined {
-            runner: (*runner).clone(),
+    roots: &[AgentName],
+) -> Result<BTreeMap<AgentName, AgentProfile>, NoAgentProfileChange> {
+    let first = frozen
+        .agent_profiles
+        .keys()
+        .filter(|name| frozen.configured_agent_profile(name))
+        .take(usize::from(roots.is_empty()));
+    let roots: Vec<&AgentName> = roots
+        .iter()
+        .chain(first)
+        .filter(|name| frozen.role_plan.workflow_role(name).is_none())
+        .collect();
+    if let Some(agent_profile) = roots.iter().find(|r| !now.agent_profiles.contains_key(**r)) {
+        return Err(NoAgentProfileChange::Undefined {
+            agent_profile: (*agent_profile).clone(),
         });
     }
-    let reached = now.runners_from(roots).into_iter();
+    let reached = now.agent_profiles_from(roots).into_iter();
     let changed = reached.filter(|(name, now)| {
         // Rebinding drops a person's model picks. A new face alone cannot warrant that.
-        frozen.runners.get(*name).is_none_or(|old| {
-            let RunnerConfig {
+        frozen.agent_profiles.get(*name).is_none_or(|old| {
+            let AgentProfile {
                 provider,
                 model,
                 effort,
@@ -126,17 +135,18 @@ pub fn runner_change(
                 || personality != &now.personality
         })
     });
-    let change: BTreeMap<RunnerName, RunnerConfig> = changed
+    let change: BTreeMap<AgentName, AgentProfile> = changed
+        .filter(|(name, _)| frozen.role_plan.workflow_role(name).is_none())
         .map(|(name, now)| (name.clone(), now.clone()))
         .collect();
     if change.is_empty() {
-        return Err(NoRunnerChange::Unchanged);
+        return Err(NoAgentProfileChange::Unchanged);
     }
     Ok(change)
 }
 
 /// The top-level configuration keys whose value `now` states differently from `frozen`, other
-/// than `runners`, in key order. A live run keeps these; a new run takes them.
+/// than `agent_profiles`, in key order. A live run keeps these; a new run takes them.
 #[must_use]
 pub fn frozen_keys(frozen: &RunConfig, now: &RunConfig) -> Vec<String> {
     let as_object = |config: &RunConfig| match serde_json::to_value(config) {
@@ -147,7 +157,7 @@ pub fn frozen_keys(frozen: &RunConfig, now: &RunConfig) -> Vec<String> {
     frozen
         .keys()
         .chain(now.keys())
-        .filter(|key| key.as_str() != RUNNERS_KEY)
+        .filter(|key| !matches!(key.as_str(), AGENT_PROFILES_KEY | "role_plan"))
         .filter(|key| frozen.get(*key) != now.get(*key))
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -160,97 +170,103 @@ mod tests {
     use super::*;
     use crate::id::ProviderId;
 
-    fn runner(provider: &str, model: &str, fallback: &[&str]) -> RunnerConfig {
-        RunnerConfig {
+    fn agent_profile(provider: &str, model: &str, fallback: &[&str]) -> AgentProfile {
+        AgentProfile {
             model: Some(model.into()),
             fallback: fallback.iter().map(|each| each.parse().unwrap()).collect(),
-            ..RunnerConfig::new(ProviderId::parse(provider).unwrap())
+            ..AgentProfile::new(ProviderId::parse(provider).unwrap())
         }
     }
 
-    fn name(raw: &str) -> RunnerName {
-        RunnerName::parse(raw).unwrap()
+    fn name(raw: &str) -> AgentName {
+        AgentName::parse(raw).unwrap()
     }
 
     /// Changing the drawing alone cannot drop the model a person picked. Changing how the
-    /// runner works gives them a choice to apply the new instructions.
+    /// agent profile works gives them a choice to apply the new instructions.
     #[test]
-    fn runner_identity_only_requires_rebind_for_a_change_in_behavior() {
+    fn agent_profile_identity_only_requires_rebind_for_a_change_in_behavior() {
         let mut frozen = RunConfig::default();
         let key = name("builder");
         frozen
-            .runners
-            .insert(key.clone(), runner("claude", "opus", &[]));
+            .agent_profiles
+            .insert(key.clone(), agent_profile("claude", "opus", &[]));
         let mut now = frozen.clone();
-        now.runners.get_mut(&key).unwrap().icon = Some(crate::config::RunnerIcon::Cat);
+        now.agent_profiles.get_mut(&key).unwrap().icon = Some(crate::config::AgentProfileIcon::Cat);
         assert_eq!(
-            runner_change(&frozen, &now, &[]),
-            Err(NoRunnerChange::Unchanged)
+            agent_profile_change(&frozen, &now, &[]),
+            Err(NoAgentProfileChange::Unchanged)
         );
-        now.runners.get_mut(&key).unwrap().personality =
+        now.agent_profiles.get_mut(&key).unwrap().personality =
             Some("Check the evidence.".parse().unwrap());
-        assert_eq!(runner_change(&frozen, &now, &[]).unwrap(), now.runners);
+        assert_eq!(
+            agent_profile_change(&frozen, &now, &[]).unwrap(),
+            now.agent_profiles
+        );
     }
 
-    /// The change holds the node's runner and the fallback its new definition names, never a
-    /// runner the node does not reach; an unchanged or vanished runner holds none.
+    /// The change holds the node's agent profile and the fallback its new definition names, never a
+    /// agent profile the node does not reach; an unchanged or vanished agent profile holds none.
     #[test]
-    fn a_runner_change_holds_what_the_node_reaches_in_the_new_definitions() {
+    fn an_agent_profile_change_holds_what_the_node_reaches_in_the_new_definitions() {
         let mut frozen = RunConfig::default();
         frozen
-            .runners
-            .insert(name("builder"), runner("claude", "opus", &[]));
+            .agent_profiles
+            .insert(name("builder"), agent_profile("claude", "opus", &[]));
         frozen
-            .runners
-            .insert(name("judge"), runner("claude", "opus", &[]));
+            .agent_profiles
+            .insert(name("judge"), agent_profile("claude", "opus", &[]));
         let mut now = frozen.clone();
         assert_eq!(
-            runner_change(&frozen, &now, &[name("builder")]),
-            Err(NoRunnerChange::Unchanged)
+            agent_profile_change(&frozen, &now, &[name("builder")]),
+            Err(NoAgentProfileChange::Unchanged)
         );
-        now.runners.insert(
+        now.agent_profiles.insert(
             name("builder"),
-            runner("antigravity", "gemini-4-neon", &["spare"]),
+            agent_profile("antigravity", "gemini-4-neon", &["spare"]),
         );
-        now.runners
-            .insert(name("spare"), runner("codex", "gpt-6.2-sol", &[]));
-        now.runners
-            .insert(name("judge"), runner("codex", "gpt-6.2-sol", &[]));
-        let change = runner_change(&frozen, &now, &[name("builder")]).unwrap();
+        now.agent_profiles
+            .insert(name("spare"), agent_profile("codex", "gpt-6.2-sol", &[]));
+        now.agent_profiles
+            .insert(name("judge"), agent_profile("codex", "gpt-6.2-sol", &[]));
+        let change = agent_profile_change(&frozen, &now, &[name("builder")]).unwrap();
         assert_eq!(
             change.keys().cloned().collect::<Vec<_>>(),
             vec![name("builder"), name("spare")]
         );
         assert_eq!(
-            runner_change(&frozen, &now, &[]).unwrap().keys().next(),
+            agent_profile_change(&frozen, &now, &[])
+                .unwrap()
+                .keys()
+                .next(),
             Some(&name("builder"))
         );
-        now.runners.remove(&name("builder"));
+        now.agent_profiles.remove(&name("builder"));
         assert_eq!(
-            runner_change(&frozen, &now, &[name("builder")]),
-            Err(NoRunnerChange::Undefined {
-                runner: name("builder")
+            agent_profile_change(&frozen, &now, &[name("builder")]),
+            Err(NoAgentProfileChange::Undefined {
+                agent_profile: name("builder")
             })
         );
     }
 
     /// Every top-level key that differs is named, though this module names none of them, and
-    /// `runners` never is.
+    /// `agent_profiles` never is.
     #[test]
-    fn frozen_keys_name_every_differing_key_but_runners() {
+    fn frozen_keys_name_every_differing_key_but_agent_profiles() {
         let frozen = RunConfig::default();
         let mut now = frozen.clone();
-        now.runners
-            .insert(name("builder"), runner("claude", "opus", &[]));
+        now.agent_profiles
+            .insert(name("builder"), agent_profile("claude", "opus", &[]));
         assert!(frozen_keys(&frozen, &now).is_empty());
         now.limits.visits = frozen.limits.visits + 1;
         now.metrics_enabled = !frozen.metrics_enabled;
         assert_eq!(frozen_keys(&frozen, &now), ["limits", "metrics_enabled"]);
     }
 
-    /// The heading names the file that defines the changed runner when one layer does, and the
+    /// The heading names the file that defines the changed agent profile when one layer does, and the
     /// configuration otherwise; the sentence names every other key, says `also` only beside a
-    /// runner change, and is absent when nothing else changed.
+    /// agent profile change, and is absent when nothing else changed.
     #[test]
     fn a_drift_reads_the_file_that_changed_and_what_a_live_run_keeps() {
         assert_eq!(

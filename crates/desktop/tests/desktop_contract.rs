@@ -446,6 +446,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                         node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
+                                        pull_request_wait: None,
                                         about_the_checks: false,
                                         limit_reached: None,
                                         resolved_option: None,
@@ -859,6 +860,7 @@ async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
                 node: NodePath::parse("clarify").unwrap(),
                 kind: DecisionKind::Questions,
                 open: answer.is_none(),
+                pull_request_wait: None,
                 about_the_checks: false,
                 limit_reached: None,
                 resolved_option: answer.map(|answer| OptionId::parse(answer).unwrap()),
@@ -2123,7 +2125,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
                 ConfigScope::Project,
                 yunta_protocol::views::ConfigSourceView {
                     scope: "project".to_string(),
-                    source: "runners: {}\n".to_string(),
+                    source: "agent_profiles: {}\n".to_string(),
                     revision: Some("rev-cached-before-maint".to_string()),
                 },
             ),
@@ -2139,7 +2141,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         c.load_config_scope(ConfigScope::Organization, cx);
         c.save_config_scope(
             ConfigScope::Project,
-            "runners:\n  builder: {}\n".to_string(),
+            "agent_profiles:\n  builder: {}\n".to_string(),
             yunta_protocol::views::ExpectedRevision::Absent,
             cx,
         );
@@ -2894,14 +2896,14 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
             c.init_project(false, cx);
             c.save_config_scope(
                 ConfigScope::Project,
-                "runners: {}\n".to_string(),
+                "agent_profiles: {}\n".to_string(),
                 ExpectedRevision::Absent,
                 cx,
             );
             c.load_config_scope(ConfigScope::Person, cx);
             c.save_config_scope(
                 ConfigScope::Person,
-                "runners: {}\n".to_string(),
+                "agent_profiles: {}\n".to_string(),
                 ExpectedRevision::Absent,
                 cx,
             );
@@ -3173,7 +3175,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             detected_providers: vec!["claude".to_string()],
                             test_command: "cargo test".to_string(),
                             read_allow: vec![".".to_string()],
-                            config_yaml: "runners:\n  builder:\n    provider: claude\n"
+                            config_yaml: "agent_profiles:\n  builder:\n    provider: claude\n"
                                 .to_string(),
                             starter_pack: Some(if dry_run {
                                 "starter".to_string()
@@ -3212,7 +3214,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
                         source: if is_init {
-                            "runners:\n  builder:\n    provider: claude\n".to_string()
+                            "agent_profiles:\n  builder:\n    provider: claude\n".to_string()
                         } else {
                             String::new()
                         },
@@ -3752,7 +3754,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
-                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        source: "agent_profiles:\n  builder:\n    provider: claude\n".to_string(),
                         revision: Some("rev-server-1".to_string()),
                     })
                     .unwrap()),
@@ -3838,12 +3840,8 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     // 1. Open Settings, load Project config, make local dirty edits + conflict notice, then deliver
     //    live RunVoice push frames. The dirty draft and conflict banner must survive untouched,
     //    and zero extra ConfigGet RPCs may fire!
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Settings);
-        cx.notify();
-    });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Settings, cx);
+        c.open_settings(ConfigScope::Project, cx);
     });
     let deadline_cfg = Instant::now() + Duration::from_secs(5);
     loop {
@@ -3865,7 +3863,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
 
     store.update(&mut main_cx, |s, cx| {
         let ed = s.config_editors.get_mut(&ConfigScope::Project).unwrap();
-        ed.draft_source = "runners:\n  builder:\n    provider: codex\n".to_string();
+        ed.draft_source = "agent_profiles:\n  builder:\n    provider: codex\n".to_string();
         ed.conflict_notice = Some("Revision mismatch on disk".to_string());
         cx.notify();
     });
@@ -3940,7 +3938,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     store.read_with(&main_cx, |s, _| {
         let ed = s.config_editors.get(&ConfigScope::Project).unwrap();
         assert_eq!(
-            ed.draft_source, "runners:\n  builder:\n    provider: codex\n",
+            ed.draft_source, "agent_profiles:\n  builder:\n    provider: codex\n",
             "live push frames must never overwrite a dirty Settings YAML draft"
         );
         assert_eq!(
@@ -4138,7 +4136,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
                     .unwrap()),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
-                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        source: "agent_profiles:\n  builder:\n    provider: claude\n".to_string(),
                         revision: Some("rev-live-1".to_string()),
                     })
                     .unwrap()),
@@ -4220,8 +4218,10 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
         assert_eq!(s.start_access(), StartAccess::Refused(notice));
         assert!(s.new_run().is_some_and(|run| run.report().is_none()));
     });
+    connection.update(&mut main_cx, |c, cx| {
+        c.open_settings(ConfigScope::Project, cx)
+    });
     store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Settings);
         s.open_factory_tab(FactorySection::Migrations);
         cx.notify();
     });
@@ -5210,9 +5210,9 @@ fn multi_window_isolation_canvas_server_check_and_project_grouping_hold() {
         yunta_protocol::views::WorkflowCheckView {
             ok: false,
             diagnostics: vec![yunta_protocol::views::WorkflowDiagnosticView {
-                rule: "unknown_runner".to_string(),
-                message: "runner not configured".to_string(),
-                fix: "configure runner".to_string(),
+                rule: "unknown_agent_profile".to_string(),
+                message: "agent profile not configured".to_string(),
+                fix: "configure agent profile".to_string(),
                 line: Some(3),
                 column: None,
                 length: None,
@@ -5692,7 +5692,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
                             available: true,
                             hosts: Vec::new(),
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
                                 builtin: false,
                                 origin: Some("http://127.0.0.1:18787".to_string()),
@@ -5707,7 +5707,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
                             available: true,
                             hosts: Vec::new(),
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
                                 builtin: false,
                                 origin: None,
@@ -6155,6 +6155,9 @@ fn navigation_keeps_workflows_and_delivery_distinct(cx: &mut TestAppContext) {
 /// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views.rs`
 #[gpui::test]
 fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestAppContext) {
+    use yunta_desktop::geometry::{
+        DEFAULT_MAIN_HEIGHT, DEFAULT_MAIN_WIDTH, MIN_MAIN_WINDOW_HEIGHT, MIN_MAIN_WINDOW_WIDTH,
+    };
     use yunta_desktop::workspace::ConfigScope;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6191,6 +6194,28 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     let editor =
         |ui: &VisualTestContext| store.read_with(ui, |s, _| s.config_editors[&layer].clone());
     click(&mut ui, "nav-settings");
+    click(&mut ui, "settings-scope-project");
+    click(&mut ui, "settings-section");
+    click(&mut ui, "settings-section-General");
+    for (width, height) in [
+        (MIN_MAIN_WINDOW_WIDTH, MIN_MAIN_WINDOW_HEIGHT),
+        (DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT),
+    ] {
+        ui.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        ui.run_until_parked();
+        let page = ui.debug_bounds("settings-body").unwrap();
+        for id in [
+            "settings-section",
+            "settings-search",
+            "settings-edit-project.base",
+        ] {
+            let item = ui.debug_bounds(id).expect(id);
+            assert!(
+                page.contains(&item.center()),
+                "{id} at {item:?} outside {page:?}"
+            );
+        }
+    }
     let original = editor(&ui);
     click(&mut ui, "settings-set-defaults.ask-always");
     let changed = editor(&ui);
@@ -6199,6 +6224,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert_eq!(original.saved_source, changed.saved_source);
     click(&mut ui, "settings-reset-defaults.ask");
     assert!(!editor(&ui).draft_source.contains("always"));
+    click(&mut ui, "settings-section");
     click(&mut ui, "settings-section-Limits");
     click(&mut ui, "settings-edit-limits.cost_per_run");
     ui.simulate_input("invalid");
@@ -6208,6 +6234,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert!(ui.debug_bounds("settings-save-btn").is_none());
     assert_eq!(editor(&ui).saved_source, original.saved_source);
     click(&mut ui, "settings-cancel");
+    click(&mut ui, "settings-section");
     click(&mut ui, "settings-section-Commands");
     click(&mut ui, "settings-add-commands");
     ui.simulate_input("backup");
@@ -6781,7 +6808,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
                             available: true,
                             hosts: vec!["api.anthropic.com".into()],
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: None,
                             issues: vec![self.issue.clone()],
                         },
@@ -6791,7 +6818,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
                             available: true,
                             hosts: vec!["api.openai.com".into()],
                             loopback_ipc: false,
-                            runner_models: Default::default(),
+                            agent_profile_models: Default::default(),
                             gateway: None,
                             issues: Vec::new(),
                         },
@@ -7417,8 +7444,8 @@ mod new_run_script {
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
         DecisionResolveParams, DecisionSubmission, PreflightMode, ProviderModelsParams, Refresh,
-        Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams, RunStartResult,
-        SessionMessageParams,
+        ResumeSubmission, Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams,
+        RunStartResult, SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
@@ -7493,6 +7520,8 @@ mod new_run_script {
         runs: Mutex<Vec<RunView>>,
         /// What `workspace.list` answers.
         workspaces: Mutex<Vec<Workspace>>,
+        /// Registered names can share one checkout even without a workspace.
+        projects: Mutex<Vec<String>>,
         /// Held by a test to keep `workflow.list` from answering.
         listing: Arc<tokio::sync::Mutex<()>>,
         sent: Mutex<VecDeque<Request>>,
@@ -7512,6 +7541,8 @@ mod new_run_script {
         decision: Option<DecisionView>,
         /// How it keeps the configuration, when it has any.
         config: Option<Answers>,
+        /// A directory change can invalidate the next reviewed revision.
+        settings_rejection: Mutex<Option<ProtocolError>>,
         /// What the daemon tells its subscribers.
         pushes: tokio::sync::broadcast::Sender<EpochNotification>,
         /// The topics the app is subscribed to.
@@ -7595,6 +7626,8 @@ mod new_run_script {
                 statuses: Mutex::default(),
                 decision: None,
                 config: None,
+                settings_rejection: Mutex::default(),
+                projects: Mutex::new(vec![format!("{}=/checkout", script.project.name)]),
                 script,
                 role: Mutex::new(Role::Admin),
                 maintenance: Mutex::default(),
@@ -7793,8 +7826,9 @@ mod new_run_script {
                         Ok(json!({ "ok": true }))
                     }
                     Method::RunResume => {
-                        let asked = serde_json::from_value(params).expect("run.resume reads");
-                        self.sent.lock().unwrap().push_back(Request::Resume(asked));
+                        let ResumeSubmission { resume, .. } =
+                            serde_json::from_value(params).expect("run.resume reads");
+                        self.sent.lock().unwrap().push_back(Request::Resume(resume));
                         // The run stays stopped, so a case can go on with it again.
                         Err(ProtocolError::new(ErrorCode::Refused, None, "Not yet."))
                     }
@@ -7847,9 +7881,23 @@ mod new_run_script {
                     Method::RunList => listed(json!(*self.runs.lock().unwrap())),
                     Method::RunGet => self.run_named(&params).map(|run| json!(run)),
                     Method::RunThread => self.run_named(&params).map(|run| thread_of(&run)),
-                    Method::ProjectList => listed(json!([self.script.project.name])),
+                    Method::ProjectList => listed(json!(*self.projects.lock().unwrap())),
+                    Method::ProjectAdd => {
+                        let requested: yunta_protocol::methods::ProjectAddParams =
+                            serde_json::from_value(params).unwrap();
+                        assert!(requested.create_only);
+                        let name = requested.name.unwrap();
+                        let path = requested.path.unwrap();
+                        self.projects.lock().unwrap().push(format!("{name}={path}"));
+                        Ok(json!({"ok": true}))
+                    }
                     Method::DecisionList => listed(json!([])),
                     method => {
+                        if method == Method::SettingsSave {
+                            if let Some(error) = self.settings_rejection.lock().unwrap().take() {
+                                return Err(error);
+                            }
+                        }
                         let config = self.config.as_ref();
                         let answer = config.and_then(|config| config(method, params));
                         Ok(answer.unwrap_or_else(|| json!({ "ok": true })))
@@ -7927,13 +7975,13 @@ mod new_run_script {
     }
 
     /// The agent at `node`, the `visit`th there.
-    fn agent(node: &str, runner: &str, visit: u32) -> SessionView {
+    fn agent(node: &str, agent_profile: &str, visit: u32) -> SessionView {
         SessionView {
             accounting: None,
             id: SessionId::example(),
             node: NodePath::parse(node).unwrap(),
             visit,
-            runner: runner.to_string(),
+            agent_profile: agent_profile.to_string(),
             icon: None,
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
@@ -7967,7 +8015,7 @@ mod new_run_script {
             ),
             (None, Some(agent)) => (
                 json!({ "kind": "session", "session": agent.id }),
-                format!("To {} · {}", agent.node, agent.runner),
+                format!("To {} · {}", agent.node, agent.agent_profile),
             ),
             (None, None) => (
                 json!({ "kind": "next_agent", "node": "plan" }),
@@ -9393,6 +9441,81 @@ mod new_run_script {
         ]));
     }
 
+    /// A person can connect a local repository from the only project in New run.
+    /// Reached by: `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/new_run/pickers.rs`
+    #[gpui::test]
+    fn native_directory_adds_a_checkout_without_replacing_the_first(cx: &mut TestAppContext) {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("manuals");
+        std::fs::create_dir(&path).unwrap();
+        let mut desk = Desk::open(cx, &script());
+        desk.daemon.workspaces.lock().unwrap().clear();
+        desk.connection
+            .update(&mut desk.cx, |c, cx| c.select_workspace(None, None, cx));
+        desk.settle();
+        desk.press_new();
+        desk.write(REQUEST_FIELD, "Leave this here");
+        desk.sent_runs();
+        desk.open_picker("new-run-project");
+        desk.click("new-run-connect-project");
+        desk.click("project-picker-path");
+        desk.cx.simulate_input(path.to_str().unwrap());
+        desk.press("enter");
+        assert_eq!(
+            desk.at("new-run-title").label,
+            "New run in manuals from main"
+        );
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(
+            desk.sent_runs().last().unwrap().project.as_deref(),
+            Some("manuals")
+        );
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-current");
+        assert_eq!(desk.shown(REQUEST_FIELD), "Leave this here");
+    }
+
+    /// A registered alias gets its own request without needing a workspace.
+    /// Reached by: `crates/desktop/src/views/new_run/page.rs`, `crates/desktop/src/views/new_run/pickers.rs`, `crates/desktop/src/connection.rs`
+    #[gpui::test]
+    fn native_directory_offers_another_registered_name_in_the_title(cx: &mut TestAppContext) {
+        let mut desk = Desk::open(cx, &script());
+        desk.daemon.workspaces.lock().unwrap().clear();
+        desk.daemon
+            .projects
+            .lock()
+            .unwrap()
+            .extend(["default=/elsewhere".into(), "docs=/checkout".into()]);
+        desk.connection
+            .update(&mut desk.cx, |c, cx| c.select_workspace(None, None, cx));
+        desk.settle();
+        desk.press_new();
+        desk.write(REQUEST_FIELD, "Keep me here");
+        desk.sent_runs();
+        desk.open_picker("new-run-project");
+        assert_eq!(desk.focused().label, "Find a project");
+        desk.cx.simulate_input("DOC");
+        desk.settle();
+        assert!(desk.find("new-run-project-current").is_none());
+        desk.press("enter");
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(desk.at("new-run-title").label, "New run in docs from main");
+        let checked = desk.sent_runs();
+        let checked = checked.last().expect("the other project is checked");
+        assert_eq!(checked.project.as_deref(), Some("docs"));
+        assert!(checked.workspace.is_none());
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-current");
+        assert_eq!(desk.shown(REQUEST_FIELD), "Keep me here");
+        desk.open_picker("new-run-project");
+        desk.click("new-run-project-registered-default");
+        assert_eq!(desk.shown(REQUEST_FIELD), "");
+        assert_eq!(
+            desk.sent_runs().last().unwrap().project.as_deref(),
+            Some("default")
+        );
+    }
+
     /// Each project of each workspace has a screen of its own: what is written for one is not on
     /// another, and what a check carries names the project it was written for. Its pick leaves the
     /// person in its text, and the pick of the one on screen only closes the list.
@@ -9752,7 +9875,7 @@ mod new_run_script {
             "step": "preflight_sent",
             "workflow": "acme/build",
             "models": [{
-                "runner": "builder",
+                "role": "builder",
                 "provider": "antigravity",
                 "model": "gemini-carbon"
             }]
@@ -10262,6 +10385,7 @@ mod new_run_script {
             kind: DecisionKind::Gate,
             node: NodePath::parse("review").unwrap(),
             open: true,
+            pull_request_wait: None,
             about_the_checks: false,
             limit_reached: None,
             note_count: 0,

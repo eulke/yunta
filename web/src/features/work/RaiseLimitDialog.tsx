@@ -54,7 +54,7 @@ export function RaiseLimitDialog({
   const form = useId();
   // Every run has a limit of visits.
   const [{ cap, node }, setLimit] = useState(() => limitToRaise(run) ?? VISITS);
-  /** What the person wrote or tapped. `null` until they do, which shows what the daemon proposes. */
+  // A proposal can fill an untouched field. Once the caret is there, even an empty value belongs to the user.
   const [chosen, setChosen] = useState<string | null>(null);
 
   // A limit that is the run's alone rises for the whole run; the daemon refuses a step for it.
@@ -158,6 +158,7 @@ export function RaiseLimitDialog({
             autoComplete="off"
             aria-invalid={refusal !== null}
             value={text}
+            onFocus={() => setChosen(text)}
             onChange={(e) => setChosen(e.target.value)}
             className={field}
           />

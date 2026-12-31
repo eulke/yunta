@@ -414,8 +414,12 @@ impl Tells<'_> {
                 .as_ref()
                 .filter(|counts| counts.task.is_none())
                 .and_then(|counts| counts.review_role.as_deref());
-            let title =
-                crate::theme::with_runner(&spent.title(), role, &session.runner, session.icon);
+            let title = crate::theme::with_agent_profile(
+                &spent.title(),
+                role,
+                &session.agent_profile,
+                session.icon,
+            );
             let left = left.say(self.pen.clean(&title), theme.body());
             let cost = self.pen.clean(&spent.cost().unwrap_or_default());
             let right = self.pen.row().say(cost, theme.tone(Tone::Strong));
@@ -494,10 +498,10 @@ impl Tells<'_> {
         }
         self.quiet(&step_says(run, node));
         for agent in step_agents(&run.sessions, node) {
-            let who = match (agent.runner, agent.icon) {
+            let who = match (agent.agent_profile, agent.icon) {
                 (Some(name), Some(icon)) => {
                     let role = agent.role.as_deref().unwrap_or(&name);
-                    Some(crate::theme::with_runner(
+                    Some(crate::theme::with_agent_profile(
                         role,
                         Some(role),
                         &name,

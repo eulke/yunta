@@ -1,0 +1,26 @@
+[package]
+name = "yunta-connector-github"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "GitHub REST and GraphQL client for the Yunta GitHub bridge."
+
+[dependencies]
+backon = { workspace = true, features = ["tokio-sleep"] }
+gix-url.workspace = true
+httpdate.workspace = true
+jiff.workspace = true
+parse_link_header.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+yunta-blocking.workspace = true
+yunta-domain.workspace = true
+yunta-forge.workspace = true
+
+[lints]
+workspace = true

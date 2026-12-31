@@ -37,7 +37,7 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap_by_step, cap_question, granted, raised};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
+    AgentName, DecisionId, Digest, NodePath, RunId, Seq, SessionId, TaskId, Timestamp,
 };
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::capital;
@@ -135,8 +135,6 @@ pub(crate) struct Sources<'a> {
     pub(crate) redact: &'a dyn Fn(&str) -> String,
     /// How the plans of this workflow go here. Asked only for a run with a plan.
     pub(crate) forecast: &'a dyn Fn() -> Option<Forecast>,
-    /// The branch the configuration names for the pull requests of the project.
-    pub(crate) project_base: &'a dyn Fn() -> Option<String>,
     /// What the run found when it started. Asked only for a run with a plan.
     pub(crate) found: &'a dyn Fn(&RunState) -> Option<Arc<Found>>,
     /// What one of those files said then. Asked only for a test that somebody writes again before
@@ -715,16 +713,21 @@ impl Told {
             .filter(|stop| stop.standing != StepStanding::Asks)?;
         let node = next.node.clone()?;
         let step = step_name(&node);
-        let runner = next.only_runner();
+        let agent_profile = next.only_role();
         Some(Addressee {
-            label: match runner {
-                Some(runner) if runner.as_str() != step => format!("To {step} · {runner}"),
+            label: match agent_profile {
+                Some(agent_profile) if agent_profile.as_str() != step => {
+                    format!("To {step} · {agent_profile}")
+                }
                 _ => format!("To {step}"),
             },
-            prompt: format!("Message {}…", runner.map_or(step.as_str(), |r| r.as_str())),
+            prompt: format!(
+                "Message {}…",
+                agent_profile.map_or(step.as_str(), |r| r.as_str())
+            ),
             note: Some(format!(
                 "{} has not started yet",
-                runner.map_or(step.as_str(), |r| r.as_str())
+                agent_profile.map_or(step.as_str(), |r| r.as_str())
             )),
             external: false,
             to: AddresseeKind::NextAgent { node },
@@ -825,7 +828,7 @@ struct Teller<'a> {
     asking: BTreeMap<DecisionId, Asking>,
     /// The decision the event before answered: what follows in the same act is what came of it.
     just_answered: Option<usize>,
-    /// The model a person picked in the act under way. One that covers several runners leaves an
+    /// The model a person picked in the act under way. One that covers several agent profiles leaves an
     /// event for each, and reads as the first.
     picked: Option<String>,
     fault: Option<String>,
@@ -913,7 +916,7 @@ impl<'a> Teller<'a> {
         if !matches!(
             event.body,
             EventBody::GrantRecorded { .. }
-                | EventBody::RunnerRebound { .. }
+                | EventBody::AgentProfileRebound { .. }
                 | EventBody::TaskLeftOut { .. }
                 | EventBody::ModelPicked { .. }
         ) {
@@ -1216,7 +1219,7 @@ impl<'a> Teller<'a> {
             }
         }
         let shares: Vec<(StepDoes, Share)> = match self.node(node).map(|node| &node.kind) {
-            Some(kind @ NodeKind::Agent(agent)) if agent.runners.len() > 1 => {
+            Some(kind @ NodeKind::Agent(agent)) if agent.roles.len() > 1 => {
                 let done = self.reviewers_done(node, kind, seq);
                 let to_do = agent.review_seats().into_iter();
                 to_do
@@ -1248,7 +1251,7 @@ impl<'a> Teller<'a> {
 
     /// The reviewers of `node`, a step of this `kind`, whose review stays when a visit of it starts
     /// at `seq`. They open no session in it, unless what they read changed since.
-    fn reviewers_done(&self, node: &NodePath, kind: &NodeKind, seq: u64) -> BTreeSet<RunnerName> {
+    fn reviewers_done(&self, node: &NodePath, kind: &NodeKind, seq: u64) -> BTreeSet<AgentName> {
         let events = self.from.events;
         let before = events.partition_point(|event| event.seq.get() < seq);
         let events = events.get(..before).unwrap_or_default();
@@ -1645,7 +1648,7 @@ impl<'a> Teller<'a> {
         let mut caution = None;
         let mut once_answered = Vec::new();
         let about = match decision_kind {
-            DecisionKind::Gate => {
+            DecisionKind::Gate | DecisionKind::PullRequest => {
                 let (about, by) = self.gate(node, event.seq);
                 recommender = by;
                 if let About::Gate {
@@ -2079,13 +2082,13 @@ impl<'a> Teller<'a> {
                 (theirs, text, Some(Mark::Stopped))
             }
             EventBody::RunResumed {
-                runner_override,
+                agent_profile_override,
                 step,
                 ..
             } => {
                 let mut how = String::new();
-                if let Some(runner) = runner_override {
-                    how.push_str(&format!(" on {runner}"));
+                if let Some(agent_profile) = agent_profile_override {
+                    how.push_str(&format!(" on {agent_profile}"));
                 }
                 let model = self.picked.take();
                 let starts_on = || self.starts_on(step.as_ref()?);
@@ -2123,16 +2126,16 @@ impl<'a> Teller<'a> {
                 let granted = format!("granted {}", raised(*cap, *amount, node, self.from.prices));
                 (true, granted, Some(Mark::Done))
             }
-            EventBody::RunnerRebound {
-                runner,
+            EventBody::AgentProfileRebound {
+                agent_profile,
                 config,
                 versions,
                 ..
             } => {
                 let cli = KnownCli::lookup(config.provider.as_str());
-                let version = versions.get(runner).and_then(|its| its.own.as_ref());
+                let version = versions.get(agent_profile).and_then(|its| its.own.as_ref());
                 let model = version.map_or_else(|| rule_in_words(config, cli), ToString::to_string);
-                let changed = format!("{runner} goes on with {model}");
+                let changed = format!("{agent_profile} goes on with {model}");
                 if self.came_of_an_answer(&changed) {
                     return;
                 }
@@ -2486,8 +2489,8 @@ impl<'a> Teller<'a> {
         plan: &Written,
         building: Option<&Building>,
     ) -> (Ahead, Option<NodePath>) {
-        let project_base = (self.from.project_base)();
-        let OnceBuilt { then, asks } = progress.once_built(builder, project_base.as_deref());
+        let project_base = crate::engine::configured_base(&self.state.config);
+        let OnceBuilt { then, asks } = progress.once_built(builder, project_base);
         let (gate, asks) = asks.unzip();
         let steps = plan.document.steps.iter().rev();
         let at_work = building.and_then(|building| {
@@ -2520,8 +2523,8 @@ impl<'a> Teller<'a> {
         if started.is_some_and(|started| started > plan.seq) {
             return None;
         }
-        let project_base = (self.from.project_base)();
-        let asks = progress.once_built(&step, project_base.as_deref()).asks;
+        let project_base = crate::engine::configured_base(&self.state.config);
+        let asks = progress.once_built(&step, project_base).asks;
         let workflow = &self.workflow_of(&step)?.workflow;
         let leeway = Leeway::of(&self.state, workflow, &step.leaf(), None, &[]);
         let yes = gate.menu.iter().filter(|option| option.says_yes());
@@ -2701,6 +2704,10 @@ impl<'a> Teller<'a> {
             let notes = self.notes_on(asked);
             let open = self.state.open_decisions.get(&asked.decision);
             let takes = open.and_then(|open| progress.answers_itself(open));
+            let waiting = open.and_then(|open| {
+                let gate = self.gate_node(&open.node)?;
+                yunta_domain::outline::pull_request_wait(&self.state, open, gate)
+            });
             let people = asked
                 .answer
                 .iter()
@@ -2713,7 +2720,7 @@ impl<'a> Teller<'a> {
                     &self.state,
                     plan,
                     &notes,
-                    (takes.as_deref(), differs.as_ref()),
+                    (takes.as_deref(), differs.as_ref(), waiting.as_deref()),
                     self.from,
                     reads,
                 )

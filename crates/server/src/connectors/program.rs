@@ -11,7 +11,8 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use tempfile::TempPath;
 use yunta_domain::id::BridgeName;
-use yunta_protocol::connectors::{ConnectorChange, ConnectorPolicy, ConnectorState, ConnectorView};
+use yunta_protocol::connectors::manifest::ListenerPurpose;
+use yunta_protocol::connectors::{ConnectorChange, ConnectorState, ConnectorView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 use super::storage::{private_dir, Binding, Installation, Owner, Saved};
@@ -107,21 +108,41 @@ impl Program {
         .map_err(|_| storage_error())?
     }
 
+    /// The port identifies the source. The current routes and grants determine what it can do.
+    pub(super) fn listener_purpose(
+        &self,
+        entry: &Connection,
+        source: &str,
+    ) -> Option<ListenerPurpose> {
+        if !self.manifest.per_source {
+            return (source.is_empty() && !entry.policy.routes.is_empty())
+                .then_some(ListenerPurpose::Work);
+        }
+        match (
+            entry.policy.routes.contains_key(source),
+            self.has_notice_grant(entry, source),
+        ) {
+            (true, false) => Some(ListenerPurpose::Work),
+            (false, true) => Some(ListenerPurpose::PullRequests),
+            (true, true) => Some(ListenerPurpose::Both),
+            (false, false) => None,
+        }
+    }
+
     pub(super) fn bindings(
         &self,
         entry: &Connection,
-        policy: &ConnectorPolicy,
         replace: bool,
     ) -> Result<BTreeMap<String, Binding>, ProtocolError> {
         let mut sockets = Vec::new();
         let mut bindings = BTreeMap::new();
-        for id in policy.routes.keys() {
+        for source in &entry.policy.sources {
             let key = if self.manifest.per_source {
-                id.as_str()
+                source.id.as_str()
             } else {
                 ""
             };
-            if bindings.contains_key(key) {
+            if bindings.contains_key(key) || self.listener_purpose(entry, key).is_none() {
                 continue;
             }
             let mut binding = if let Some(saved) = entry.bindings.get(key) {
@@ -146,6 +167,13 @@ impl Program {
 }
 
 impl Connectors {
+    pub(crate) fn rebind(&self, entry: &mut Connection) -> Result<(), ProtocolError> {
+        if !entry.removing() {
+            entry.bindings = self.program(&entry.provider)?.bindings(entry, false)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn programs(
         &self,
         registry: &Registry,

@@ -175,7 +175,7 @@ impl WrittenCommand {
             BridgeCommand::Decide { decision, .. } | BridgeCommand::Note { decision, .. } => {
                 (run.decisions.iter()).any(|held| match decision {
                     Some(decision) => held.id == *decision,
-                    None => held.open,
+                    None => held.asks_person(),
                 })
             }
             BridgeCommand::Stop => run.status.is_live(),

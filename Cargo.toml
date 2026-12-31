@@ -13,6 +13,7 @@ members = [
     "crates/workspace",
     "crates/exec",
     "crates/forge",
+    "crates/connector-github",
     "crates/protocol",
     "crates/engine",
     "crates/server",
@@ -44,6 +45,7 @@ default-members = [
     "crates/workspace",
     "crates/exec",
     "crates/forge",
+    "crates/connector-github",
     "crates/protocol",
     "crates/engine",
     "crates/server",
@@ -83,6 +85,7 @@ yunta-providers = { path = "crates/providers" }
 yunta-workspace = { path = "crates/workspace" }
 yunta-exec = { path = "crates/exec" }
 yunta-forge = { path = "crates/forge" }
+yunta-connector-github = { path = "crates/connector-github" }
 yunta-protocol = { path = "crates/protocol" }
 yunta-engine = { path = "crates/engine" }
 yunta-server = { path = "crates/server" }

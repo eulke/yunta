@@ -224,8 +224,8 @@ impl Run {
             model_name: None,
             cli: None,
             effort: None,
-            review_role: Some(RunnerName::parse(role).unwrap()),
-            runner_name: None,
+            review_role: Some(AgentName::parse(role).unwrap()),
+            agent_profile_name: None,
             goes_on_from: None,
             launch: SessionLaunch::example(),
         });

@@ -381,17 +381,21 @@ impl FactoryWorkspaceView {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let key = field.key.as_str();
-        let current = field.text(cx);
+        let current = match (key, field.text(cx)) {
+            ("report", "") => "none",
+            (_, value) => value,
+        };
         let mut choices = row(t);
-        for (idx, value) in options.into_iter().enumerate() {
+        for (idx, value) in distinct(options).enumerate() {
             let id = format!("settings-choice-{key}-{idx}");
             let chosen = current == value;
             let label = match (key, value.as_str()) {
-                ("environment", "") => "Default",
                 ("cli", "") => "ACP",
-                (_, "") => "Inherit",
-                (_, "true") if field.kind == Kind::Toggle => "On",
-                (_, "false") if field.kind == Kind::Toggle => "Off",
+                ("report", "none") => "None",
+                ("report", "junit_xml") => "JUnit XML",
+                ("loads", "run") => "Run",
+                ("loads", "person") => "Person",
+                (_, "") => continue,
                 _ => &value,
             }
             .to_owned();
@@ -412,6 +416,25 @@ impl FactoryWorkspaceView {
             choices = choices.child(selected(btn, chosen, t));
         }
         choices
+    }
+
+    fn reset_input(&self, field: &Field, t: &DesktopTheme, cx: &Context<Self>) -> impl IntoElement {
+        let input = field.input.clone();
+        small_btn(
+            &format!("settings-reset-{}", field.key),
+            "Reset",
+            true,
+            t,
+            cx.listener(move |this, _, _, cx| {
+                input.update(cx, |input, cx| input.clear(cx));
+                this.settings.error = None;
+                cx.notify();
+            }),
+        )
+        .aria_label(format!("Reset {}", field.label))
+        .border_0()
+        .text_color(t.ink_muted())
+        .bg(gpui::transparent_black())
     }
 
     pub(super) fn settings_editor(
@@ -475,8 +498,27 @@ impl FactoryWorkspaceView {
                 );
             }
             if field.kind == Kind::Toggle {
-                options.extend(["true".into(), "false".into(), String::new()]);
-                show_input = false;
+                // A command owns its flags. An omitted flag is off and stays
+                // omitted until the person operates its switch.
+                let input = field.input.clone();
+                let on = current == "true";
+                group = group.child(switch::on_off(
+                    key,
+                    &field.label,
+                    on,
+                    (!editable).then_some("Read only"),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        input.update(cx, |input, cx| input.set_text((!on).to_string(), cx));
+                        this.settings.error = None;
+                        cx.notify();
+                    }),
+                ));
+                if editable && !current.is_empty() {
+                    group = group.child(self.reset_input(field, t, cx));
+                }
+                body = body.child(group);
+                continue;
             }
             if let Kind::Reference(kind) = field.kind {
                 body = body.child(group.child(self.references(field, kind, form, editable, t, cx)));
@@ -494,8 +536,26 @@ impl FactoryWorkspaceView {
                     options.push(String::new());
                     options.extend(KnownCli::ALL.iter().map(|c| c.profile().id.to_owned()));
                 }
+                "agent_profile" => {
+                    options = role_assignments::profiles(form);
+                    show_input = form.catalog.is_none();
+                    if !show_input && options.is_empty() {
+                        group =
+                            group.child(hint("Add an agent profile before assigning a role.", t));
+                    }
+                }
+                "report" => {
+                    show_input = false;
+                    options.extend(["none".into(), "junit_xml".into()]);
+                }
+                "loads" => {
+                    show_input = false;
+                    options.extend(["run".into(), "person".into()]);
+                    if current.is_empty() {
+                        group = group.child(hint("Follows the session setting.", t));
+                    }
+                }
                 "environment" => {
-                    options.push(String::new());
                     if let Some(catalog) = &form.catalog {
                         options.extend(catalog.environments.iter().cloned());
                         if !current.is_empty() && !catalog.environments.iter().any(|e| e == current)
@@ -542,8 +602,14 @@ impl FactoryWorkspaceView {
                     .unwrap_or(spec);
                 group = group.child(self.quantity_controls(field, spec, t, editable, cx));
             }
-            if !options.is_empty() {
-                let choices = self.field_choices(field, options, editable, t, cx);
+            let reset = editable
+                && !current.is_empty()
+                && matches!(key, "environment" | "report" | "loads");
+            if !options.is_empty() || reset {
+                let mut choices = self.field_choices(field, options, editable, t, cx);
+                if reset {
+                    choices = choices.child(self.reset_input(field, t, cx));
+                }
                 group = group.child(choices);
             }
             body = body.child(group);

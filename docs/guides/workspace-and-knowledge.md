@@ -48,6 +48,8 @@ Use the subject from the authenticated session. Prefix an identity provider grou
 
 Use `yunta workspace list --json` to read the saved object and include its current `revision` in the next save. If another administrator saves first, reload the object before editing. Remove operation references before deleting a consumer with `yunta workspace remove checkout --revision <revision>`. Remove all workspace references before changing a project's registration.
 
+In the web app, open **Workspace → Automations** and choose a source for your rule. When you can manage the connection or edit its links, the rule suggests values from its active links to this workspace. Choosing a project narrows the suggestions. For example, choose **Add Repository** and search for a linked repository, or type a pattern such as `acme/*`. Each fact accepts one value or pattern. The rule keeps working with the saved text when suggestions are unavailable.
+
 ## Resolve and confirm a request
 
 Choose **Delivery → Work items** on Desktop or web, or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
@@ -88,7 +90,7 @@ yunta workspace preview \
   --title 'Add Idempotency Keys'
 ```
 
-Look for the key and the slug of the title in the result. Try again without the key to check the optional part. In **Settings → Project**, preview your convention before saving it under `workspace.branch.template`.
+Look for the key and the slug of the title in the result. Try again without the key to check the optional part. In **Settings → Projects**, choose the checkout and open **Environment** to preview your convention before saving it under `workspace.branch.template`.
 
 ## Templates and helpers
 

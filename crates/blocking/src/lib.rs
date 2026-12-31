@@ -115,7 +115,7 @@ mod tests {
     /// a red one ends.
     const WAITS_FOR: Duration = Duration::from_secs(5);
 
-    /// Reached by: `crates/workspace/src/git.rs`, `crates/forge/src/github.rs`,
+    /// Reached by: `crates/workspace/src/git.rs`, `crates/connector-github/src/github.rs`,
     /// `crates/store/src/postgres/mod.rs`, `crates/store/src/s3.rs`, `crates/sandbox/src/env.rs`,
     /// `crates/sandbox/src/bwrap/start.rs`, `crates/sandbox/src/confinement.rs`,
     /// `crates/sandbox/src/probe.rs`, `crates/sandbox/src/seatbelt.rs`.

@@ -7,7 +7,7 @@ import { runWindow } from "./runWindow";
 
 const test = testOver({
   config: `project: { base: main }
-runners:
+agent_profiles:
   builder: { provider: codex, model: gpt-6.2-sol, effort: medium }
 `,
   workflows: {

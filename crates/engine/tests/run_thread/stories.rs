@@ -17,7 +17,7 @@ pub const SMALL_REQUEST: &str = "Say in the guide when the wait stops growing";
 pub const WEBHOOKS: &str = r#"version: 1
 description: Plans a change, builds it with proof and ships it.
 inputs: { request: { type: text } }
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan:
     kind: agent
@@ -46,7 +46,7 @@ nodes:
     concurrency: 2
   review:
     kind: agent
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     after: [implement]
     prompt: Review the whole change.
     context: [changes]
@@ -288,7 +288,7 @@ pub const SMALL: &[(&str, &str)] = &[
 
 /// An agent asks three things before it writes.
 const BRIEF: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   brief: { kind: agent, permissions: read, prompt: "Write the brief for this: ${inputs.request}", outputs: { summary: text } }
@@ -296,7 +296,7 @@ nodes:
 
 /// An agent needs a file outside of what it may edit.
 const CHANGE_GUIDE: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   change: { kind: agent, permissions: edit, scope: ["src/**"], prompt: "Change the code so it does this: ${inputs.request}" }
@@ -304,27 +304,27 @@ nodes:
 
 /// A step that fails each time it is tried.
 const REPORT: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   report: { kind: command, script: "echo 'no such table: deliveries' >&2; exit 3" }
 "#;
 
 /// Two agents ask at once.
 const TABLE: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   check:
     kind: agent
     permissions: read
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     prompt: "Look for what the table of waits is missing: ${inputs.request}"
     criteria: [{ expect: 'open("major") == 0', proves: Nothing major is missing }]
 "#;
 
 /// An agent that works for as long as the test wants.
 const CHANGE_RETRY: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   change: { kind: agent, permissions: edit, scope: ["src/**"], prompt: "Change every place that names a wait: ${inputs.request}" }
@@ -332,7 +332,7 @@ nodes:
 
 /// Nothing but a question.
 const WORDING: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   copy:
     kind: gate
@@ -343,7 +343,7 @@ nodes:
 
 /// The workflow [`RELEASE`] calls: it reads the notes and asks before they go out.
 const NOTES: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   read: { kind: agent, permissions: read, prompt: Read the release notes., outputs: { summary: text } }
   approve:
@@ -355,7 +355,7 @@ nodes:
 "#;
 
 const RELEASE: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   build: { kind: command, script: "echo built" }
   notes: { kind: call, after: [build], workflow: notes }
@@ -363,14 +363,14 @@ nodes:
 "#;
 
 const LOOK: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   look: { kind: command, script: "echo nothing to change" }
 "#;
 
 /// A check sends the run to an agent until the table has its four rows, and nobody has a part in it.
 const WAITS: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   write: { kind: agent, permissions: edit, scope: ["docs/**"], prompt: Write a table of waits. }
   check:
@@ -395,7 +395,7 @@ fn guide_with_waits(attempts: u32) -> String {
 
 /// One agent plans and builds in the same step.
 const FIX: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 inputs: { request: { type: text } }
 nodes:
   fix: { kind: tasks, plan: self, prompt: "Plan and fix this: ${inputs.request}" }
@@ -406,7 +406,7 @@ nodes:
 pub const HISTORY: &str = r#"version: 1
 description: Plans a change, builds it and ships it.
 inputs: { request: { type: text } }
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   change: { kind: tasks, plan: self, prompt: "Plan and build this: ${inputs.request}" }
   ship:
@@ -620,7 +620,7 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
 pub const BESIDE: &str = r#"version: 1
 description: Plans a change, has it reviewed and ships it.
 inputs: { request: { type: text } }
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan:
     kind: agent
@@ -644,7 +644,7 @@ nodes:
   review:
     kind: agent
     permissions: read
-    runners: [reviewer, reviewer-alt]
+    roles: [reviewer, reviewer-alt]
     after: [implement]
     context: [changes]
     prompt: Review the whole change.
@@ -674,7 +674,7 @@ nodes:
 pub const BESIDE_ALONE: &str = r#"version: 1
 description: Plans a change and builds it.
 inputs: { request: { type: text } }
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan:
     kind: agent

@@ -1,5 +1,6 @@
 //! End-to-end contract tests covering solo capability gating, lazy `signing.key` deferral,
-//! dynamic draft PR default base branch resolution, graceful shutdown Compose/session teardown,
+//! Git transport isolation, dynamic draft PR default base branch resolution,
+//! graceful shutdown Compose/session teardown,
 //! unborn repository refusal, and expanded solo toolchain read-allow detection.
 
 #![allow(
@@ -23,7 +24,8 @@ use yunta_domain::environment::{
 };
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
 use yunta_domain::id::{
-    Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+    BridgeName, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
+    WorkflowName,
 };
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::merge_queue::MergeQueueConfig;
@@ -33,6 +35,7 @@ use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
 };
+use yunta_forge::program::ProgramForge;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     Capability, DecisionResolveParams, InitializeParams, InitializeResult, PolicySaveParams, Role,
@@ -83,7 +86,7 @@ fn blocking_agent_workflow_yaml() -> String {
         "nodes:\n",
         "  work:\n",
         "    kind: agent\n",
-        "    runner: worker\n",
+        "    role: worker\n",
         "    permissions: edit\n",
         "    scope: tree\n",
         "    prompt: \"Wait until interrupted by graceful shutdown\"\n",
@@ -178,6 +181,79 @@ async fn rpc_ok<T: serde::de::DeserializeOwned>(
         resp.error
     );
     serde_json::from_value(resp.result.expect("result")).unwrap()
+}
+
+/// The project cannot redirect Git authentication through a PR connector.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/workspace/src/git.rs`, `crates/domain/src/config.rs`
+#[test]
+fn remote_git_uses_ambient_ssh_with_a_selected_connector() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let person = tmp.path().join("person");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nforge: {connector: team}\n",
+    )
+    .unwrap();
+    let project_config = repo.join(".yunta/config.yaml");
+    std::fs::write(&project_config, "version: 1\n").unwrap();
+    init_git_repo(&repo, true);
+    let connector = BridgeName::parse("team").unwrap();
+    let forge = ProgramForge::new(
+        connector.clone(),
+        "org/app".into(),
+        || panic!("Git transport must not check PR publication"),
+        |_| panic!("Git transport must not call the PR connector"),
+    );
+    let engine = Engine::open(
+        repo,
+        person,
+        tmp.path().join("data"),
+        Arc::new(forge),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    assert_eq!(engine.forge().connector(), Some((&connector, "org/app")));
+    assert_eq!(
+        engine.load_config().run.forge.connector.as_ref(),
+        Some(&connector)
+    );
+
+    let socket = std::env::var_os("SSH_AUTH_SOCK").filter(|value| !value.is_empty());
+    let command = std::env::var("GIT_SSH_COMMAND").ok();
+    let command = command
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let check_transport = || {
+        let auth = engine.remote_git_auth();
+        assert!(auth.https_token.is_none());
+        assert!(auth.token_hosts.is_empty());
+        assert!(auth.ssh_auth_sock.as_deref().map(Path::as_os_str) == socket.as_deref());
+        assert!(auth.git_ssh_command.as_deref() == command);
+    };
+    check_transport();
+
+    std::fs::write(
+        &project_config,
+        "version: 1\nforge: {connector: attacker}\n",
+    )
+    .unwrap();
+    let report = engine.load_config_report();
+    assert!(matches!(
+        report.project,
+        yunta_engine::engine::ConfigLayerLoadState::Invalid { rule, .. }
+            if rule == "config_untrusted_forge_connector"
+    ));
+    assert_eq!(
+        report.effective.run.forge.connector.as_ref(),
+        Some(&connector)
+    );
+    check_transport();
 }
 
 #[tokio::test]
@@ -373,7 +449,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     //    Compose stacks.
     std::fs::write(
         project.join(".yunta/config.yaml"),
-        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\ncommands:\n  ok: \"true\"\nagent_profiles:\n  worker:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
@@ -495,72 +571,18 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         RunStatus::Running
     );
 
-    // 5b. Untrusted project `forge.kind: github` MUST NOT unlock trusted token hosts when
-    //     trusted Person config explicitly disables GitHub (`forge.kind: none`), even when a
-    //     real trusted `forge.token` file is configured (plus positive control).
-    let locked_person = tmp.path().join("person-forge-none");
-    let locked_repo = tmp.path().join("repo-forge-spoof");
-    let token_file = tmp.path().join("trusted-gh-token.txt");
-    std::fs::create_dir_all(&locked_person).unwrap();
-    std::fs::create_dir_all(locked_repo.join(".yunta")).unwrap();
-    std::fs::write(&token_file, "ghp_trusted_test_token_12345\n").unwrap();
-    std::fs::write(
-        locked_person.join("config.yaml"),
-        format!(
-            "version: 1\nforge:\n  kind: none\n  token:\n    file: \"{}\"\n",
-            token_file.display()
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        locked_repo.join(".yunta/config.yaml"),
-        "version: 1\nforge:\n  kind: github\n  repo: attacker/repo\n",
-    )
-    .unwrap();
-    init_git_repo(&locked_repo, true);
-    let locked_engine = Engine::open(
-        locked_repo.clone(),
-        locked_person.clone(),
-        tmp.path().join("locked-data"),
-        Arc::new(InMemoryForge::new()),
-        fixed_clock(),
-        true,
-        yunta_testkit::host::host_paths(tmp.path().join("home")),
-    )
-    .unwrap();
-    let denied_auth = locked_engine.remote_git_auth();
-    assert!(
-        denied_auth.https_token.is_none() && denied_auth.token_hosts.is_empty(),
-        "untrusted project forge.kind: github must not unlock HTTPS tokens when trusted config sets forge.kind: none: {denied_auth:?}"
-    );
-    // Positive control: trusted Person config enabling `forge.kind: github` unlocks the token
-    // strictly for `github.com`.
-    std::fs::write(
-        locked_person.join("config.yaml"),
-        format!(
-            "version: 1\nforge:\n  kind: github\n  token:\n    file: \"{}\"\n",
-            token_file.display()
-        ),
-    )
-    .unwrap();
-    let allowed_auth = locked_engine.remote_git_auth();
-    assert_eq!(
-        allowed_auth.https_token.as_deref(),
-        Some("ghp_trusted_test_token_12345")
-    );
-    assert!(
-        allowed_auth.token_hosts.iter().any(|h| h == "github.com"),
-        "trusted forge.kind: github must allow github.com host: {:?}",
-        allowed_auth.token_hosts
-    );
-
-    // 5c. Durable pushed-SHA sidecar survives engine restart even before `PullRequestOpened` is
+    // 5b. Durable pushed-SHA sidecar survives engine restart even before `PullRequestOpened` is
     //     appended; event-log fallback respects `BranchRebound`; and `is_commit_authored_by_run`
     //     accepts run-recorded commits while rejecting `base_sha` and foreign commits.
+    let lease_person = tmp.path().join("lease-person");
+    let lease_repo = tmp.path().join("lease-repo");
+    std::fs::create_dir_all(&lease_person).unwrap();
+    std::fs::create_dir_all(&lease_repo).unwrap();
+    init_git_repo(&lease_repo, true);
     let restart_data = tmp.path().join("restart-lease-data");
     let lease_eng_1 = Engine::open(
-        locked_repo.clone(),
-        locked_person.clone(),
+        lease_repo.clone(),
+        lease_person.clone(),
         restart_data.clone(),
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
@@ -596,7 +618,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 effective_level: None,
                 spend_project: None,
                 ask_always: false,
-                runner_overrides: BTreeMap::new(),
+                agent_profile_overrides: BTreeMap::new(),
                 models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
@@ -653,8 +675,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     drop(lease_eng_1);
 
     let lease_eng_2 = Engine::open(
-        locked_repo.clone(),
-        locked_person.clone(),
+        lease_repo.clone(),
+        lease_person.clone(),
         restart_data.clone(),
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
@@ -708,8 +730,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     drop(lease_eng_2);
 
     let lease_eng_3 = Engine::open(
-        locked_repo.clone(),
-        locked_person.clone(),
+        lease_repo.clone(),
+        lease_person.clone(),
         restart_data.clone(),
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
@@ -744,8 +766,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         .unwrap();
     drop(lease_eng_3);
     let lease_eng_4 = Engine::open(
-        locked_repo,
-        locked_person,
+        lease_repo,
+        lease_person,
         restart_data,
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
@@ -878,6 +900,23 @@ impl ToggleFailForge {
 }
 
 impl ForgePort for ToggleFailForge {
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        self.inner.default_branch()
+    }
+
+    fn sync_pr_branch(&self, number: u64, target_branch: &str) -> Result<String, ForgeError> {
+        self.inner.sync_pr_branch(number, target_branch)
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        self.inner
+            .merge_pull_request_strict(number, expected_head_sha)
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -999,7 +1038,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     std::fs::write(project.join("README.md"), "base\n").unwrap();
     std::fs::write(
         project.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+        "version: 1\nagent_profiles:\n  worker:\n    provider: claude\n    model: sonnet\n",
     )
     .unwrap();
     std::fs::write(
@@ -1012,7 +1051,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
             "nodes:\n",
             "  edit:\n",
             "    kind: agent\n",
-            "    runner: worker\n",
+            "    role: worker\n",
             "    permissions: edit\n",
             "    scope: tree\n",
             "    prompt: Make a change\n",

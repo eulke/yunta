@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
-import type { ConfigEdit, ConfigForm } from "../../protocol/generated";
+import type { ConfigEdit, ConfigForm, SettingsOwner } from "../../protocol/generated";
 import type { WrittenWay } from "../outside-plan/written";
 
 export type Change = (...edits: ConfigEdit[]) => void;
@@ -88,7 +88,7 @@ function overlay(values: unknown, edit: ConfigEdit, depth = 0): unknown {
 }
 
 export function useSettingsForm(
-  scope: "project" | "person",
+  scope: "project" | "person" | SettingsOwner,
   project: string | null,
   source: string,
   setSource: (source: string) => void,
@@ -141,12 +141,15 @@ export function useSettingsForm(
     setIssue(undefined);
     const check = async () => {
       try {
-        const next = await yuntaClient.call("config.edit", {
-          scope,
-          source,
-          ...(project ? { project } : {}),
-          ...(queued ? { edits } : {}),
-        });
+        const next =
+          typeof scope === "object"
+            ? await yuntaClient.call("settings.edit", { owner: scope, source, edits })
+            : await yuntaClient.call("config.edit", {
+                scope,
+                source,
+                ...(project ? { project } : {}),
+                ...(queued ? { edits } : {}),
+              });
         if (request !== generation.current) return;
         if (!Array.isArray(next.fields) || typeof next.source !== "string")
           throw new Error("This daemon does not support the settings form.");

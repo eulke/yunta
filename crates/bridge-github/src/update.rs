@@ -178,7 +178,7 @@ impl GitHub {
             notes: Vec::new(),
         };
         let decision: DecisionView = self.bridge.call("decision.get", &of_run).await?;
-        if !decision.open {
+        if !decision.asks_person() {
             return Ok(None);
         }
         let anchor = Anchor::of(&decision);

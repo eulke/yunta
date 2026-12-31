@@ -4,7 +4,7 @@
 //! Which line goes where, and who may choose, is the script's.
 
 use ratatui::style::Modifier;
-use yunta_domain::config::{ConfigScope, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, ConfigScope};
 use yunta_domain::id::SessionId;
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_domain::settings::{form, ConfigEdit};
@@ -103,26 +103,26 @@ fn is_relay(stop: &Stop) -> bool {
 }
 
 /// The two reviewers use one model. Their sessions arrive in the opposite order to the
-/// addresses, and another runner takes the second role.
+/// addresses, and another agent profile takes the second role.
 ///
 /// Reached by: `crates/render/src/run_window/writing.rs`, `crates/render/src/relay.rs`
 #[test]
-fn runner_icons_follow_the_session_in_the_thread_and_the_recipient_list() {
+fn agent_profile_icons_follow_the_session_in_the_thread_and_the_recipient_list() {
     let mut run = RecordedRun::in_state("beside_reviewing").unwrap();
     let sessions = &mut run.run.sessions;
     let first = sessions
         .iter_mut()
-        .find(|s| s.runner == "reviewer")
+        .find(|s| s.agent_profile == "reviewer")
         .unwrap();
-    first.icon = Some(RunnerIcon::Owl);
+    first.icon = Some(AgentProfileIcon::Owl);
     let model = (first.model.clone(), first.model_name.clone());
     let second = sessions
         .iter_mut()
-        .find(|s| s.runner == "reviewer-alt")
+        .find(|s| s.agent_profile == "reviewer-alt")
         .unwrap();
     (second.model, second.model_name) = model;
-    second.runner = "rescue".into();
-    second.icon = Some(RunnerIcon::Fox);
+    second.agent_profile = "rescue".into();
+    second.icon = Some(AgentProfileIcon::Fox);
     let entry = run.thread.entries.last_mut().unwrap();
     let ThreadEntryBody::Step { by, .. } = &mut entry.body else {
         panic!("the review has a row")
@@ -167,10 +167,10 @@ fn runner_icons_follow_the_session_in_the_thread_and_the_recipient_list() {
 ///
 /// Reached by: `crates/render/src/relay.rs`, `crates/render/src/run_window/listening.rs`, `crates/engine/src/thread.rs`
 #[test]
-fn runner_icons_stay_with_the_runner_when_its_model_changes() {
+fn agent_profile_icons_stay_with_the_agent_profile_when_its_model_changes() {
     let mut run = flagged_once("Opus 5.6", "Opus 4.8");
     let agent = run.run.sessions.last_mut().unwrap();
-    agent.icon = Some(RunnerIcon::Owl);
+    agent.icon = Some(AgentProfileIcon::Owl);
     let mut message = run.thread.entries.last().unwrap().clone();
     message.id = "message:2".into();
     message.body = ThreadEntryBody::Message {
@@ -374,12 +374,24 @@ fn a_folded_step_says_that_its_model_changed() {
 /// Who takes over is chosen in Settings, on the list of the role, from the open line of a flagged
 /// request that went to a model the CLI chose. `Esc` comes back to the window as it was.
 ///
-/// Reached by: `crates/render/src/relay.rs`, `crates/render/src/runner_settings.rs`
+/// Reached by: `crates/render/src/relay.rs`, `crates/render/src/agent_profile_settings.rs`
 #[test]
 fn a_flagged_request_leads_to_who_takes_over() {
     let theme = TuiTheme::plain_unicode();
     let run = flagged_once("Opus 5.6", "Opus 4.8");
+    let mut project = yunta_testkit::new_run::NewRunScript::load()
+        .unwrap()
+        .project;
+    project.name = run
+        .run
+        .project
+        .clone()
+        .expect("the run names its registration");
     let mut watched = watched_by_an_admin(run, WIDE, &theme);
+    watched.tell(News::ProjectLoaded {
+        project: None,
+        view: project,
+    });
     watched.letter('f');
     assert_eq!(watched.at.app.screen, ScreenId::Run, "its line is folded");
     watched.walk("the relay", &is_relay);
@@ -395,11 +407,12 @@ fn a_flagged_request_leads_to_who_takes_over() {
         Effect::GetConfig { req_id, .. } => Some(*req_id),
         _ => None,
     });
-    let runners = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
-        path: vec!["runners".into(), name.into()],
+    let agent_profiles = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
+        path: vec!["agent_profiles".into(), name.into()],
         value: json!({ "provider": "claude", "model": "opus" }),
     });
-    let written = form("", ConfigScope::Project, &runners, None).expect("runners are a form");
+    let written =
+        form("", ConfigScope::Project, &agent_profiles, None).expect("agent profiles are a form");
     watched.tell(News::ConfigLoaded {
         scope: Some(SettingsScope::Project),
         source: written.source,
@@ -416,4 +429,43 @@ fn a_flagged_request_leads_to_who_takes_over() {
     watched.press(KeyCode::Esc);
     assert_eq!(watched.at.app.screen, ScreenId::Run);
     assert_eq!(watched.at.look().thread(), before.thread());
+}
+
+/// The action in a different project opens that registration's fallback list directly.
+/// Reached by: `crates/tui/src/state/settings/owners.rs`, `crates/tui/src/state/settings/agent_profiles.rs`
+#[test]
+fn choosing_a_fallback_in_another_project_never_edits_the_private_host() {
+    use yunta_protocol::methods::Method;
+    let theme = TuiTheme::plain_unicode();
+    let mut run = flagged_once("Opus 5.6", "Opus 4.8");
+    run.run.project = Some("partner".into());
+    let mut watched = watched_by_an_admin(run, WIDE, &theme);
+    watched.walk("the relay", &is_relay);
+    watched.press(KeyCode::Enter);
+    let sent = watched.at.press(KeyCode::Char('f'));
+    let list = sent
+        .iter()
+        .find(|e| e.method() == Method::SettingsList)
+        .expect("find the owner");
+    let scoped = watched.at.app.apply_news(list.decode_response(json!({"items":[
+        {"owner":{"kind":"personal"},"label":"Personal","can_manage":true,"projects":["other"]},
+        {"owner":{"kind":"organization","id":"org"},"label":"Org","can_manage":false,"projects":["partner"]}
+    ]})));
+    let read = scoped
+        .iter()
+        .find(|e| e.method() == Method::ConfigGet)
+        .expect("the project's settings");
+    assert_eq!(
+        read.to_rpc_params(),
+        json!({"project":"partner","scope":"project"})
+    );
+    watched.tell(read.decode_response(json!({"scope":"project","source":"agent_profiles: {builder: {provider: claude}, reviewer: {provider: claude}}\n"})));
+    let settings = watched.at.look();
+    assert_eq!(
+        settings.says(&settings.grid(), "If builder can't run"),
+        Ok(())
+    );
+    watched.press(KeyCode::Esc);
+    watched.press(KeyCode::Esc);
+    assert_eq!(watched.at.app.screen, ScreenId::Run);
 }

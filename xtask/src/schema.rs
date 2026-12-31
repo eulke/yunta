@@ -21,12 +21,15 @@ pub fn run(mode: Mode) -> Result<(), String> {
             (format!("schemas/{file}"), rendered)
         })
         .collect();
-    for (file, schema) in yunta_protocol::connectors::manifest::schemas() {
+    let connectors = yunta_protocol::connectors::manifest::schemas()
+        .map(|(file, schema)| ("protocol", file, schema));
+    let forge = yunta_forge::program::schemas().map(|(file, schema)| ("forge", file, schema));
+    for (owner, file, schema) in connectors.into_iter().chain(forge) {
         let mut value = serde_json::Value::from(schema);
         value.sort_all_objects();
         let json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
         owned.push((
-            format!("crates/protocol/schemas/{file}"),
+            format!("crates/{owner}/schemas/{file}"),
             format!("{json}\n"),
         ));
     }

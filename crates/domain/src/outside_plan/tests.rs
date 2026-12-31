@@ -61,9 +61,9 @@ fn every_form_is_read_and_written_the_same_on_every_way_in() {
             json!({"ask_after_files": 4}),
         ),
         (
-            "ask_after_files: 4\nask_in:\n  - migrations/**\n  - .github/**\n",
-            "{ ask_in: [migrations/**, .github/**], ask_after_files: 4 }",
-            json!({"ask_in": ["migrations/**", ".github/**"], "ask_after_files": 4}),
+            "ask_after_files: 4\nask_in:\n  - migrations/**\n  - .ci/**\n",
+            "{ ask_in: [migrations/**, .ci/**], ask_after_files: 4 }",
+            json!({"ask_in": ["migrations/**", ".ci/**"], "ask_after_files": 4}),
         ),
         (
             "{\"go_on_in\":[\"docs/**\"]}",

@@ -25,7 +25,7 @@ function Preview({ view }: { view: ProjectInitView }) {
           {view.test_command === "true" ? (
             <>
               No tests detected. The placeholder <code>true</code> always passes. Replace it in
-              Settings → Commands before relying on this check.
+              Settings → Project → Commands before relying on this check.
             </>
           ) : (
             <code>{view.test_command}</code>

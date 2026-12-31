@@ -52,7 +52,9 @@ use crate::engine::Engine;
 use crate::exec_loop::budget::Room;
 use crate::exec_loop::integration::{Integrated, Integration, Unplaced};
 use crate::exec_loop::judge::emit_run_stopped;
-use crate::exec_loop::prompt::{events_of_this_call, BoundDocument, PlanSource, ResolvedRunner};
+use crate::exec_loop::prompt::{
+    events_of_this_call, BoundDocument, PlanSource, ResolvedAgentProfile,
+};
 use crate::exec_loop::session::{OpenTaskSession, ProcessEnd};
 use crate::exec_loop::tasks::{
     max_parallel, task_tree_history, task_tree_label, work_on_step, ClosedTasks,
@@ -108,7 +110,7 @@ pub(super) struct PlanVisit<'a> {
     /// The output the agent of this very node handed the plan in as, when it wrote it.
     pub own_output: Option<&'a OutputName>,
     pub run_tree: &'a Path,
-    pub runners: &'a [ResolvedRunner],
+    pub agent_profiles: &'a [ResolvedAgentProfile],
     pub launch_config: &'a Config,
     pub loads: LoadsPolicy,
     pub secrets: &'a [SecretName],

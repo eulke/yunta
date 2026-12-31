@@ -6951,6 +6951,7 @@ dependencies = [
  "which 8.0.7",
  "yunta-domain",
  "yunta-engine",
+ "yunta-forge",
  "yunta-protocol",
  "yunta-providers",
  "yunta-sandbox",
@@ -7110,6 +7111,7 @@ dependencies = [
  "url",
  "yunta-bridge",
  "yunta-client",
+ "yunta-connector-github",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
@@ -7205,6 +7207,25 @@ dependencies = [
  "url",
  "yunta-protocol",
  "zeroize",
+]
+
+[[package]]
+name = "yunta-connector-github"
+version = "0.4.0"
+dependencies = [
+ "backon",
+ "gix-url",
+ "httpdate",
+ "jiff 1.1.1",
+ "parse_link_header",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "yunta-blocking",
+ "yunta-domain",
+ "yunta-forge",
 ]
 
 [[package]]
@@ -7349,18 +7370,12 @@ dependencies = [
 name = "yunta-forge"
 version = "0.4.0"
 dependencies = [
- "backon",
- "gix-url",
- "httpdate",
- "jiff 1.1.1",
- "parse_link_header",
- "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
- "url",
- "yunta-blocking",
+ "yunta-domain",
+ "zeroize",
 ]
 
 [[package]]

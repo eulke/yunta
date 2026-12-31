@@ -6,6 +6,7 @@ import { capture } from "./capture";
 import { mintLocalOpenUrl } from "./daemon";
 import { newRunOf } from "./newRun";
 import { accessible, lostOnScreen, overflowOf, runWindow } from "./runWindow";
+import { settingsTopic } from "./settingsTopics";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
 const AUTH_URL = process.env.YUNTA_E2E_AUTH_URL ?? "";
@@ -309,12 +310,12 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
     await page.goto(`${BASE_URL}/settings/project`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: /project settings/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "repo", level: 1, exact: true })).toBeVisible();
     await capture(page, "settings-project");
 
-    await page.goto(`${BASE_URL}/settings/organization`, { waitUntil: "networkidle" });
+    await page.goto(`${BASE_URL}/settings/policy`, { waitUntil: "networkidle" });
     await expect(
-      page.getByRole("heading", { name: /organization policy ceilings/i }),
+      page.getByRole("heading", { name: "Server policy", level: 1, exact: true }),
     ).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
@@ -539,14 +540,14 @@ nodes:
     page,
   }, testInfo) => {
     test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires a seeded daemon");
-    // Only the settings can give this workflow the runner it names.
+    // Only the settings can give this workflow the profile its role requires.
     const workflow = `settle-${testInfo.project.name}`;
-    const runner = `writer-${testInfo.project.name}`;
+    const profile = `writer-${testInfo.project.name}`;
     commitToRepo(
       `.yunta/workflows/${workflow}.yaml`,
       `version: 1
 defaults:
-  runner: ${runner}
+  role: ${profile}
   on_failure: { "*": ask }
 nodes:
   write:
@@ -561,7 +562,7 @@ nodes:
       waitUntil: "networkidle",
     });
     await newRunOf(page, workflow);
-    const stops = page.getByRole("alert").filter({ hasText: runner });
+    const stops = page.getByRole("alert").filter({ hasText: profile });
     await expect(stops).toBeVisible();
     await page.getByRole("button", { name: "Add a note for the agents" }).click();
     const note = page.getByRole("textbox", { name: "Note for the agents" });
@@ -571,20 +572,21 @@ nodes:
     // The first way out is another model for this run while the machine has one to give.
     await expect(stops.getByRole("button").first()).toBeFocused();
     expect(await runsOf(workflow)).toEqual([]);
-    await page.getByRole("button", { name: "Open Project Settings" }).click();
+    await page.getByRole("button", { name: "Open agent settings" }).click();
+    await expect(page).toHaveURL(/\/settings\/project\?project=default#profiles$/);
 
     await expect(page.getByText(`Setup paused · ${workflow}`)).toBeVisible();
     const back = page.getByRole("button", { name: "Recheck and continue" });
     await expect(back).toBeInViewport();
     await page.getByLabel("Search settings", { exact: true }).fill("builder");
-    await page.getByRole("button", { name: "Add runner", exact: true }).click();
-    await page.getByRole("textbox", { name: "Runner name" }).fill(runner);
+    await page.getByRole("button", { name: "Add agent profile", exact: true }).click();
+    await page.getByRole("textbox", { name: "Profile name" }).fill(profile);
     await page.keyboard.press("Enter");
     await capture(page, "settings-add");
     await page.getByRole("radiogroup", { name: "Model" }).getByRole("radio").first().click();
     await page.keyboard.press("Escape");
     await expect(back).toBeDisabled();
-    await capture(page, "settings-runners");
+    await capture(page, "settings-profiles");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
     await expect(back).toBeInViewport();
@@ -625,10 +627,7 @@ nodes:
     const updated = `${current.trimEnd()}\n${marker}\n`;
     await editor.fill(updated);
     await page.getByRole("button", { name: "Fields", exact: true }).click();
-    await expect(page.getByLabel("Configuration category")).toBeAttached();
-    if (await page.getByLabel("Configuration category").isVisible())
-      await page.getByLabel("Configuration category").selectOption("Workspace");
-    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await settingsTopic(page, "Environment");
     const template = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
     await page.getByLabel("Branch template", { exact: true }).fill(template);
     await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
@@ -643,10 +642,7 @@ nodes:
     });
 
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByLabel("Configuration category")).toBeAttached();
-    if (await page.getByLabel("Configuration category").isVisible())
-      await page.getByLabel("Configuration category").selectOption("Workspace");
-    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await settingsTopic(page, "Environment");
     await expect(page.getByLabel("Branch template", { exact: true })).toHaveValue(template);
     await page.getByRole("button", { name: "Advanced YAML" }).click();
     await expect(page.getByLabel("project configuration YAML")).toHaveValue(

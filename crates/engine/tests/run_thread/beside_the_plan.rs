@@ -22,7 +22,7 @@ use crate::stories::{
 
 /// A plan, its review and a last look that can ask for either again.
 const REVIEWED: &str = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
+defaults: { role: builder, on_failure: { "*": ask } }
 nodes:
   plan: { kind: agent, permissions: read, prompt: "Plan it.", outputs: { tasks: tasks } }
   work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Build one step. }

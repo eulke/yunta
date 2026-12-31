@@ -9661,14 +9661,14 @@
             "node": "spec",
             "visit": 2,
             "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           },
           "tasks": {
             "node": "plan",
             "visit": 2,
             "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           }
         },
@@ -11324,14 +11324,14 @@
             "node": "spec",
             "visit": 2,
             "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           },
           "tasks": {
             "node": "plan",
             "visit": 2,
             "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           }
         },
@@ -13069,14 +13069,14 @@
             "node": "spec",
             "visit": 2,
             "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           },
           "tasks": {
             "node": "plan",
             "visit": 2,
             "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-            "runner": "claude",
+            "agent_profile": "claude",
             "model": "Opus 5.6"
           }
         },
@@ -14340,7 +14340,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
@@ -14374,7 +14374,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
@@ -14401,7 +14401,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
@@ -14423,14 +14423,14 @@
               "seats": [
                 {
                   "role": "reviewer",
-                  "runner": "reviewer",
+                  "agent_profile": "reviewer",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
                 },
                 {
                   "role": "reviewer-alt",
-                  "runner": "reviewer-alt",
+                  "agent_profile": "reviewer-alt",
                   "cli": "claude",
                   "model": "Sonnet 5.6 · High",
                   "picked": false
@@ -14513,7 +14513,7 @@
                   }
                 ]
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -14524,7 +14524,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -14543,7 +14543,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -14554,7 +14554,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "reviewer",
                 "reviewer-alt"
               ]
@@ -14635,7 +14635,7 @@
             "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "node": "plan",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -14697,7 +14697,7 @@
             "id": "01KZDTMM807HQF6WQYJKW2QSSR",
             "node": "spec",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -14753,7 +14753,7 @@
             "id": "01KZDTMM80VAK6TB3XVXT43PPM",
             "node": "plan",
             "visit": 2,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -14799,7 +14799,7 @@
             "id": "01KZDTMM80F3EYDSFX57R5FKKG",
             "node": "spec",
             "visit": 2,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -14847,7 +14847,7 @@
             "id": "01KZDTMM80138JWTVPS16HTQQC",
             "node": "implement",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -14895,7 +14895,7 @@
             "id": "01KZDTMM80PN6DMP7VQVM87DD8",
             "node": "implement",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15091,7 +15091,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Sonnet 5.6 · Low",
                   "picked": false
@@ -15125,7 +15125,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
@@ -15152,7 +15152,7 @@
               "seats": [
                 {
                   "role": "builder",
-                  "runner": "builder",
+                  "agent_profile": "builder",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
@@ -15174,14 +15174,14 @@
               "seats": [
                 {
                   "role": "reviewer",
-                  "runner": "reviewer",
+                  "agent_profile": "reviewer",
                   "cli": "claude",
                   "model": "Opus 5.6 · High",
                   "picked": false
                 },
                 {
                   "role": "reviewer-alt",
-                  "runner": "reviewer-alt",
+                  "agent_profile": "reviewer-alt",
                   "cli": "claude",
                   "model": "Sonnet 5.6 · High",
                   "picked": false
@@ -15264,7 +15264,7 @@
                   }
                 ]
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -15275,7 +15275,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -15294,7 +15294,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "builder"
               ]
             },
@@ -15305,7 +15305,7 @@
               "standing": {
                 "kind": "done"
               },
-              "runners": [
+              "roles": [
                 "reviewer",
                 "reviewer-alt"
               ]
@@ -15465,7 +15465,7 @@
             "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "node": "plan",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15516,7 +15516,7 @@
             "id": "01KZDTMM807HQF6WQYJKW2QSSR",
             "node": "spec",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15566,7 +15566,7 @@
             "id": "01KZDTMM80VAK6TB3XVXT43PPM",
             "node": "plan",
             "visit": 2,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15617,7 +15617,7 @@
             "id": "01KZDTMM80F3EYDSFX57R5FKKG",
             "node": "spec",
             "visit": 2,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15669,7 +15669,7 @@
             "id": "01KZDTMM80138JWTVPS16HTQQC",
             "node": "implement",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15721,7 +15721,7 @@
             "id": "01KZDTMM80PN6DMP7VQVM87DD8",
             "node": "implement",
             "visit": 1,
-            "runner": "builder",
+            "agent_profile": "builder",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15773,7 +15773,7 @@
             "id": "01KZDTMM802WAP17VWEHP6VGGC",
             "node": "implement",
             "visit": 1,
-            "runner": "stand-in",
+            "agent_profile": "stand-in",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15826,7 +15826,7 @@
             "id": "01KZDTMM80AE2584KV15J9KAA4",
             "node": "review",
             "visit": 1,
-            "runner": "reviewer",
+            "agent_profile": "reviewer",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-opus-5-6",
@@ -15879,7 +15879,7 @@
             "id": "01KZDTMM80Y6XWVJZTAFGAZ770",
             "node": "review",
             "visit": 1,
-            "runner": "stand-in",
+            "agent_profile": "stand-in",
             "provider": "claude",
             "cli": "claude",
             "model": "claude-sonnet-5-6",
@@ -17710,6 +17710,10 @@
       "waiting_for_approver": {
         "mark": "needs_you",
         "word": "waiting for an approver"
+      },
+      "watching_pull_request": {
+        "mark": "running",
+        "word": "watching the pull request"
       },
       "resumes_later": {
         "mark": "running",

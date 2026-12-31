@@ -1,6 +1,6 @@
 # Turn a repeated task into a workflow
 
-In a project with a `builder` runner, open **Workflows → New workflow**. Describe a task or choose **Build from a run** to reuse the steps and choices from a finished run. Review what the builder sees and choose **Start guided run**.
+With an agent profile for the `builder` role, open **Workflows → New workflow**. Describe a task or choose **Build from a run** to reuse the steps and choices from a finished run. Review what the builder sees and choose **Start guided run**.
 
 You can also start from the terminal.
 

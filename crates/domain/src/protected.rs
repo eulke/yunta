@@ -304,7 +304,7 @@ mod tests {
             assert!(is_closed_to_all(closed), "{closed}");
         }
         for other in [
-            ".github/x.yml",
+            ".ci/x.yml",
             ".gitignore",
             "docs/.git/x",
             "MY_AGENTS.md",

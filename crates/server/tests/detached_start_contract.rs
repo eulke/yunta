@@ -60,8 +60,8 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
 use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
-    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
-    PullRequestState,
+    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestNeeds,
+    PullRequestObservation, PullRequestRecord, PullRequestSpec, PullRequestState,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -79,7 +79,7 @@ use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
 use yunta_testkit::agent_double::{OpenHold, ProtocolTestMode};
 use yunta_testkit::parity::until;
-use yunta_workspace::git::{HermeticGit, RemoteGitAuth};
+use yunta_workspace::git::{HermeticGit, HttpsGitToken, RemoteGitAuth};
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
@@ -98,18 +98,18 @@ const NOW_MS: i64 = 1_780_000_000_000;
 /// themselves.
 const DEADLINE_MS: i64 = NOW_MS + 60_000;
 
-/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, and `places` runs at a
+/// The repository's `.yunta/config.yaml`: the agent profile `builder` on `claude`, and `places` runs at a
 /// time.
 fn project_config(places: u32) -> String {
     format!(
-        "version: 1\nlimits:\n  parallel_runs: {places}\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n"
+        "version: 1\nlimits:\n  parallel_runs: {places}\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n"
     )
 }
 
 /// One agent node, `work`, over the run's required request.
 const HELD_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 inputs:
   request: { type: text, required: true }
@@ -124,7 +124,7 @@ nodes:
 /// The agent node `work`, then a call of the workflow `leaf`.
 const CALLS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:
@@ -152,7 +152,7 @@ nodes:
 /// node that follows it.
 const SHIPS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -182,11 +182,36 @@ nodes:
       summary: text
 "#;
 
+/// The observation and the answer must reach the same visit, even across concurrent writes.
+const WATCH_WORKFLOW: &str = r#"version: 1
+defaults:
+  role: builder
+  on_failure: { "*": ask }
+nodes:
+  change:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "printf 'ready\n' > README.md"
+  publish: {kind: pull_request, after: [change]}
+  watch:
+    kind: gate
+    after: [publish]
+    external: pull_request
+    options: [{id: approved, on: approved}, {id: merged}, {id: closed}]
+  announce:
+    kind: agent
+    after: [watch]
+    prompt: Say what changed
+    outputs:
+      summary: text
+"#;
+
 /// A change, its pull request, and two gates that wait for the forge, one after the other. The
 /// first closes itself after a minute.
 const REVIEWS_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   change:
@@ -221,7 +246,7 @@ nodes:
 /// A gate that answers itself after a minute, and the agent node that follows.
 const EXPIRES_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   copy:
@@ -255,7 +280,7 @@ commands:
 /// The agent node `look`, then the change that brings `ok.flag` back.
 const REPAIR_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   look:
@@ -303,6 +328,19 @@ struct SlowForge {
 }
 
 impl ForgePort for SlowForge {
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        self.forge.default_branch()
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        self.forge
+            .merge_pull_request_strict(number, expected_head_sha)
+    }
+
     fn open_pull_request(
         &self,
         spec: &PullRequestSpec,
@@ -324,6 +362,16 @@ impl ForgePort for SlowForge {
 
     fn get_pull_request(&self, number: u64) -> Result<PullRequestRecord, ForgeError> {
         let answer = self.forge.get_pull_request(number);
+        waits_if(&self.answer)?;
+        answer
+    }
+
+    fn observe_pull_request(
+        &self,
+        number: u64,
+        needs: PullRequestNeeds,
+    ) -> Result<PullRequestObservation, ForgeError> {
+        let answer = self.forge.observe_pull_request(number, needs);
         waits_if(&self.answer)?;
         answer
     }
@@ -398,6 +446,7 @@ fn fixture_of(places: u32, mode: ProtocolTestMode) -> Fixture {
         ("calls", CALLS_WORKFLOW),
         ("leaf", LEAF_WORKFLOW),
         ("ships", SHIPS_WORKFLOW),
+        ("watch", WATCH_WORKFLOW),
         ("reviews", REVIEWS_WORKFLOW),
         ("expires", EXPIRES_WORKFLOW),
     ] {
@@ -901,7 +950,7 @@ async fn a_detached_resume_answers_while_its_agent_works() {
 }
 
 /// A resume of a run that is at work changes nothing: it answers with the run as it goes on, and
-/// one that asks for another runner, which no agent would use, is refused.
+/// one that asks for another agent profile, which no agent would use, is refused.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -920,9 +969,9 @@ async fn a_resume_of_a_run_at_work_changes_nothing() {
     let goes_on = resumes(json!({})).await.unwrap();
     let status = &goes_on["run"]["status"];
     assert_eq!(*status, json!(RunStatus::Running), "{goes_on:#}");
-    let refused = resumes(json!({"runner_override": "builder"}))
+    let refused = resumes(json!({"agent_profile_override": "builder"}))
         .await
-        .expect_err("another runner reaches no agent of a run at work");
+        .expect_err("another agent profile reaches no agent of a run at work");
     assert_eq!(
         refused.rule.as_deref(),
         Some("run_not_stopped"),
@@ -1114,7 +1163,7 @@ async fn an_answer_that_wakes_a_run_at_rest_needs_a_place() {
     let decision = DecisionId::from_parts(1_780_000_000_000, 1);
     let rests = vec![
         EventBody::RunResumed {
-            runner_override: None,
+            agent_profile_override: None,
             step: None,
             versions: BTreeMap::new(),
         },
@@ -1255,7 +1304,7 @@ async fn a_deadline_answers_its_gate_without_waiting_for_the_run() {
 /// Plans one step that somebody lets start a day after the plan is there, and builds it.
 const TOMORROW_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   plan:
@@ -1439,14 +1488,73 @@ async fn a_deadline_that_passed_while_the_run_was_stopped_counts_when_it_goes_on
     goes_on_to_its_end(&fx, &waiting.id).await;
 }
 
+fn hide_projects(fx: &Fixture) -> rusqlite::Connection {
+    let database = rusqlite::Connection::open(fx.tmp.path().join("data/yunta.db")).unwrap();
+    database
+        .execute_batch("ALTER TABLE run_starters RENAME TO hidden")
+        .unwrap();
+    database
+}
+
+/// A missing project lookup cannot turn a poll or a manual sync into a request
+/// to the default connector. The next round can still use the restored binding.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_forge_read_waits_for_the_runs_project_to_be_known() {
+    let fx = fixture();
+    let run = start(&fx.disp, json!({"workflow": "watch"})).await.unwrap();
+    let database = hide_projects(&fx);
+    let polled = fx.disp.tick_external_forge_gates().await;
+    let manual = rpc(&fx.disp, "run.sync", json!({"run_id": run.id})).await;
+    database
+        .execute_batch("ALTER TABLE hidden RENAME TO run_starters")
+        .unwrap();
+    assert_eq!(
+        (polled, manual.err().map(|err| err.code)),
+        (0, Some(ErrorCode::Internal))
+    );
+    assert_eq!(fx.engine.get_run(&run.id).unwrap().revision, run.revision);
+
+    fx.forge
+        .set_state(run.pull_request.unwrap().number, PullRequestState::Approved)
+        .unwrap();
+    assert_eq!(fx.disp.tick_external_forge_gates().await, 1);
+    goes_on_to_its_end(&fx, &run.id).await;
+}
+
+/// The clock also waits for the owning project before resuming a timed out gate.
+///
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_forge_deadline_waits_for_the_runs_project_to_be_known() {
+    let fx = fixture();
+    let run = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    let database = hide_projects(&fx);
+    fx.now.store(DEADLINE_MS, Ordering::SeqCst);
+    let expired = fx.disp.tick_expired_decisions_at(DEADLINE_MS).await;
+    database
+        .execute_batch("ALTER TABLE hidden RENAME TO run_starters")
+        .unwrap();
+    assert_eq!(expired, 0);
+    assert_eq!(fx.disp.tick_expired_decisions_at(DEADLINE_MS).await, 1);
+    goes_on_to_its_end(&fx, &run.id).await;
+}
+
 /// The forge's answer counts also when something else is written on the run at that instant, here
 /// a grant.
 ///
-/// Reached by: `crates/engine/src/engine.rs`
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`
 #[tokio::test]
 async fn an_approval_counts_while_something_else_is_written() {
+    for workflow in ["ships", "watch"] {
+        approval_during_a_grant(workflow).await;
+    }
+}
+
+async fn approval_during_a_grant(workflow: &str) {
     let fx = fixture();
-    let limited = json!({"workflow": "ships", "limit": {"tokens": "10k"}});
+    let limited = json!({"workflow": workflow, "limit": {"tokens": "10k"}});
     let waiting = start(&fx.disp, limited).await.unwrap();
     let opened_pr = waiting.pull_request.expect("the run opened a pull request");
     fx.forge
@@ -1490,6 +1598,51 @@ async fn an_approval_counts_while_something_else_is_written() {
         [(approved, DecisionResolutionHow::Forge)]
     );
     goes_on_to_its_end(&fx, &waiting.id).await;
+}
+
+/// A slower read cannot reinstate an approval after a second read records a request for changes.
+///
+/// Reached by: `crates/engine/src/engine/pr_tracking.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_late_approval_cannot_overwrite_a_newer_observation_on_the_same_gate() {
+    let fx = fixture();
+    let waiting = start(&fx.disp, json!({"workflow": "watch"})).await.unwrap();
+    let run = waiting.id;
+    let number = waiting.pull_request.unwrap().number;
+    fx.forge
+        .set_state(number, PullRequestState::Approved)
+        .unwrap();
+    let release = holds_the_next(&fx.slow_forge.answer);
+    let engine = Arc::clone(&fx.engine);
+    let id = run.clone();
+    let asking = tokio::spawn(async move { engine.hear_from_the_forge(&id).await });
+    until("the first read", || {
+        fx.slow_forge.answer.lock().unwrap().is_none()
+    })
+    .await;
+    fx.forge
+        .set_state(number, PullRequestState::ChangesRequested)
+        .unwrap();
+    assert!(!fx.engine.hear_from_the_forge(&run).await.unwrap());
+    let before = fx.engine.fold_run_state(&run).unwrap();
+    assert_eq!(
+        before
+            .pull_request
+            .as_ref()
+            .unwrap()
+            .facts
+            .as_ref()
+            .unwrap()
+            .review,
+        Some(yunta_domain::pull_request::ReviewState::ChangesRequested)
+    );
+    release.send(()).unwrap();
+    assert!(!within("the stale approval", asking).await.unwrap().unwrap());
+    assert_eq!(
+        fx.engine.fold_run_state(&run).unwrap().last_seq,
+        before.last_seq
+    );
+    assert!(answers(&fx, &run).is_empty());
 }
 
 /// An answer of the forge counts for the gate that waited for it when it was asked. One that is
@@ -2408,12 +2561,15 @@ fn files_that_say(dir: &Path, text: &str) -> (BTreeSet<PathBuf>, BTreeSet<PathBu
 /// Reached by: `crates/workspace/src/git.rs`
 #[tokio::test]
 async fn a_daemon_that_starts_removes_the_tokens_the_one_before_left() {
-    const TOKEN: &str = "a-token-of-the-forge";
+    const TOKEN: &str = "a-token-for-git";
     let fx = fixture();
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = format!("http://{}/team/app.git", silent.local_addr().unwrap());
     let auth = RemoteGitAuth {
-        https_token: Some(TOKEN.into()),
+        https_token: Some(HttpsGitToken {
+            username: "builder".into(),
+            token: TOKEN.into(),
+        }),
         token_hosts: vec!["127.0.0.1".into()],
         ..RemoteGitAuth::default()
     };

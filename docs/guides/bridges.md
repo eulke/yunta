@@ -20,8 +20,8 @@ Open **Settings → Connectors** under **Integrations**. With local Yunta the co
 
 1. Choose your organization and open the connector. Choose **Connect another** to add a separate account. Each connection keeps its own credentials, links, access and status. When you use the same GitHub or Slack app, choose its registration to skip entering its keys again.
 2. Connect the account using the instructions below. Yunta checks the account and lists the sources it can read. Opening the connection again never displays its saved secrets.
-3. Link sources to projects. If the connector offers **Preferences**, choose which events or features you want. Select **Save changes**. The preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
-4. Open the gear and select **Set up delivery**. Copy the addresses from **Delivery** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Delivery verified** means the connector receives a signed request.
+3. Set the account’s **Preferences** if available. Choose **Save changes**. In **Settings → Projects**, open the checkout and choose **Incoming requests** to select the repositories or issue trackers that can send work there. For shared channels, set the audience on the channel in Connectors. A preview starts no work and sends no message. If the organization requires review, a different person approves the connection and its changes before requests start.
+4. Open the gear and select **Set up webhooks**. Copy the addresses from **Webhooks** to the provider. For local endpoints, [forward a public HTTPS address](connector-administration.md#prepare-the-host) to the indicated local address. **Webhook verified** means the connector receives a signed request.
 5. Choose **Link account** on the connection. Enter the person's external account and Yunta identity. An administrator can review or remove the link in [Linked accounts](#link-the-accounts-of-people). Each person also needs permission to use this connection and run the destination project.
 
 If Yunta cannot access the credential store, unlock the keychain on the computer that runs Yunta. On a server, ask the administrator to check the [organization's store](connector-administration.md#configure-the-store). Choose **Reload settings** to check the connection before entering credentials again.
@@ -30,7 +30,17 @@ If Yunta cannot access the credential store, unlock the keychain on the computer
 
 Install a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app) on the selected repositories in a user or organization account. Use a user or organization installation. Enterprise-wide installations cannot limit a token to a single repository. Grant read and write access to issues and pull requests. Enter the app ID, select the app's PEM private key and enter its webhook secret and installation ID. Choose **Connect with GitHub**. Yunta requests metadata access for discovery and a separate write token for each linked repository.
 
-Choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+The connection lists the repositories the installation can access. **Connected** with zero links means the account is authorized and no project receives requests yet. Search by owner or repository name in a long list. If one is missing, check the installation’s repository access and choose **Refresh repositories**.
+
+Open **Workspaces → Projects** and choose **Project settings** on the project. You can also choose the checkout in **Settings → Projects**. Under **Incoming requests**, choose **Link repositories** next to the account. If no account is available, **Connect an account** opens Connectors for the same owner. After authorization, choose **View projects** and open the checkout.
+
+Search by owner or name and check one or more repositories. The **Git remote** hint puts a matching repository first without selecting it. Selections stay checked across searches. Choose **Show selected** to review them together, then **Save links**. To remove links, choose **Edit links** and clear the corresponding checkboxes. If the project belongs to several workspaces, choose the workspace the link applies to.
+
+Each link lets the project receive requests from that repository. For publication, [choose a provider](../reference/cli-and-config.md#select-a-pull-request-connector) and confirm the project's Git remote and account under **Pull requests**. You can publish and follow changes without accepting any incoming requests. Set up the app webhook once for all linked repositories. Subscribe to the issue and comment events you use.
+
+For [pull request gates](../reference/language.md#follow-a-pull-request), [check the provider in Settings → Delivery](../reference/cli-and-config.md#select-a-pull-request-connector). Grant read access to contents, checks and commit statuses for CI and base comparisons. Publishing a verification check needs write access to checks. Updating a branch or controlling automatic merge and queue membership needs write access to contents and pull requests. Yunta requests only the permissions for the operation on the linked repository.
+
+Subscribe to pull requests, issue comments, pull request reviews, review comments, review threads, check runs and check suites for prompt updates. A signed event that identifies a tracked pull request asks the daemon to check it again. A listener that only sends these notices receives no repository API token. Polling also covers updates without a matching delivery. On GitHub, `wip` recognizes a leading `WIP:` or `[WIP]` in the title. Draft status remains independent.
 
 ### Slack
 
@@ -42,7 +52,7 @@ Set up the command and event addresses. In the [Slack app settings](https://docs
 
 ### Jira
 
-Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Link Jira Cloud projects to Yunta projects from either side, as with GitHub.
+Create [OAuth credentials for an Atlassian service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/). Grant `read:jira-user`, `read:jira-work` and `write:jira-work`. Enter the site URL, cloud ID, client ID, client secret and webhook secret. Choose **Connect with Atlassian**. Open the checkout in **Settings → Projects** and choose **Link Jira projects** under **Incoming requests**. Select the Jira Cloud projects that can send requests here, then choose **Save links**.
 
 ### Use or remove a connection
 
@@ -116,7 +126,7 @@ What comes from a linked account is that person's. They can do what they can do 
 
 ## Connect GitHub
 
-Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. A command counts once when the webhook of the repository and the one of its organization both bring its comment. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. Pull request reviews can request a forge sync.
+Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. A command counts once when the webhook of the repository and the one of its organization both bring its comment. Enable the issue label trigger if you want to start from a label. A label added later starts only the work it asks for, not the work the ticket asked for before. [Pull request events](#github) can request a forge sync.
 
 ```sh
 export YUNTA_GITHUB_WEBHOOK_SECRET=…
@@ -321,7 +331,7 @@ Check the run revision on a decision notification and open the linked review for
 - Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.
-- Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--runner <name>` for another configured runner. With a model that cannot be used, nothing changes and the bridge tells you why.
+- Go on with a stopped run with `/yunta resume`, and with a failed step with `/yunta decide retry`. Add `--model codex/gpt-6.3-astra:high` to either for another model, written [as in the shell](../reference/cli-and-config.md#pick-the-models-of-one-run). `resume` also takes `--agent-profile <name>` to switch to another configured agent profile. With a model that cannot be used, nothing changes and the bridge tells you why.
 - In Slack, see how the run goes with `/yunta status`, or another one with `/yunta status <run-id>`: what it works on or waits for, and how much of its limit it used. Only you read the answer. On GitHub and Jira everybody would, so open the run in Yunta.
 - When the run reaches its limit, the message lists the amounts you can grant and what each one leaves. In Slack each amount is a button that asks you to confirm. On GitHub and Jira, comment `/yunta decide grant $10`.
 - Raise a limit before a run reaches it with `/yunta grant $10` for its cost or `/yunta grant 10M` for its tokens. `--cap` and `--node` name [another limit](recovery.md#raise-another-limit). In Slack, **Raise the limit** on the status of a run opens the same question in Yunta.

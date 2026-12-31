@@ -9,7 +9,7 @@ use yunta_domain::document::{FindingSeverity, Part, Passage, TaskCriterion};
 use yunta_domain::event::{CapKind, DecisionKind, Failure, FailureKind, LimitStop, RunStatus};
 use yunta_domain::grant::{at_cap, cap_question, GrantProposal};
 use yunta_domain::id::{
-    CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, Seq, TaskId, Timestamp,
+    AgentName, CommandName, DecisionId, NodePath, OptionId, RunId, Seq, TaskId, Timestamp,
 };
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::outside_plan::Leeway;
@@ -23,10 +23,11 @@ use yunta_domain::visits::{LogPoint, StepOutcome, StepVisit, VisitEnd, VisitTarg
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::usage::{ModelUsageView, StatsView, UsageView};
 use yunta_protocol::views::{
-    BaseCriterionView, ConfigDriftView, DaemonStatusView, DecisionMenuEntry, DecisionView,
-    DocumentDelivererView, FindingView, GrantProposalView, GraphEdgeView, GraphNodeView,
-    NodeFailureView, NodeRouteView, NoteDestination, NoteState, NoteView, RouteView, RunView,
-    RunnerChangeView, StepStanding, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
+    AgentProfileChangeView, BaseCriterionView, ConfigDriftView, DaemonStatusView,
+    DecisionMenuEntry, DecisionView, DocumentDelivererView, FindingView, GrantProposalView,
+    GraphEdgeView, GraphNodeView, NodeFailureView, NodeRouteView, NoteDestination, NoteState,
+    NoteView, RouteView, RunView, StepStanding, WorkflowCheckView, WorkflowDiagnosticView,
+    WorkflowGraphView,
 };
 
 use crate::plan::card::Reading;
@@ -53,8 +54,8 @@ fn left_out(what: &str) -> LeftOut {
     }
 }
 
-/// A failure decision whose runner's account refused the session after the person changed the
-/// runner in the project file: the drift and the three options a screen paints.
+/// A failure decision whose agent profile's account refused the session after the person changed the
+/// agent profile in the project file: the drift and the three options a screen paints.
 #[must_use]
 pub fn sample_rebind_decision() -> DecisionView {
     let entry = |id: &str, label: &str| DecisionMenuEntry {
@@ -95,8 +96,8 @@ pub fn sample_rebind_decision() -> DecisionView {
     view.notes = Vec::new();
     view.config_drift = Some(ConfigDriftView {
         heading: yunta_domain::drift::heading(Some(ConfigScope::Project)),
-        runners: vec![RunnerChangeView {
-            runner: RunnerName::parse("builder").unwrap_or_else(|_| RunnerName::example()),
+        agent_profiles: vec![AgentProfileChangeView {
+            agent_profile: AgentName::parse("builder").unwrap_or_else(|_| AgentName::example()),
             from: Some("Latest Opus on Claude Code".into()),
             to: "Gemini Neon on Antigravity".into(),
         }],
@@ -293,7 +294,7 @@ fn verifies_total() {
             node: NodePath::parse("plan").unwrap_or_else(|_| NodePath::example()),
             visit: 1,
             session_id: None,
-            runner: Some("builder".into()),
+            agent_profile: Some("builder".into()),
             model: Some("GPT 6.2 Sol".into()),
         },
     );
@@ -637,8 +638,8 @@ pub fn all_stories() -> Vec<Story> {
                 ok: false,
                 diagnostics: vec![WorkflowDiagnosticView {
                     rule: "known-names".into(),
-                    message: "unknown runner `ghost`".into(),
-                    fix: "define `ghost` under `runners:` in config".into(),
+                    message: "unknown agent profile `ghost`".into(),
+                    fix: "define `ghost` under `agent_profiles:` in config".into(),
                     line: Some(12),
                     column: Some(5),
                     length: Some(5),

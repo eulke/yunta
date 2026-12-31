@@ -41,7 +41,7 @@ use crate::exec_loop::steps::LEAVE_OUT;
 use crate::left_out::steps_left_out;
 use crate::limit_stops::{LimitStops, Now};
 use crate::model_views::{
-    models_run, nobody_left, reviews_done, runner_icon, seat_views, sessions_that_went_on,
+    agent_profile_icon, models_run, nobody_left, reviews_done, seat_views, sessions_that_went_on,
 };
 use crate::next_steps::NextSteps;
 use crate::notes::{
@@ -389,7 +389,7 @@ pub(crate) fn project_run_view_spending(
                 visit,
                 provider,
                 cli,
-                runner_name,
+                agent_profile_name,
                 task,
                 review_role,
                 launch,
@@ -400,8 +400,11 @@ pub(crate) fn project_run_view_spending(
                 };
                 let own = ran.own();
                 let before = went_on.get(session);
-                let (runner, icon) = match runner_name {
-                    Some(name) => (name.to_string(), runner_icon(&state, name)),
+                let (agent_profile, icon) = match agent_profile_name {
+                    Some(name) => (
+                        state.config.agent_profile_label(name).to_string(),
+                        agent_profile_icon(&state, name),
+                    ),
                     None => (provider.to_string(), None),
                 };
                 sessions_map.insert(
@@ -415,7 +418,7 @@ pub(crate) fn project_run_view_spending(
                         id: session.clone(),
                         node: node.clone(),
                         visit: *visit,
-                        runner,
+                        agent_profile,
                         icon,
                         provider: provider.to_string(),
                         cli: *cli,
@@ -490,6 +493,7 @@ pub(crate) fn project_run_view_spending(
                         kind: *decision_kind,
                         node: node.clone(),
                         open: true,
+                        pull_request_wait: None,
                         about_the_checks: *decision_kind == DecisionKind::Failure
                             && red_checks(events, node, ev.seq.get()).is_some(),
                         limit_reached: None,
@@ -653,7 +657,29 @@ pub(crate) fn project_run_view_spending(
     }
 
     for summary in decision_summaries.values_mut() {
-        summary.open = state.open_decisions.contains_key(&summary.id);
+        let open = state.open_decisions.get(&summary.id);
+        summary.open = open.is_some();
+        if let Some(open) = open.filter(|decision| decision.kind == DecisionKind::PullRequest) {
+            let child;
+            let plan = if let Some(parent) = open.node.parent() {
+                child = state
+                    .active_calls
+                    .get(&parent)
+                    .and_then(|call| read(&call.workflow_digest))
+                    .and_then(|src| String::from_utf8(src).ok())
+                    .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
+                child.as_ref()
+            } else {
+                workflow
+            };
+            if let Some(NodeKind::Gate(gate)) = plan
+                .and_then(|wf| wf.nodes.get(&open.node.leaf()))
+                .map(|node| &node.kind)
+            {
+                summary.pull_request_wait =
+                    yunta_domain::outline::pull_request_wait(&state, open, gate);
+            }
+        }
     }
 
     for session in sessions_map.values_mut() {
@@ -695,7 +721,7 @@ pub(crate) fn project_run_view_spending(
             if let Some(path) = np {
                 let mut review_roles = BTreeMap::new();
                 if let NodeKind::Agent(agent) = &node.kind {
-                    if agent.runners.len() > 1 {
+                    if agent.roles.len() > 1 {
                         review_roles.extend(
                             node.seats(&wf.defaults)
                                 .into_iter()
@@ -1555,7 +1581,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         (DecisionKind::Failure, _) if gate_node_def.is_some() => {
             Some(yunta_domain::scheduler::GateOutputs::default())
         }
-        (DecisionKind::Gate | DecisionKind::Reopen, Some(wf)) => {
+        (DecisionKind::Gate | DecisionKind::PullRequest | DecisionKind::Reopen, Some(wf)) => {
             crate::exec_loop::gate_outputs(blobs, wf, &node, history, None)
                 .map_err(|detail| ProtocolError::refused("gate_inputs", &detail))?
         }
@@ -1636,7 +1662,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 node: n.clone(),
                 visit: *v,
                 session_id: Some(sid.clone()),
-                runner: Some(r.clone()),
+                agent_profile: Some(r.clone()),
                 model: Some(m.clone()),
             })
     };
@@ -1655,7 +1681,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             node: doc_node.clone(),
             visit: doc_visit,
             session_id: doc_session.cloned().or_else(|| info.map(|x| x.0.clone())),
-            runner: info.map(|x| x.1.clone()),
+            agent_profile: info.map(|x| x.1.clone()),
             model: info.map(|x| x.2.clone()),
         }
     };
@@ -2749,9 +2775,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         // A recovery option acts on the failed visit before any downstream dependency can run.
         let recovery = kind == DecisionKind::Failure;
         let next_nodes = match (kind, opt.id.as_str()) {
-            (DecisionKind::Gate | DecisionKind::Reopen, _) => next_steps
-                .as_ref()
-                .map_or_else(Vec::new, |steps| steps.after(&opt.id)),
+            (DecisionKind::Gate | DecisionKind::PullRequest | DecisionKind::Reopen, _) => {
+                next_steps
+                    .as_ref()
+                    .map_or_else(Vec::new, |steps| steps.after(&opt.id))
+            }
             (DecisionKind::Failure | DecisionKind::Cap, "stop" | "treat_done") => Vec::new(),
             // It is about a step of the plan, and the step that builds the plan goes on anyhow.
             (DecisionKind::StartStep | DecisionKind::StepDone, _) => Vec::new(),
@@ -3444,26 +3472,26 @@ mod tests {
     use yunta_store::blobs::LocalBlobStore;
     use yunta_testkit::plans;
 
-    /// Two runners on the same model keep their own icons. A rebind changes only sessions that
-    /// open after it, and an old session with only a provider has no runner icon.
+    /// Two agent profiles on the same model keep their own icons. A rebind changes only sessions that
+    /// open after it, and an old session with only a provider has no agent profile icon.
     ///
     /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/model_views.rs`, `crates/protocol/src/views.rs`
     #[test]
-    fn a_session_keeps_its_runners_icon_as_it_opens() {
+    fn a_session_keeps_its_agent_profiles_icon_as_it_opens() {
         use serde_json::json;
-        use yunta_domain::config::RunnerIcon::{Fox, Helmet, Owl};
+        use yunta_domain::config::AgentProfileIcon::{Fox, Helmet, Owl};
 
-        let bind = |runner: &str, icon: &str| {
+        let bind = |agent_profile: &str, icon: &str| {
             json!({
-                "kind": "runner_rebound", "runner": runner,
+                "kind": "agent_profile_rebound", "agent_profile": agent_profile,
                 "config": { "provider": "claude", "icon": icon, "personality": "Private style." }
             })
         };
-        let opens = |id, runner: Option<&str>| {
+        let opens = |id, agent_profile: Option<&str>| {
             json!({
                 "kind": "session_opened", "session": SessionId::from_parts(1, id),
                 "node": "build", "visit": 1, "provider": "claude", "model": "opus",
-                "runner_name": runner, "review_role": "builder",
+                "agent_profile_name": agent_profile, "review_role": "builder",
                 "launch": yunta_domain::launch::SessionLaunch::example()
             })
         };
@@ -3478,7 +3506,10 @@ mod tests {
             opens(5, Some("other")),
         ]);
         let run = project_run_view(&RunId::example(), &events, None, None, &|_| None);
-        let identities = run.sessions.iter().map(|it| (it.runner.as_str(), it.icon));
+        let identities = run
+            .sessions
+            .iter()
+            .map(|it| (it.agent_profile.as_str(), it.icon));
         assert_eq!(
             identities.collect::<Vec<_>>(),
             [
@@ -3702,8 +3733,8 @@ mod tests {
 
     const PLANNED_AND_BUILT: &str = "version: 1
 nodes:
-  plan: { kind: agent, runner: coder, permissions: read, prompt: Plan it., outputs: { tasks: tasks } }
-  build: { kind: tasks, runner: coder, after: [plan], plan: nodes.plan.tasks, prompt: Build it. }
+  plan: { kind: agent, role: coder, permissions: read, prompt: Plan it., outputs: { tasks: tasks } }
+  build: { kind: tasks, role: coder, after: [plan], plan: nodes.plan.tasks, prompt: Build it. }
 ";
 
     /// The two tasks of a step after each event: who asks, what becomes of one when the other is
@@ -3953,7 +3984,7 @@ nodes:
         let workflow = parse_workflow(
             "version: 1
 nodes:
-  build: { kind: tasks, runner: coder, plan: self, prompt: Build it. }
+  build: { kind: tasks, role: coder, plan: self, prompt: Build it. }
 ",
         )
         .unwrap();
@@ -4046,7 +4077,7 @@ nodes:
         let workflow = parse_workflow(
             "version: 1
 nodes:
-  build: { kind: tasks, runner: coder, plan: self, prompt: Build it. }
+  build: { kind: tasks, role: coder, plan: self, prompt: Build it. }
 ",
         )
         .unwrap();
@@ -4221,18 +4252,18 @@ defaults:
 nodes:
   plan-a:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Plan A"
     outputs:
       tasks: tasks
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     plan: nodes.plan-a.tasks
   plan-b:
     kind: agent
-    runner: coder
+    role: coder
     permissions: read
     prompt: "Plan B"
     outputs:
@@ -4246,7 +4277,7 @@ nodes:
       - { id: approve, label: Approve }
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     plan: nodes.plan-b.tasks
     after: [review-b]
 "#,
@@ -4391,7 +4422,7 @@ nodes:
     workflow: child-plan
   exec-a:
     kind: tasks
-    runner: coder
+    role: coder
     plan: nodes.call-a.tasks
   review-b:
     kind: gate
@@ -4402,7 +4433,7 @@ nodes:
       - { id: approve, label: Approve }
   exec-b:
     kind: tasks
-    runner: coder
+    role: coder
     plan: nodes.plan-b.tasks
     after: [review-b]
 "#,

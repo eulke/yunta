@@ -262,6 +262,9 @@ impl NewRunView {
                     }
                     cx.notify();
                 }
+                TextInputEvent::Submitted(_) if view.is_open(Picker::Project) => {
+                    view.pick_found_project(window, cx);
+                }
                 TextInputEvent::Submitted(_) => view.pick_active_workflow(window, cx),
                 TextInputEvent::Cancelled | TextInputEvent::Left(_) => {}
             });
@@ -497,7 +500,16 @@ impl NewRunView {
             self.close_picker(window, cx);
             return;
         }
-        self.search.update(cx, TextInput::clear);
+        let label = if picker == Picker::Project {
+            pickers::FIND_A_PROJECT
+        } else {
+            pickers::FIND_A_WORKFLOW
+        };
+        self.search.update(cx, |search, cx| {
+            search.clear(cx);
+            search.set_placeholder(label);
+            search.set_form_label(label, cx);
+        });
         self.open_at(picker, StartsAt::Usual);
         match picker {
             Picker::Pill(PillKind::Model) => {
@@ -551,6 +563,12 @@ impl NewRunView {
             RemediationAction::EditConfig { scope } => {
                 let scope = ConfigScope::named(scope).unwrap_or(ConfigScope::Project);
                 self.open_settings(scope, cx);
+            }
+            RemediationAction::EditExecution { scope } => {
+                let scope = ConfigScope::named(scope).unwrap_or(ConfigScope::Project);
+                self.connection.update(cx, |connection, cx| {
+                    connection.open_agent_profiles(scope, cx)
+                });
             }
             RemediationAction::CheckProviders => self.open_section(FactorySection::Providers, cx),
             RemediationAction::RunMigrate => self.open_section(FactorySection::Migrations, cx),

@@ -22,9 +22,9 @@ use gpui::{
     Point, Role, ScrollHandle, SharedString, Stateful, Text, Window,
 };
 use surco_tokens::Space;
-use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::config::{AgentProfileIcon, KnownCli};
 
-use super::components::{marked, runner_face, Icon};
+use super::components::{agent_profile_face, marked, Icon};
 use super::text_input::TextInput;
 use crate::theme::{eased, DesktopTheme};
 
@@ -526,12 +526,12 @@ pub(crate) fn separator(t: &DesktopTheme) -> Div {
         .bg(t.border_default())
 }
 
-/// A runner and what it runs with, in a list of them. `model` is the CLI that runs it, for its
+/// An agent profile and what it runs with, in a list of them. `model` is the CLI that runs it, for its
 /// mark, the words of its model, and its provider for who does not see the mark.
-pub(crate) fn runner_line(
+pub(crate) fn agent_profile_line(
     id: SharedString,
     name: &str,
-    icon: Option<RunnerIcon>,
+    icon: Option<AgentProfileIcon>,
     model: Option<(Option<KnownCli>, &str, &str)>,
     t: &DesktopTheme,
 ) -> Stateful<Div> {
@@ -552,7 +552,7 @@ pub(crate) fn runner_line(
         .cursor_pointer()
         .hover(|line| line.bg(t.control_active()))
         .focus_visible(|line| line.shadow(focus_ring(t)))
-        .children(icon.map(|icon| runner_face(Some(icon), t, 20.)))
+        .children(icon.map(|icon| agent_profile_face(Some(icon), t, 20.)))
         .child(
             div()
                 .flex_1()

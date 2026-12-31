@@ -63,11 +63,11 @@ To repeat a deployment, choose **Actions → Publish manual → Run workflow** o
 
 ### Refresh product screenshots
 
-Use the isolated example project from the real browser tests. Build the web workspace and CLI first. Keep the generated screenshots in the build directory until you inspect them for sensitive content and confirm the selected state still matches the guide.
+Use the isolated example project from the real browser tests. Build the web workspace, CLI and test agents first. Keep the generated screenshots in the build directory until you inspect them for sensitive content and confirm the selected state still matches the guide.
 
 ```sh
 cargo xtask web
-cargo build --locked --bin yunta
+cargo build --locked -p yunta -p yunta-testkit --bins
 YUNTA_E2E_SCREENSHOT_DIR="$PWD/target/manual-shots" ./scripts/run-web-e2e.sh live-workspace plan.spec
 ```
 

@@ -1,7 +1,7 @@
 //! The model picker's script, and what a picker shows as every script states it.
 //!
 //! [`ModelPickerScript`] holds the cases of the pickers outside the New run screen, read from
-//! `data/model_picker_script.json`: the model a stopped run goes on with, and the runners in
+//! `data/model_picker_script.json`: the model a stopped run goes on with, and the agent profiles in
 //! Settings. The web suite reads that file from disk; the Rust suites read it through
 //! [`ModelPickerScript::load`]. The picker of New run has its cases in [`crate::new_run`], which
 //! reads the same pieces from here.
@@ -29,7 +29,7 @@ use yunta_domain::config::provider_name;
 use yunta_domain::id::{ProviderId, Timestamp};
 use yunta_domain::model::{Model, ModelPick};
 use yunta_domain::settings::{
-    ConfigCatalog, ConfigEdit, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice,
+    ConfigAgentProfileChoice, ConfigCatalog, ConfigEdit, ConfigForm, ConfigProviderChoice,
 };
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{
@@ -71,17 +71,17 @@ pub enum Place {
         #[serde(default)]
         stops: BTreeMap<String, LaunchIssueView>,
     },
-    /// The runners of one layer of the configuration.
+    /// The agent profiles of one layer of the configuration.
     Settings(SettingsPlace),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SettingsPlace {
-    /// The project of the layer. None for the layer of every project.
+    /// The project of the layer. None when the screen edits defaults or a private file.
     pub project: Option<String>,
-    /// What this layer writes under `runners:`.
-    pub runners: Map<String, Value>,
+    /// What this layer writes under `agent_profiles:`.
+    pub agent_profiles: Map<String, Value>,
     /// What the layers below write there.
     pub inherited: Map<String, Value>,
     /// What `provider.status` says no session of a provider starts for, by its ID.
@@ -122,11 +122,11 @@ pub struct ListChange {
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     // What the person does.
-    /// Opens the picker from its control: in Settings, the one of `runner`, or of the runner
+    /// Opens the picker from its control: in Settings, the one of `agent_profile`, or of the agent profile
     /// being added when it names none.
     OpenModels {
         #[serde(default)]
-        runner: Option<String>,
+        agent_profile: Option<String>,
     },
     CloseModels {},
     /// Picks the row that reads `model` under `provider`.
@@ -163,19 +163,19 @@ pub enum Step {
     },
     /// Takes the action that follows the family of an old version.
     FollowLatest {},
-    /// Opens what a run does without `runner`.
+    /// Opens what a run does without `agent_profile`.
     OpenFallbacks {
-        runner: String,
+        agent_profile: String,
     },
     CloseFallbacks {},
-    /// Adds one of the runners the open list offers.
+    /// Adds one of the agent profiles the open list offers.
     AddFallback {
-        runner: String,
+        agent_profile: String,
     },
     /// Opens the models the open list can take, or closes them. While they are open, the steps of
     /// a picker are about them.
     AnotherModel {},
-    /// Moves `entry` one place up in the open list: a runner by its name, or a model by the name
+    /// Moves `entry` one place up in the open list: an agent profile by its name, or a model by the name
     /// it has without its level.
     MoveFallbackUp {
         entry: String,
@@ -186,17 +186,17 @@ pub enum Step {
     RemoveFallback {
         entry: String,
     },
-    RemoveRunner {
-        runner: String,
+    RemoveAgentProfile {
+        agent_profile: String,
     },
-    AddRunner {},
-    /// Makes the name of the runner being added `name`, typing.
-    NameRunner {
+    AddAgentProfile {},
+    /// Makes the name of the agent profile being added `name`, typing.
+    NameAgentProfile {
         name: String,
     },
-    /// Writes the runner being added, as saving does first.
-    CreateRunner {},
-    CancelRunner {},
+    /// Writes the agent profile being added, as saving does first.
+    CreateAgentProfile {},
+    CancelAgentProfile {},
 
     // What the daemon answers.
     /// Answers the newest `provider.models` with [`ModelPickerScript::lists`], as the case changes
@@ -247,12 +247,12 @@ pub enum Step {
     LeadSays {
         words: String,
     },
-    /// The table of runners, all of them and in order.
-    RunnersShow {
-        runners: Vec<ShownRunner>,
+    /// The table of agent profiles, all of them and in order.
+    AgentProfilesShow {
+        agent_profiles: Vec<ShownAgentProfile>,
     },
-    /// The line of one runner, by the name in it.
-    RunnerShows(ShownRunner),
+    /// The line of one agent profile, by the name in it.
+    AgentProfileShows(ShownAgentProfile),
     /// The open rule: whose it is and what it writes.
     RuleShows(ShownRule),
     /// When the lists came, beside the open rule.
@@ -261,7 +261,7 @@ pub enum Step {
     },
     /// The open list of fallbacks.
     FallbacksShow(ShownFallbacks),
-    /// Whether the draft can be saved, as far as the runner being added goes.
+    /// Whether the draft can be saved, as far as the agent profile being added goes.
     CanSave {
         can: bool,
     },
@@ -271,12 +271,12 @@ pub enum Step {
     },
 }
 
-/// One line of the table of runners.
+/// One line of the table of agent profiles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ShownRunner {
+pub struct ShownAgentProfile {
     pub name: String,
-    /// `Latest Opus · High`. None for a runner nobody chose a model for.
+    /// `Latest Opus · High`. None for an agent profile nobody chose a model for.
     #[serde(default)]
     pub model: Option<String>,
     /// `Claude Code`, which a screen may draw as its mark.
@@ -325,7 +325,7 @@ pub struct ShownFallbacks {
     /// What it says in place of the entries when there is none.
     #[serde(default)]
     pub empty: Option<String>,
-    /// The heading over the runners that can be added.
+    /// The heading over the agent profiles that can be added.
     pub add: String,
     #[serde(default)]
     pub others: Vec<ShownFallback>,
@@ -452,7 +452,7 @@ impl ModelPickerScript {
                 available: issue.is_none(),
                 hosts: Vec::new(),
                 loopback_ipc: false,
-                runner_models: BTreeMap::new(),
+                agent_profile_models: BTreeMap::new(),
                 gateway: None,
                 issues: issue.cloned().into_iter().collect(),
             }
@@ -460,7 +460,7 @@ impl ModelPickerScript {
         self.lists.iter().map(status).collect()
     }
 
-    /// The form the daemon gives for a draft whose `runners:` says `written`, over the layers
+    /// The form the daemon gives for a draft whose `agent_profiles:` says `written`, over the layers
     /// `place` inherits.
     #[must_use]
     pub fn form(&self, place: &SettingsPlace, written: &Map<String, Value>) -> ConfigForm {
@@ -471,11 +471,11 @@ impl ModelPickerScript {
         };
         let mut in_force = place.inherited.clone();
         in_force.extend(written.clone());
-        let runner = |(name, entry): (String, Value)| {
+        let agent_profile = |(name, entry): (String, Value)| {
             let text = |key: &str| Some(entry.get(key)?.as_str()?.to_owned());
             let fallback = entry.get("fallback").and_then(Value::as_array);
             let fallback = fallback.into_iter().flatten().filter_map(Value::as_str);
-            ConfigRunnerChoice {
+            ConfigAgentProfileChoice {
                 provider: text("provider").unwrap_or_default(),
                 model: text("model"),
                 icon: text("icon").and_then(|key| key.parse().ok()),
@@ -487,11 +487,11 @@ impl ModelPickerScript {
         };
         ConfigForm {
             source: String::new(),
-            values: json!({ "version": 1, "runners": written }),
+            values: json!({ "version": 1, "agent_profiles": written }),
             fields: Vec::new(),
             catalog: Some(ConfigCatalog {
                 providers: self.lists.iter().map(provider).collect(),
-                runners: in_force.into_iter().map(runner).collect(),
+                agent_profiles: in_force.into_iter().map(agent_profile).collect(),
                 ..ConfigCatalog::default()
             }),
         }

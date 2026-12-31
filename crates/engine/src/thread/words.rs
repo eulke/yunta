@@ -23,7 +23,7 @@ use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
 const SENTENCE_CHARS: usize = 160;
 
 /// Lines of a failed command's output a person reads before opening the whole of it. A test
-/// runner puts its verdict and the failing assertion in its last few dozen lines.
+/// agent profile puts its verdict and the failing assertion in its last few dozen lines.
 const OUTPUT_LINES: usize = 40;
 
 /// Bytes of the same output, for a command that prints one endless line.
@@ -369,8 +369,8 @@ pub(super) fn how_to_go_on(happened: &str) -> String {
 /// The model a person picked for a run to go on, and whom for when they said it:
 /// `GPT 6.2 Sol · Medium for review · security`.
 pub(super) fn picked(model: &ExactModel, asked: &ModelPick) -> String {
-    let runner = asked.runner.as_ref().map(ToString::to_string);
-    let whom: Vec<String> = asked.step.iter().map(step_name).chain(runner).collect();
+    let role = asked.role.as_ref().map(ToString::to_string);
+    let whom: Vec<String> = asked.step.iter().map(step_name).chain(role).collect();
     if whom.is_empty() {
         model.to_string()
     } else {

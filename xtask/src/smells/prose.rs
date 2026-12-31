@@ -63,7 +63,6 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "api_version:",
         "Kubernetes external API schema version",
     ),
-    ("crates/forge/", "/api/v1/", "external HTTP API route path"),
     (
         "crates/bridge-slack/src/authorization",
         "/oauth.v2.access",

@@ -289,8 +289,15 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
         }
         ScreenId::Settings => {
             rows.extend([
-                ("Tab / ← →", "Cycle Person / Project / Organization"),
-                ("/", "Search settings and runner values"),
+                (
+                    "A / D",
+                    "Shared agent profiles and roles / delivery provider",
+                ),
+                ("P", "Projects · Enter exceptions or d delivery access"),
+                ("H / O", "Private host settings / read-only policy"),
+                ("Tab", "Choose owner or cycle local settings"),
+                ("Esc", "Return to the project or owner list"),
+                ("/", "Search settings and profile values"),
                 ("+ / x / ← →", "Add, remove or move a reference in a list"),
                 (
                     "Ctrl+N / Tab",
@@ -298,19 +305,20 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ),
                 ("j / k / PgUp/Dn", "Move between fields or scroll YAML"),
                 ("Enter / x", "Edit a setting / remove the local override"),
+                ("Space / d", "Flip a switch / toggle Use default"),
                 ("← → / Enter", "Choose a value / keep it in this draft"),
-                ("+ / c", "Add a runner / add a command"),
-                ("f", "Edit the runner's icon and personality"),
+                ("+ / c", "Add an agent profile / add a command"),
+                ("f", "Edit the agent profile's icon and personality"),
                 (
                     "← → / Enter",
-                    "On a runner: its model or fallbacks / open it",
+                    "On an agent profile: its model or fallbacks / open it",
                 ),
                 ("y / e", "Toggle Advanced YAML / open $EDITOR"),
                 ("I", "Initialize starter project config (Admin)"),
                 ("M", "Open Migrations for advisory config diffs"),
                 ("e", "Edit config YAML in $EDITOR (Admin, CAS save)"),
-                ("i / w", "Append inline YAML line / Save CAS (Admin)"),
-                ("r", "Reload active scope and migration plan"),
+                ("i / w", "Append a YAML line / save this draft"),
+                ("r", "Reload this view or review discarding a draft"),
             ]);
         }
         ScreenId::EditorDiagnostics => {

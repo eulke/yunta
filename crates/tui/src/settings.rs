@@ -1,6 +1,6 @@
 //! CLI and TUI choices for one field. Named entries use the draft catalog, even
 //! when it is empty. The lists of the providers supply suggestions, never a closed list.
-//! The terminal gives a runner its own table instead, so its keys are here for the CLI.
+//! The terminal gives an agent profile its own table instead, so its keys are here for the CLI.
 
 use std::collections::BTreeMap;
 
@@ -8,10 +8,10 @@ use serde_json::Value;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ByteSize, DurationSpec, ProviderId};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
-use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity, ConfigRunnerChoice};
+use yunta_domain::settings::{ConfigAgentProfileChoice, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::{parse_tokens, write_tokens, Usd};
-use yunta_protocol::views::{ProviderModelsView, RunnerModelView};
-use yunta_render::views::runner_model_words;
+use yunta_protocol::views::{AgentProfileModelView, ProviderModelsView};
+use yunta_render::views::agent_profile_model_words;
 
 #[derive(Default)]
 pub struct Choices {
@@ -36,16 +36,16 @@ impl Choices {
     }
 }
 
-/// A runner that follows the family of `newest`, the model that rule runs, at `effort`.
+/// An agent profile that follows the family of `newest`, the model that rule runs, at `effort`.
 fn follows_latest(
     list: &ProviderModelsView,
     newest: &Model,
     effort: Option<String>,
-) -> RunnerModelView {
+) -> AgentProfileModelView {
     let rule = ModelRule::Latest {
         family: newest.family.clone(),
     };
-    RunnerModelView {
+    AgentProfileModelView {
         icon: None,
         label: rule.label(&list.provider_name),
         rule,
@@ -82,9 +82,9 @@ fn refuses_the_default(list: &ProviderModelsView) -> bool {
     }
 }
 
-/// What a runner can write to run a model of `list`, each with its words: a family for its newest
+/// What an agent profile can write to run a model of `list`, each with its words: a family for its newest
 /// version, then every ID. A family says its level when it runs at its `own_level`, and not in
-/// the list of a runner, whose level it takes.
+/// the list of an agent profile, whose level it takes.
 fn offered(list: &ProviderModelsView, own_level: bool) -> impl Iterator<Item = (&str, String)> {
     let as_allowed =
         |model: &Model, words: String| as_allowed(!list.refused.contains(&model.id), words);
@@ -93,7 +93,7 @@ fn offered(list: &ProviderModelsView, own_level: bool) -> impl Iterator<Item = (
         .filter(|model| list.cli.is_some() && model.latest && model.version.is_some());
     let families = newest.map(move |model| {
         let level = model.default_effort.clone().filter(|_| own_level);
-        let follows = runner_model_words(&follows_latest(list, model, level));
+        let follows = agent_profile_model_words(&follows_latest(list, model, level));
         (model.family.id.as_str(), as_allowed(model, follows))
     });
     let every = list.models.iter();
@@ -105,20 +105,20 @@ pub fn local_value<'a>(form: &'a ConfigForm, path: &[String]) -> Option<&'a Valu
     path.iter().try_fold(&form.values, |v, k| v.get(k))
 }
 
-/// What the runner writes about its model, in the words every screen uses: `Latest Opus`.
-fn runner_rule(runner: &ConfigRunnerChoice, form: &ConfigForm) -> String {
+/// What the agent profile writes about its model, in the words every screen uses: `Latest Opus`.
+fn agent_profile_rule(agent_profile: &ConfigAgentProfileChoice, form: &ConfigForm) -> String {
     let catalog = form.catalog.as_ref();
-    let provider = catalog.and_then(|catalog| catalog.provider(&runner.provider));
+    let provider = catalog.and_then(|catalog| catalog.provider(&agent_profile.provider));
     let cli = provider.and_then(|provider| KnownCli::lookup(provider.cli.as_deref()?));
     let unlisted = ProviderModels {
         cli,
         ..ProviderModels::default()
     };
-    let provider = match runner.provider.parse::<ProviderId>() {
+    let provider = match agent_profile.provider.parse::<ProviderId>() {
         Ok(id) => provider_name(&id, cli),
-        Err(_) => runner.provider.clone(),
+        Err(_) => agent_profile.provider.clone(),
     };
-    ModelRule::read(runner.model.as_deref(), &unlisted).label(&provider)
+    ModelRule::read(agent_profile.model.as_deref(), &unlisted).label(&provider)
 }
 
 pub fn field_choices(
@@ -129,9 +129,27 @@ pub fn field_choices(
     let mut choices = Choices::default();
     let catalog = form.catalog.as_ref();
     match path {
-        [group, name, key] if group == "runners" => {
-            let runner = catalog.and_then(|c| c.runners.iter().find(|r| r.name == *name));
-            let id = runner
+        [group, _] if group == yunta_render::role_assignments::KEY => {
+            choices.values = yunta_render::role_assignments::profiles(form);
+            if let Some(catalog) = catalog {
+                choices.closed = true;
+                for profile in &catalog.agent_profiles {
+                    choices
+                        .details
+                        .insert(profile.name.clone(), agent_profile_rule(profile, form));
+                }
+            }
+            choices.hint = if choices.closed && choices.values.is_empty() {
+                "Add an agent profile before assigning a role."
+            } else {
+                "Choose the agent profile that fills this workflow role."
+            }
+            .into();
+        }
+        [group, name, key] if group == "agent_profiles" => {
+            let agent_profile =
+                catalog.and_then(|c| c.agent_profiles.iter().find(|r| r.name == *name));
+            let id = agent_profile
                 .map(|r| r.provider.as_str())
                 .or_else(|| form.values.get(group)?.get(name)?.get("provider")?.as_str());
             let provider = catalog
@@ -142,9 +160,12 @@ pub fn field_choices(
                     let fallback = key == "fallback";
                     if let Some(catalog) = catalog {
                         if fallback {
-                            for runner in &catalog.runners {
-                                if runner.name != *name {
-                                    choices.add(&runner.name, runner_rule(runner, form));
+                            for agent_profile in &catalog.agent_profiles {
+                                if agent_profile.name != *name {
+                                    choices.add(
+                                        &agent_profile.name,
+                                        agent_profile_rule(agent_profile, form),
+                                    );
                                 }
                             }
                         }
@@ -160,8 +181,8 @@ pub fn field_choices(
                         }
                     } else {
                         // Only local entries are known until a matching preview arrives.
-                        for group in ["runners", "providers"] {
-                            if group == "runners" && !fallback {
+                        for group in ["agent_profiles", "providers"] {
+                            if group == "agent_profiles" && !fallback {
                                 continue;
                             }
                             if let Some(entries) = form.values.get(group).and_then(Value::as_object)
@@ -180,7 +201,7 @@ pub fn field_choices(
                         }
                     }
                     choices.hint = if fallback {
-                        "Try in order. Use runner names, provider IDs or models, as codex/gpt-6.3-astra:high. A model without a level takes the one of this runner."
+                        "Try in order. Use agent profile names, provider IDs or models, as codex/gpt-6.3-astra:high. A model without a level takes the one of this agent profile."
                     } else {
                         "Choose a provider or enter its ID."
                     }
@@ -386,7 +407,11 @@ pub fn rule_hints(field: &ConfigField) -> Vec<String> {
             .as_ref()
             .map(|s| format!(" from {s}"))
             .unwrap_or_default();
-        hints.push(format!("Inherit{origin} · {}", readable(field, inherited)));
+        if field.effective.as_ref() != Some(inherited) {
+            hints.push(format!("Default{origin} · {}", readable(field, inherited)));
+        } else if !origin.is_empty() {
+            hints.push(format!("Default{origin}"));
+        }
     } else if let Some(origin) = &rules.origin {
         hints.push(format!("Source · {origin}"));
     }

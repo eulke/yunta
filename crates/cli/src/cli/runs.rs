@@ -101,12 +101,12 @@ pub struct RunArgs {
     /// Include uncommitted working tree changes.
     #[arg(long)]
     pub with_changes: bool,
-    /// Use a configured runner for one step (`PATH=RUNNER`) or inherited steps
-    /// (`default=RUNNER`). Repeat for more steps. See --preflight for paths.
-    #[arg(long = "runner", value_name = "PATH=RUNNER", value_parser = parse_key_value)]
-    pub runners: Vec<KeyValue>,
+    /// Use a configured agent profile for one step (`PATH=PROFILE`) or inherited steps
+    /// (`default=PROFILE`). Repeat for more steps. See --preflight for paths.
+    #[arg(long = "agent-profile", value_name = "PATH=PROFILE", value_parser = parse_key_value)]
+    pub agent_profiles: Vec<KeyValue>,
     /// Pick the model of this run: `opus:high` for every step, `fix=codex/gpt-6.3-astra` for one.
-    /// `@builder=opus` picks it for a runner, `review@reviewer=opus` for a runner in a step.
+    /// `@builder=opus` picks it for a role, `review@reviewer=opus` for a role in a step.
     /// Repeat for more. See `yunta provider models`.
     #[arg(long = "model", value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]")]
     pub models: Vec<ModelPick>,

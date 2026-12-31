@@ -327,7 +327,7 @@
         {
           "properties": {
             "cause": {
-              "const": "runner_missing",
+              "const": "agent_profile_missing",
               "type": "string"
             }
           },
@@ -2713,7 +2713,7 @@
       "type": "object"
     },
     {
-      "description": "A launch of the step was refused before any process started: a configuration layer,\nthe trust store, a secret or the provider stopped it. The same for every launch kind (a\nsession, a command, a check, a proof, an environment seed), and not something the step\ndid, so a route for `session` or `command` never takes it. A person repairs each issue\nand retries; the fallback runners are not tried, because the cause is this machine's.",
+      "description": "A launch of the step was refused before any process started: a configuration layer,\nthe trust store, a secret or the provider stopped it. The same for every launch kind (a\nsession, a command, a check, a proof, an environment seed), and not something the step\ndid, so a route for `session` or `command` never takes it. A person repairs each issue\nand retries; the fallback agent profiles are not tried, because the cause is this machine's.",
       "properties": {
         "issues": {
           "items": {

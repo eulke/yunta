@@ -872,7 +872,11 @@ impl RunWindowView {
                             .child(line.label.clone()),
                     )
                     .children(visits)
-                    .children(line.runner.as_ref().map(|runner| runner.draw(key, t, 18.)))
+                    .children(
+                        line.agent_profile
+                            .as_ref()
+                            .map(|agent_profile| agent_profile.draw(key, t, 18.)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -952,7 +956,11 @@ impl RunWindowView {
                                 .child(line.says.clone()),
                         )
                     })
-                    .children(line.runner.as_ref().map(|runner| runner.draw(key, t, 18.)))
+                    .children(
+                        line.agent_profile
+                            .as_ref()
+                            .map(|agent_profile| agent_profile.draw(key, t, 18.)),
+                    )
                     .child(div().min_w_0().truncate().child(line.came.clone())),
             )
             .children(line.cost.clone().map(|cost| {

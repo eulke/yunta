@@ -50,12 +50,12 @@ use yunta_testkit::parity::until;
 const WAIT_BOUND: Duration = Duration::from_secs(15);
 
 const PROJECT_CONFIG: &str =
-    "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
+    "version: 1\nagent_profiles:\n  builder:\n    provider: claude\n    model: sonnet\n";
 
 /// One agent node, which works until the test lets it end.
 const HELD_WORKFLOW: &str = r#"version: 1
 defaults:
-  runner: builder
+  role: builder
   on_failure: { "*": ask }
 nodes:
   work:

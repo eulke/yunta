@@ -112,7 +112,7 @@ fn hints(view: &LeewayView, keys: &LeewayKeys, theme: &TuiTheme) -> Vec<(&'stati
     // A narrow row leaves its last keys out, and nobody stays without the way back.
     hints.push(("Esc", "done".to_owned()));
     if view.is_set_here() {
-        hints.push(("r", "reset".to_owned()));
+        hints.push(("r", "Use default".to_owned()));
     }
     let places = view.with_cases().and_then(|way| way.places.as_ref());
     // Whoever is among the places has them at the arrows.

@@ -258,7 +258,7 @@ export interface ShownCall {
 
 /** `along` says how far the line of a model that took over goes beside it. */
 export type ShownSaid =
-  /** Another model comes in. `choose` is the runner whose list says who does the next time. */
+  /** Another model comes in. `choose` is the profile whose list says who does the next time. */
   | {
       kind: "relay";
       models: string;
