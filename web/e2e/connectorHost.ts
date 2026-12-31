@@ -272,6 +272,8 @@ export const test = base.extend<{ host: ConnectorHost }>({
       daemon = ready.handle;
       await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
       await page.goto(new URL("/settings/connectors", page.url()).href);
+      // A missing connector also looks absent while the catalog is still loading.
+      await expect(page.getByRole("button", { name: "Refresh connectors" })).toBeVisible();
     };
     try {
       project(repoDir);
