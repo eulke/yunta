@@ -23,6 +23,7 @@ pub(crate) use controls::Selection;
 use values::{cycle_unit, json_value, typed_price, typed_value};
 use yunta_domain::id::{AgentName, CommandName};
 use yunta_render::role_assignments;
+use yunta_render::settings_switch::Switch;
 
 use std::ops::Range;
 
@@ -265,41 +266,8 @@ pub(crate) fn resolved(field: &ConfigField) -> Option<&str> {
         .or_else(|| field.rules.as_ref()?.inherited.as_deref())
 }
 
-/// A switch has a separate checkbox only when a parent supplies a boolean.
-pub(crate) struct Switch {
-    pub value: bool,
-    pub use_default: Option<bool>,
-}
-
-impl Switch {
-    pub fn of(form: &ConfigForm, field: &ConfigField) -> Option<Self> {
-        if field.kind != "toggle" {
-            return None;
-        }
-        let local = local_value(form, &field.path);
-        let value = match local {
-            Some(value) => value.as_bool()?,
-            None => resolved(field)?.parse().ok()?,
-        };
-        let inherited = field
-            .rules
-            .as_ref()
-            .and_then(|rules| rules.inherited.as_deref());
-        let use_default = inherited
-            .and_then(|s| s.parse::<bool>().ok())
-            .map(|_| local.is_none());
-        Some(Self { value, use_default })
-    }
-
-    /// Following permits a pin of the value on screen. A free switch flips it.
-    pub fn blocked<'a>(&self, field: &'a ConfigField) -> Option<&'a str> {
-        let next = if self.use_default == Some(true) {
-            self.value
-        } else {
-            !self.value
-        };
-        Choices::blocked(field, if next { "true" } else { "false" })
-    }
+pub(crate) fn switch_of<'a>(form: &ConfigForm, field: &'a ConfigField) -> Option<Switch<'a>> {
+    Switch::read(field, local_value(form, &field.path))
 }
 
 pub(crate) fn can_reset(form: &ConfigForm, field: &ConfigField) -> Result<(), &'static str> {
@@ -783,13 +751,13 @@ impl TuiApp {
             }
             KeyCode::Char('a') => self.open_setting(Edit::Name(""), String::new()),
             KeyCode::Char('d') if selected.kind == "toggle" => {
-                let Some(switch) = Switch::of(form, &selected) else {
+                let Some(switch) = switch_of(form, &selected) else {
                     return Err("No valid default is available.".into());
                 };
                 return match switch.use_default {
                     Some(true) => self.apply_setting(ConfigEdit::Set {
-                        path: selected.path,
                         value: Value::Bool(switch.value),
+                        path: selected.path,
                     }),
                     Some(false) => self.apply_setting(ConfigEdit::Unset {
                         path: selected.path,
@@ -818,13 +786,16 @@ impl TuiApp {
             KeyCode::Enter | KeyCode::Char(' ') if selected.leeway.is_some() => self.open_leeway(),
             KeyCode::Enter | KeyCode::Char(' ') if selected.kind == "toggle" => {
                 let switch =
-                    Switch::of(form, &selected).ok_or("No valid switch value is available.")?;
+                    switch_of(form, &selected).ok_or("No valid switch value is available.")?;
+                if let Some(reason) = switch.blocked {
+                    return Err(reason.into());
+                }
                 if switch.use_default == Some(true) {
                     return Err("Press d to clear Use default before switching.".into());
                 }
                 return self.apply_setting(ConfigEdit::Set {
-                    path: selected.path,
                     value: Value::Bool(!switch.value),
+                    path: selected.path,
                 });
             }
             KeyCode::Enter | KeyCode::Char(' ') => {

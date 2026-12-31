@@ -187,6 +187,67 @@ fn settings_switch_separates_the_default_from_on_and_off() {
     }
 }
 
+/// A stricter parent changes what runs without rewriting a project's saved request.
+/// Reached by: `crates/domain/src/settings/controls.rs`, `crates/render/src/settings_switch.rs`, `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
+#[test]
+fn settings_switch_shows_the_restriction_and_keeps_the_saved_request_until_reset() {
+    let mut app = fixture();
+    resolve(&mut app, "side_chat: { enabled: true }");
+    find(&mut app, "side_chat.enabled");
+    key(&mut app, KeyCode::Char('d'));
+    assert_eq!(values(&app)["side_chat"]["enabled"], true);
+    let off = "side_chat: { enabled: false }";
+    resolve(&mut app, off);
+    let shown = screen(&mut app);
+    let row = shown
+        .lines()
+        .find(|s| s.contains("Answer questions"))
+        .unwrap();
+    assert!(
+        row.contains("Off") && row.contains("[ ] Use default"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Requested On") && !shown.contains("Space toggle"),
+        "{shown}"
+    );
+    assert!(shown.contains("turned the side chat off"), "{shown}");
+    for code in [KeyCode::Char(' '), KeyCode::Enter] {
+        assert!(key(&mut app, code).is_empty());
+        assert_eq!(values(&app)["side_chat"]["enabled"], true);
+    }
+    key(&mut app, KeyCode::Char('d'));
+    assert!(values(&app).get("side_chat").is_none());
+    resolve(&mut app, off);
+    let shown = screen(&mut app);
+    let row = shown
+        .lines()
+        .find(|s| s.contains("Answer questions"))
+        .unwrap();
+    assert!(
+        row.contains("Off") && !row.contains("Use default"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("turned the side chat off") && !shown.contains("d pin value"),
+        "{shown}"
+    );
+    assert!(key(&mut app, KeyCode::Char('d')).is_empty());
+    assert!(values(&app).get("side_chat").is_none());
+    resolve(&mut app, "side_chat: { enabled: true }");
+    let shown = screen(&mut app);
+    assert!(
+        shown.lines().any(|line| line.contains("Answer questions")
+            && line.contains("On")
+            && line.contains("[x] Use default")),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Requested On") && shown.contains("d pin value"),
+        "{shown}"
+    );
+}
+
 /// A missing or invalid boolean is never guessed, and pinning observes the same policy as editing.
 /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`
 #[test]

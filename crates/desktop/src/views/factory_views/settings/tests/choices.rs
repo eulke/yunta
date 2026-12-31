@@ -67,9 +67,9 @@ fn native_switch_pins_the_current_value_before_changing_it(cx: &mut TestAppConte
     assert!(saved(&s)["metrics"].is_null());
 }
 
-/// The effective policy takes precedence over a conflicting request. The forbidden
-/// direction stays closed when the person clears and pins the setting again.
-/// Reached by: `crates/desktop/src/views/factory_views/settings/switch.rs`, `crates/domain/src/settings/controls.rs`
+/// The effective policy takes precedence over a saved request. Once cleared,
+/// the locked field explains the restriction without inviting another override.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/switch.rs`, `crates/render/src/settings_switch.rs`, `crates/domain/src/settings/controls.rs`
 #[gpui::test]
 fn native_switch_respects_a_stricter_parent(cx: &mut TestAppContext) {
     let source = "version: 1\nside_chat: { enabled: true }\n";
@@ -91,10 +91,30 @@ fn native_switch_respects_a_stricter_parent(cx: &mut TestAppContext) {
     assert_eq!(s.draft().source, source);
     s.click(follow);
     assert!(s.draft().values["side_chat"].is_null());
-    s.click(follow);
-    assert_eq!(s.draft().values["side_chat"]["enabled"], false);
+    assert_eq!(s.says(follow), None);
+    assert!(!s.hears(switch).is_on);
+    assert!(s
+        .hears(switch)
+        .description
+        .contains("turned the side chat off"));
     s.click(switch);
-    assert_eq!(s.draft().values["side_chat"]["enabled"], false);
+    assert!(s.draft().values["side_chat"].is_null());
+}
+
+/// A local key can be removed even when the parent preview has not arrived.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/switch.rs`, `crates/render/src/settings_switch.rs`
+#[gpui::test]
+fn native_switch_can_clear_a_saved_value_before_preview(cx: &mut TestAppContext) {
+    let source = "version: 1\nmetrics: {enabled: true}\n";
+    let mut s = Settings::open(cx, source, |form| {
+        *form = yunta_domain::settings::form(source, Scope::Project, &[], None).unwrap();
+    });
+    s.ui.simulate_accessibility_activation();
+    assert!(s.hears(SWITCH).is_on);
+    assert!(!s.hears(FOLLOW).is_on);
+    s.click(FOLLOW);
+    assert!(s.draft().values["metrics"].is_null());
+    assert!(s.hears(FOLLOW).is_on);
 }
 
 /// A missing or malformed preview cannot manufacture a false override.

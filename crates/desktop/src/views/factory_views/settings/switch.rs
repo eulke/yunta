@@ -4,6 +4,7 @@
 use super::*;
 use crate::views::picker::{checkbox_row, focus_ring};
 use gpui::{ClickEvent, Role, Stateful};
+use yunta_render::settings_switch::Switch;
 
 /// A disabled switch reports why it cannot move and has no click action or tab stop.
 pub(super) fn on_off(
@@ -79,19 +80,21 @@ pub(super) fn controls(
     cx: &Context<FactoryWorkspaceView>,
 ) -> gpui::Div {
     let key = field.path.join(".");
-    let on = current_choice(field, local).and_then(|value| value.parse::<bool>().ok());
-    let blocked = |value: bool| restriction(field, &Value::Bool(value), None);
+    let state = Switch::read(field, local);
     let mut controls = row(t);
-    let follows = local.is_none();
-    if editable && field.section != "Other" {
+    let follow = match (local, state) {
+        (Some(_), _) => Some(false),
+        (None, Some(switch)) => switch.use_default,
+        (None, None) => Some(true),
+    };
+    if let Some(follows) = follow.filter(|_| editable && field.section != "Other") {
         let label = follow_label(field);
         let path = field.path.clone();
         let change = if follows {
-            on.filter(|value| blocked(*value).is_none())
-                .map(|value| ConfigEdit::Set {
-                    path,
-                    value: value.into(),
-                })
+            state.map(|switch| ConfigEdit::Set {
+                path,
+                value: switch.value.into(),
+            })
         } else {
             Some(ConfigEdit::Unset { path })
         };
@@ -110,24 +113,21 @@ pub(super) fn controls(
                     view.patch_settings(vec![edit.clone()], cx);
                 })),
             None => check
-                .aria_description(
-                    on.and_then(blocked)
-                        .unwrap_or("Value unavailable")
-                        .to_owned(),
-                )
+                .aria_description("Value unavailable")
                 .cursor_not_allowed()
                 .opacity(0.65),
         });
     }
-    let Some(on) = on else {
+    let Some(switch) = state else {
         return controls.child(hint("Value unavailable", t));
     };
+    let on = switch.value;
     let disabled = if !editable {
         Some("Read only")
-    } else if follows {
+    } else if switch.use_default == Some(true) {
         Some("Clear the checkbox to change this setting.")
     } else {
-        blocked(!on)
+        switch.blocked
     };
     let path = field.path.clone();
     controls.child(on_off(

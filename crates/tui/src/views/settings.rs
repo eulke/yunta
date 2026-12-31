@@ -17,7 +17,7 @@ use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
 use crate::state::settings::agent_profiles::{agent_profile_line, AgentProfileLine};
 use crate::state::settings::{
-    can_reset, line_at, local_value, resolved, value_text, Edit, Selection, Switch,
+    can_reset, line_at, local_value, resolved, switch_of, value_text, Edit, Selection,
 };
 use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
@@ -456,8 +456,8 @@ fn field_keys(fields: &crate::state::settings::Fields) -> &'static str {
     };
     let reset = can_reset(form, field).is_ok()
         || (field.leeway.is_some() && fields.leeway().is_some_and(|v| v.is_set_here()));
-    if let Some(switch) = Switch::of(form, field) {
-        if switch.blocked(field).is_some() {
+    if let Some(switch) = switch_of(form, field) {
+        if switch.blocked.is_some() {
             return match switch.use_default {
                 Some(false) => "d Use default  w save  Tab scope  ? keys",
                 None if reset => "x Use default  w save  Tab scope  ? keys",
@@ -675,6 +675,16 @@ fn render_fields(
                 && local_value(form, &field.path).is_none_or(|value| value_text(value) == v) =>
         {
             field.path.join(".")
+        }
+        (None, None, Some(_)) if field.kind == "toggle" => {
+            let request = local_value(form, &field.path)
+                .map(value_text)
+                .unwrap_or_default();
+            format!(
+                "{} · Requested {}",
+                field.path.join("."),
+                readable(field, &request)
+            )
         }
         (None, None, Some(v)) => format!(
             "{} · Effective: {}",
@@ -906,7 +916,15 @@ fn render_fields(
         if let Some(warning) = reference_warning(form, field) {
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
-        if let Some(reason) = Switch::of(form, field).and_then(|switch| switch.blocked(field)) {
+        if let Some(reason) = switch_of(form, field)
+            .and_then(|switch| switch.blocked)
+            .filter(|_| {
+                field
+                    .rules
+                    .as_ref()
+                    .is_none_or(|rules| rules.impact.is_none())
+            })
+        {
             for row in wrapped(&theme.words(reason), width) {
                 bottom.push(Line::styled(row, theme.tone(Tone::Warning)));
             }
@@ -1017,7 +1035,7 @@ fn render_fields(
             continue;
         }
         let local = local_value(form, &item.path);
-        let switch = Switch::of(form, item);
+        let switch = switch_of(form, item);
         let text = match local {
             _ if item.kind == "toggle" => switch.as_ref().map_or_else(
                 || "Unavailable".into(),
