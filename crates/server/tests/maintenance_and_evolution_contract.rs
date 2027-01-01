@@ -742,8 +742,7 @@ async fn lost_signing_key_recovers_via_maintenance_while_tampered_same_key_fails
     let existing_kp = PolicyManager::load_existing_keypair(&data)
         .unwrap()
         .expect("fresh keypair");
-    let mut bundle =
-        existing_kp.sign_bundle(OrgPolicy::default(), 1_760_000_000_000, 1_760_003_600_000);
+    let mut bundle = existing_kp.sign_bundle(OrgPolicy::default(), 1_760_000_000_000, None);
     bundle.signature_hex = "00".repeat(64);
     let tampered_json = serde_json::to_string(&bundle).unwrap();
     let err =

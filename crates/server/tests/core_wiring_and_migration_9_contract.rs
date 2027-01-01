@@ -9791,7 +9791,7 @@ nodes:
                 ..Default::default()
             },
             issued_b,
-            issued_b + TEST_POLICY_TTL_MS,
+            Some(issued_b + TEST_POLICY_TTL_MS),
         );
         shared_store
             .save_policy_bundle_json(&serde_json::to_string(&divergent).unwrap(), issued_b)

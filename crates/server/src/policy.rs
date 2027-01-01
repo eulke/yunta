@@ -35,8 +35,7 @@ use yunta_domain::id::{ProviderId, Timestamp};
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::Candidate;
 use yunta_domain::policy::{
-    verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
-    SignedPolicyBundle,
+    verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, SignedPolicyBundle,
 };
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::spend::{Prices, SpendLimit, Used};
@@ -48,8 +47,9 @@ use yunta_store::backend::ControlStore;
 use crate::auth::sha256_hex;
 use crate::project_names::ProjectNames;
 
-/// Default lifetime for newly signed policy bundles (1 hour in milliseconds).
-pub const DEFAULT_POLICY_TTL_MS: i64 = 3_600_000;
+/// The last moment a policy can be given as its end: 2^53 − 1, the largest number the signed JSON
+/// keeps exact. A later one reads back as another moment, and its signature fails.
+const LAST_EXACT_MS: i64 = (1 << 53) - 1;
 
 /// Maximum distinct actor keys retained inside the `governor` keyed rate limiter
 /// before expiring idle entries to bound memory under high-cardinality traffic.
@@ -129,6 +129,23 @@ struct PolicyInner {
     pending_key_persist: Option<(PathBuf, [u8; SIGNING_SEED_BYTES])>,
 }
 
+impl PolicyInner {
+    /// The policy that judges work at `now_ms`, if anybody signed one. One past its end refuses
+    /// the work.
+    fn policy_at(&self, now_ms: i64) -> Result<Option<&OrgPolicy>, ProtocolError> {
+        let Some(bundle) = &self.bundle else {
+            return Ok(None);
+        };
+        if bundle.has_ended(now_ms) {
+            return Err(
+                ProtocolError::refused("policy_expired", "the signed server policy has ended")
+                    .with_fix("Ask an administrator to save it again, in Settings → Server policy or with `yunta policy save <file>`."),
+            );
+        }
+        Ok(Some(&bundle.policy))
+    }
+}
+
 /// Typed classification of errors encountered when verifying or attaching a persisted
 /// organization policy bundle against the server's Ed25519 signing key.
 #[derive(Debug)]
@@ -202,16 +219,9 @@ pub fn inspect_persisted_policy_bundle(
             local_key_id: Some(kp.key_id().to_string()),
         });
     }
+    // A policy past its end is read all the same: it says what to save again.
     match verify_policy_bundle(&bundle, &kp.public_key_bytes(), bundle.issued_at_ms) {
-        Ok(()) | Err(PolicyVerifyError::Expired { .. }) => {
-            if bundle.issued_at_ms >= bundle.expires_at_ms {
-                return Err(PolicyAttachError::SignatureInvalid {
-                    detail: "persisted organization policy bundle has invalid validity window"
-                        .to_string(),
-                });
-            }
-            Ok(Some(bundle))
-        }
+        Ok(()) => Ok(Some(bundle)),
         Err(err) => Err(PolicyAttachError::SignatureInvalid {
             detail: format!("persisted organization policy signature verification failed: {err}"),
         }),
@@ -460,7 +470,8 @@ impl PolicyManager {
         Ok(())
     }
 
-    /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
+    /// Signs, installs, and durably persists a new policy bundle at `now_ms`. It holds for
+    /// `ttl_ms`, and until another replaces it without one.
     pub fn save_policy(
         &self,
         policy: OrgPolicy,
@@ -507,7 +518,6 @@ impl PolicyManager {
         const MAX_POLICY_SAVE_RETRIES: usize = 4;
 
         let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
-        let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
         for _attempt in 0..MAX_POLICY_SAVE_RETRIES {
             let store_opt = {
                 let guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -534,7 +544,10 @@ impl PolicyManager {
             if let Some(db_ts) = persisted_issued_ms {
                 effective_issued_ms = effective_issued_ms.max(db_ts.saturating_add(1));
             }
-            let expires_at_ms = effective_issued_ms.saturating_add(ttl);
+            let expires_at_ms = ttl_ms.map(|ttl| {
+                let end = effective_issued_ms.saturating_add(ttl.max(1));
+                end.min(LAST_EXACT_MS)
+            });
             let bundle = self
                 .keypair
                 .sign_bundle(clamped, effective_issued_ms, expires_at_ms);
@@ -616,6 +629,13 @@ impl PolicyManager {
             .lock()
             .ok()
             .and_then(|g| g.bundle.as_ref().map(|b| b.policy.clone()))
+    }
+
+    /// The policy that judges work at `now_ms`, if anybody signed one. One past its end refuses
+    /// the work.
+    pub fn policy_at(&self, now_ms: i64) -> Result<Option<OrgPolicy>, ProtocolError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        Ok(guard.policy_at(now_ms)?.cloned())
     }
 
     /// Whether people may see what things cost, which they may under no policy.
@@ -814,18 +834,9 @@ impl PolicyManager {
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(bundle) = &guard.bundle else {
+        let Some(policy) = guard.policy_at(now_ms)? else {
             return Ok(());
         };
-        if now_ms >= bundle.expires_at_ms {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("policy_expired"),
-                "signed organization policy bundle has expired",
-            )
-            .with_fix("Refresh the organization policy before running commands."));
-        }
-        let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
@@ -875,18 +886,9 @@ impl PolicyManager {
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(bundle) = &guard.bundle else {
+        let Some(policy) = guard.policy_at(now_ms)? else {
             return Ok(());
         };
-        if now_ms >= bundle.expires_at_ms {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("policy_expired"),
-                "signed organization policy bundle has expired",
-            )
-            .with_fix("Refresh the organization policy before running provider probes."));
-        }
-        let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
@@ -930,18 +932,9 @@ impl PolicyManager {
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(bundle) = &guard.bundle else {
+        let Some(policy) = guard.policy_at(now_ms)? else {
             return Ok(());
         };
-        if now_ms >= bundle.expires_at_ms {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("policy_expired"),
-                "signed organization policy bundle has expired",
-            )
-            .with_fix("Refresh the organization policy before starting new runs."));
-        }
-        let policy = &bundle.policy;
 
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
@@ -1012,7 +1005,7 @@ impl PolicyManager {
                 policy: bundle.policy.clone(),
                 key_id: Some(bundle.key_id.clone()),
                 public_key_hex: Some(self.keypair.public_key_hex()),
-                expires_at_ms: Some(bundle.expires_at_ms),
+                expires_at_ms: bundle.expires_at_ms,
                 bundle: Some(bundle.clone()),
                 gateway_enabled,
                 today: None,
@@ -1385,7 +1378,7 @@ mod tests {
             rate_limit_per_minute: Some(2),
             ..Default::default()
         };
-        let bundle = mgr.keypair().sign_bundle(policy, 1_000, 10_000_000);
+        let bundle = mgr.keypair().sign_bundle(policy, 1_000, None);
         mgr.install_verified_bundle(bundle, &pub_key, 2_000)
             .expect("install");
 
@@ -1409,7 +1402,7 @@ mod tests {
             rate_limit_per_minute: Some(0),
             ..Default::default()
         };
-        let zero_bundle = mgr.keypair().sign_bundle(zero_policy, 1_000, 10_000_000);
+        let zero_bundle = mgr.keypair().sign_bundle(zero_policy, 1_000, None);
         mgr.install_verified_bundle(zero_bundle, &pub_key, 50_000)
             .expect("install 0");
         let blocked = mgr.check_rate_limit("charlie", 50_000).unwrap_err();
@@ -1442,7 +1435,7 @@ mod tests {
             providers_allow: vec!["antigravity".into(), "claude-corp".into()],
             ..Default::default()
         };
-        let bundle = mgr.keypair().sign_bundle(policy, 1_000, 10_000_000);
+        let bundle = mgr.keypair().sign_bundle(policy, 1_000, None);
         mgr.install_verified_bundle(bundle, &mgr.keypair().public_key_bytes(), 2_000)
             .unwrap();
         for (provider, refused) in [
@@ -1521,8 +1514,7 @@ mod tests {
         let store = ControlStore::open_sqlite(tmp.path().join("yunta.db")).unwrap();
         let mgr = PolicyManager::new("kid-limits", [5u8; 32]);
         mgr.attach_store(Arc::new(store), tmp.path()).unwrap();
-        mgr.save_policy(policy, 1_000, Some(i64::MAX / 2), false)
-            .unwrap();
+        mgr.save_policy(policy, 1_000, None, false).unwrap();
         (tmp, mgr)
     }
 

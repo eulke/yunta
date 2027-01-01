@@ -12,6 +12,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::settings::{SettingsDirectory, SharedSettingsSource};
 
+use super::core::format_utc_timestamp_ms;
 use super::labels::{
     role_label, schedule_catchup_label, schedule_overlap_label, token_purpose_label,
 };
@@ -495,6 +496,9 @@ pub fn render_policy_status(view: &PolicyStatusView) -> Document {
             usage::limit_says(&limit)
         };
         rows.push(kv(what, says));
+    }
+    if let Some(end) = view.expires_at_ms {
+        rows.push(kv("ends", format_utc_timestamp_ms(end)));
     }
     if let Some(key_id) = &view.key_id {
         rows.push(kv_code("key id", key_id));

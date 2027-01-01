@@ -2039,6 +2039,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;1;37mClosest to its limit^[[0m
 
@@ -2057,6 +2058,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;1;37mClosest to its limit^[[0m
 
@@ -2075,6 +2077,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37m$50^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37m$100^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m$1,500 or 900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;1;37mClosest to its limit^[[0m
 
@@ -2093,6 +2096,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;2mYour organization hides prices.^[[0m
 
@@ -2113,6 +2117,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;2mYour organization hides prices.^[[0m
 
@@ -2133,6 +2138,7 @@ implement  ^[[0;94m████████████████████�
 ^[[0;2meach run^[[0m               ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a day^[[0m    ^[[0;37mno limit of tokens^[[0m
 ^[[0;2meach project, a month^[[0m  ^[[0;37m900M tokens^[[0m
+^[[0;2mends^[[0m                   ^[[0;37m2026-01-01T00:00:00Z^[[0m
 
 ^[[0;2mYour organization hides prices.^[[0m
 

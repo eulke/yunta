@@ -836,7 +836,7 @@ fn policy() -> PolicyStatusView {
         policy: Default::default(),
         key_id: None,
         public_key_hex: None,
-        expires_at_ms: None,
+        expires_at_ms: Some(1_767_225_600_000),
         bundle: None,
         gateway_enabled: false,
         today: spent("38.4", "9.1", "100"),

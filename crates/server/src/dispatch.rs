@@ -7021,15 +7021,19 @@ impl Dispatcher {
                 matches!(&issue.kind, PreflightIssueKind::PolicyDenied { rule: said } if said == &rule)
             });
             if !already_reported {
-                let fix = if rule == PROJECT_LIMIT {
-                    "wait until it starts again, or ask an organization administrator for a higher limit"
-                } else {
-                    "update agent profile/provider configuration or contact an organization administrator"
-                };
+                let refusal = err.into_inner();
+                let fix = refusal.fix.unwrap_or_else(|| {
+                    if rule == PROJECT_LIMIT {
+                        "wait until it starts again, or ask an organization administrator for a higher limit"
+                    } else {
+                        "update agent profile/provider configuration or contact an organization administrator"
+                    }
+                    .to_string()
+                });
                 report.issues.push(PreflightIssue {
                     kind: PreflightIssueKind::PolicyDenied { rule },
-                    message: err.into_inner().problem,
-                    fix: fix.to_string(),
+                    message: refusal.problem,
+                    fix,
                     remediation: None,
                 });
             }

@@ -28,10 +28,11 @@ import { registeredProjects } from "../../components/projectTargets";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
-import { formatLimit } from "../../lib/format";
+import { formatLimit, formatWhen } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
 import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
+import { useNow } from "../../lib/useNow";
 import { counted } from "../../lib/words";
 import {
   extractConflictFoundSha,
@@ -1367,6 +1368,7 @@ function OrganizationPolicySection({
 }) {
   const { policy, active, key_id: keyId, gateway_enabled: gatewayEnabled } = status;
   const mutations = useSettingsMutations();
+  const now = useNow();
   const [draft, setDraft] = useState<OrgPolicy>(policy);
   const [connectorEdits, setConnectorEdits] = useState<ConnectorEdits>();
   const limits = connectorEdits && connectorLimits(connectorEdits);
@@ -1383,6 +1385,11 @@ function OrganizationPolicySection({
   const signing = limits ? { ...draft, connectors: { ...draft.connectors, ...limits } } : draft;
   const draftJson = JSON.stringify(signing);
   const isDirty = invalid || draftJson !== serverPolicyJson;
+  const endsAt = status.expires_at_ms ?? null;
+  const ended = endsAt !== null && endsAt <= now;
+  const savedAgain = isAdmin ? "you save it again" : "an administrator saves it again";
+  // A policy that ends is worth signing again as it is: it loses its end.
+  const canSign = !disabled && !invalid && (isDirty || endsAt !== null);
 
   useEffect(() => {
     if (serverPolicyJson === loadedPolicyJson) return;
@@ -1419,7 +1426,7 @@ function OrganizationPolicySection({
           <div className="flex flex-wrap items-center gap-2">
             <Shield className="h-4 w-4 text-ink-muted" />
             <h2 className="text-title3 text-ink-primary">
-              {active ? "Signed policy active" : "Default policy"}
+              {ended ? "Signed policy ended" : active ? "Signed policy active" : "Default policy"}
             </h2>
             {gatewayEnabled ? <TonePill tone="success">gateway enabled</TonePill> : null}
           </div>
@@ -1432,7 +1439,7 @@ function OrganizationPolicySection({
           <Button
             variant="primary"
             size="sm"
-            disabled={!isDirty || invalid || disabled}
+            disabled={!canSign}
             onClick={() => setConfirmOpen(true)}
           >
             <Save className="h-3.5 w-3.5" />
@@ -1454,6 +1461,19 @@ function OrganizationPolicySection({
       ) : null}
 
       {mutations.savePolicy.isError ? <ErrorBanner error={mutations.savePolicy.error} /> : null}
+
+      {ended ? (
+        <p
+          role="alert"
+          className="rounded-md bg-tone-warning-bg px-3 py-2 text-label text-tone-warning-fg"
+        >
+          Ended {formatWhen(endsAt, now)}. Nothing starts until {savedAgain}.
+        </p>
+      ) : endsAt !== null ? (
+        <p className="text-caption text-ink-muted">
+          Ends {formatWhen(endsAt, now)}. From then on nothing starts until {savedAgain}.
+        </p>
+      ) : null}
 
       <OrganizationModels allowed={allowed} disabled={disabled} onChoose={chooseModels} />
 
@@ -1583,10 +1603,10 @@ function OrganizationPolicySection({
         description="The signed policy takes effect immediately for all projects and agent profiles. Connections outside its limits pause."
         confirmLabel="Sign & apply policy"
         busy={mutations.savePolicy.isPending}
-        disabled={disabled || invalid || !isDirty}
+        disabled={!canSign}
         revisionKey={serverPolicyJson}
         onConfirm={() => {
-          if (disabled || invalid || !isDirty) return;
+          if (!canSign) return;
           mutations.savePolicy.mutate(
             { policy: signing },
             {
