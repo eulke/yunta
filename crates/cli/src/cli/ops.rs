@@ -313,7 +313,8 @@ pub enum PolicyAction {
     Save {
         /// Path to the policy JSON file.
         file: PathBuf,
-        /// Optional signed bundle TTL in milliseconds.
+        /// How long the policy holds, in milliseconds. Nothing starts after that, until you save
+        /// it again. Without it, the policy holds until you save another.
         #[arg(long, value_name = "MS")]
         ttl_ms: Option<i64>,
     },

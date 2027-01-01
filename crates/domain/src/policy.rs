@@ -670,12 +670,14 @@ fn wildcard_match(text: &str, pattern: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Ed25519-signed short-lived policy bundle held strictly in memory by daemons.
+/// A policy and the Ed25519 signature of the server that holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SignedPolicyBundle {
     pub policy: OrgPolicy,
     pub issued_at_ms: i64,
-    pub expires_at_ms: i64,
+    /// When the policy ends. One with no end holds until another replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
     pub key_id: String,
     pub signature_hex: String,
     /// Exact canonical JSON envelope that was signed, preserving signature verification across
@@ -703,6 +705,12 @@ impl SignedPolicyBundle {
             ));
         }
         Ok(bundle)
+    }
+
+    /// Whether `now_ms` is past the end of the policy.
+    #[must_use]
+    pub fn has_ended(&self, now_ms: i64) -> bool {
+        self.expires_at_ms.is_some_and(|end| now_ms >= end)
     }
 }
 
@@ -801,13 +809,13 @@ impl PolicyKeyPair {
         const_hex::encode(sig.as_ref())
     }
 
-    /// Signs `policy` with validity window `[issued_at_ms, expires_at_ms)`.
+    /// Signs `policy`, which holds from `issued_at_ms` and ends at `expires_at_ms`, if it ends.
     #[must_use]
     pub fn sign_bundle(
         &self,
         policy: OrgPolicy,
         issued_at_ms: i64,
-        expires_at_ms: i64,
+        expires_at_ms: Option<i64>,
     ) -> SignedPolicyBundle {
         let canonical =
             canonical_bundle_payload(&policy, issued_at_ms, expires_at_ms, &self.key_id);
@@ -854,15 +862,18 @@ pub fn verify_policy_bundle(
     {
         return Err(PolicyVerifyError::InvalidSignature);
     }
-    if bundle.issued_at_ms >= bundle.expires_at_ms {
+    let Some(expires_at_ms) = bundle.expires_at_ms else {
+        return Ok(());
+    };
+    if bundle.issued_at_ms >= expires_at_ms {
         return Err(PolicyVerifyError::InvalidWindow {
             issued_at_ms: bundle.issued_at_ms,
-            expires_at_ms: bundle.expires_at_ms,
+            expires_at_ms,
         });
     }
-    if now_ms >= bundle.expires_at_ms {
+    if bundle.has_ended(now_ms) {
         return Err(PolicyVerifyError::Expired {
-            expires_at_ms: bundle.expires_at_ms,
+            expires_at_ms,
             now_ms,
         });
     }
@@ -899,7 +910,8 @@ struct CanonicalPolicyEnvelopeOwned {
     domain: String,
     key_id: String,
     issued_at_ms: i64,
-    expires_at_ms: i64,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
     policy: OrgPolicy,
 }
 
@@ -907,7 +919,7 @@ struct CanonicalPolicyEnvelopeOwned {
 fn canonical_bundle_payload(
     policy: &impl Serialize,
     issued_at_ms: i64,
-    expires_at_ms: i64,
+    expires_at_ms: Option<i64>,
     key_id: &str,
 ) -> String {
     #[derive(Serialize)]
@@ -915,7 +927,8 @@ fn canonical_bundle_payload(
         domain: &'static str,
         key_id: &'a str,
         issued_at_ms: i64,
-        expires_at_ms: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<i64>,
         policy: &'a P,
     }
     let env = CanonicalPolicyEnvelope {
@@ -1087,7 +1100,7 @@ mod tests {
             models_allow: vec!["claude-sonnet-4-6".into()],
             ..OrgPolicy::default()
         };
-        let bundle = kp.sign_bundle(policy, 1_000, 2_000);
+        let bundle = kp.sign_bundle(policy, 1_000, Some(2_000));
         let pk = kp.public_key_bytes();
 
         assert!(verify_policy_bundle(&bundle, &pk, 1_500).is_ok());
@@ -1120,12 +1133,29 @@ mod tests {
             verify_policy_bundle(&flipped, &pk, 1_500),
             Err(PolicyVerifyError::InvalidSignature)
         );
-        let retained_bundle = kp.sign_bundle(flipped.policy.clone(), 1_000, 2_000);
+        let retained_bundle = kp.sign_bundle(flipped.policy.clone(), 1_000, Some(2_000));
         assert!(verify_policy_bundle(&retained_bundle, &pk, 1_500).is_ok());
 
         // Lower layer cannot weaken `immutable_run_retention: true`.
         let clamped = retained_bundle.policy.clamp_lower(&OrgPolicy::default());
         assert!(clamped.immutable_run_retention);
+    }
+
+    /// The signature covers the end, so taking it out of the stored policy does not extend it.
+    #[test]
+    fn a_policy_holds_past_its_end_only_when_it_was_signed_with_none() {
+        let kp = PolicyKeyPair::from_seed("org-k1", [7u8; 32]);
+        let verified = |bundle: &SignedPolicyBundle| {
+            let stored = serde_json::to_string(bundle).unwrap();
+            let read = SignedPolicyBundle::from_stored(&stored).unwrap();
+            verify_policy_bundle(&read, &kp.public_key_bytes(), i64::MAX)
+        };
+        let lasting = kp.sign_bundle(OrgPolicy::default(), 1_000, None);
+        assert_eq!(verified(&lasting), Ok(()));
+
+        let mut ended = kp.sign_bundle(OrgPolicy::default(), 1_000, Some(2_000));
+        ended.expires_at_ms = None;
+        assert_eq!(verified(&ended), Err(PolicyVerifyError::InvalidSignature));
     }
 
     #[test]
@@ -1210,7 +1240,7 @@ mod tests {
         let bundle_raw = SignedPolicyBundle {
             policy: serde_json::from_value(minimal_policy_obj.take()).unwrap(),
             issued_at_ms: 1_000,
-            expires_at_ms: 5_000,
+            expires_at_ms: Some(5_000),
             key_id: "org-k1".into(),
             signature_hex: sig_minimal,
             signed_payload_json: Some(raw_minimal),
@@ -1537,7 +1567,7 @@ mod tests {
 
         let kp = PolicyKeyPair::from_seed("k-existing", [0x24; 32]);
         let pk = kp.public_key_bytes();
-        let existing_bundle = kp.sign_bundle(OrgPolicy::default(), 1_000, 9_000);
+        let existing_bundle = kp.sign_bundle(OrgPolicy::default(), 1_000, Some(9_000));
         assert!(!existing_bundle
             .signed_payload_json
             .as_deref()
@@ -1549,7 +1579,7 @@ mod tests {
         };
         assert!(verify_policy_bundle(&stripped, &pk, 2_000).is_ok());
 
-        let restricted_bundle = kp.sign_bundle(org_forbid, 1_000, 9_000);
+        let restricted_bundle = kp.sign_bundle(org_forbid, 1_000, Some(9_000));
         assert!(restricted_bundle
             .signed_payload_json
             .as_deref()

@@ -80422,11 +80422,15 @@
             "type": "object"
           },
           "SignedPolicyBundle": {
-            "description": "Ed25519-signed short-lived policy bundle held strictly in memory by daemons.",
+            "description": "A policy and the Ed25519 signature of the server that holds it.",
             "properties": {
               "expires_at_ms": {
+                "description": "When the policy ends. One with no end holds until another replaces it.",
                 "format": "int64",
-                "type": "integer"
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "issued_at_ms": {
                 "format": "int64",
@@ -80452,7 +80456,6 @@
             "required": [
               "policy",
               "issued_at_ms",
-              "expires_at_ms",
               "key_id",
               "signature_hex"
             ],
@@ -80545,6 +80548,7 @@
             ]
           },
           "expires_at_ms": {
+            "description": "When the policy ends. From then on nothing starts until an administrator saves it again.\nAbsent for one that holds until another is saved.",
             "format": "int64",
             "type": [
               "integer",
@@ -80991,6 +80995,7 @@
           },
           "ttl_ms": {
             "default": null,
+            "description": "How long the policy holds. Without it, the policy holds until another is saved.",
             "format": "int64",
             "type": [
               "integer",
@@ -81505,11 +81510,15 @@
             "type": "object"
           },
           "SignedPolicyBundle": {
-            "description": "Ed25519-signed short-lived policy bundle held strictly in memory by daemons.",
+            "description": "A policy and the Ed25519 signature of the server that holds it.",
             "properties": {
               "expires_at_ms": {
+                "description": "When the policy ends. One with no end holds until another replaces it.",
                 "format": "int64",
-                "type": "integer"
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "issued_at_ms": {
                 "format": "int64",
@@ -81535,7 +81544,6 @@
             "required": [
               "policy",
               "issued_at_ms",
-              "expires_at_ms",
               "key_id",
               "signature_hex"
             ],
@@ -81628,6 +81636,7 @@
             ]
           },
           "expires_at_ms": {
+            "description": "When the policy ends. From then on nothing starts until an administrator saves it again.\nAbsent for one that holds until another is saved.",
             "format": "int64",
             "type": [
               "integer",

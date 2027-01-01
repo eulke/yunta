@@ -1809,7 +1809,7 @@ agent_profiles:
     .await;
     let mut forged = saved_pol.bundle.expect("signed bundle");
     forged.issued_at_ms = i64::MAX;
-    forged.expires_at_ms = i64::MAX;
+    forged.expires_at_ms = Some(i64::MAX);
     forged.signature_hex = "00".repeat(64);
     let pub_key = disp.policy().keypair().public_key_bytes();
     assert_eq!(
@@ -2565,7 +2565,7 @@ limits:
     );
 
     // 2. Signed bundle with `issued_at_ms >= expires_at_ms` must be rejected by `verify_policy_bundle`.
-    let inverted = disp.policy().keypair().sign_bundle(pol, 2_000, 1_000);
+    let inverted = disp.policy().keypair().sign_bundle(pol, 2_000, Some(1_000));
     assert!(matches!(
         verify_policy_bundle(&inverted, &disp.policy().keypair().public_key_bytes(), 500),
         Err(PolicyVerifyError::InvalidWindow { .. })

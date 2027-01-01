@@ -694,6 +694,7 @@ warning: Claude Code, Week, Fable: 84% used, starts again 2027-01-01 18:00 UTC
 - **each run**: $50
 - **each project, a day**: $100
 - **each project, a month**: $1,500 or 900M tokens
+- **ends**: 2026-01-01T00:00:00Z
 
 ## Closest to its limit
 
@@ -712,6 +713,7 @@ warning: Claude Code, Week, Fable: 84% used, starts again 2027-01-01 18:00 UTC
 - **each run**: no limit of tokens
 - **each project, a day**: no limit of tokens
 - **each project, a month**: 900M tokens
+- **ends**: 2026-01-01T00:00:00Z
 
 Your organization hides prices.
 

@@ -2967,6 +2967,8 @@ pub struct PolicyStatusView {
     pub key_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_hex: Option<String>,
+    /// When the policy ends. From then on nothing starts until an administrator saves it again.
+    /// Absent for one that holds until another is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3021,6 +3023,7 @@ impl PolicyStatusView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicySaveParams {
     pub policy: OrgPolicy,
+    /// How long the policy holds. Without it, the policy holds until another is saved.
     #[serde(default)]
     pub ttl_ms: Option<i64>,
 }
@@ -3829,7 +3832,7 @@ mod tests {
                 signed_payload_json: serde_json::to_string(&policy).ok(),
                 policy: policy.clone(),
                 issued_at_ms: 0,
-                expires_at_ms: 1,
+                expires_at_ms: Some(1),
                 key_id: String::new(),
                 signature_hex: String::new(),
             }),

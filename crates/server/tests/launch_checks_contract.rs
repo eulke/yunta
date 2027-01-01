@@ -1176,6 +1176,35 @@ fn write(fx: &Fixture, path: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// A start that a policy past its lifetime refuses says who gives it back. Saving the same policy
+/// again does.
+///
+/// Reached by: `crates/server/src/policy.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_policy_past_its_lifetime_says_who_saves_it_again_and_then_a_run_starts() {
+    let fx = launchable_fixture();
+    let policy = OrgPolicy::default();
+    (fx.disp.policy())
+        .save_policy(policy.clone(), 1_000, Some(1), false)
+        .unwrap();
+    let (_, report) = refused_start(&fx, &ship(&[])).await;
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::PolicyDenied {
+            rule: "policy_expired".into()
+        }]
+    );
+    assert!(
+        report.issues[0].fix.contains("yunta policy save"),
+        "{report:#?}"
+    );
+
+    let saved = call_rpc(&fx.disp, "policy.save", json!({ "policy": policy })).await;
+    assert_eq!(saved.get("expires_at_ms"), None, "{saved:#}");
+    let report = preflight(&fx, &ship(&[]), PreflightMode::Launch).await;
+    assert!(report.ok(), "{report:#?}");
+}
+
 async fn save_policy(fx: &Fixture, policy: OrgPolicy) {
     call_rpc(
         &fx.disp,

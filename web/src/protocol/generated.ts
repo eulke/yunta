@@ -5806,7 +5806,7 @@ export type SideChatRefusal = {
 };
 
 export type SignedPolicyBundle = {
-  expires_at_ms: number;
+  expires_at_ms?: number | null | undefined;
   issued_at_ms: number;
   key_id: string;
   policy: OrgPolicy;

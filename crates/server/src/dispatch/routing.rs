@@ -585,17 +585,10 @@ impl Dispatcher {
             return DiagnosisAttempt::NotAttempted;
         };
 
-        let Ok(policy_status) = self.policy.status(cfg.enabled) else {
+        let Ok(policy) = self.policy.policy_at(now_epoch_ms()) else {
             return DiagnosisAttempt::NotAttempted;
         };
-        if policy_status.active
-            && policy_status
-                .expires_at_ms
-                .is_none_or(|exp| now_epoch_ms() >= exp)
-        {
-            return DiagnosisAttempt::NotAttempted;
-        }
-        if let Some(policy) = self.policy.active_policy() {
+        if let Some(policy) = policy {
             if policy
                 .check_provider_and_model(provider, KnownCli::from_id(provider), Some(&model))
                 .is_err()

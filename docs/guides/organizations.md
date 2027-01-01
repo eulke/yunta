@@ -130,7 +130,9 @@ yunta policy status
 yunta policy save org-policy.json
 ```
 
-The team server signs each policy bundle with Ed25519 and a short expiration window (`expires_at_ms`), persists the signed bundle in SQLite `policy_state`, and verifies its Ed25519 signature on reload. Every runtime check evaluates directly against the verified in-memory bundle without per-step network calls. Tampered or expired bundles are refused before starting new runs.
+A policy holds until you save another. When someone has to review it by a date, give it an end with `--ttl-ms`: from then on nothing starts until an administrator saves a policy again, there or in **Settings → Server policy**.
+
+The team server signs each policy bundle with Ed25519, persists the signed bundle in SQLite `policy_state`, and verifies its Ed25519 signature on reload. Every runtime check evaluates directly against the verified in-memory bundle without per-step network calls. A tampered bundle is refused.
 
 ## Key-through-gateway and JWKS
 
