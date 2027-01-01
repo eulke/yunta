@@ -270,6 +270,17 @@ function mountFields(
   return { call, client };
 }
 
+/** Gives the policy the page reads an end. */
+function policyEnds(expires_at_ms: number) {
+  const answers = vi.mocked(yuntaClient.call).getMockImplementation();
+  vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+    const answer = (await answers?.(method, params)) as object;
+    return (
+      method === "policy.status" ? { ...answer, active: true, expires_at_ms } : answer
+    ) as never;
+  });
+}
+
 async function sign(user: ReturnType<typeof userEvent.setup>) {
   const confirm = await screen.findByRole<HTMLButtonElement>("button", {
     name: "Sign & apply policy",
@@ -471,6 +482,43 @@ describe("SettingsPage", () => {
         },
       }),
     );
+  });
+  it("saves a policy that ended again with nothing changed in it", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "policy",
+    );
+    policyEnds(Date.now() - 60_000);
+    const ended = await screen.findByText(/Nothing starts until you save it again/);
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
+    await user.click(save);
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          max_tokens_per_run: 40_000_000,
+          max_cost_per_day: "50",
+          adoption_max_level: 3,
+          providers_allow: ["claude"],
+        },
+      }),
+    );
+    await waitFor(() => expect(ended.isConnected).toBe(false));
+    expect(save.disabled).toBe(true);
+  });
+  it("says when a policy ends, and who can save one that ended", async () => {
+    const show = ({ source }: ConfigEditParams) => ({ source, fields: [], values: {} });
+    mountFields(show, "runner", "policy");
+    policyEnds(Date.now() - 60_000);
+    expect(
+      await screen.findByText(/Nothing starts until an administrator saves it again/),
+    ).toBeTruthy();
+    cleanup();
+    mountFields(show, "admin", "policy");
+    policyEnds(Date.now() + 60_000);
+    expect(await screen.findByText(/^Ends .*at \d\d:\d\d\./)).toBeTruthy();
   });
   it("shows the project closest to the limit of a day, and the one closest to that of a month", async () => {
     mountFields(({ source }) => ({ source, fields: [], values: {} }), "admin", "policy");

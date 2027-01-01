@@ -1460,6 +1460,61 @@ mod tests {
         }
     }
 
+    /// The rule that stops a run, a command in a box and a provider probe at `now_ms`, and what its
+    /// reader can do about it.
+    fn stops(manager: &PolicyManager, now_ms: i64) -> [Option<(String, String)>; 3] {
+        let config = Config::default();
+        [
+            manager.check_run_start(&config, false, now_ms),
+            manager.check_box_run_allowed(&config, false, false, now_ms),
+            manager.check_provider_probe_allowed(false, false, now_ms),
+        ]
+        .map(|checked| {
+            let refusal = checked.err()?.into_inner();
+            Some((refusal.rule?.into(), refusal.fix.unwrap_or_default()))
+        })
+    }
+
+    /// Nobody renews a policy, so one that ended by itself would stop every project of the server.
+    #[test]
+    fn a_policy_saved_with_no_lifetime_holds_until_another_replaces_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(ControlStore::open_sqlite(tmp.path().join("yunta.db")).unwrap());
+        let manager = || {
+            let manager = PolicyManager::new("kid-lasting", [6u8; 32]);
+            manager
+                .attach_store(Arc::clone(&store), tmp.path())
+                .unwrap();
+            manager
+        };
+        let signed_it = manager();
+        let saved = signed_it.save_policy(OrgPolicy::default(), 1_000, None, false);
+        assert_eq!(saved.unwrap().expires_at_ms, None);
+        for manager in [signed_it, manager()] {
+            assert_eq!(stops(&manager, i64::MAX), [None, None, None]);
+        }
+    }
+
+    #[test]
+    fn a_policy_past_its_lifetime_stops_work_until_it_is_saved_again() {
+        let (_tmp, manager) = under(OrgPolicy::default());
+        let save = |now_ms, ttl_ms| {
+            (manager.save_policy(OrgPolicy::default(), now_ms, ttl_ms, false)).unwrap()
+        };
+        assert_eq!(save(2_000, Some(500)).expires_at_ms, Some(2_500));
+        assert_eq!(stops(&manager, 2_499), [None, None, None]);
+        for stop in stops(&manager, 2_500) {
+            let (rule, fix) = stop.expect("a policy that ended stops all three");
+            assert_eq!(rule, "policy_expired");
+            assert!(fix.contains("yunta policy save"), "{fix}");
+        }
+        save(3_000, None);
+        assert_eq!(stops(&manager, i64::MAX), [None, None, None]);
+        // Each save reads the one before it, whose end is as exact as JSON keeps a number.
+        save(4_000, Some(i64::MAX));
+        save(5_000, None);
+    }
+
     /// A manager that signed `policy`, with a store to count in.
     fn under(policy: OrgPolicy) -> (tempfile::TempDir, PolicyManager) {
         let tmp = tempfile::TempDir::new().unwrap();
